@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import resample_pose_series
 from umi.core.timing import video_to_imu_seconds
-from umi.perception.poster.pnp import FrameCandidateCache, solve_frame, solve_frame_candidates
+from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
 from umi.perception.poster.quality import cull_decision, cull_threshold
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.observations.selection import (
