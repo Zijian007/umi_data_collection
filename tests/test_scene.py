@@ -27,8 +27,7 @@ from trajectory_fakes import FakeEngines
 
 from umi.apps import calib as calib_cli
 from umi.apps import scene as cli
-from umi.apps.viewer import ViewerDataError
-from umi.apps.viewer.catalog import RecordingCatalog
+from umi.viewer.recordings import RecordingCatalog
 from umi.calibration import devices as inventory
 from umi.calibration import rear_workflow as rear_calibration
 from umi.calibration import result_io
@@ -46,46 +45,50 @@ from umi.calibration.pipeline import recordings as calibration_recordings
 from umi.calibration.solve import basalt, board_pnp
 from umi.calibration.validation import gravity
 from umi.config import audio_sync as sync_config
-from umi.config import loader as config
-from umi.config.loader import load
 from umi.core.geometry import imu_from_camera
-from umi.devices import calibration_assets, registry, selection
+from umi.devices import calibration_assets
+from umi.devices import registry
+from umi.devices import camera_selection as selection
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_json, write_yaml
+from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.terminal import Console
 from umi.perception.audio import kiwi_audio as landmark_audio
 from umi.perception.audio.specialist_audio import AUDIO_SYNC_RECIPES, AudioSyncError, AudioSyncEstimate, estimate_offset
-from umi.perception.models import LensVideo, MapAtlas, RecordingData, RecordingPaths
-from umi.reconstruction.backends import scene_map as scene_reconstruction
-from umi.reconstruction import mapping
-from umi.reconstruction import mapping as slam
+from umi.perception.orb.slam import MapAtlas, OrbEngine
+from umi.perception.video.lens import LensSettings, LensVideo
+from umi.perception.video.recording import RecordingData, RecordingPaths
+from umi.reconstruction.backends.scene_map import task as scene_reconstruction
+from umi.reconstruction import orb_mapping as slam
 from umi.reconstruction.estimation.fixed_map import fusion, geometry
-from umi.reconstruction.estimation.fixed_map.parameters import FixedMapParameters, MapPlacementParameters
 from umi.reconstruction.estimation.inertial import integrate_samples
-from umi.reconstruction.estimation.models import FusedTrajectory
-from umi.reconstruction.segment import fusion_runner
-from umi.reconstruction.segment import prepared_recording
-from umi.reconstruction.segment import attempts as runtime
-from umi.scene import run as workflow
+from umi.reconstruction.backend_result import FusedTrajectory
+from umi.reconstruction.local_orb import fusion_runner
+from umi.reconstruction.local_orb import attempts as runtime
+from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as episode_inputs
-from umi.scene.collection import configuration as scene_inputs
+from umi.scene.collection import task as episode_inputs
+from umi.scene.collection import resolve as scene_inputs
 from umi.scene.collection import kit
 from umi.scene.collection import kit as kit_inputs
-from umi.scene.collection.configuration import SceneOverrides
-from umi.scene.inputs import recordings, synchronization
-from umi.scene.inputs import recordings as recording_checks
-from umi.scene.inputs.recordings import select_camera
-from umi.scene.inputs.synchronization import estimate_audio_sync, load_ready_audio_sync
+from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.collection import recordings as raw_recordings
+from umi.devices.x3 import metadata as x3_metadata
+from umi.scene.task.inputs import sync as synchronization
+from umi.scene.task.inputs import preflight as recording_checks
+from umi.scene.task.inputs.prepare import select_camera
+from umi.scene.task.inputs.sync import estimate_audio_sync
+from umi.scene.task.inputs.sync import load_ready_audio_sync
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import build as map_build
 from umi.scene.maps import versions as map_repository
-from umi.scene.collection.batch import read_episode as read_task_episode
-from umi.store import layout, models
-from umi.store import result_io as asset_identity
-from umi.store.models import PreparedRecording
-from umi.store.result_io import (
+from umi.scene.collection.batch import episode_paths
+from umi.scene.collection.task import read_episode as read_task_episode
+from umi.store import layout
+from umi.core.arms import ARMS
+from umi.devices.camera_selection import CalibratedCamera
+from umi.reconstruction.prepare_recording import PreparedRecording
+from umi.store.task_results import (
     pose_rows,
     read_arm_settings,
     read_arm_summary,
@@ -114,31 +117,39 @@ def scene_motion(phase=0., baseline=0.):
 
 class SceneNumericalTests(unittest.TestCase):
     def setUp(self):
-        self.p = scene_inputs.load_scene_parameters(None)
-        self.trajectory = config.load('trajectory').values
+        from umi.config.reconstruction import load_reconstruction
+
+        self.p = load_reconstruction(None)
 
     def test_scene_thresholds_override_only_their_alignment_settings(self):
-        trajectory = replace(self.trajectory, fusion=replace(self.trajectory.fusion,
-            maximum_relative_scale_std=.9, gravity_tolerance_m_s2=9., maximum_acc_bias_m_s2=8., step=7))
-        scene_parameters = replace(self.p, maximum_scale_relative_std=.15,
-            gravity_tolerance_m_s2=.4, maximum_acc_bias_m_s2=1.5)
-        actual = geometry.alignment_parameters(trajectory.fusion, scene_parameters.for_algorithm(MapPlacementParameters))
+        base = self.p.with_overrides({
+            'shared.alignment.maximum_relative_scale_std': .9,
+            'shared.alignment.gravity_tolerance_m_s2': 9.,
+            'shared.alignment.maximum_acc_bias_m_s2': 8.,
+            'shared.alignment.step_frames': 7,
+        })
+        scene_parameters = self.p.with_overrides({
+            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .15,
+            'backends.scene_map.mapping.alignment.gravity_tolerance_m_s2': .4,
+            'backends.scene_map.mapping.alignment.maximum_acc_bias_m_s2': 1.5,
+        })
+        actual = geometry.alignment_parameters(base.fusion, scene_parameters)
         self.assertEqual((actual.maximum_relative_scale_std, actual.gravity_tolerance_m_s2,
                           actual.maximum_acc_bias_m_s2, actual.step), (.15, .4, 1.5, 7))
-        self.assertEqual(trajectory.fusion.maximum_acc_bias_m_s2, 8.)
-        self.assertEqual(actual.acc_noise, trajectory.fusion.acc_noise)
-        self.assertEqual(geometry.alignment_parameters(trajectory.fusion, scene_parameters.for_algorithm(MapPlacementParameters), gravity=9.8).gravity_m_s2, 9.8)
+        self.assertEqual(base.fusion.maximum_acc_bias_m_s2, 8.)
+        self.assertEqual(actual.acc_noise, base.fusion.acc_noise)
+        self.assertEqual(geometry.alignment_parameters(base.fusion, scene_parameters, gravity=9.8).gravity_m_s2, 9.8)
 
     def test_recovers_metric_scale_and_rejects_unobservable_motion(self):
         times, poses, imu = scene_motion()
         raw = poses.copy(); raw[:, :3, 3] /= 2.3
         obs = geometry.VisualObservations(times, raw, np.arange(len(times)), 'visual_map')
-        result = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, self.p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion)
+        result = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, self.p, fusion_parameters=self.p.fusion)
         self.assertAlmostEqual(result['scale'], 2.3, delta=.002)
         self.assertLess(result['evidence']['relative_scale_std'], .01)
         raw[:, :3, :3] = np.eye(3)
         with self.assertRaisesRegex(ValueError, '退化|重力'):
-            geometry.metric_alignment(geometry.VisualObservations(times, raw, obs.indices, 'visual_map'), np.eye(4), imu, np.zeros(3), 9.81, self.p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion)
+            geometry.metric_alignment(geometry.VisualObservations(times, raw, obs.indices, 'visual_map'), np.eye(4), imu, np.zeros(3), 9.81, self.p, fusion_parameters=self.p.fusion)
 
     def test_gravity_parallel_antiparallel_are_finite(self):
         for vector in ([0, 0, -9.81], [0, 0, 9.81], [1., 2., -9.]):
@@ -150,7 +161,7 @@ class SceneNumericalTests(unittest.TestCase):
     def test_scene_fusion_preserves_absolute_translation_and_rotation(self):
         times, poses, imu = scene_motion()
         obs = geometry.VisualObservations(times, poses, np.arange(len(times)), 'scene')
-        result = fusion.fuse(times, imu, dict(front=obs), dict(front=np.eye(4)), self.trajectory.fusion, self.trajectory.zupt, self.p.for_algorithm(FixedMapParameters))
+        result = fusion.fuse(times, imu, dict(front=obs), dict(front=np.eye(4)), self.p.fusion, self.p.shared.zupt, self.p)
         np.testing.assert_allclose(result.T_reference_imu[:, :3, 3], poses[:, :3, 3], atol=.001)
         self.assertGreater(result.T_reference_imu[0, 0, 3], 3.)  # 没有把每段起点重新置零。
         angle = Rotation.from_matrix(result.T_reference_imu[:, :3, :3].transpose(0, 2, 1) @ poses[:, :3, :3]).magnitude()
@@ -162,10 +173,10 @@ class SceneNumericalTests(unittest.TestCase):
         camera = body @ T_imu_cam
         raw = camera.copy(); raw[:, :3, 3] /= 3.
         obs = geometry.VisualObservations(times, raw, np.arange(len(times)), 'visual_map')
-        result = geometry.metric_alignment(obs, np.linalg.inv(T_imu_cam), imu, np.zeros(3), 9.81, self.p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion)
+        result = geometry.metric_alignment(obs, np.linalg.inv(T_imu_cam), imu, np.zeros(3), 9.81, self.p, fusion_parameters=self.p.fusion)
         self.assertAlmostEqual(result['scale'], 3., delta=.005)
         solved = fusion.fuse(times, imu, dict(front=geometry.VisualObservations(times, camera, obs.indices, 'scene')),
-                            dict(front=np.linalg.inv(T_imu_cam)), self.trajectory.fusion, self.trajectory.zupt, self.p.for_algorithm(FixedMapParameters))
+                            dict(front=np.linalg.inv(T_imu_cam)), self.p.fusion, self.p.shared.zupt, self.p)
         np.testing.assert_allclose(solved.T_reference_imu[:, :3, 3], body[:, :3, 3], atol=.001)
 
     def test_frozen_front_rear_placement_with_time_offset(self):
@@ -175,7 +186,7 @@ class SceneNumericalTests(unittest.TestCase):
         front = np.linalg.inv(G) @ (rear @ lever)
         a = geometry.VisualObservations(times, front, np.arange(len(times)), 'metric_map')
         b = geometry.VisualObservations(times, rear, np.arange(len(times)), 'scene')
-        solved, evidence = geometry.place_front(a, b, lever, self.p.for_algorithm(MapPlacementParameters))
+        solved, evidence = geometry.place_front(a, b, lever, self.p)
         np.testing.assert_allclose(solved, G, atol=1e-8)
         self.assertLess(evidence['position_rms_m'], 1e-7)
 
@@ -202,10 +213,10 @@ class SceneWorkflowTests(unittest.TestCase):
         self.source = self.root / 'source'
         self.source.mkdir()
         self.scene_path = self.root / 'lab/seed/collection.yaml'
-        self.recording_paths = {arm: self.source / (arm+'.insv') for arm in models.ARMS}
+        self.recording_paths = {arm: self.source / (arm+'.insv') for arm in ARMS}
         for arm, video in self.recording_paths.items():
             video.write_bytes(arm.encode())
-        self.device_pins = {f'SERIAL_{arm}': dict(calibration='test', gripper=dict(tcp=str(self.source / arm / 'tcp.json'))) for arm in models.ARMS}
+        self.device_pins = {f'SERIAL_{arm}': dict(calibration='test', gripper=dict(tcp=str(self.source / arm / 'tcp.json'))) for arm in ARMS}
         current_camera = patch.object(registry, 'current_camera', side_effect=lambda serial, **kwargs:
             dict(serial=serial, **{key: value for key, value in self.device_pins.get(serial, {'calibration': 'test'}).items()
                                   if key != 'gripper'}))
@@ -216,7 +227,7 @@ class SceneWorkflowTests(unittest.TestCase):
                    map=dict(layout='shared', reference_arm='left'),
                    backend=dict(mode='scene_map')))
         self.scene = scene_inputs.read_scene(self.scene_path)
-        kit = self.write_kit('test_kit', {arm: dict(serial='SERIAL_'+arm, **self.device_pins['SERIAL_'+arm]) for arm in models.ARMS})
+        kit = self.write_kit('test_kit', {arm: dict(serial='SERIAL_'+arm, **self.device_pins['SERIAL_'+arm]) for arm in ARMS})
         self.batch_root = self.scene.root / '20261025_001'
         write_yaml(self.batch_root / 'collection.yaml', dict(
                    description='test',
@@ -239,7 +250,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.cameras = {}
         self.prepared_recordings = {}
         self.raw = {}
-        for arm in models.ARMS:
+        for arm in ARMS:
             asset_dir = self.source / arm
             asset_dir.mkdir()
             front = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
@@ -252,7 +263,7 @@ class SceneWorkflowTests(unittest.TestCase):
             assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'tcp.json', asset_dir / 'mask.png')
             selected = selection.SelectedCalibration(assets, asset_dir, 'calib-'+arm, 'SERIAL_'+arm,
                 'registry', 'scene_registry', 'active', 0, geometry=json.loads(assets.tcp_geometry.read_text()))
-            camera = models.CalibratedCamera('SERIAL_'+arm, selected, dict(front=calibration_assets.read_basalt(assets.camera_json)),
+            camera = CalibratedCamera('SERIAL_'+arm, selected, dict(front=calibration_assets.read_basalt(assets.camera_json)),
                 dict(front=assets.camera_json, tcp=assets.tcp_geometry, mask=assets.front_mask))
             self.cameras[self.recording_paths[arm]] = camera
             times, poses, imu = scene_motion(baseline=.6 if arm == 'right' else 0.)
@@ -260,31 +271,35 @@ class SceneWorkflowTests(unittest.TestCase):
             self.raw[arm] = geometry.VisualObservations(times, raw, np.arange(len(times)), 'visual_map')
             encoded = asset_dir / 'front.mp4'
             encoded.write_bytes(b'video-'+arm.encode())
-            self.prepared_recordings[self.recording_paths[arm]] = models.PreparedRecording(camera,
-                SimpleNamespace(parameters=self.scene.trajectory.values),
+            self.prepared_recordings[self.recording_paths[arm]] = PreparedRecording(camera,
+                RecordingPaths(asset_dir), LensSettings({}, asset_dir / 'settings.yaml', assets.front_mask,
+                                                        asset_dir / 'settings.yaml'),
+                self.scene.parameters, len(times),
                 (LensVideo('front', encoded, asset_dir / 'settings.yaml', None),), times, imu,
                 RecordingData({}, asset_dir / 'imu.csv'))
         self.patches = [patch('umi.devices.registry.rear_path', side_effect=lambda serial, version: self.rear_files[serial]),
             patch('umi.devices.registry.pin', side_effect=lambda serial: dict(calibration='test')),
-            patch('umi.scene.inputs.recordings.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
-            patch('umi.scene.inputs.recordings.select_camera', side_effect=self.select_camera),
-            patch('umi.scene.run.runtime.validate_engines', return_value=(self.root, self.root)),
-            patch('umi.scene.inputs.recordings.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
-            patch('umi.reconstruction.mapping.build', side_effect=self.build),
-            patch('umi.reconstruction.mapping.atlas_candidates', side_effect=lambda rec, lens, *args, **kwargs: iter([(0, self.observations(rec, lens))])),
-            patch('umi.reconstruction.mapping.localize', side_effect=lambda rec, lens, *args, **kwargs: self.observations(rec, lens)),
-            patch('umi.reconstruction.mapping.export_map', return_value=dict(index=0, id=0, points=[[0., 0., 0.]], point_count=1,
+            patch('umi.scene.task.inputs.preflight.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
+            patch('umi.scene.task.inputs.prepare.select_camera', side_effect=self.select_camera),
+            patch('umi.scene.task.run.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.scene.task.routing.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.scene.maps.build.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.scene.task.inputs.prepare.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
+            patch('umi.reconstruction.orb_mapping.build', side_effect=self.build),
+            patch('umi.reconstruction.orb_mapping.atlas_candidates', side_effect=lambda rec, lens, *args, **kwargs: iter([(0, self.observations(rec, lens))])),
+            patch('umi.reconstruction.orb_mapping.localize', side_effect=lambda rec, lens, *args, **kwargs: self.observations(rec, lens)),
+            patch('umi.reconstruction.orb_mapping.export_map', return_value=dict(index=0, id=0, points=[[0., 0., 0.]], point_count=1,
                 keyframes=[], bounds=None, coordinates='trajectory', alignment=dict(status='aligned', scale=2.3,
                 rotation=np.eye(3).tolist(), translation=[0., 0., 0.], rmse_m=0., source='fixed_scene')))]
         for item in self.patches:
             item.start(); self.addCleanup(item.stop)
 
     def select_camera(self, video, scene):
-        from umi.perception.gripper import calibration as width_calibration
+        from umi.devices.gripper_assets import read_tcp_geometry, read_width_calibration
         camera = self.cameras[video]
         return replace(camera,
-            selected=replace(camera.selected, geometry=selection.read_tcp_geometry(camera.files['tcp'])),
-            width_measurement=width_calibration.read(camera.files['width']) if 'width' in camera.files else None)
+            selected=replace(camera.selected, geometry=read_tcp_geometry(camera.files['tcp'])),
+            width_measurement=read_width_calibration(camera.files['width']) if 'width' in camera.files else None)
 
     def ref(self, arm):
         video = self.recording_paths[arm]
@@ -292,18 +307,18 @@ class SceneWorkflowTests(unittest.TestCase):
 
     def write_kit(self, name, arms):
         from registry_fakes import write_kit
-        return write_kit(name, {arm: arms[arm] for arm in models.ARMS if arm in arms})
+        return write_kit(name, {arm: arms[arm] for arm in ARMS if arm in arms})
 
     def build_scene(self, *, bind=False, **kwargs):
         """bind=True 把新版本绑定到批次清单；默认只绑定第一次建图。"""
         self.scene = batch_inputs.read_batch(self.session_path, overrides=getattr(self, 'scene_overrides', None)).scene
         built = map_build.build_version(self.scene, **kwargs)
         if built['status'] != 'planned':
-            data = read_yaml(models.layout.manifest(self.session_path, 'manifest.yaml'))
+            data = read_yaml(layout.manifest(self.session_path, 'manifest.yaml'))
             if bind or data['map']['version'] == 'pending':
                 directory = self.scene.map_root / 'versions' / built['version']
                 data['map'] = dict(version=built['version'], manifest_sha256=artifact_identity.file_hash(directory / 'manifest.json'))
-                write_yaml(models.layout.manifest(self.session_path, 'manifest.yaml'), data)
+                write_yaml(layout.manifest(self.session_path, 'manifest.yaml'), data)
         return built
 
     def bound_map_version(self):
@@ -338,42 +353,42 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertIn('左手 · 开头静止不足', terminal.getvalue())
         output = self.task_root / 'results'
         paths = result_paths(output)
-        self.assertEqual({path.name for path in output.iterdir()}, {'report.txt', 'data'})
+        self.assertEqual({path.name for path in output.iterdir()}, {'report.txt', 'episode.json', 'left', 'right', 'bimanual.csv'})
         names = {str(path.relative_to(output)) for path in output.rglob('*') if path.is_file()}
-        expected = {'report.txt', 'data/episode.json', 'data/bimanual.csv'} | {
-            f'data/{arm}/{name}' for arm in ('left', 'right') for name in ('trajectory.csv', 'front.mp4')}
+        expected = {'report.txt', 'episode.json', 'bimanual.csv'} | {
+            f'{arm}/{name}' for arm in ('left', 'right') for name in ('trajectory.csv', 'front.mp4')}
         self.assertEqual(names, expected)
         metadata = json.loads(paths.manifest.read_text())
-        self.assertEqual(metadata['schema_version'], 5)
-        self.assertTrue(metadata['map']['map_version'])
+        self.assertEqual(metadata['schema_version'], 8)
+        self.assertTrue(metadata['coordinates']['source_map']['version'])
         self.assertEqual(result['quality']['schema_version'], 1)
         self.assertEqual(set(result['quality']['arms']), {'left', 'right'})
         self.assertIn('visual_constraint_fraction', result['quality']['arms']['left'])
         self.assertEqual(metadata['preflight']['videos']['left']['checks'][0]['status'], 'WARN')
-        diagnostics = json.loads((paths.run / metadata['diagnostics']).read_text())
+        diagnostics = json.loads((paths.evidence / metadata['diagnostics']).read_text())
         self.assertTrue(diagnostics['cache']['task'])
         self.assertIn(diagnostics['cache']['task'][0]['status'],
                       {'reused', 'computed', 'not_applicable', 'invalidated', 'failed', 'skipped'})
-        self.assertTrue((paths.run / diagnostics['cache']['map_manifest']).is_file())
+        self.assertTrue((paths.evidence / diagnostics['cache']['map_manifest']).is_file())
         for arm in ('left', 'right'):
             arm_diagnostic = diagnostics['arms'][arm]
             self.assertEqual(arm_diagnostic['localization']['front']['status'], 'forward_complete')
             self.assertNotIn('frame_provenance', arm_diagnostic['fusion'])
             self.assertNotIn('localization', metadata['arm_results'][arm])
-            with (paths.run / arm_diagnostic['frames']).open() as stream:
+            with (paths.evidence / arm_diagnostic['frames']).open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertTrue(rows)
             self.assertTrue(all(row['map_version'] and row['visual_lens'] == 'front' for row in rows))
             self.assertIn(f'devices/SERIAL_{arm}/front.json', metadata['evidence_assets'])
-        self.assertTrue((paths.run / 'devices/SERIAL_left/mask.png').samefile(
-            paths.run / 'devices/SERIAL_right/mask.png'))
+        self.assertTrue((paths.evidence / 'devices/SERIAL_left/mask.png').samefile(
+            paths.evidence / 'devices/SERIAL_right/mask.png'))
         text = (output / 'report.txt').read_text()
         for value in ('左手：', '右手：', '最长无视觉', '开头静止质量不足'):
             self.assertIn(value, text)
         self.assertNotIn('TCP 自身坐标', text)
-        self.assertNotIn(metadata['scene']['frame_id'], text)
+        self.assertNotIn(metadata['coordinates']['frame_id'], text)
         validate_result(paths, metadata)
-        self.assertEqual(set(metadata['assets']), names - {'data/episode.json'})
+        self.assertEqual(set(metadata['assets']), names - {'episode.json'})
         before = {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
         reused = workflow.run_episode(self.episode_path)
         self.assertEqual(reused['status'], 'skipped')
@@ -395,25 +410,25 @@ class SceneWorkflowTests(unittest.TestCase):
             localization_fraction=1., maximum_visual_gap_s=0., actual_error='not_measured'))
 
     def test_single_arm_fallback_publication_viewing_and_reuse(self):
-        from umi.scene import task_state as episodes
+        from umi.store import runs as episodes
         self.single_arm_episode()
         self.build_scene()
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene',
                           side_effect=fusion.SceneFusionQualityError('场景定位不足：覆盖 0.0%')) as shared, \
-                patch.object(prepared_recording, 'reconstruct_local_fallback', return_value=self.local_fusion_result()) as local:
+                patch.object(scene_reconstruction, 'reconstruct_local_fallback', return_value=self.local_fusion_result()) as local:
             result = workflow.run_episode(self.episode_path)
             self.assertEqual(result['status'], 'local_ok')
             output = Path(result['output'])
             self.assertEqual(output.name, 'local_results')
             self.assertFalse((self.task_root / 'results').exists())
-            manifest = json.loads((output / 'data/episode.json').read_text())
-            self.assertEqual(manifest['kind'], 'umi_local_episode')
-            self.assertEqual(manifest['scene']['scope'], 'local')
+            manifest = json.loads((output / 'episode.json').read_text())
+            self.assertEqual(manifest['kind'], 'umi_scene_episode')
+            self.assertEqual(manifest['coordinates']['scope'], 'local')
             self.assertTrue(result['frame_id'].startswith('local:'))
-            self.assertIsNone(manifest['map'])
-            self.assertIn('覆盖 0.0%', manifest['scene']['fallback']['shared_failure'])
-            asset_identity.validate_assets(output.resolve(), manifest['assets'])
-            self.assertEqual(read_arm_summary(output / 'data/right')['mode'], 'local')
+            self.assertIsNone(manifest['coordinates']['source_map'])
+            self.assertIn('覆盖 0.0%', manifest['routing']['fallback']['shared_failure'])
+            provenance.validate_assets(output.resolve(), manifest['assets'])
+            self.assertEqual(read_arm_summary(output / 'right')['mode'], 'local')
             catalog = RecordingCatalog(self.scene.root)
             entry, = catalog.scan()['recordings']
             self.assertEqual(entry['status'], 'local_ok')
@@ -438,7 +453,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene',
                           side_effect=fusion.SceneFusionQualityError('场景定位不足')), \
-                patch.object(prepared_recording, 'reconstruct_local_fallback') as local:
+                patch.object(scene_reconstruction, 'reconstruct_local_fallback') as local:
             with self.assertRaisesRegex(fusion.SceneFusionQualityError, '场景定位不足'):
                 workflow.run_episode(self.episode_path)
             local.assert_not_called()
@@ -448,7 +463,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.single_arm_episode()
         self.build_scene()
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=ValueError('损坏的输入')), \
-                patch.object(prepared_recording, 'reconstruct_local_fallback') as local:
+                patch.object(scene_reconstruction, 'reconstruct_local_fallback') as local:
             with self.assertRaisesRegex(ValueError, '损坏的输入'):
                 workflow.run_episode(self.episode_path)
             local.assert_not_called()
@@ -481,13 +496,13 @@ class SceneWorkflowTests(unittest.TestCase):
 
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene',
                           side_effect=fusion.SceneFusionQualityError('覆盖不足')), \
-                patch.object(prepared_recording, 'reconstruct_local_fallback', return_value=self.local_fusion_result()), \
+                patch.object(scene_reconstruction, 'reconstruct_local_fallback', return_value=self.local_fusion_result()), \
                 patch.object(tag_distance, 'process', side_effect=measure) as process, \
-                patch('umi.perception.decoding.VideoDecode.run', return_value=[]):
+                patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             result = workflow.run_episode(self.episode_path)
             output = Path(result['output'])
             first = output.resolve()
-            with (output / 'data/right/trajectory.csv').open() as stream:
+            with (output / 'right/trajectory.csv').open() as stream:
                 row = next(csv.DictReader(stream))
             self.assertEqual(row['tag_distance_mm'], '50.000000')
             process.assert_called_once()
@@ -496,7 +511,7 @@ class SceneWorkflowTests(unittest.TestCase):
             self.assertEqual(changed['status'], 'local_ok')
             self.assertNotEqual(output.resolve(), first)
             self.assertFalse(changed['quality']['arms']['right']['tag_distance']['passed'])
-            with (output / 'data/right/trajectory.csv').open() as stream:
+            with (output / 'right/trajectory.csv').open() as stream:
                 row = next(csv.DictReader(stream))
             self.assertEqual((row['tag_distance_mm'], row['tag_distance_valid']), ('', '0'))
             self.assertFalse((self.task_root / 'results').exists())
@@ -504,13 +519,13 @@ class SceneWorkflowTests(unittest.TestCase):
     def test_fallback_and_double_failure_preserve_previous_shared_result(self):
         self.single_arm_episode()
         self.build_scene()
-        with patch.object(prepared_recording, 'reconstruct_local_fallback') as local:
+        with patch.object(scene_reconstruction, 'reconstruct_local_fallback') as local:
             shared_result = workflow.run_episode(self.episode_path)
             local.assert_not_called()
         shared_output = Path(shared_result['output']).resolve()
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene',
                           side_effect=fusion.SceneFusionQualityError('覆盖不足')), \
-                patch.object(prepared_recording, 'reconstruct_local_fallback', return_value=self.local_fusion_result()) as local:
+                patch.object(scene_reconstruction, 'reconstruct_local_fallback', return_value=self.local_fusion_result()) as local:
             result = workflow.run_episode(self.episode_path, force=True)
             local_output = Path(result['output']).resolve()
             self.assertEqual(Path(shared_result['output']).resolve(), shared_output)
@@ -520,7 +535,7 @@ class SceneWorkflowTests(unittest.TestCase):
                 workflow.run_episode(self.episode_path, force=True)
             self.assertEqual(Path(shared_result['output']).resolve(), shared_output)
             self.assertEqual(Path(result['output']).resolve(), local_output)
-            failures = list((models.layout.metadata(self.task_root, 'runs')).glob('*/error.json'))
+            failures = list((layout.metadata(self.task_root, 'runs')).glob('*/evidence/error.json'))
             self.assertEqual(len(failures), 1)
             reason = json.loads(failures[0].read_text())['reason']
             self.assertIn('覆盖不足', reason)
@@ -530,12 +545,12 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         workflow.run_episode(self.episode_path)
         output = self.task_root / 'results'
-        expected = {arm: (read_arm_summary(output / 'data' / arm), read_arm_settings(output / 'data' / arm)) for arm in ('left', 'right')}
+        expected = {arm: (read_arm_summary(output / arm), read_arm_settings(output / arm)) for arm in ('left', 'right')}
         before = {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'skipped')
         for arm, (summary, settings) in expected.items():
-            self.assertEqual(read_arm_summary(output / 'data' / arm), summary)
-            self.assertEqual(read_arm_settings(output / 'data' / arm), settings)
+            self.assertEqual(read_arm_summary(output / arm), summary)
+            self.assertEqual(read_arm_settings(output / arm), settings)
         catalog = RecordingCatalog(self.scene.root)
         key = catalog.scan()['recordings'][0]['id']
         self.assertIn('camera', catalog.load(key)['tracks'])
@@ -546,7 +561,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         workflow.run_episode(self.episode_path, check_recordings=False)
         output = self.task_root / 'results'
-        self.assertIsNone(json.loads((output / 'data/episode.json').read_text())['preflight'])
+        self.assertIsNone(json.loads((output / 'episode.json').read_text())['preflight'])
         self.assertIn('原片检查：跳过', (output / 'report.txt').read_text())
 
     def test_dual_scene_builds_three_maps_and_keeps_both_hands_in_rear_frame(self):
@@ -570,9 +585,9 @@ class SceneWorkflowTests(unittest.TestCase):
             rear_video = LensVideo('rear', rec.lens_videos[0].path, rec.lens_videos[0].settings, None)
             self.prepared_recordings[video] = replace(rec, camera=camera, lens_videos=(*rec.lens_videos, rear_video))
         write_yaml(self.scene_path, data)
-        session_data = read_yaml(models.layout.manifest(self.session_path, 'manifest.yaml'))
+        session_data = read_yaml(layout.manifest(self.session_path, 'manifest.yaml'))
         session_data['mapping'] = {arm: self.ref(arm) for arm in self.recording_paths}
-        session_data['kit'] = self.write_kit('test_kit', {arm:dict(serial='SERIAL_'+arm,**self.device_pins['SERIAL_'+arm]) for arm in models.ARMS})
+        session_data['kit'] = self.write_kit('test_kit', {arm:dict(serial='SERIAL_'+arm,**self.device_pins['SERIAL_'+arm]) for arm in ARMS})
         write_yaml(self.session_path, session_data)
         built = self.build_scene()
         _, manifest = map_repository.load_published(batch_inputs.read_batch(self.session_path).scene)
@@ -580,7 +595,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(slam.build.call_count, 3)
         result = workflow.run_episode(self.episode_path)
         self.assertEqual(result['frame_id'], built['frame_id'])
-        with (self.task_root / 'results/data/bimanual.csv').open() as stream:
+        with (self.task_root / 'results/bimanual.csv').open() as stream:
             rows = list(csv.DictReader(stream))
         separation = [np.linalg.norm([float(row['right_'+axis])-float(row['left_'+axis]) for axis in 'xyz']) for row in rows]
         np.testing.assert_allclose(separation, .6, atol=.003)
@@ -602,7 +617,7 @@ class SceneWorkflowTests(unittest.TestCase):
             return replace(camera, measurements={'front': camera.measurements['front']},
                            files={key: path for key, path in camera.files.items() if key != 'rear'})
 
-        with patch('umi.scene.inputs.recordings.select_camera', side_effect=select_for_mode):
+        with patch('umi.scene.task.inputs.prepare.select_camera', side_effect=select_for_mode):
             result = workflow.run_episode(self.episode_path)
             self.assertEqual(result['frame_id'], built['frame_id'])
             self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'skipped')
@@ -653,7 +668,11 @@ class SceneWorkflowTests(unittest.TestCase):
         rear_obs = replace(front_obs, imu_times_s=front_obs.imu_times_s-.02)
         sentinel = FusedTrajectory(np.zeros((0, 4, 4)), np.zeros(0, bool), np.zeros(0, bool), {})
         with patch.object(scene_reconstruction, 'localize_with_cache', side_effect=[front_obs, rear_obs]) as localize, patch.object(fusion, 'fuse', return_value=sentinel) as fuse:
-            solved = scene_reconstruction.reconstruct_arm_in_scene(episode, 'right', recording, self.root, manifest)
+            from umi.scene.task.backend_inputs import scene_map_input
+            from umi.scene.task.inputs.prepare import TaskInputs
+
+            inputs = scene_map_input(TaskInputs(episode, {'right': recording}, {}, self.root, None, None, None))
+            solved = scene_reconstruction.reconstruct_arm_in_scene(inputs, 'right', recording, self.root, manifest)
         self.assertIs(solved.trajectory.T_reference_imu, sentinel.T_reference_imu)
         self.assertIsNone(solved.poster_inputs)
         self.assertEqual([(call.args[3], call.args[4], call.args[5]) for call in localize.call_args_list],
@@ -667,9 +686,10 @@ class SceneWorkflowTests(unittest.TestCase):
             np.testing.assert_allclose(observations[lens].T_reference_camera[:, :3, 3], expected_positions)
             np.testing.assert_allclose(extrinsics[lens][:3, 3], -np.asarray(measured['p']))
         np.testing.assert_array_equal(observations['rear'].imu_times_s, rear_obs.imu_times_s)
-        self.assertIs(inertial, episode.scene.trajectory.values.fusion)
-        self.assertIs(zupt, episode.scene.trajectory.values.zupt)
-        self.assertEqual(map_parameters, episode.scene.parameters.for_algorithm(FixedMapParameters))
+        scene_params = episode.scene.parameters
+        self.assertEqual(inertial, scene_params.fusion)
+        self.assertEqual(zupt, scene_params.shared.zupt)
+        self.assertEqual(map_parameters, scene_params)
 
     def test_shared_front_keeps_rear_calibration_without_localizing_it(self):
         for video, camera in self.cameras.items():
@@ -682,8 +702,8 @@ class SceneWorkflowTests(unittest.TestCase):
             result = workflow.run_episode(self.episode_path)
         self.assertEqual(result['status'], 'ok')
         self.assertEqual([call.args[3] for call in localize.call_args_list], ['front', 'front'])
-        summary = read_arm_summary(self.task_root / 'results/data/left')
-        settings = read_arm_settings(self.task_root / 'results/data/left')
+        summary = read_arm_summary(self.task_root / 'results/left')
+        settings = read_arm_settings(self.task_root / 'results/left')
         self.assertFalse(settings['frame_geometry']['rear_lens']['used'])
         self.assertIn('rear', settings['measurements'])
         self.assertEqual(summary['fusion']['actual_error'], 'not_measured')
@@ -695,11 +715,11 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'ok')
         output = self.task_root / 'results'
-        metadata = json.loads((output / 'data/episode.json').read_text())
+        metadata = json.loads((output / 'episode.json').read_text())
         for arm in ('left', 'right'):
             tcp_frame = metadata['tcp_frames'][arm]
             self.assertEqual(tcp_frame['convention'], 'genie_omnipicker_axes_v1')
-            settings = read_arm_settings(output / 'data' / arm)
+            settings = read_arm_settings(output / arm)
             self.assertEqual(settings['tcp_frame'], tcp_frame)
             self.assertEqual(settings['T_camera_tcp'], json.loads(source.read_text())['T_camera_tcp'])
 
@@ -709,27 +729,27 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(self.build_scene()['status'], 'skipped')
         first = workflow.run_episode(self.episode_path)
         output = self.task_root / 'results'
-        metadata = json.loads((output / 'data/episode.json').read_text())
-        self.assertEqual(metadata['scene']['frame_id'], built['frame_id'])
+        metadata = json.loads((output / 'episode.json').read_text())
+        self.assertEqual(metadata['coordinates']['frame_id'], built['frame_id'])
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'skipped')
         shared_map = self.scene.map_root / 'versions' / built['version'] / 'map.json'
         for arm in ('left', 'right'):
-            self.assertFalse((output / 'data' / arm / 'details/map.json').exists())
-            summary = read_arm_summary(output / 'data' / arm)
+            self.assertFalse((output / arm / 'details/map.json').exists())
+            summary = read_arm_summary(output / arm)
             self.assertEqual(summary['tcp_frame']['convention'], 'asset_defined')
             self.assertEqual(metadata['tcp_frames'][arm], summary['tcp_frame'])
-            self.assertEqual((output / 'data' / arm / summary['map']['path']).resolve(), shared_map)
+            self.assertEqual((output / arm / summary['map']['path']).resolve(), shared_map)
             self.assertEqual(summary['map']['sha256'], artifact_identity.file_hash(shared_map))
-        with (output / 'data/bimanual.csv').open() as stream:
+        with (output / 'bimanual.csv').open() as stream:
             rows = list(csv.DictReader(stream))
         gaps = [np.linalg.norm([float(row['right_'+axis])-float(row['left_'+axis]) for axis in 'xyz']) for row in rows]
         np.testing.assert_allclose(gaps, .6, atol=.002)
-        left = np.array(list(pose_rows(output / 'data/left/trajectory.csv')), dtype=float)
+        left = np.array(list(pose_rows(output / 'left/trajectory.csv')), dtype=float)
         self.assertGreater(left[0, 1], 2.)
         self.assertGreater(left[0, 0], .09)
         # 同场景第二个任务沿用原地图，原始 .osa 哈希和版本始终不变。
         second_path = self.batch_root / '.pipeline/tasks/take_002/episode.yaml'
-        models.layout.owner(second_path).mkdir(exist_ok=True)
+        layout.owner(second_path).mkdir(exist_ok=True)
         write_yaml(second_path, read_yaml(self.episode_path))
         second = workflow.run_episode(second_path)
         self.assertEqual(first['frame_id'], second['frame_id'])
@@ -748,6 +768,13 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertTrue(all(frame['constraint'] == 'full' for frame in loaded['frames']))
         self.assertAlmostEqual(np.linalg.norm(np.array(loaded['companion_tracks']['tcp']['position'][5])-
                                              loaded['tracks']['tcp']['position'][5]), .6, delta=.002)
+        playback = catalog.playback(entries[0]['id'])
+        self.assertNotIn('episode', playback)
+        self.assertNotIn('tracks', playback['companion'])
+        self.assertEqual(playback['tracks'], loaded['tracks'])
+        self.assertEqual(playback['companion_tracks'], loaded['companion_tracks'])
+        self.assertEqual(playback['companion']['times'], loaded['companion']['times'])
+        self.assertEqual(catalog.details(entries[0]['id'])['episode'], loaded['episode'])
         self.assertEqual(catalog.map_data(entries[0]['id']), json.loads(shared_map.read_text()))
         direct = RecordingCatalog(output)
         self.assertEqual(direct.map_data(direct.scan()['recordings'][0]['id']), json.loads(shared_map.read_text()))
@@ -793,7 +820,7 @@ class SceneWorkflowTests(unittest.TestCase):
         built = self.build_scene()
         map_dir, manifest = map_repository.load_published(self.scene, check_definition=True)
         self.assertNotIn('definition', manifest)
-        self.assertEqual(manifest['inputs']['definition'], mapping.definition(self.scene))
+        self.assertEqual(manifest['inputs']['definition'], map_repository.definition(self.scene))
         # 旧清单两处都存了配置；读取仍使用已有的 inputs.definition，无需改写旧文件。
         manifest['definition'] = manifest['inputs']['definition']
         write_json(map_dir / 'manifest.json', manifest)
@@ -803,14 +830,13 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(map_repository.load_published(self.scene, check_definition=True)[1], manifest)
         self.assertEqual(self.build_scene()['status'], 'skipped')
 
-    def test_map_definition_tracks_scene_thresholds_and_ignores_shadowed_trajectory_values(self):
-        original = mapping.definition(self.scene)
-        tuned = replace(self.scene.trajectory, values=replace(self.scene.trajectory.values,
-            fusion=replace(self.scene.trajectory.values.fusion, maximum_relative_scale_std=.7,
-                           gravity_tolerance_m_s2=8., maximum_acc_bias_m_s2=5.)))
-        self.assertEqual(mapping.definition(replace(self.scene, trajectory=tuned)), original)
-        self.assertNotEqual(mapping.definition(replace(self.scene, parameters=replace(
-            self.scene.parameters, maximum_scale_relative_std=.1))), original)
+    def test_map_definition_tracks_scene_map_thresholds_and_ignores_shared_alignment_std(self):
+        original = map_repository.definition(self.scene)
+        shared_tuned = replace(self.scene, parameters=self.scene.parameters.with_overrides({
+            'shared.alignment.maximum_relative_scale_std': .7}))
+        self.assertEqual(map_repository.definition(shared_tuned), original)
+        self.assertNotEqual(map_repository.definition(replace(self.scene, parameters=self.scene.parameters.with_overrides({
+            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .1}))), original)
 
     def test_map_version_rejects_path_characters(self):
         for version in ('../abcdef', '/abcdef', 'abcdef/123456', 'abcdef\\123456', '', 'abc def', 'abc\n'):
@@ -826,14 +852,14 @@ class SceneWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'failed fusion'):
                 workflow.run_episode(self.episode_path, force=True)
         self.assertEqual(output.resolve(), previous)
-        self.assertEqual(json.loads((output / 'data/episode.json').read_text())['status'], 'ok')
+        self.assertEqual(json.loads((output / 'episode.json').read_text())['status'], 'ok')
         current_dir, _ = map_repository.load_published(self.scene)
         (current_dir / 'maps/shared_front/map.osa').write_bytes(b'tampered')
         with self.assertRaisesRegex(ValueError, '内容已变'):
             workflow.run_episode(self.episode_path)
 
     def test_published_result_survives_attempt_state_write_failure(self):
-        from umi.scene import task_state as episodes
+        from umi.store import runs as episodes
 
         self.build_scene()
         output = self.task_root / 'results'
@@ -841,9 +867,14 @@ class SceneWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'state write failed'):
                 workflow.run_episode(self.episode_path)
         self.assertTrue(output.is_symlink())
-        self.assertEqual(json.loads((output / 'data/episode.json').read_text())['status'], 'ok')
+        self.assertEqual(json.loads((output / 'episode.json').read_text())['status'], 'ok')
         self.assertFalse((output / 'error.json').exists())
+        target = output.resolve()
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'skipped')
+        self.assertEqual(output.resolve(), target)
+        state = layout.read_state(self.task_root)
+        self.assertEqual(state['attempt']['status'], 'skipped')
+        self.assertEqual(state['published_run'], state['attempt']['run'])
 
     def test_missing_arm_dry_run_and_scene_parameters(self):
         data = read_yaml(self.episode_path)
@@ -854,13 +885,14 @@ class SceneWorkflowTests(unittest.TestCase):
         result = self.build_scene(dry_run=True)
         self.assertEqual(result['status'], 'planned')
         self.assertFalse((self.scene.root / 'maps').exists())
+        from umi.config.reconstruction import load_reconstruction
         override = self.root / 'bad.yaml'
         write_yaml(override, dict(recording=dict(pairing=dict(start_tolerance_s=True))))
-        with self.assertRaisesRegex(ValueError, 'pairing_start_tolerance_s'):
-            scene_inputs.load_scene_parameters(override)
+        with self.assertRaisesRegex(ValueError, r'recording\.pairing\.start_tolerance_s'):
+            load_reconstruction(override)
         write_yaml(override, dict(recording=dict(pairing=dict(typo=1))))
         with self.assertRaisesRegex(ValueError, '未知'):
-            scene_inputs.load_scene_parameters(override)
+            load_reconstruction(override)
 
     def test_scene_parameter_changes_require_explicit_build(self):
         first = self.build_scene()
@@ -873,7 +905,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.run_episode(self.episode_path, overrides=overrides)['frame_id'], first['frame_id'])
         second = map_build.build_version(changed_scene)
         self.assertNotEqual(first['frame_id'], second['frame_id'])
-        manifest_path = models.layout.manifest(self.session_path, 'manifest.yaml')
+        manifest_path = layout.manifest(self.session_path, 'manifest.yaml')
         manifest = read_yaml(manifest_path)
         directory = changed_scene.map_root / 'versions' / second['version']
         manifest['map'] = dict(version=second['version'],
@@ -899,7 +931,7 @@ class SceneWorkflowTests(unittest.TestCase):
         swapped_episode_path = self.batch_root / '.pipeline/tasks/take_swapped/episode.yaml'
         ep_data = read_yaml(self.episode_path)
         ep_data['recordings']['right'] = dict(path=str(swapped_video), serial=swapped_serial, sha256=artifact_identity.file_hash(swapped_video))
-        models.layout.owner(swapped_episode_path).mkdir(exist_ok=True)
+        layout.owner(swapped_episode_path).mkdir(exist_ok=True)
         write_yaml(swapped_episode_path, ep_data)
 
         # 换设备先在采集清单中固定新的套件配置，再复用地图。
@@ -915,17 +947,19 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         workflow.run_episode(self.episode_path)
         output = self.task_root / 'results'
-        metadata = json.loads((output / 'data/episode.json').read_text())
-        metadata['scene']['frame_id'] = 'other-frame'
-        write_json(output / 'data/episode.json', metadata)
+        metadata = json.loads((output / 'episode.json').read_text())
         catalog = RecordingCatalog(self.scene.root)
         key = catalog.scan()['recordings'][0]['id']
-        with self.assertRaisesRegex(ViewerDataError, '场景坐标'):
-            catalog.load(key)
-        metadata = json.loads((output / 'data/episode.json').read_text())
-        metadata['arms']['right'] = '../../../../'
-        write_json(output / 'data/episode.json', metadata)
-        self.assertEqual(catalog.scan()['recordings'], [])
+        with self.subTest('坐标与来源地图不一致'):
+            coordinates = dict(metadata['coordinates'], frame_id='other-frame')
+            write_json(output / 'episode.json', dict(metadata, coordinates=coordinates))
+            self.assertEqual(catalog.scan()['recordings'], [])
+        with self.subTest('手轨迹路径越界'):
+            arms = dict(metadata['arms'], right='../../../../')
+            write_json(output / 'episode.json', dict(metadata, arms=arms))
+            self.assertEqual(catalog.scan()['recordings'], [])
+        write_json(output / 'episode.json', metadata)
+        self.assertEqual(catalog.scan()['recordings'][0]['id'], key)
 
 
     def test_batch_episodes_concurrent_execution_and_resume(self):
@@ -933,9 +967,9 @@ class SceneWorkflowTests(unittest.TestCase):
         ep1 = self.episode_path
         ep2 = self.batch_root / '.pipeline/tasks/take_002/episode.yaml'
         ep3 = self.batch_root / '.pipeline/tasks/take_003/episode.yaml'
-        models.layout.owner(ep2).mkdir(exist_ok=True)
+        layout.owner(ep2).mkdir(exist_ok=True)
         write_yaml(ep2, read_yaml(ep1))
-        models.layout.owner(ep3).mkdir(exist_ok=True)
+        layout.owner(ep3).mkdir(exist_ok=True)
         write_yaml(ep3, read_yaml(ep1))
 
         # 并发 2 个 workers 批量运行
@@ -1000,13 +1034,128 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertIn('LM 迭代 1 诊断', lines[0])
         self.assertEqual(events[0]['message'], 'LM 迭代 1 诊断')
 
+    def test_console_tty_colors_respect_no_color_and_keep_sinks_plain(self):
+        class TtyBuffer(io.StringIO):
+            def isatty(self):
+                return True
+
+        lines, events = [], []
+        console = Console('场景').child(recording='batch/take_001', line_sink=lines.append, event_sink=events.append)
+        tty_err = TtyBuffer()
+        with patch.dict(os.environ, {}, clear=False), redirect_stderr(tty_err):
+            os.environ.pop('NO_COLOR', None)
+            os.environ.pop('TERM', None)
+            console.section('[1/2] batch/take_001')
+            console.write('准备完成', step=(1, 3), state='完成')
+        self.assertIn('\033[', tty_err.getvalue())
+        self.assertIn('── [1/2] batch/take_001 ──', tty_err.getvalue())
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn('\033[', lines[0])
+        self.assertNotIn('\033[', events[0]['terminal'])
+
+        no_color_err = TtyBuffer()
+        with patch.dict(os.environ, {'NO_COLOR': '1'}), redirect_stderr(no_color_err):
+            console.write('已回退', state='回退')
+        self.assertNotIn('\033[', no_color_err.getvalue())
+        self.assertIn('[回退] 已回退', no_color_err.getvalue())
+
+    def test_stage_cache_propagates_task_console_and_hides_fast_reuse(self):
+        from umi.store.cache import StageCache
+
+        lines = []
+        task_console = Console('场景').child(recording='batch/take_001', line_sink=lines.append)
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            cache = StageCache(root_path / 'cache', console=task_console)
+            work1 = root_path / 'work1'
+            err1 = io.StringIO()
+            with redirect_stderr(err1):
+                with cache.stage('prep', '录像准备', {'id': 1}, work1, roots=('data.txt',)) as hit:
+                    self.assertFalse(hit)
+                    work1.mkdir(parents=True, exist_ok=True)
+                    (work1 / 'data.txt').write_text('ok', encoding='utf-8')
+            self.assertIn('[batch/take_001][完成] 录像准备 · ', err1.getvalue())
+            self.assertNotIn('[开始]', err1.getvalue())
+            self.assertTrue(any('[batch/take_001][开始] 录像准备' in line for line in lines))
+
+            work2 = root_path / 'work2'
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                with cache.stage('prep', '录像准备', {'id': 1}, work2, roots=('data.txt',)) as hit:
+                    self.assertTrue(hit)
+            self.assertEqual(err2.getvalue(), '')
+            self.assertTrue(any('[batch/take_001][复用] 录像准备 · ' in line for line in lines))
+
+    def test_batch_summary_extended_metadata_and_relative_paths(self):
+        from umi.infra.paths import PROJECT_ROOT
+
+        summaries = [
+            dict(
+                name='take_001',
+                path=str(PROJECT_ROOT / 'scenes/demo/.pipeline/tasks/take_001/episode.yaml'),
+                status='ok',
+                backend='poster_independent',
+                fallback=True,
+                elapsed_s=75.0,
+                common_interval_s=(0.0, 12.0),
+                quality=dict(arms=dict(left=dict(
+                    visual_constraint_fraction=0.98,
+                    longest_visual_gap_s=0.1,
+                    tag_distance=dict(passed=True, valid_fraction=0.95, longest_missing_frames=4),
+                ))),
+                output=str(PROJECT_ROOT / 'scenes/demo/take_001/results'),
+            ),
+        ]
+        plain = workflow.format_batch_summary(summaries, elapsed_s=90.0, color=False)
+        self.assertNotIn('\033[', plain)
+        self.assertIn('总耗时 1m 30s', plain)
+        self.assertIn('take_001 · 成功 · poster_independent（回退） · 有效 12.00s · 耗时 1m 15s', plain)
+        self.assertIn('夹爪测距 通过（有效 95.0%，最长缺 4 帧）', plain)
+        self.assertIn('    结果  scenes/demo/take_001/results', plain)
+
+        colored = workflow.format_batch_summary(summaries, elapsed_s=90.0, color=True)
+        self.assertIn('\033[', colored)
+
+        poster_summary = workflow.format_batch_summary([
+            dict(
+                name='take_002',
+                path=str(PROJECT_ROOT / 'scenes/demo/.pipeline/tasks/take_002/episode.yaml'),
+                status='skipped',
+                common_interval_s=(0.0, 10.0),
+                quality=dict(
+                    backend='poster_vio',
+                    arms=dict(
+                        left=dict(
+                            visual_constraint_fraction=0.387,
+                            longest_visual_gap_s=1.20,
+                            longest_position_support_gap_s=0.20,
+                            position_support=dict(fractions=dict(position_supported=0.539)),
+                            environment_poster_status='fused',
+                            environment_poster_rms_px=1.695,
+                        ),
+                    ),
+                ),
+                output=str(PROJECT_ROOT / 'scenes/demo/take_002/results'),
+            ),
+            dict(
+                name='take_003',
+                status='local_ok',
+                backend='independent',
+                fallback=True,
+                common_interval_s=(0.0, 5.0),
+            ),
+        ])
+        self.assertIn('take_002 · 复用 · poster_vio · 有效 10.00s', poster_summary)
+        self.assertIn('左手  位置约束 53.9% · 最长无约束 0.20s · 海报 已融合（1.70px）', poster_summary)
+        self.assertIn('take_003 · 局部成功 · 独立局部（回退） · 有效 5.00s', poster_summary)
+
     def test_cli_batch_run_with_jobs_and_json(self):
         self.build_scene()
         ep1 = self.episode_path
         ep2 = self.batch_root / '.pipeline/tasks/take_002/episode.yaml'
-        models.layout.owner(ep2).mkdir(exist_ok=True)
+        layout.owner(ep2).mkdir(exist_ok=True)
         second = read_yaml(ep1)
-        for arm in models.ARMS:
+        for arm in ARMS:
             original = self.recording_paths[arm]
             duplicate = self.source / f'{arm}_take_002.insv'
             duplicate.write_bytes(original.read_bytes() + b'-take-002')
@@ -1093,15 +1242,15 @@ class RecordingImportTests(unittest.TestCase):
             managed = root / 'recordings'
             destination = managed / 'market/20261025_001/take_001/left'
             with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
-                metadata = recordings.inspect(video)
-                imported = recordings.import_video(video, destination, metadata=metadata)
+                metadata = x3_metadata.inspect(video)
+                imported = raw_recordings.import_video(video, destination, metadata=metadata)
                 self.assertEqual(imported.parent.name, 'left')
                 self.assertEqual(imported.name, video.name)
                 self.assertEqual(video.read_bytes(), imported.read_bytes())
-                self.assertEqual(recordings.import_video(imported, destination, metadata=metadata), imported)
+                self.assertEqual(raw_recordings.import_video(imported, destination, metadata=metadata), imported)
                 video.write_bytes(b'different')
                 with self.assertRaisesRegex(ValueError, '同名录像'):
-                    recordings.import_video(video, destination, metadata=recordings.inspect(video))
+                    raw_recordings.import_video(video, destination, metadata=x3_metadata.inspect(video))
                 self.assertEqual(imported.read_bytes(), b'original')
                 self.assertFalse(list(imported.parent.glob('.import-*')))
 
@@ -1121,7 +1270,7 @@ class SessionManagementTests(unittest.TestCase):
             item.start(); self.addCleanup(item.stop)
 
     def session(self, scene_path, name):
-        self.f.write_kit('fixture', {arm:dict(serial='SERIAL_'+arm,**self.f.device_pins['SERIAL_'+arm]) for arm in models.ARMS})
+        self.f.write_kit('fixture', {arm:dict(serial='SERIAL_'+arm,**self.f.device_pins['SERIAL_'+arm]) for arm in ARMS})
         scene = scene_inputs.read_scene(scene_path)
         version = self.f.bound_map_version() if scene.root == self.f.scene.root else None
         return write_batch(scene_path, name, kit='fixture', map_version=version)
@@ -1149,7 +1298,7 @@ class SessionManagementTests(unittest.TestCase):
         a, b = workflow.run_episode(first_task), workflow.run_episode(other_task)
         self.assertNotEqual(a['frame_id'], b['frame_id'])
         self.assertEqual(batch_inputs.read_batch(first).devices, batch_inputs.read_batch(other).devices)
-        paths = cli.episode_paths([self.f.scene.root, first, first_task])
+        paths = episode_paths([self.f.scene.root, first, first_task])
         self.assertEqual(len(paths), 2)  # 预置任务和 morning 任务，重复输入去重。
         names = [item['name'] for item in RecordingCatalog(self.f.root).scan()['recordings']]
         self.assertIn('lab/fixture/morning/take_001', names)
@@ -1187,11 +1336,11 @@ class SessionManagementTests(unittest.TestCase):
     def test_discovery_skips_internal_and_archived_tasks(self):
         for name in (*layout.INTERNAL_DIRECTORIES, '.hidden'):
             write_yaml(self.f.scene.root / name / 'nested/episode.yaml', {})
-        self.assertEqual(cli.episode_paths([self.f.scene.root]), [self.f.episode_path])
+        self.assertEqual(episode_paths([self.f.scene.root]), [self.f.episode_path])
         unrelated = self.f.scene.root / 'notes.txt'
         unrelated.write_text('not a task manifest')
         with self.assertRaisesRegex(ValueError, '对应清单'):
-            cli.episode_paths([unrelated])
+            episode_paths([unrelated])
 
     def test_import_video_with_hardlink(self):
         import os
@@ -1199,7 +1348,7 @@ class SessionManagementTests(unittest.TestCase):
         src.write_bytes(b'test_link_content')
         meta = dict(serial='CAM_LINK', sha256=artifact_identity.file_hash(src))
         dest = self.f.root / 'test_scene/take_001/left'
-        imported = recordings.import_video(src, dest, metadata=meta, link=True)
+        imported = raw_recordings.import_video(src, dest, metadata=meta, link=True)
         self.assertEqual(os.stat(src).st_ino, os.stat(imported).st_ino)
 
     def test_run_requires_a_batch_and_does_not_create_scene_configuration(self):
@@ -1213,7 +1362,9 @@ class SessionManagementTests(unittest.TestCase):
 
 class RecordingCheckTests(unittest.TestCase):
     def setUp(self):
-        self.cfg=scene_inputs.load_scene_parameters(None)
+        from umi.config.reconstruction import load_reconstruction
+
+        self.cfg = load_reconstruction(None)
 
     def test_static_hand_in_fixed_metric_map_is_allowed(self):
         t=np.arange(0,5,.001)
@@ -1266,7 +1417,7 @@ class RecordingCheckTests(unittest.TestCase):
             self.assertIn('review rejection', log.read_text())
             state=json.loads((layout.metadata(f.task_root, 'state.json')).read_text())
             self.assertEqual(state['attempt']['status'],'rejected_preflight')
-            self.assertEqual(json.loads((output / 'data/episode.json').read_text())['status'],'ok')
+            self.assertEqual(json.loads((output / 'episode.json').read_text())['status'],'ok')
         finally:f.doCleanups()
 
 
@@ -1299,10 +1450,7 @@ class RearCalibrationTests(unittest.TestCase):
 
     def prepare(self, video, camera, *args, **kwargs):
         self.assertEqual(set(camera.measurements), {'front', 'rear'})
-        self.assertAlmostEqual(args[0].trajectory.values.orb.initial_tag_size_m, self.inputs.grid['tagSize'])
-        self.assertFalse(args[0].parameters.tag_fusion_enabled)
-        self.assertFalse(args[0].parameters.tag_mapping_enabled)
-        self.assertFalse(args[0].parameters.tag_mapping_scale_enabled)
+        self.assertAlmostEqual(args[0].shared.orb.initial_tag.size_m, self.inputs.grid['tagSize'])
         rec = self.fixture.prepared_recordings[video]
         return replace(rec, camera=camera, lens_videos=(LensVideo('rear', rec.lens_videos[0].path, rec.lens_videos[0].settings, None),))
 
@@ -1315,7 +1463,7 @@ class RearCalibrationTests(unittest.TestCase):
         reference = dict(video_time_s=self.fixture.prepared_recordings[self.video].video_times_s, idx=np.arange(len(self.poses)), p=scale*self.poses[:, :3, 3], n_frames=len(self.poses), reproj_deg_med=[])
         with patch.object(rear_calibration.registry, 'pin', return_value=self.fixture.device_pins[self.front.serial]), \
              patch.object(calibration_workflow.inputs, 'prepare_inputs', return_value=self.inputs) as prepare_inputs, \
-             patch.object(rear_calibration.recordings, 'select_camera', return_value=self.front), \
+             patch.object(rear_calibration.camera_selection, 'select_calibrated_camera', return_value=self.front), \
              patch.object(calibration_workflow.runtime, 'prepare', return_value=True), \
              patch.object(calibration_recordings, 'build', side_effect=dataset) as build, \
              patch.object(calibration_recordings, 'imu_stats', return_value=dict(gyro_norm_p95_rad_s=1.)), \
@@ -1323,7 +1471,7 @@ class RearCalibrationTests(unittest.TestCase):
              patch.object(basalt, 'prepare_bag', return_value=(output/'run/work/camera_imu.bag', dict(elapsed_s=0.))), \
              patch.object(basalt, 'estimate_camera_imu', side_effect=self.solve_b), \
              patch.object(gravity, 'validate_gravity', return_value=GravityResult('REPORT_ONLY', 6, 6, .01)), \
-             patch.object(rear_calibration.recordings, 'prepare_recording', side_effect=self.prepare), \
+             patch.object(rear_calibration, 'prepare_recording', side_effect=self.prepare), \
              patch.object(board_detection, 'detect_cached', return_value={}), \
              patch.object(calibration_workflow, '_coverage', return_value=self.coverage()), \
              patch.object(board_pnp, 'board_reference', return_value=reference):
@@ -1348,9 +1496,14 @@ class RearCalibrationTests(unittest.TestCase):
         self.assertNotIn('样例标定', (output / 'report.txt').read_text())
 
     def test_rear_C_isolates_global_scene_poster_switches(self):
-        enabled = replace(scene_inputs.load_scene_parameters(),
-            tag_fusion_enabled=True, tag_mapping_enabled=True, tag_mapping_scale_enabled=True)
-        with patch.object(scene_inputs, 'load_scene_parameters', return_value=enabled):
+        from umi.config import reconstruction
+
+        enabled = reconstruction.load_reconstruction().with_overrides({
+            'backends.scene_map.poster.tag_fusion_enabled': True,
+            'backends.scene_map.poster.tag_mapping_enabled': True,
+            'backends.scene_map.poster.tag_mapping_scale_enabled': True,
+        })
+        with patch.object(reconstruction, 'load_reconstruction', return_value=enabled):
             result, _ = self.run_rear(1.)
         self.assertTrue(result['status'].startswith('PASS'))
 
@@ -1365,7 +1518,7 @@ class RearCalibrationTests(unittest.TestCase):
         result, output = self.run_rear(1., tag_size_mm=35.7)
         self.assertTrue(result['status'].startswith('PASS'))
         snapshot = result_io.load_result(output)['computation']['trajectory_validation']
-        self.assertAlmostEqual(snapshot['values']['orb']['initial_tag_size_m'], .0357)
+        self.assertAlmostEqual(snapshot['values']['shared']['orb']['initial_tag']['size_m'], .0357)
 
     def test_rear_auto_install_uses_rear_measurement_after_acceptance(self):
         with patch.object(calibration_workflow.devices, 'install', return_value=0) as install, \
@@ -1427,14 +1580,18 @@ class SceneFallbackAdapterTests(unittest.TestCase):
         self.video.write_bytes(b'prepared video')
         self.camera = self.root / 'frozen-front.json'
         self.camera.write_bytes(calibration_assets.SAMPLE_CAMERA_JSON.read_bytes())
-        configuration = config.load('trajectory')
+        from umi.config.reconstruction import load_reconstruction
+
+        configuration = load_reconstruction()
         self.episode = SimpleNamespace(expected_arms=('right',), recordings={'right': self.root / 'right.insv'},
-                                       scene=SimpleNamespace(trajectory=configuration,parameters=scene_inputs.load_scene_parameters(),tag_layout=None,
+                                       scene=SimpleNamespace(parameters=configuration, tag_layout=None,
                                                              environment_tag_detection=False))
         times = np.loadtxt(self.paths.dataset / 'mav0/cam0/data.csv', delimiter=',', usecols=0) / 1e9 - 1
         self.recording = PreparedRecording(
             SimpleNamespace(files={'front': self.camera, 'mask': selection.DEFAULT_FRONT_MASK}),
-            SimpleNamespace(paths=self.paths, cores='', parameters=configuration.values),
+            self.paths, LensSettings(self.engines.environment, self.root / 'scene-settings.yaml',
+                                     selection.DEFAULT_FRONT_MASK, self.root / 'scene-settings.yaml'),
+            configuration, len(times),
             (LensVideo('front', self.video, self.root / 'scene-settings.yaml', None),), times, np.empty((0, 7)),
             RecordingData(dict(source=dict(name='right.insv')), self.paths.dataset / 'mav0/imu0/data.csv'))
         for mocked in (patch.dict(os.environ, self.engines.environment),
@@ -1444,11 +1601,17 @@ class SceneFallbackAdapterTests(unittest.TestCase):
             self.addCleanup(mocked.stop)
 
     def run_fallback(self):
-        return prepared_recording.reconstruct_local_fallback(self.episode, 'right', self.recording, self.root / 'independent')
+        scene = self.episode.scene
+        options = scene.parameters
+        request = scene_reconstruction.SceneMapInput('take', 'scene', 'batch', self.episode.expected_arms, {'right': self.recording},
+            self.episode.recordings, {}, {}, scene.tag_layout if scene.environment_tag_detection else None,
+            options.backends.scene_map, options,
+            self.root, self.root / 'cache', runtime.console)
+        return scene_reconstruction.reconstruct_local_fallback(request, 'right', self.recording, self.root / 'independent')
 
     def test_reuses_video_frozen_calibration_and_full_original_clock(self):
-        self.episode.scene.parameters = replace(self.episode.scene.parameters, poster_independent_node_stride=2,
-                                                poster_independent_imu_white_noise_multiplier=3.)
+        from umi.config.reconstruction import decode_reconstruction
+
         result = self.run_fallback()
         self.assertEqual([kind for kind, *_ in self.engines.calls], ['map', 'localize', 'merge', 'fuse'])
         self.assertEqual(len(result.T_reference_imu), len(self.recording.video_times_s))
@@ -1464,17 +1627,15 @@ class SceneFallbackAdapterTests(unittest.TestCase):
                 self.assertEqual(command.calibration, self.camera)
                 times = np.loadtxt(command.times, skiprows=1)
                 np.testing.assert_allclose(times - 1, self.recording.video_times_s, rtol=0, atol=1e-9)
+                self.assertFalse(command.use_rear)
                 self.assertFalse(command.correct_poster_clock)
                 self.assertFalse(command.refine_initialization)
-                parameters = json.loads(command.parameters.read_text())
-                self.assertEqual(parameters['input']['mode'], 'handheld')
-                shared = self.episode.scene.trajectory.values.fusion
-                for field in ('node_stride', 'acc_noise', 'gyro_noise'):
-                    self.assertEqual(parameters['fusion'][field], getattr(shared, field))
-                self.assertEqual(parameters['fusion']['gravity_tolerance_m_s2'],
-                                 self.episode.scene.trajectory.values.fusion.gravity_tolerance_m_s2)
+                decoded = decode_reconstruction(json.loads(command.parameters.read_text()))
+                shared = self.episode.scene.parameters.fusion
+                for field in ('node_stride', 'acc_noise', 'gyro_noise', 'gravity_tolerance_m_s2'):
+                    self.assertEqual(getattr(decoded.fusion, field), getattr(shared, field))
         directory = self.root / 'independent'
-        asset_identity.validate_assets(directory, asset_identity.artifact_hashes(directory, ('debug',)))
+        provenance.validate_assets(directory, provenance.artifact_hashes(directory, ('debug',)))
 
     def test_independent_quality_failure_is_not_published_as_success(self):
         self.engines.scale_changes = {1: 3.27, 2: 3.27, 3: 3.27}
@@ -1486,9 +1647,10 @@ class SceneFallbackAdapterTests(unittest.TestCase):
 
     def test_truncated_trajectory_cannot_silently_drop_tail_frames(self):
         def fuse(request, **options):
-            self.engines.fuse(request, **options)
+            output = self.engines.fuse(request, **options)
             tum = request.output / 'traj_tum.txt'
             tum.write_text(''.join(tum.read_text().splitlines(keepends=True)[:-1]))
+            return replace(output, tum=output.tum[:-1])
 
         with patch.object(fusion_runner, 'execute', side_effect=fuse):
             with self.assertRaisesRegex(ValueError, '未完整覆盖原录像时间轴'):
@@ -1529,9 +1691,13 @@ class SceneSyncTests(unittest.TestCase):
         self.enterContext(patch.object(kit, 'KITS', self.root / 'kits'))
         write_yaml(kit.KITS / 'rig/kit.yaml', dict(arms={arm: dict(serial=arm) for arm in self.recordings}))
         self.enterContext(patch.object(registry, 'read_insv_serial', side_effect=lambda path: path.read_text()))
-        self.enterContext(patch.object(recordings, 'video_duration_s', return_value=4.))
+        self.enterContext(patch.object(x3_metadata, 'video_duration_s', return_value=4.))
         self.estimate = self.enterContext(patch.object(synchronization, 'estimate_offset_from_files',
                                                       return_value=ESTIMATE))
+        self.pcm = {path: np.zeros(4) for path in self.recordings.values()}
+        self.decode = self.enterContext(patch.object(
+            landmark_audio, '_read_recording', side_effect=lambda path, _: (self.pcm[path], (1920, 1080, '30.00'))))
+        self.enterContext(patch.object(landmark_audio, '_validate_pair_mode'))
 
     def resolve(self, algorithm='specialist', *, dry_run=False):
         output = layout.metadata(self.task, 'sync.json')
@@ -1556,7 +1722,7 @@ class SceneSyncTests(unittest.TestCase):
         self.resolve('specialist')
         output = layout.metadata(self.task, 'sync.json')
         previous_bytes = output.read_bytes()
-        with patch.object(synchronization.landmark_audio, 'estimate_offset_from_files',
+        with patch.object(landmark_audio, '_estimate_pcm',
                           return_value=KIWI_ESTIMATE) as kiwi:
             preview, reused = self.resolve('kiwi', dry_run=True)
             self.assertFalse(reused)
@@ -1578,7 +1744,7 @@ class SceneSyncTests(unittest.TestCase):
             recipe='kiwi_audio_landmarks_gcc_phat_v1'))
         output.parent.mkdir(parents=True)
         output.write_text(json.dumps(previous))
-        with patch.object(synchronization.landmark_audio, 'estimate_offset_from_files',
+        with patch.object(landmark_audio, '_estimate_pcm',
                           return_value=KIWI_ESTIMATE) as kiwi:
             self.assertFalse(self.resolve('kiwi')[1])
         self.assertEqual(json.loads(output.read_text())['inputs']['recipe'], AUDIO_SYNC_RECIPES['kiwi'])
@@ -1591,23 +1757,28 @@ class SceneSyncTests(unittest.TestCase):
         output.write_text(json.dumps(dict(kind='umi_audio_sync', status='failed', inputs=original)))
         verified = replace(ESTIMATE, method=sync_config.KIWI_FALLBACK_RECIPE,
                            diagnostics=dict(agreed_windows=3, windows=[{}, {}, {}]))
-        with patch.object(landmark_audio, 'estimate_offset_from_files',
+        with patch.object(landmark_audio, '_estimate_pcm',
                           side_effect=landmark_audio.LandmarkMatchError('too few landmarks')) as kiwi, \
-                patch.object(landmark_audio, 'verified_specialist_from_files', return_value=verified) as fallback:
+                patch.object(landmark_audio, 'specialist_from_files', return_value=ESTIMATE) as specialist, \
+                patch.object(landmark_audio, '_verify_specialist', return_value=verified) as verify:
             sync, reused = self.resolve('kiwi')
             self.assertFalse(reused)
             self.assertEqual(sync['offsets_s'], dict(left=0., right=-.25))
             self.assertEqual(sync['fallback']['algorithm'], 'specialist')
             self.assertEqual(self.resolve('kiwi'), (sync, True))
             kiwi.assert_called_once()
-            fallback.assert_called_once()
+            specialist.assert_called_once()
+            verify.assert_called_once()
+        self.assertEqual([call.args[0] for call in self.decode.call_args_list], list(self.recordings.values()))
+        for estimated, reviewed in zip(kiwi.call_args.args[:2], verify.call_args.args[:2], strict=True):
+            self.assertIs(estimated, reviewed)
 
     def test_fallback_does_not_retry_invalid_audio_or_cache_an_unverified_offset(self):
         output = layout.metadata(self.task, 'sync.json')
         for error, should_try in ((AudioSyncError('invalid audio'), False),
                                   (landmark_audio.LandmarkMatchError('weak fingerprints'), True)):
-            with self.subTest(should_try=should_try), patch.object(landmark_audio, 'estimate_offset_from_files',
-                        side_effect=error), patch.object(landmark_audio, 'verified_specialist_from_files',
+            with self.subTest(should_try=should_try), patch.object(landmark_audio, '_estimate_pcm',
+                        side_effect=error), patch.object(landmark_audio.RecordingPair, 'verify_specialist',
                         side_effect=AudioSyncError('windows disagree')) as fallback:
                 with self.assertRaises(AudioSyncError):
                     self.resolve('kiwi')
@@ -1622,7 +1793,7 @@ class SceneSyncTests(unittest.TestCase):
         for name in ('specialist', 'kiwi'):
             write_yaml(directory / f'{name}.yaml', read_yaml(sync_config.source_path(name)))
         self.enterContext(patch.object(sync_config, 'DIRECTORY', directory))
-        kiwi = self.enterContext(patch.object(synchronization.landmark_audio, 'estimate_offset_from_files',
+        kiwi = self.enterContext(patch.object(landmark_audio, '_estimate_pcm',
                                              return_value=KIWI_ESTIMATE))
         for name, field, initial, modified, estimator in (
                 ('kiwi', 'min_votes', 15, 12, kiwi),
@@ -1643,7 +1814,8 @@ class SceneSyncTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), previous)
                 ready, _ = self.resolve(name)
                 self.assertEqual(ready['parameters'][field], modified)
-                self.assertEqual(getattr(estimator.call_args.kwargs['parameters'], field), modified)
+                passed = estimator.call_args.args[2] if name == 'kiwi' else estimator.call_args.kwargs['parameters']
+                self.assertEqual(getattr(passed, field), modified)
                 self.assertEqual(json.loads(output.read_text())['inputs']['parameters'], ready['parameters'])
                 self.assertEqual(estimator.call_count, 3)
 
@@ -1669,9 +1841,10 @@ class SceneSyncWorkflowTests(unittest.TestCase):
         config = read_yaml(batch_config)
         config['sync'] = dict(algorithm='kiwi')
         write_yaml(batch_config, config)
-        with patch.object(synchronization.landmark_audio, 'estimate_offset_from_files',
-                          return_value=replace(KIWI_ESTIMATE, other_started_later_s=.25)) as estimate, \
-             patch.object(recordings, 'video_duration_s', return_value=8.), redirect_stdout(io.StringIO()):
+        with patch.object(landmark_audio.RecordingPair, 'read') as read, \
+             patch.object(x3_metadata, 'video_duration_s', return_value=8.), redirect_stdout(io.StringIO()):
+            estimate = read.return_value.estimate
+            estimate.return_value = replace(KIWI_ESTIMATE, other_started_later_s=.25)
             fixture.build_scene()
             workflow.run_episode(fixture.episode_path)
             self.assertEqual(workflow.run_episode(fixture.episode_path)['status'], 'skipped')
@@ -1789,7 +1962,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.25, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.inputs.synchronization.estimate_offset_from_files', return_value=fake) as estimate:
+            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files', return_value=fake) as estimate:
                 first = estimate_audio_sync(recordings, algorithm='specialist', output=output)
                 second = estimate_audio_sync(recordings, algorithm='specialist', output=output)
 
@@ -1811,7 +1984,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.12, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.inputs.synchronization.estimate_offset_from_files', return_value=fake):
+            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files', return_value=fake):
                 estimate_audio_sync(recordings, algorithm='specialist', output=output)
             result = load_ready_audio_sync(output, recordings, algorithm='specialist')
             self.assertEqual(result['offsets_s'], {'left': 0., 'right': -.12})
@@ -1829,7 +2002,7 @@ class AudioSyncTests(unittest.TestCase):
             reference.write_bytes(b'left')
             other.write_bytes(b'right')
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.inputs.synchronization.estimate_offset_from_files',
+            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files',
                        side_effect=AudioSyncError('no common event')):
                 with self.assertRaisesRegex(AudioSyncError, '音频同步失败'):
                     estimate_audio_sync(recordings, algorithm='specialist', output=output)

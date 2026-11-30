@@ -24,8 +24,6 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
     try:
         run_request = inputs.parse_run_args(args) if args.cmd == 'run' else None
         if args.cmd in ('run', 'verify'):
-            if args.force and args.resume:
-                raise ValueError('--resume 和 --recompute 不能同时使用')
             if args.workers is not None and args.workers < 1:
                 raise ValueError('--workers 必须为正整数')
             if not math.isfinite(args.tag_size_mm) or args.tag_size_mm <= 0:
@@ -37,7 +35,7 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
                 return 0
         if args.cmd in ('run', 'verify', 'preview-width', 'detect-width'):
             settings.current('runtime')
-            settings.current('gripper_tag_detection')
+        if args.cmd in ('run', 'verify'):
             startup_summary = settings.summary(cores=getattr(args, 'cores', '') or '', workers=getattr(args, 'workers', None), calibration=True)
         if prepare_environment:
             if args.cmd == 'run' and not args.dry_run:
@@ -53,40 +51,9 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
     if args.cmd in ('run', 'verify'):
         runtime.console.write(startup_summary)
     if args.cmd in ('preview-width', 'detect-width'):
-        from av.error import FFmpegError
-        from cv2 import error as OpenCVError
-
-        from umi.perception.gripper import default_tag_roi
-        from umi.perception.gripper import video_tools as width_video
-        try:
-            roi = default_tag_roi() if args.roi is None else args.roi
-            if args.cmd == 'preview-width':
-                result = width_video.preview(args.video, args.out, roi=roi, contrast=args.contrast)
-            else:
-                video_output = None if args.no_video else (args.video_out or args.video.with_name(args.video.stem + '_width_detect.mp4'))
-                result = width_video.monitor(args.video, roi, hz=args.hz, output=args.out,
-                                     benchmark=args.benchmark, video_output=video_output, contrast=args.contrast)
-        except (OSError, ValueError, RuntimeError, FFmpegError, OpenCVError) as error:
-            runtime.console.write(str(error), state='失败')
-            return 2
-        except KeyboardInterrupt:
-            runtime.console.write('宽度处理已中断', state='中断')
-            return 130
-        print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr if args.cmd == 'detect-width' else sys.stdout)
-        return 0
+        return _run_gripper_diagnostic(args)
     if args.cmd == 'joint':
-        from av.error import FFmpegError
-        from cv2 import error as OpenCVError
-
-        from umi.calibration import joint
-        try:
-            return joint.run(args)
-        except (OSError, ValueError, RuntimeError, KeyError, FFmpegError, OpenCVError, YAMLError) as error:
-            runtime.console.write(str(error), state='失败')
-            return 2
-        except KeyboardInterrupt:
-            runtime.console.write('联合标定已中断', state='中断')
-            return 130
+        return _run_joint_calibration(args)
     if args.cmd == 'run':
         return workflow.run(run_request)
     if args.cmd == "verify":
@@ -109,11 +76,52 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
     return 2
 
 
+def _run_gripper_diagnostic(args: argparse.Namespace) -> int:
+    from av.error import FFmpegError
+    from cv2 import error as OpenCVError
+
+    from umi.perception.gripper import default_tag_roi
+    from umi.perception.gripper import video as gripper_video
+
+    try:
+        roi = default_tag_roi() if args.roi is None else args.roi
+        if args.cmd == 'preview-width':
+            result = gripper_video.preview(args.video, args.out, roi=roi, contrast=args.contrast)
+        else:
+            video_output = None if args.no_video else (args.video_out or args.video.with_name(args.video.stem + '_width_detect.mp4'))
+            result = gripper_video.monitor(args.video, roi, hz=args.hz, output=args.out,
+                                 benchmark=args.benchmark, video_output=video_output, contrast=args.contrast)
+    except (OSError, ValueError, RuntimeError, FFmpegError, OpenCVError) as error:
+        runtime.console.write(str(error), state='失败')
+        return 2
+    except KeyboardInterrupt:
+        runtime.console.write('宽度处理已中断', state='中断')
+        return 130
+    print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr if args.cmd == 'detect-width' else sys.stdout)
+    return 0
+
+
+def _run_joint_calibration(args: argparse.Namespace) -> int:
+    from av.error import FFmpegError
+    from cv2 import error as OpenCVError
+
+    from umi.calibration import joint
+
+    try:
+        return joint.run(args)
+    except (OSError, ValueError, RuntimeError, KeyError, FFmpegError, OpenCVError, YAMLError) as error:
+        runtime.console.write(str(error), state='失败')
+        return 2
+    except KeyboardInterrupt:
+        runtime.console.write('联合标定已中断', state='中断')
+        return 130
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='umi-calib', description=__doc__,
+    parser = argparse.ArgumentParser(prog='umi-calib.sh', description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='重复执行 run 或 verify 会自动续跑或复用相同输入的结果。\n'
-               '安装前先检查报告。参数帮助：umi-calib <子命令> --help。')
+               '安装前先检查报告。参数帮助：./umi-calib.sh <子命令> --help。')
     commands = parser.add_subparsers(dest='cmd', metavar='子命令')
     joint = commands.add_parser('joint', description='离线联合标定工作镜头和环境镜头的空间外参')
     joint.add_argument('session', type=Path, help='同时包含 front/ 和 rear/ 实测标定目录的设备批次')
@@ -122,18 +130,17 @@ def build_parser() -> argparse.ArgumentParser:
     joint.add_argument('--cache', type=Path, help='可跨运行复用的板观测缓存目录')
     joint.add_argument('--poster-layout', type=Path, help='本次双板录像对应的海报布局，默认使用项目海报')
     joint.add_argument('--workers', type=int, help='每个板检测任务的工作线程数')
-    joint.add_argument('--compare-map-fusion', action='store_true', help='固定实测外参，在 C 段单独比较地图尺度和 IMU 融合权重')
     width_preview = commands.add_parser('preview-width', description='从 INSV 生成标签框、ID 和像素距离叠加 MP4')
     width_preview.add_argument('video', type=Path, help='X3 原始 3840×1920 INSV')
     width_preview.add_argument('--out', type=Path, help='输出 MP4，默认原片旁的 <原名>_width_preview.mp4；已有文件拒绝覆盖')
     width_preview.add_argument('--roi', type=int, nargs=4,
                                metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'),
-                               help='工作镜头原始半幅的固定范围；默认读取 gripper_tag_detection.yaml')
+                               help='工作镜头原始半幅的固定范围；默认读取 reconstruction/common.yaml 的 measurements.gripper_tags.roi_px')
     width_detection = commands.add_parser('detect-width', description='固定 ROI 无界面检测，默认以 30 Hz 输出 CSV 并保存叠加 MP4')
     width_detection.add_argument('video', type=Path, help='X3 原始 3840×1920 INSV')
     width_detection.add_argument('--roi', type=int, nargs=4,
                                  metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'),
-                                 help='工作镜头原始半幅的固定范围；默认读取 gripper_tag_detection.yaml')
+                                 help='工作镜头原始半幅的固定范围；默认读取 reconstruction/common.yaml 的 measurements.gripper_tags.roi_px')
     width_detection.add_argument('--hz', type=float, default=30., help='视频时间上的采样频率，须为有限正数，默认 %(default)g Hz；不补帧')
     width_detection.add_argument('--out', type=Path, help='保存 CSV，默认逐条输出到终端；已有文件拒绝覆盖')
     video_options = width_detection.add_mutually_exclusive_group()
@@ -151,7 +158,6 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument('--intrinsics', dest='intrinsics_source', choices=('measured', 'factory'), default='measured',
                             help='内参来源：measured 用 A 段实测 KB4，factory 用工厂 MEI 拟合 KB4 并以 A 段独立验证；默认 %(default)s')
     run_parser.add_argument('--out', type=Path, help='结果目录基名，默认 calibration_result；factory 加 _factory 后缀')
-    run_parser.add_argument("--compare-sample", action="store_true", help='仅 front：额外用样例标定跑 C 段轨迹作对照')
     run_parser.add_argument("--install", action="store_true", help='检查通过后登记相机参数')
     verify_parser = commands.add_parser("verify", description="用 C 段录像复查已有工作镜头标定，不生成或启用新参数")
     verify_parser.add_argument("video", help="C 段录像（录法见 docs/02-相机与夹爪标定.md 的“录 4 段”）")
@@ -166,10 +172,8 @@ def build_parser() -> argparse.ArgumentParser:
         if command_parser is run_parser:
             workers_help += "；转 bag 解码上限由 runtime.calibration_bag_threads 配置（默认 4）"
         execution.add_argument("--workers", type=int, help=workers_help)
-        execution.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
         execution.add_argument("--keep-work", action="store_true", help='成功后也保留中间文件；失败或中断时默认保留')
         execution.add_argument('--recompute', dest='force', action='store_true', help='重算并保存为新版本，保留原有结果')
-        execution.add_argument('--force', dest='force', action='store_true', help=argparse.SUPPRESS)
         configuration.add_argument("--expert-config", dest='config', type=Path, help='显式专家 YAML 覆盖配置')
         configuration.add_argument('--show-config', action='store_true', help='只输出生效配置和来源 JSON；优先于 --dry-run')
         execution.add_argument("--dry-run", action="store_true", help="只检查输入与生效参数，不创建输出或运行算法")
@@ -181,7 +185,6 @@ def build_parser() -> argparse.ArgumentParser:
     install_parser.add_argument("--serial", help='核对测量所属序列号')
     install_parser.add_argument('--allow-rejected', dest='force', action='store_true',
                                 help='允许质量验收被拒的完整结果；仍校验证据和身份')
-    install_parser.add_argument('--force', dest='force', action='store_true', help=argparse.SUPPRESS)
     inventory = commands.add_parser('devices', description='只读检查各镜头的当前参数与套件来源选择')
     inventory.add_argument('--kit', help='检查指定套件的前后镜头来源与当前参数，例如 kit_002')
     inventory.add_argument('--json', dest='json_output', action='store_true', help='输出机器可读的检查报告')

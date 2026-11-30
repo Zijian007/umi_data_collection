@@ -221,8 +221,6 @@ def render(doc):
     if Step.SAMPLE in measurements:
         sample = measurements[Step.SAMPLE]
         lines.append('样例轨迹对照：已运行，仅供比较。' if sample.get('status') == 'ok' else '样例轨迹对照：未成功，不影响候选验收。')
-    elif doc['operation'] == 'calibrate' and subject['lens'] == 'front':
-        lines.append('样例轨迹对照：未运行（需要时加 --compare-sample）。')
     lines += ['', '## 阶段耗时']
     for key, timing in execution.get('timings', {}).items():
         lines.append(f"  {Step(key).label}：{timing['elapsed_s']:.3f} 秒（{timing['status']}）")
@@ -240,7 +238,7 @@ def render(doc):
         lines += ['', '### 本轮子步骤耗时（各项可能重叠，不可直接相加作为总耗时）']
         lines += [f"  {labels[key]}：{timing['elapsed_s']:.3f} 秒" for key, timing in execution['details'].items()]
     if doc['operation'] == 'calibrate' and decision.installable:
-        lines += ['手动安装：', '  ./umi-calib install ' + shlex.quote(doc['output'])]
+        lines += ['手动安装：', '  ./umi-calib.sh install ' + shlex.quote(doc['output'])]
     lines += ['', '## 说明', 'WARN 表示诊断提醒；INCOMPLETE 表示证据不足或执行未完成，不能安装。']
     return '\n'.join(lines)+'\n'
 

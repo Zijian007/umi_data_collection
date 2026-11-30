@@ -17,8 +17,3 @@ backend:  # 批次默认后端；tasks.<take>.backend 可覆盖。
     poster_constraint: staged  # staged=地图与 IMU 基线后优化；joint=视觉种子联合优化；off=不用海报。
   poster_vio:
     base_tag: false  # 此批次关闭夹爪基座标签约束。
-    robust_inertial_seed: true  # 重力或零偏超限时尝试鲁棒惯性初始化。
-
-measurements:
-  gripper_tags:
-    verified_gap_recovery: true  # 常规测距超出缺口上限时，用原片增强和双向模板补检。

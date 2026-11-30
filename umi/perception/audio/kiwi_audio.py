@@ -8,9 +8,7 @@ See docs/dev/PROVENANCE.md and docs/dev/LICENSE.kiwi.
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
-import subprocess
 import tempfile
 from fractions import Fraction
 from pathlib import Path
@@ -23,7 +21,8 @@ from umi.config import audio_sync as sync_config
 from umi.config.audio_sync import AUDIO_SYNC_RECIPES
 from umi.config.audio_sync import KiwiParameters as SyncParams
 from umi.devices.x3.insv_reader import metadata_summary, read_metadata
-from umi.perception.audio.specialist_audio import AudioSyncError, AudioSyncEstimate, estimate_offset_from_files as specialist_from_files
+from umi.perception.audio.media import AudioSyncError, mono_pcm, probe
+from umi.perception.audio.specialist_audio import AudioSyncEstimate, estimate_offset_from_files as specialist_from_files
 
 
 class LandmarkMatchError(AudioSyncError):
@@ -523,7 +522,16 @@ def onset_agreement(
     return min(ab, ba), min(len(a_on), len(b_on))
 
 
-def _drift_checks(drift, overlap_s, p):
+@dataclasses.dataclass(frozen=True)
+class _DriftAssessment:
+    status: str
+    bounded: bool
+    budget_met: bool
+    error_bound_s: float | None
+    offset_acceptable: bool
+
+
+def _drift_checks(drift: DriftResult | None, overlap_s: float, p: SyncParams) -> _DriftAssessment:
     """Assess drift evidence independently of whether the offset is accepted.
 
     Bounded drift needs a contained rate interval, broad temporal support,
@@ -532,12 +540,9 @@ def _drift_checks(drift, overlap_s, p):
     """
     if drift is None:
         short = overlap_s < p.drift_min_duration_s
-        return (
-            "not measured: short overlap" if short else "unmeasurable on long overlap",
-            False,
-            False,
-            None,
-        )
+        status = "not measured: short overlap" if short else "unmeasurable on long overlap"
+        return _DriftAssessment(status, bounded=False, budget_met=False,
+                                error_bound_s=None, offset_acceptable=True)
     finite = all(
         np.isfinite(v)
         for v in (
@@ -572,25 +577,9 @@ def _drift_checks(drift, overlap_s, p):
         status = "insufficient drift coverage"
     if bounded and not budget_ok:
         status = "exceeds constant-offset timing budget"
-    return status, bool(bounded), bool(budget_ok), float(error) if finite else None
-
-
-def _measured_drift_acceptable(drift, bounded, budget_ok, p):
-    """Reject measured defects, not the absence of whole-overlap evidence."""
-    if drift is None:
-        return True
-    values = (
-        drift.slope_ppm,
-        drift.ci_low_ppm,
-        drift.ci_high_ppm,
-        drift.max_residual_ms,
-    )
-    if not all(np.isfinite(value) for value in values):
-        return False
-    excessive = (
-        drift.ci_low_ppm > p.max_drift_ppm or drift.ci_high_ppm < -p.max_drift_ppm
-    )
-    return bool(not excessive and not (bounded and not budget_ok))
+    offset_acceptable = finite and not excessive and (not bounded or budget_ok)
+    return _DriftAssessment(status, bool(bounded), bool(budget_ok),
+                            float(error) if finite else None, bool(offset_acceptable))
 
 
 def _steady_tone(samples: np.ndarray, sample_rate: int) -> bool:
@@ -654,9 +643,9 @@ def _estimate_pcm(reference: np.ndarray, other: np.ndarray, p: SyncParams) -> Au
     onsets_matched, onsets_total = onset_agreement(reference, other, offset, params=p)
     drift = (estimate_drift(reference, other, offset, params=p, anchor_times_s=vote.anchor_times_s)
              if overlap_s >= p.drift_min_duration_s else None)
-    drift_status, bounded, budget_ok, drift_error = _drift_checks(drift, overlap_s, p)
-    if not _measured_drift_acceptable(drift, bounded, budget_ok, p):
-        raise AudioSyncError(f'音频时钟漂移未通过校验：{drift_status}')
+    assessment = _drift_checks(drift, overlap_s, p)
+    if not assessment.offset_acceptable:
+        raise AudioSyncError(f'音频时钟漂移未通过校验：{assessment.status}')
     # KIWI returns the additive clock offset. UMI's raw field uses the opposite sign.
     return AudioSyncEstimate(
         other_started_later_s=-offset, peak_ratio=None, peak_value=refined.peak_value,
@@ -670,8 +659,9 @@ def _estimate_pcm(reference: np.ndarray, other: np.ndarray, p: SyncParams) -> Au
             refinement_windows_s=[list(window) for window in refined.windows_s],
             refinement_audio_coverage_s=_covered_duration(refined.windows_s),
             onsets_matched=onsets_matched, onsets_total=onsets_total,
-            drift_status=drift_status, drift_bounded=bounded, drift_error_budget_met=budget_ok,
-            drift_error_bound_s=drift_error, drift_ppm=None if drift is None else drift.slope_ppm,
+            drift_status=assessment.status, drift_bounded=assessment.bounded,
+            drift_error_budget_met=assessment.budget_met, drift_error_bound_s=assessment.error_bound_s,
+            drift_ppm=None if drift is None else drift.slope_ppm,
             drift_ppm_ci=None if drift is None else [drift.ci_low_ppm, drift.ci_high_ppm],
             drift_window_count=0 if drift is None else drift.n_windows,
         ),
@@ -686,28 +676,14 @@ def estimate_offset(reference: np.ndarray, other: np.ndarray, *,
                          np.asarray(other, dtype=float) * 32768, parameters)
 
 
-def _run_media(command: list[str], path: Path) -> bytes:
-    try:
-        return subprocess.run(command, capture_output=True, check=True).stdout
-    except FileNotFoundError as error:
-        raise AudioSyncError(f'KIWI 同步需要 {command[0]}') from error
-    except subprocess.CalledProcessError as error:
-        detail = error.stderr.decode(errors='replace').strip().splitlines()
-        message = detail[-1] if detail else f'exit {error.returncode}'
-        raise AudioSyncError(f'{command[0]} 读取原片失败：{path}：{message}') from error
-
-
 def _read_recording(path: Path, p: SyncParams) -> tuple[np.ndarray, tuple[int, int, str]]:
-    probe = json.loads(_run_media(
-        ['ffprobe', '-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', str(path)], path))
-    streams = probe.get('streams', ())
+    media = probe(path)
+    streams = media.get('streams', ())
     video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
     if video is None or not any(stream.get('codec_type') == 'audio' for stream in streams):
         raise AudioSyncError(f'原片需要视频和音频轨：{path}')
-    raw = _run_media(['ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:a:0',
-                      '-ac', '1', '-ar', str(p.sample_rate), '-f', 's16le', '-'], path)
-    samples = np.frombuffer(raw, dtype='<i2').astype(np.float64)
-    duration = float(video.get('duration') or probe.get('format', {}).get('duration') or 0.0)
+    samples = mono_pcm(path, p.sample_rate)
+    duration = float(video.get('duration') or media.get('format', {}).get('duration') or 0.0)
     if not abs(len(samples) / p.sample_rate - duration) < p.duration_tol_s:
         raise AudioSyncError(f'音频和视频时长差达到 {p.duration_tol_s:g} 秒：{path}')
 
@@ -722,29 +698,33 @@ def _read_recording(path: Path, p: SyncParams) -> tuple[np.ndarray, tuple[int, i
     return samples, (width, height, fps)
 
 
-def estimate_offset_from_files(reference: Path, other: Path, *,
-                               parameters: SyncParams | None = None) -> AudioSyncEstimate:
-    """Use the KIWI audio recipe and its same-model, same-mode A/V rule for X3."""
-    parameters = parameters if parameters is not None else sync_config.load('kiwi')
-    ref_samples, ref_mode = _read_recording(reference, parameters)
-    other_samples, other_mode = _read_recording(other, parameters)
-    _validate_pair_mode(reference, other, ref_mode, other_mode)
-    return _estimate_pcm(ref_samples, other_samples, parameters)
+@dataclasses.dataclass(frozen=True)
+class RecordingPair:
+    paths: tuple[Path, Path]
+    samples: tuple[np.ndarray, np.ndarray]
+    parameters: SyncParams
+
+    @classmethod
+    def read(cls, reference: Path, other: Path, *, parameters: SyncParams) -> RecordingPair:
+        """Read each recording once and check the X3 same-model, same-mode A/V rule."""
+        ref_samples, ref_mode = _read_recording(reference, parameters)
+        other_samples, other_mode = _read_recording(other, parameters)
+        _validate_pair_mode(reference, other, ref_mode, other_mode)
+        return cls((reference, other), (ref_samples, other_samples), parameters)
+
+    def estimate(self) -> AudioSyncEstimate:
+        return _estimate_pcm(*self.samples, self.parameters)
+
+    def verify_specialist(self, parameters: sync_config.SpecialistParameters) -> AudioSyncEstimate:
+        """Corroborate the envelope candidate using the already decoded PCM."""
+        coarse = specialist_from_files(*self.paths, parameters=parameters)
+        return _verify_specialist(*self.samples, coarse, self.parameters, parameters.min_peak_ratio)
 
 
 def _validate_pair_mode(reference, other, ref_mode, other_mode):
     ref_model, other_model = (metadata_summary(read_metadata(path))['model'] for path in (reference, other))
     if not ref_model or ref_model != other_model or ref_mode != other_mode:
         raise AudioSyncError('两段录像的相机型号或录制模式无法确认一致，需要实测音视频延迟才能同步')
-
-
-def verified_specialist_from_files(reference: Path, other: Path, *, parameters: SyncParams,
-                                   specialist_parameters: sync_config.SpecialistParameters) -> AudioSyncEstimate:
-    """Corroborate an envelope candidate with independently matched PCM windows."""
-    coarse = specialist_from_files(reference, other, parameters=specialist_parameters)
-    a, _ = _read_recording(reference, parameters)
-    b, _ = _read_recording(other, parameters)
-    return _verify_specialist(a, b, coarse, parameters, specialist_parameters.min_peak_ratio)
 
 
 def _repeat_strength(samples: np.ndarray, first: int, last: int) -> np.ndarray:
@@ -802,9 +782,9 @@ def _verify_specialist(a, b, coarse, p, minimum_peak_ratio) -> AudioSyncEstimate
     overlap = len(a_overlap) / p.sample_rate
     if overlap >= p.drift_min_duration_s:
         drift = estimate_drift(a, b, offset, params=p)
-        status, bounded, budget_ok, _ = _drift_checks(drift, overlap, p)
-        if not (bounded and budget_ok):
-            raise AudioSyncError(f'specialist 分窗复核的时钟漂移未通过校验：{status}')
+        assessment = _drift_checks(drift, overlap, p)
+        if not (assessment.bounded and assessment.budget_met):
+            raise AudioSyncError(f'specialist 分窗复核的时钟漂移未通过校验：{assessment.status}')
     return dataclasses.replace(coarse, other_started_later_s=-offset, sample_rate_hz=p.sample_rate,
         method=sync_config.KIWI_FALLBACK_RECIPE,
         diagnostics=dict(specialist_candidate_s=candidate, window_duration_s=window_s,

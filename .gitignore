@@ -5,6 +5,7 @@ __pycache__/
 *.insv
 *.lrv
 umi_traj_out/
+/exports/
 # 本地标定工作区，可为目录或软链接。已发布的标定包保存在 hardware/.registry/。
 /hardware/calibration_runs
 # 标定运行结果与重复验证实验

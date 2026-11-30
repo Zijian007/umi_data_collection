@@ -268,29 +268,31 @@ def analyze(calib: dict, segments: list[tuple[str, Path]], window_s: float, gyro
                "whole_segment_raw_norm_p50": float(np.percentile(an_all, 50)) if len(an_all) else None,
                "windows": rows}
         if rows:
-            rn = np.array([r["raw_norm_mean"] for r in rows]); cn_ = np.array([r["cal_norm_mean"] for r in rows])
-            rep["raw_norm_stats"] = {"mean": float(rn.mean()), "std": float(rn.std()), "min": float(rn.min()), "max": float(rn.max())}
-            rep["cal_norm_stats"] = {"mean": float(cn_.mean()), "std": float(cn_.std()), "min": float(cn_.min()), "max": float(cn_.max())}
-            rep["residual_raw_mean"] = float(rn.mean() - gravity)
-            rep["residual_cal_mean"] = float(cn_.mean() - gravity)
+            raw_norms = np.array([r["raw_norm_mean"] for r in rows])
+            cal_norms = np.array([r["cal_norm_mean"] for r in rows])
+            rep["raw_norm_stats"] = {"mean": float(raw_norms.mean()), "std": float(raw_norms.std()), "min": float(raw_norms.min()), "max": float(raw_norms.max())}
+            rep["cal_norm_stats"] = {"mean": float(cal_norms.mean()), "std": float(cal_norms.std()), "min": float(cal_norms.min()), "max": float(cal_norms.max())}
+            rep["residual_raw_mean"] = float(raw_norms.mean() - gravity)
+            rep["residual_cal_mean"] = float(cal_norms.mean() - gravity)
         seg_reports.append(rep)
     n_q = len(all_windows)
     result = {"n_windows_qualifying_total": n_q, "n_windows_total": int(sum(r["n_windows_total"] for r in seg_reports)),
               "n_windows_evaluable_total": int(sum(r["n_windows_evaluable"] for r in seg_reports))}
     if n_q:
-        rc = np.array([w["residual_cal"] for w in all_windows]); rr = np.array([w["residual_raw"] for w in all_windows])
-        result.update({"residual_cal_pooled_mean": float(rc.mean()), "residual_cal_abs_max": float(np.abs(rc).max()),
-                       "residual_raw_pooled_mean": float(rr.mean()), "residual_raw_abs_max": float(np.abs(rr).max()),
-                       "cal_norm_pooled_mean": float(rc.mean() + gravity), "raw_norm_pooled_mean": float(rr.mean() + gravity)})
+        residuals_cal = np.array([w["residual_cal"] for w in all_windows])
+        residuals_raw = np.array([w["residual_raw"] for w in all_windows])
+        result.update({"residual_cal_pooled_mean": float(residuals_cal.mean()), "residual_cal_abs_max": float(np.abs(residuals_cal).max()),
+                       "residual_raw_pooled_mean": float(residuals_raw.mean()), "residual_raw_abs_max": float(np.abs(residuals_raw).max()),
+                       "cal_norm_pooled_mean": float(residuals_cal.mean() + gravity), "raw_norm_pooled_mean": float(residuals_raw.mean() + gravity)})
         dirs = [np.asarray(w["gravity_dir_body_raw"]) for w in all_windows if w["gravity_dir_body_raw"] is not None]
         result["direction_coverage"] = direction_coverage(dirs, dir_cos)
         n_exceed = 0
         if max_residual is not None:
-            exceed = np.abs(rc) > max_residual
+            exceed = np.abs(residuals_cal) > max_residual
             n_exceed = int(exceed.sum())
             result["n_windows_exceeding_threshold"] = n_exceed
             result["fraction_windows_exceeding_threshold"] = float(exceed.mean())
-            result["decision_statistic"] = {"name": "max over qualifying windows of |residual_cal|", "value": float(np.abs(rc).max()), "threshold": max_residual}
+            result["decision_statistic"] = {"name": "max over qualifying windows of |residual_cal|", "value": float(np.abs(residuals_cal).max()), "threshold": max_residual}
     # status（fail-closed：任一合格窗口超阈值即 FAIL；pooled mean 只是信息量，不参与判定）
     if n_q == 0:
         status = STATUS_INSUFFICIENT

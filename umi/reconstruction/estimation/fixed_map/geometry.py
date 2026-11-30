@@ -1,7 +1,13 @@
-"""视觉地图的米制化与固定场景放置；所有变换都显式说明方向。
+"""视觉地图的米制化、多相机固定场景放置与反向定位一致补全；所有变换显式声明方向。
+
+算法主线：
+1. 地图米制化（`align_map()` / `scale_and_gravity()`）：复用 `fusion/alignment.py` 在可靠段求解单尺度与重力，
+   并用 `fixed_map_residuals()` 复核全部可检查运动链，确认可观测性与重力模长门槛。
+2. 场景放置与刚体拼图（`place_reference_map()` / `place_maps()`）：按重力向量对齐 `-Z`，
+   对齐双目/前后共享视觉地图并检验相对位移与旋转残差。
+3. 双向定位合并（`merge_localization()`）：正向定位缺口由反向跟踪段经位置/旋转锚点一致性检查后补入。
 
 惯性三节点对齐及镜头地图放置参考 KIWI 0.1.0，Apache-2.0；来源与修改见 docs/dev/PROVENANCE.md。
-这里额外检查可观测性、时间覆盖、尺度不确定度和放置残差，拒绝退化结果。
 """
 
 from __future__ import annotations
@@ -16,7 +22,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from umi.config import parameter_models
 from umi.core.geometry import transform, validate_transform
 from umi.reconstruction.estimation import inertial
-from umi.reconstruction.estimation.fixed_map.parameters import MapPlacementParameters, RelocalizationParameters
+from umi.config.parameter_models import ReconstructionParameters, SceneMapReverseFillOptions
 from umi.reconstruction.estimation.fusion import alignment as fusion_alignment
 
 
@@ -51,14 +57,15 @@ def gravity_rotation(gravity: np.ndarray) -> np.ndarray:
     return Rotation.from_rotvec(cross/length*np.arctan2(length, direction @ down)).as_matrix()
 
 
-def _observability_matrix(obs, T_cam_imu, imu, gyro_bias, placement_parameters):
+def _observability_matrix(obs, T_cam_imu, imu, gyro_bias, parameters: ReconstructionParameters):
     """三节点消去速度，仅检查可靠段能否区分尺度、重力和零偏。"""
     if len(obs.imu_times_s) < 3:
         return np.empty((0, 7))
-    runs = np.r_[0, np.cumsum(np.diff(obs.imu_times_s) > placement_parameters.alignment_max_gap_s)]
+    alignment = parameters.backends.scene_map.mapping.alignment
+    runs = np.r_[0, np.cumsum(np.diff(obs.imu_times_s) > alignment.maximum_gap_s)]
     selected = [0]
     for i in range(1, len(obs.imu_times_s)):
-        if runs[i] != runs[selected[-1]] or obs.imu_times_s[i]-obs.imu_times_s[selected[-1]] >= placement_parameters.alignment_node_dt_s:
+        if runs[i] != runs[selected[-1]] or obs.imu_times_s[i]-obs.imu_times_s[selected[-1]] >= alignment.node_interval_s:
             selected.append(i)
     t, T, run = obs.imu_times_s[selected], obs.T_reference_camera[selected], runs[selected]
     R = T[:, :3, :3] @ T_cam_imu[:3, :3]
@@ -87,18 +94,18 @@ class MapAlignmentError(ValueError):
 
 
 def alignment_parameters(fusion_parameters: parameter_models.FusionParameters,
-                         placement_parameters: MapPlacementParameters, *, gravity: float | None = None) -> parameter_models.FusionParameters:
+                         parameters: ReconstructionParameters, *, gravity: float | None = None) -> parameter_models.FusionParameters:
     """Share the alignment algorithm; the scene owns its map acceptance thresholds."""
-    parameters = fusion_parameters
-    return replace(parameters,
-        gravity_m_s2=parameters.gravity_m_s2 if gravity is None else gravity,
-        maximum_relative_scale_std=placement_parameters.maximum_scale_relative_std,
-        gravity_tolerance_m_s2=placement_parameters.gravity_tolerance_m_s2,
-        maximum_acc_bias_m_s2=placement_parameters.maximum_acc_bias_m_s2)
+    alignment = parameters.backends.scene_map.mapping.alignment
+    return replace(fusion_parameters,
+        gravity_m_s2=fusion_parameters.gravity_m_s2 if gravity is None else gravity,
+        maximum_relative_scale_std=alignment.maximum_scale_relative_std,
+        gravity_tolerance_m_s2=alignment.gravity_tolerance_m_s2,
+        maximum_acc_bias_m_s2=alignment.maximum_acc_bias_m_s2)
 
 
 def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.ndarray,
-                     gyro_bias: np.ndarray, gravity: float, placement_parameters: MapPlacementParameters,
+                     gyro_bias: np.ndarray, gravity: float, parameters: ReconstructionParameters,
                      *, fusion_parameters: parameter_models.FusionParameters,
                      fixed_scale: float | None = None) -> dict:
     """复用轨迹后端的坏段筛选，再为可靠段共同求一个地图尺度和重力。
@@ -106,20 +113,20 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
     obs 和 imu 已处于同一本机 IMU 时钟；这里不再施加相机时间偏移。
     分段只隔离节点速度，不能给同一个地图分配多个尺度或刚体放置。
     """
+    alignment = parameters.backends.scene_map.mapping.alignment
     if obs.reference_frame != 'visual_map':
         raise ValueError('米制尺度对齐需要原始视觉地图观测')
-    if len(obs.imu_times_s) < placement_parameters.minimum_alignment_nodes:
+    if len(obs.imu_times_s) < alignment.minimum_nodes:
         raise ValueError('地图有效定位太少，无法估计米制尺度')
     if obs.imu_times_s[0] < imu[0, 0] or obs.imu_times_s[-1] > imu[-1, 0]:
         raise ValueError('IMU 未覆盖视觉时间区间；检查相机–IMU 时间偏移')
-    parameters = alignment_parameters(fusion_parameters,
-                                      placement_parameters, gravity=gravity)
+    aligned_parameters = alignment_parameters(fusion_parameters, parameters, gravity=gravity)
     times = np.interp(np.arange(int(obs.indices[-1]) + 1), obs.indices, obs.imu_times_s)
     observations = {int(k): (pose[:3, 3], pose[:3, :3])
                     for k, pose in zip(obs.indices, obs.T_reference_camera)}
     chains = fusion_alignment.chains_of(observations)
     # 不把时间戳中断但帧号连续的区间当作连续运动。
-    breaks = set(obs.indices[1:][np.diff(obs.imu_times_s) > placement_parameters.alignment_max_gap_s])
+    breaks = set(obs.indices[1:][np.diff(obs.imu_times_s) > alignment.maximum_gap_s])
     split = []
     for start, end in chains:
         for cut in sorted(k for k in breaks if start < k <= end):
@@ -133,16 +140,16 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
         raise MapAlignmentError(reason, diagnostics)
     try:
         estimates, _, details = fusion_alignment.align_lenses(
-            {'front': lens}, times, imu, gyro_bias, parameters, log=lambda *args, **kwargs: None)
+            {'front': lens}, times, imu, gyro_bias, aligned_parameters, log=lambda *args, **kwargs: None)
     except ValueError as error:
-        estimate = fusion_alignment.estimate_lens_alignment(lens, times, imu, gyro_bias, parameters)
+        estimate = fusion_alignment.estimate_lens_alignment(lens, times, imu, gyro_bias, aligned_parameters)
         diagnostics['segments'] = fusion_alignment.summarize_alignment(estimate, lens['chains'])
         reject(f'建图没有通过尺度/重力验收的可靠运动段：{error}')
     estimate = estimates['front']
     diagnostics.update(details, segments=fusion_alignment.summarize_alignment(estimate, lens['chains']))
     good = {i for i, item in enumerate(estimate['chains']) if item['good']}
     shared = fusion_alignment.estimate_lens_alignment(
-        lens, times, imu, gyro_bias, parameters, good, shared_map=True, fixed_scale=fixed_scale)
+        lens, times, imu, gyro_bias, aligned_parameters, good, shared_map=True, fixed_scale=fixed_scale)
     diagnostics['shared'] = fusion_alignment.summarize_alignment(shared, lens['chains'])
     if shared is None or not all(shared['chains'][i]['good'] for i in good):
         reject('可靠运动段无法共同确定一个通过尺度/重力验收的共享地图')
@@ -151,35 +158,35 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
     matrices = []
     for i in sorted(good):
         independent = estimate['chains'][i]
-        if abs(independent['scale']/scale-1) > placement_parameters.maximum_scale_relative_std:
+        if abs(independent['scale']/scale-1) > alignment.maximum_scale_relative_std:
             reject(f'可靠运动段尺度冲突：段 {i} 为 {independent["scale"]:.6g}，共享尺度为 {scale:.6g}；不能发布共享地图')
-        if np.linalg.norm(independent['g_map']-g) > placement_parameters.gravity_tolerance_m_s2:
+        if np.linalg.norm(independent['g_map']-g) > alignment.gravity_tolerance_m_s2:
             reject(f'可靠运动段重力方向不一致：段 {i}；不能发布共享地图')
         start, end = lens['chains'][i]
         keep = (obs.indices >= start) & (obs.indices <= end)
         part = VisualObservations(obs.imu_times_s[keep], obs.T_reference_camera[keep], obs.indices[keep], 'visual_map')
-        matrices.append(_observability_matrix(part, T_cam_imu, imu, gyro_bias, placement_parameters))
+        matrices.append(_observability_matrix(part, T_cam_imu, imu, gyro_bias, parameters))
     matrices = [matrix for matrix in matrices if matrix.size]
     if not matrices:
         reject('可靠运动段没有足够连续三节点，无法验证共享尺度可观测性')
     A = np.vstack(matrices)
     if not np.isfinite(A).all():
         reject('共享地图可观测性矩阵含非有限值，无法验证尺度')
-    if len(A)//3 < placement_parameters.minimum_alignment_nodes-2:
+    if len(A)//3 < alignment.minimum_nodes-2:
         reject('可靠运动段没有足够连续三节点，无法验证共享尺度可观测性')
     singular = np.linalg.svd(A, compute_uv=False)
     condition = float(singular[0]/max(singular[-1], np.finfo(float).eps))
     diagnostics['condition'] = condition
-    if np.linalg.matrix_rank(A) < 7 or condition > placement_parameters.maximum_alignment_condition:
+    if np.linalg.matrix_rank(A) < 7 or condition > alignment.maximum_condition:
         reject('建图运动退化，尺度/重力/零偏不可观测；请增加多方向平移、加速度变化和转动')
     rms = float(shared['pos_rms'])
-    if not np.isfinite(rms) or rms > placement_parameters.maximum_alignment_rms_m or np.max(np.abs(shared['ba'])) > placement_parameters.maximum_acc_bias_m_s2:
+    if not np.isfinite(rms) or rms > alignment.maximum_rms_m or np.max(np.abs(shared['ba'])) > alignment.maximum_acc_bias_m_s2:
         reject(f'建图惯性对齐未通过验收：位置方程 RMS {rms:.4f} m')
     # 可靠片段能定标，不意味着同一子地图的其余部分也能使用该尺度。
     # 被筛掉的长段仍须与固定变换一致，不能把局部通过扩展为整图通过。
     validation = fusion_alignment.fixed_map_residuals(
-        lens, times, imu, gyro_bias, scale, g, shared['ba'], parameters.step,
-        maximum_rms_m=placement_parameters.maximum_alignment_rms_m)
+        lens, times, imu, gyro_bias, scale, g, shared['ba'], aligned_parameters.step,
+        maximum_rms_m=alignment.maximum_rms_m)
     diagnostics['fixed_map_validation'] = validation
     inconsistent = [item for item in validation if item['status'] == 'inconsistent']
     if inconsistent:
@@ -191,16 +198,19 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
             pairs=int(shared['pairs']), condition=condition, alignment=diagnostics))
 
 
-def place_front(front: VisualObservations, rear: VisualObservations, T_rear_front: np.ndarray, placement_parameters: MapPlacementParameters) -> tuple[np.ndarray, dict]:
+def place_front(front: VisualObservations, rear: VisualObservations, T_rear_front: np.ndarray, parameters: ReconstructionParameters) -> tuple[np.ndarray, dict]:
     """求固定 G：G T_front(t) = T_scene_rear(t) T_rear_front。"""
+    mapping = parameters.backends.scene_map.mapping
+    placement = mapping.placement
+    huber = parameters.shared.visual.map_pose.huber
     if front.reference_frame != 'metric_map' or rear.reference_frame != 'scene':
         raise ValueError('工作镜头地图放置需要米制工作镜头地图和固定场景中的环境镜头观测')
-    if len(front.imu_times_s) < placement_parameters.minimum_pose_pairs or len(rear.imu_times_s) < placement_parameters.minimum_pose_pairs:
+    if len(front.imu_times_s) < placement.minimum_pose_pairs or len(rear.imu_times_s) < placement.minimum_pose_pairs:
         raise ValueError('工作镜头与环境镜头共同定位不足，无法统一场景坐标')
     j = np.clip(np.searchsorted(rear.imu_times_s, front.imu_times_s), 1, len(rear.imu_times_s)-1)
     keep = ((front.imu_times_s >= rear.imu_times_s[0]) & (front.imu_times_s <= rear.imu_times_s[-1])
-            & (rear.imu_times_s[j]-rear.imu_times_s[j-1] <= placement_parameters.alignment_max_gap_s))
-    if keep.sum() < placement_parameters.minimum_pose_pairs:
+            & (rear.imu_times_s[j]-rear.imu_times_s[j-1] <= mapping.alignment.maximum_gap_s))
+    if keep.sum() < placement.minimum_pose_pairs:
         raise ValueError('工作镜头与环境镜头没有足够的同时有效定位')
     t = front.imu_times_s[keep]
     reference = np.tile(np.eye(4), (len(t), 1, 1))
@@ -215,30 +225,30 @@ def place_front(front: VisualObservations, rear: VisualObservations, T_rear_fron
         r = Rotation.from_rotvec(x[:3])*rotation
         dr = (Rotation.from_matrix(reference[:, :3, :3]).inv()*r*Rotation.from_matrix(source[:, :3, :3])).as_rotvec()
         dp = r.apply(source[:, :3, 3])+x[3:]-reference[:, :3, 3]
-        return np.r_[dr.ravel()/np.radians(placement_parameters.placement_rotation_sigma_deg), dp.ravel()/placement_parameters.placement_position_sigma_m]
-    result = least_squares(residual, np.r_[np.zeros(3), translation], loss='huber', f_scale=placement_parameters.huber)
+        return np.r_[dr.ravel()/np.radians(placement.rotation_sigma_deg), dp.ravel()/placement.position_sigma_m]
+    result = least_squares(residual, np.r_[np.zeros(3), translation], loss='huber', f_scale=huber)
     T_scene_front_map = transform((Rotation.from_rotvec(result.x[:3]) * rotation).as_matrix(), result.x[3:])
     error = np.linalg.inv(reference) @ (T_scene_front_map @ source)
     position_rms = float(np.sqrt(np.mean(np.sum(error[:, :3, 3]**2, axis=1))))
     rotation_rms = float(np.degrees(np.sqrt(np.mean(np.sum(Rotation.from_matrix(error[:, :3, :3]).as_rotvec()**2, axis=1)))))
-    if not result.success or position_rms > placement_parameters.maximum_placement_rms_m or rotation_rms > placement_parameters.maximum_placement_rotation_deg:
+    if not result.success or position_rms > placement.maximum_rms_m or rotation_rms > placement.maximum_rotation_deg:
         raise ValueError(f'工作镜头与环境镜头地图场景放置不一致：{position_rms:.4f} m，{rotation_rms:.2f}°')
     return T_scene_front_map, dict(pairs=int(keep.sum()), position_rms_m=position_rms, rotation_rms_deg=rotation_rms)
 
 
-def policy(parameters: RelocalizationParameters) -> dict:
-    return {key: value for key, value in asdict(parameters).items() if key.startswith('localization_')}
+def policy(parameters: SceneMapReverseFillOptions) -> dict:
+    return asdict(parameters)
 
 
 def reverse_window(forward: VisualObservations, video_times_s: np.ndarray,
-                   parameters: RelocalizationParameters) -> tuple[int, int] | None:
+                   parameters: SceneMapReverseFillOptions) -> tuple[int, int] | None:
     """覆盖所有缺失帧，并保留原始时间轴上的定位上下文；长窗口直接整段运行。"""
     present = np.zeros(len(video_times_s), dtype=bool)
     present[forward.indices] = True
     missing = np.flatnonzero(~present)
     if not len(missing):
         return None
-    context = parameters.localization_reverse_context_s
+    context = parameters.context_s
     start = int(np.searchsorted(video_times_s, video_times_s[missing[0]] - context))
     end = int(np.searchsorted(video_times_s, video_times_s[missing[-1]] + context, side='right'))
     # 范围过大时，重复启动引擎的代价可能高于省下的帧处理。
@@ -246,7 +256,7 @@ def reverse_window(forward: VisualObservations, video_times_s: np.ndarray,
 
 
 def prefix_backtrack_window(forward: VisualObservations, times: np.ndarray,
-                            parameters: RelocalizationParameters) -> tuple[int, int] | None:
+                            parameters: SceneMapReverseFillOptions) -> tuple[int, int] | None:
     """A leading gap followed by continuous tracking supplies a reproducible turnaround."""
     if not len(forward.indices):
         return None
@@ -254,15 +264,15 @@ def prefix_backtrack_window(forward: VisualObservations, times: np.ndarray,
     if first == 0 or len(forward.indices) != len(times) - first:
         return None
     # The pivot itself is a forward observation, excluded from overlap validation.
-    minimum_pivot = first + parameters.localization_minimum_overlap_frames
+    minimum_pivot = first + parameters.minimum_overlap_frames
     if minimum_pivot >= len(times):
         return None
-    context_end = np.searchsorted(times, times[first-1] + parameters.localization_reverse_context_s, side='right')
+    context_end = np.searchsorted(times, times[first-1] + parameters.context_s, side='right')
     return 0, min(len(times) - 1, max(minimum_pivot, int(context_end)))
 
 
 def merge(forward: VisualObservations, reverse: VisualObservations, *, metric_scale: float,
-          parameters: RelocalizationParameters) -> tuple[VisualObservations, dict]:
+          parameters: SceneMapReverseFillOptions) -> tuple[VisualObservations, dict]:
     """Keep forward poses; admit reverse-only frames from consistent continuous runs.
 
     Both inputs use original ascending frame indices/timestamps in the same frozen
@@ -291,7 +301,7 @@ def merge(forward: VisualObservations, reverse: VisualObservations, *, metric_sc
             continue
         segment = dict(start_frame=int(reverse.indices[rows[0]]), end_frame=int(reverse.indices[rows[-1]]),
                        overlap_frames=len(overlap), candidate_frames=len(missing), accepted_frames=0)
-        if len(overlap) < parameters.localization_minimum_overlap_frames:
+        if len(overlap) < parameters.minimum_overlap_frames:
             segment['status'] = 'insufficient_overlap'
         else:
             original = [lookup[int(reverse.indices[row])] for row in overlap]
@@ -303,8 +313,8 @@ def merge(forward: VisualObservations, reverse: VisualObservations, *, metric_sc
                                    * Rotation.from_matrix(b[:, :3, :3])).magnitude())
             segment.update(max_position_difference_m=float(position.max()),
                            max_rotation_difference_deg=float(rotation.max()))
-            consistent = (position.max() <= parameters.localization_max_position_difference_m
-                          and rotation.max() <= parameters.localization_max_rotation_difference_deg)
+            consistent = (position.max() <= parameters.maximum_position_difference_m
+                          and rotation.max() <= parameters.maximum_rotation_difference_deg)
             segment['status'] = 'accepted' if consistent else 'inconsistent'
             if consistent:
                 accepted.extend(missing)

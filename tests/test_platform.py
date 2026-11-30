@@ -27,23 +27,25 @@ from registry_fakes import write_task_configuration
 from umi.apps import calib as calibration_cli
 from umi.apps import scene as scene_cli
 from umi.apps.scene import build_parser
-from umi.apps.viewer import server as viewer_server
-from umi.apps.viewer.catalog import RecordingCatalog, capture_status
+from umi.viewer import server as viewer_server
+from umi.viewer.recordings import RecordingCatalog
+from umi.viewer.recordings import capture_status
 from umi.calibration.pipeline import runtime as calibration_runtime
 from umi.infra import provenance
-from umi.infra.file_store import read_yaml, write_json, write_yaml
+from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.paths import KITS_ROOT, PROJECT_ROOT, python_executable
-from umi.scene import task_state as episodes
-from umi.scene import run as processing
-from umi.scene import run as workflow
+from umi.store import runs as episodes
+from umi.scene import schedule as processing
+from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batch_inputs_task_manifest
-from umi.scene.collection import batch as episode_inputs
+from umi.scene.collection import task as episode_inputs
 from umi.scene.collection import batch as processing_batch
-from umi.scene.collection.configuration import SceneOverrides, apply_overrides
+from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.collection.resolve import apply_overrides
 from umi.scene.maps import versions as map_repository
 from umi.scene.collection.batch import episode_paths as discover_episode_paths
-from umi.scene.collection.batch import read_episode as read_task_episode
+from umi.scene.collection.task import read_episode as read_task_episode
 from umi.store import layout
 
 # 启动器路径、参数校验与求解环境安装边界。
@@ -53,25 +55,68 @@ class EntrypointPathTests(unittest.TestCase):
     def test_all_launchers_resolve_symlinks_from_another_directory(self):
         project = Path(__file__).resolve().parents[1]
         environment = dict(os.environ, UMI_DEPS=str(project/'.deps'), UMI_PY=sys.executable,
-                           UMI_VIEW_PYTHON=sys.executable)
+                           UMI_VIEW_PYTHON=sys.executable, UMI_EXPORT_PYTHON=sys.executable)
         environment.pop('PYTHONPATH', None)
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            for command in ('umi-view', 'umi-scene', 'umi-calib'):
+            for command in ('umi-view.sh', 'umi-scene.sh', 'umi-calib.sh', 'umi-export.sh', 'umi-eval.sh'):
                 with self.subTest(command=command):
                     shortcut = directory / command
                     shortcut.symlink_to(project / command)
                     result = subprocess.run([str(shortcut), '--help'], cwd=directory,
                         env=environment, capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f'usage: {command}', result.stdout)
+                    self.assertIn(f'usage: {command} ', result.stdout)
+
+    def test_script_presets_precede_extra_and_terminal_arguments(self):
+        cases = (
+            ('umi-view.sh', 'umi.viewer', {'DATA_DIR': '"scene with spaces"', 'PORT': '"0"', 'SHOW_CONFIG': '1'},
+             ['scene with spaces', '--port', '0', '--show-config'], ['--host', '127.0.0.1']),
+            ('umi-scene.sh', 'umi.apps.scene', {'SCENE_PATHS': '("first scene" "second scene")', 'JOBS': '"4"', 'DRY_RUN': '1'},
+             ['first scene', 'second scene', '--jobs', '4', '--dry-run'], ['--jobs', '2']),
+            ('umi-eval.sh', 'umi.apps.eval', {'VIDEO': '"test recording.insv"', 'BACKENDS': '(poster_vio poster_independent)'},
+             ['test recording.insv', '--backend', 'poster_vio', 'poster_independent'], ['--dry-run']),
+            ('umi-export.sh', 'umi.apps.export',
+             {'INPUTS': '("first task" "second task")', 'OUTPUT_DIR': '"my output"', 'REPO_ID': '"local/dataset"'},
+             ['first task', 'second task', '--output', 'my output', '--repo-id', 'local/dataset'],
+             ['--fps', '20']),
+            ('umi-calib.sh', 'umi.apps.calib', {'COMMAND': '"run"', 'INPUTS': '("my camera/front")', 'TAG_SIZE_MM': '"24.5"'},
+             ['run', 'my camera/front', '--tag-size-mm', '24.5'], ['--dry-run']),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / 'script directory'
+            directory.mkdir()
+            interpreter = directory / 'fake python'
+            interpreter.write_text('#!/usr/bin/env bash\nprintf "%s\\0" "$@"\n')
+            interpreter.chmod(0o755)
+            deps = directory / 'dependencies'
+            deps.mkdir()
+            (deps / 'env.sh').touch()
+            environment = dict(os.environ, UMI_DEPS=str(deps), UMI_PY=str(interpreter),
+                               UMI_VIEW_PYTHON=str(interpreter), UMI_EXPORT_PYTHON=str(interpreter))
+            for command, module, presets, expected, terminal in cases:
+                with self.subTest(command=command):
+                    settings = dict(presets, EXTRA_ARGS='(--extra "two words")')
+                    text = (PROJECT_ROOT / command).read_text()
+                    for name, value in settings.items():
+                        text, count = re.subn(rf'^{name}=.*$', f'{name}={value}', text, flags=re.MULTILINE)
+                        self.assertEqual(count, 1, name)
+                    editable = directory / command
+                    editable.write_text(text)
+                    editable.chmod(0o755)
+                    result = subprocess.run([editable, *terminal], cwd=folder, env=environment,
+                        check=True, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.stdout.split('\0')[:-1],
+                        ['-m', module, *expected, '--extra', 'two words', *terminal])
 
 
 class CalibrationStartupTests(unittest.TestCase):
     def test_help_and_argument_errors_never_select_or_install_solver_environment(self):
         parser_exits = [(['--help'], 0), (['run', '--help'], 0),
                         (['unknown-command'], 2), (['calibrate-rear', 'rear'], 2),
-                        (['run'], 2), (['run', 'front', '--a', 'A.insv'], 2), (['run', '--unknown-option'], 2)]
+                        (['run'], 2), (['run', 'front', '--a', 'A.insv'], 2), (['run', '--unknown-option'], 2),
+                        (['run', 'front', '--resume'], 2), (['run', 'front', '--force'], 2),
+                        (['install', '/result', '--force'], 2)]
         with patch.object(calibration_runtime, 'use_calibration_environment') as select_environment:
             for arguments, expected in parser_exits:
                 with self.subTest(arguments=arguments), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -80,7 +125,6 @@ class CalibrationStartupTests(unittest.TestCase):
                     self.assertEqual(error.exception.code, expected)
             for arguments in ([], ['run', 'folder'],
                               ['run', 'front', '--workers', '0'],
-                              ['run', 'front', '--resume', '--force'],
                               ['run', 'rear', '--tag-size-mm', 'nan']):
                 with self.subTest(arguments=arguments), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(calibration_cli.main(arguments, prepare_environment=True), 2)
@@ -98,7 +142,7 @@ class CalibrationStartupTests(unittest.TestCase):
             select_environment.assert_not_called()
 
     def test_valid_solves_select_environment_with_original_arguments(self):
-        arguments = ['run', 'folder with spaces/front', '--resume', '--tag-size-mm', '36']
+        arguments = ['run', 'folder with spaces/front', '--recompute', '--tag-size-mm', '36']
         with patch.object(calibration_runtime, 'use_calibration_environment') as select_environment, \
              patch.object(calibration_cli.workflow, 'run', return_value=0) as run:
             self.assertEqual(calibration_cli.main(arguments, prepare_environment=True), 0)
@@ -161,7 +205,7 @@ class SolverEnvironmentTests(unittest.TestCase):
                 [str(self.calibration_python), '-m', 'umi.apps.calib', 'check'])
 
     def test_solve_installs_once_then_executes_without_losing_argument_boundaries(self):
-        arguments = ['run', 'folder with spaces', '--resume']
+        arguments = ['run', 'folder with spaces', '--recompute']
         with patch.object(calibration_runtime.subprocess, 'run', side_effect=self.install_files) as install, \
              patch.object(calibration_runtime.os, 'execv') as execute, redirect_stderr(io.StringIO()):
             calibration_runtime.use_calibration_environment(arguments, install_missing=True)
@@ -189,16 +233,48 @@ class SolverEnvironmentTests(unittest.TestCase):
 
 
 class CommandHelpTests(unittest.TestCase):
-    def test_scene_help_lists_run_and_its_supported_options(self):
+    def test_scene_parser_accepts_direct_paths_and_run_alias(self):
         parser = scene_cli.build_parser()
-        commands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
-        self.assertEqual(list(commands.choices), ['run'])
-        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
-            parser.parse_args(['run', '--help'])
-        self.assertEqual(error.exception.code, 0)
-        for option in ('--force', '--jobs', '--cores', '--expert-config', '--status', '--show-config',
-                       '--dry-run', '--json'):
-            self.assertIn(option, output.getvalue())
+        direct = parser.parse_args(['scenes/test_shelf', '--jobs', '2', '--force'])
+        legacy = parser.parse_args(['run', 'scenes/test_shelf', '--jobs', '2', '--force'])
+        self.assertEqual(direct, legacy)
+        for help_argv in (['--help'], ['run', '--help']):
+            with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
+                parser.parse_args(help_argv)
+            self.assertEqual(error.exception.code, 0)
+            for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config', '--status', '--show-config',
+                           '--dry-run', '--json'):
+                self.assertIn(option, output.getvalue())
+
+    def test_launcher_header_options_match_argparse(self):
+        import re
+        from umi.apps import eval as eval_cli, export as export_cli
+
+        def parser_long_options(parser: argparse.ArgumentParser) -> set[str]:
+            options: set[str] = set()
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    for subparser in action.choices.values():
+                        options.update(parser_long_options(subparser))
+                elif action.help is not argparse.SUPPRESS:
+                    options.update(opt for opt in action.option_strings if opt.startswith('--') and opt != '--help')
+            return options
+
+        root = Path(__file__).resolve().parents[1]
+        for script_name, builder in (
+            ('umi-scene.sh', scene_cli.build_parser),
+            ('umi-calib.sh', calibration_cli.build_parser),
+            ('umi-eval.sh', eval_cli.build_parser),
+            ('umi-export.sh', export_cli.build_parser),
+            ('umi-view.sh', viewer_server.build_parser),
+        ):
+            header = '\n'.join(
+                line for line in (root / script_name).read_text(encoding='utf-8').splitlines() if line.startswith('#')
+            )
+            documented = set(re.findall(r'--[a-z0-9-]+', header)) - {'--help'}
+            actual = parser_long_options(builder())
+            with self.subTest(script=script_name):
+                self.assertEqual(documented, actual)
 
     def test_calibration_help_groups_daily_and_maintenance_commands(self):
         daily = ('run', 'verify', 'install', 'devices')
@@ -256,7 +332,7 @@ class CommandHelpTests(unittest.TestCase):
 
 class TrajectoryHealthTests(unittest.TestCase):
     def test_health_check_uses_current_inventory_and_reports_broken_assets(self):
-        from umi.apps import health as runtime
+        from umi.apps import check as runtime
         from umi.calibration import devices as inventory
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -272,46 +348,53 @@ class TrajectoryHealthTests(unittest.TestCase):
             hardware_mask.write_bytes(b'test mask')
             healthy = dict(serial='CAMERA', status='active', front_default='001', ok=True, errors=[], versions=[])
             broken = dict(healthy, ok=False, versions=[dict(ok=False, error='资产哈希不一致')])
-            with patch.object(runtime, 'ORB_SETTINGS_ROOT', trajectory/'assets/config'), patch.object(runtime, 'REPO', root), \
+            with patch.object(runtime, 'ORB_SETTINGS_ROOT', trajectory/'assets/config'), patch.object(runtime, 'PROJECT_ROOT', root), \
                  patch.object(runtime, 'SAMPLE_CAMERA_JSON', trajectory / 'assets/samples/calibration_r1440.json'), \
                  patch.object(runtime.trajectory_calibration, 'DEFAULT_FRONT_MASK', hardware_mask), \
-                 patch.dict(os.environ, dict(ORB3_DIR=str(trajectory), ORB3_VOCAB=str(trajectory/'Vocabulary/ORBvoc.txt'))), \
+                 patch.dict(os.environ, dict(ORB3_DIR=str(trajectory), ORB3_VOCAB=str(trajectory/'Vocabulary/ORBvoc.txt'),
+                                            ORB3_EXTRA_LD='/engine/extra', LD_LIBRARY_PATH='/unrelated')), \
                  patch.object(runtime.shutil, 'which', return_value='test-tool'), \
-                 patch.object(runtime.visual_runtime, 'orb_executable',
+                 patch.object(runtime, 'orb_executable',
                                side_effect=lambda _orb, name='x3_mono_slam':
                                trajectory / ('solver' if name == 'x3_mono_slam' else name)), \
-                 patch.object(runtime.subprocess, 'run', return_value=SimpleNamespace(stdout='libx264', stderr='', returncode=0)), \
+                 patch.object(runtime.subprocess, 'run', return_value=SimpleNamespace(stdout='libx264', stderr='', returncode=0)) as execute, \
                  patch.object(runtime.console, 'write') as messages:
                 for devices, expected in (([healthy], 0), ([broken], 1), ([], 1)):
                     with self.subTest(devices=devices), patch.object(inventory, 'device_inventory', return_value=devices):
                         self.assertEqual(runtime.check(), expected)
                 self.assertTrue(any('资产哈希不一致' in call.args[0] for call in messages.call_args_list))
+                probe = execute.call_args_list[-1]
+                self.assertEqual(probe.args[0], [str(trajectory / 'solver'), '--help'])
+                self.assertEqual(probe.kwargs['cwd'], trajectory)
+                libraries = probe.kwargs['env']['LD_LIBRARY_PATH'].split(':')
+                self.assertEqual(libraries, [str(trajectory / part) for part in (
+                    'lib', 'Thirdparty/DBoW2/lib', 'Thirdparty/g2o/lib')] + ['/engine/extra'])
 
 
 class InterpreterSelectionTests(unittest.TestCase):
     def test_poster_vio_decode_settings_do_not_require_orb_assets(self):
-        from umi.config.loader import load
-        from umi.perception import runtime
+        from umi.config.reconstruction import load_reconstruction
+        from umi.perception.orb import slam
+        from umi.perception.video import lens
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            with patch.object(runtime, 'validate_engines', side_effect=AssertionError('ORB not needed')), \
-                    patch.object(runtime, 'prepare_mask', return_value=directory / 'mask.png'):
-                prepared = runtime.visual_settings(
+            with patch.object(slam, 'validate_engines', side_effect=AssertionError('ORB not needed')), \
+                    patch.object(lens, 'prepare_mask', return_value=directory / 'mask.png'):
+                prepared = lens.prepare_lens_settings(
                     {'UMI_PY': sys.executable}, lens_settings={'front': 'settings'},
                     front_mask=directory / 'input.png', output=directory / 'settings',
-                    parameters=load('trajectory').values, require_slam=False)
+                    video=load_reconstruction().recording.video)
             self.assertTrue(prepared.front_settings.is_file())
 
-    def test_project_and_tools_interpreters_are_explicit(self):
+    def test_project_interpreter_is_explicit(self):
         self.assertEqual(python_executable({'UMI_PY': 'base'}), 'base')
         self.assertEqual(python_executable({}, default='fallback'), 'fallback')
-        self.assertEqual(python_executable({'UMI_PY_TOOLS': 'tools', 'UMI_PY': 'base'}, tools=True), 'tools')
         with self.assertRaisesRegex(ValueError, 'UMI_PY'):
             python_executable({})
 
     def test_view_launcher_uses_installed_project_interpreter_without_slam_setup(self):
-        launcher = Path(__file__).resolve().parents[1] / 'umi-view'
+        launcher = Path(__file__).resolve().parents[1] / 'umi-view.sh'
         with tempfile.TemporaryDirectory() as temporary:
             deps = Path(temporary)
             interpreter = deps / 'env/bin/python'
@@ -322,17 +405,26 @@ class InterpreterSelectionTests(unittest.TestCase):
             env.pop('UMI_VIEW_PYTHON', None)
             result = subprocess.run([str(launcher), '--help'], env=env, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ['project-python', '-m', 'umi.apps.viewer', '--help'])
+        self.assertEqual(result.stdout.splitlines(), ['project-python', '-m', 'umi.viewer', '--help'])
 
     def test_view_launcher_honors_explicit_interpreter(self):
-        launcher = Path(__file__).resolve().parents[1] / 'umi-view'
+        launcher = Path(__file__).resolve().parents[1] / 'umi-view.sh'
         result = subprocess.run([str(launcher), '--help'],
             env=dict(os.environ, UMI_VIEW_PYTHON=sys.executable), text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('usage: umi-view', result.stdout)
+        self.assertIn('usage: umi-view.sh ', result.stdout)
 
     def test_viewer_import_does_not_load_scene_or_trajectory_solvers(self):
-        result = subprocess.run([sys.executable, '-c', "\nimport sys\nimport umi.apps.viewer.server\nassert not {'gtsam', 'umi.scene.run', 'umi.reconstruction.estimation.fixed_map.fusion',\n            'umi.reconstruction.segment.workflow', 'umi.reconstruction.estimation.fusion.solver'} & sys.modules.keys()\n"], cwd=Path(__file__).resolve().parents[1], text=True, capture_output=True, timeout=20)
+        code = """
+import sys
+import umi.viewer.server
+
+unexpected = {'numpy', 'scipy', 'cv2', 'av', 'gtsam', 'umi.scene.schedule'} & sys.modules.keys()
+unexpected.update(module for module in sys.modules if module.startswith('umi.reconstruction'))
+assert not unexpected, unexpected
+"""
+        result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1],
+                                text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
@@ -344,8 +436,13 @@ CURRENT_DOCS = (
     'README.md', 'config/README.md', 'hardware/kits/README.md', 'scenes/README.md',
     'hardware/calibration_targets/README.md', 'hardware/environment_poster/README.md',
     *(str(path.relative_to(ROOT)) for path in sorted((ROOT / 'docs').rglob('*.md'))),
-    'umi/scene/README.md', 'umi/reconstruction/segment/README.md',
-    'umi/reconstruction/backends/poster_vio/README.md', 'umi/perception/README.md',
+    'umi/calibration/README.md', 'umi/viewer/README.md', 'umi/export/README.md',
+    'umi/scene/README.md', 'umi/reconstruction/local_orb/README.md',
+    'umi/reconstruction/backends/poster_vio/README.md',
+    'umi/reconstruction/backends/poster_independent/README.md',
+    'umi/reconstruction/backends/scene_map/README.md',
+    'umi/reconstruction/estimation/README.md',
+    'umi/perception/README.md', 'umi/perception/gripper/README.md',
 )
 
 
@@ -376,22 +473,21 @@ class DocumentationContractsTests(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as temporary:
                             path = Path(temporary) / 'expert.yaml'
                             write_yaml(path, document)
-                            from umi.config.loader import load
-                            from umi.scene.collection.configuration import load_scene_parameters
-                            apply_overrides(load('trajectory'), load_scene_parameters(), SceneOverrides.load(path))
+                            from umi.config.reconstruction import load_reconstruction
+                            apply_overrides(load_reconstruction(), SceneOverrides.load(path))
                     elif kind == 'collection':
                         from umi.config.collection_schema import normalize_collection
                         normalize_collection(YAML(typ='safe').load(source))
                     else:
                         command = shlex.split(source.replace('\\\n', ' '))
-                        self.assertEqual(command.pop(0), './umi-scene')
+                        self.assertEqual(command.pop(0), './umi-scene.sh')
                         parsed = build_parser().parse_args(command)
-                        self.assertEqual(parsed.command, 'run')
+                        self.assertTrue(parsed.paths)
                         self.assertTrue(parsed.json)
         self.assertTrue(all(counts.values()))
 
     def test_templates_are_valid_examples_and_excluded_from_discovery(self):
-        from umi.apps.viewer.catalog import RecordingCatalog
+        from umi.viewer.recordings import RecordingCatalog
         from umi.config.collection_schema import normalize_collection
         from umi.scene.collection import kit as kit_inputs
         from umi.store import layout as batch_processing_layout
@@ -427,9 +523,11 @@ class DocumentationContractsTests(unittest.TestCase):
         # 指南的明确阅读入口必须存在；解析 AST，不导入或启动求解器。
         references = {
             'scene/maps/binding.py': ('select_map',),
-            'scene/routing.py': ('execute',),
-            'reconstruction/backends/scene_map.py': ('execute_task',),
-            'scene/publication.py': ('write_arm_result', 'write_bimanual_trajectory', 'write_episode_result'),
+            'scene/task/routing.py': ('choose',),
+            'reconstruction/backends/scene_map/task.py': ('execute_task', 'solve_arm', 'finish_task'),
+            'reconstruction/backends/poster_independent/task.py': ('execute_task', 'solve_task'),
+            'scene/task/run.py': ('run_take', 'write_arm_result'),
+            'scene/task/publish.py': ('write_bimanual_trajectory', 'write_episode_result'),
             'scene/collection/batch.py': ('read_inputs', 'make_record', 'save_record'),
         }
         guide = (ROOT / 'umi/scene/README.md').read_text()
@@ -441,6 +539,23 @@ class DocumentationContractsTests(unittest.TestCase):
                     self.assertIn(function, defined)
                     self.assertIn(function, guide)
 
+    def test_current_documents_exclude_machine_local_paths(self):
+        forbidden = ('/mnt/sda/', 'zijianwang', 'umi_traj_out/', 'umi_calib_out/')
+        for name in CURRENT_DOCS:
+            text = (ROOT / name).read_text(encoding='utf-8')
+            for token in forbidden:
+                with self.subTest(document=name, token=token):
+                    self.assertNotIn(token, text)
+
+    def test_example_expert_configs_load_with_production_parser(self):
+        from umi.config.reconstruction import load_reconstruction
+
+        examples = sorted((ROOT / 'docs/examples').glob('*.yaml'))
+        self.assertTrue(examples)
+        for path in examples:
+            with self.subTest(example=path.name):
+                apply_overrides(load_reconstruction(), SceneOverrides.load(path))
+
 
 # 公共视觉边界与融合模块导入不依赖独立工作流或触发执行。
 
@@ -450,9 +565,12 @@ class SharedBoundaryTests(unittest.TestCase):
         script = '''import importlib, sys
 packages = ('umi.perception.poster', 'umi.reconstruction.estimation.fusion',
             'umi.reconstruction.estimation.fixed_map',
-            'umi.scene.maps', 'umi.reconstruction.backends',
-            'umi.perception.gripper', 'umi.scene.inputs',
-            'umi.scene', 'umi.apps.viewer')
+            'umi.reconstruction.backends',
+            'umi.reconstruction.backends.poster_vio',
+            'umi.reconstruction.backends.poster_independent',
+            'umi.reconstruction.backends.scene_map',
+            'umi.scene.maps', 'umi.perception.gripper', 'umi.scene.task.inputs',
+            'umi.scene', 'umi.viewer')
 for name in packages:
     package = importlib.import_module(name)
     assert package.__file__.endswith('/__init__.py'), name
@@ -472,7 +590,7 @@ print('lightweight')
             self.assertEqual(list(Path(temp).iterdir()), [])
 
     def test_mapping_and_shared_cache_do_not_depend_on_workflows(self):
-        for path in (PROJECT_ROOT / 'umi/reconstruction/mapping.py', PROJECT_ROOT / 'umi/store/cache.py'):
+        for path in (PROJECT_ROOT / 'umi/reconstruction/orb_mapping.py', PROJECT_ROOT / 'umi/store/cache.py'):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.module:
                     self.assertFalse(node.module.startswith(('umi.calibration', 'umi.scene')), str(path))
@@ -520,14 +638,21 @@ print('lightweight')
                                      for module in modules for prefix in forbidden), str(path))
 
     def test_scene_dispatch_does_not_load_poster_vio_before_selecting_it(self):
-        script = "import sys\nfrom umi.scene import routing as estimation\nassert 'poster_vio' in estimation.ESTIMATORS\nassert 'umi.reconstruction.backends.poster_vio.task' not in sys.modules\nassert 'umi.reconstruction.backends.poster_vio' not in sys.modules\n"
+        script = (
+            "import sys\n"
+            "from umi.scene.task import routing as estimation\n"
+            "assert 'poster_vio' in estimation.ESTIMATORS\n"
+            "for name in ('poster_vio', 'poster_independent', 'scene_map'):\n"
+            "    assert f'umi.reconstruction.backends.{name}' not in sys.modules, name\n"
+            "    assert f'umi.reconstruction.backends.{name}.task' not in sys.modules, name\n"
+        )
         result = subprocess.run([sys.executable, '-c', script], cwd=PROJECT_ROOT,
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_importing_fusion_and_merge_tools_does_not_execute_or_create_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
-            script = "import sys; sys.argv=['tool','invalid']; from umi.reconstruction.estimation.fusion import solver as fusion; from umi.reconstruction.segment import fusion_runner; from umi.perception.tools import merge_frames; print('imported')"
+            script = "import sys; sys.argv=['tool','invalid']; from umi.reconstruction.estimation.fusion import solver as fusion; from umi.reconstruction.local_orb import fusion_runner; from umi.perception.orb import merge; print('imported')"
             import os
             environment = dict(os.environ, PYTHONPATH=str(PROJECT_ROOT))
             result = subprocess.run([sys.executable, '-c', script], cwd=temp, env=environment, capture_output=True, text=True, timeout=30)
@@ -678,7 +803,7 @@ class InternalLayoutTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'same failure'):
                     workflow.run_episode(fixture.episode_path, force=True)
         self.assertEqual(episode.output.resolve(), success)
-        failed = [path.parent for path in layout.metadata(episode.root, 'runs').glob('*/error.json')]
+        failed = [path.parent for path in layout.metadata(episode.root, 'runs').glob('*/evidence/error.json')]
         self.assertEqual(len(failed), 1)
         self.assertEqual(json.loads((failed[0] / 'error.json').read_text())['reason'], 'same failure')
         self.assertFalse((failed[0] / 'failure.json').exists())
@@ -702,7 +827,7 @@ class InternalLayoutTests(unittest.TestCase):
         self.assertEqual(capture_status(take)['status'], 'pending')
         self.assertEqual(processing.run([take])[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(fixture.batch).map_version, map_version)
-        self.assertEqual(json.loads((take / 'results/data/episode.json').read_text())['instruction'], '拿起盒子')
+        self.assertEqual(json.loads((take / 'results/episode.json').read_text())['instruction'], '拿起盒子')
         configuration.write_text('# 注释不改变任务\n' + configuration.read_text())
         self.assertEqual(processing.run([take])[0]['status'], 'skipped')
         self.assertEqual(capture_status(take)['status'], 'skipped')

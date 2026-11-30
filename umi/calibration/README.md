@@ -1,6 +1,6 @@
 # 标定代码阅读指南
 
-`umi-calib` 启动脚本只定位项目、载入基础环境并执行 `python -m umi.apps.calib`。[`umi/apps/calib.py`](../apps/calib.py) 以 `main(prepare_environment=True)` 启动，先完成 argparse 和输入方式/执行选项校验，再按命令调用 `runtime.use_calibration_environment()`：正式 run 可补装缺失组件；check 只使用已存在的标定解释器并报告缺失。帮助、无子命令、错误参数、verify 和 dry-run 不触发安装。程序内直接调用 `umi.apps.calib.main()` 可使用调用方准备的环境。
+`umi-calib.sh` 启动脚本整理参数、定位项目、载入基础环境并执行 `python -m umi.apps.calib`。[`umi/apps/calib.py`](../apps/calib.py) 以 `main(prepare_environment=True)` 启动，先完成 argparse 和输入方式/执行选项校验，再按命令调用 `runtime.use_calibration_environment()`：正式 run 可补装缺失组件；check 只使用已存在的标定解释器并报告缺失。帮助、无子命令、错误参数、verify 和 dry-run 不触发安装。程序内直接调用 `umi.apps.calib.main()` 可使用调用方准备的环境。
 
 求解环境使用 `sys.prefix` 判断，避免两个 venv 的 python 指向同一个二进制时反复重启；切换通过 exec 保留参数边界、信号和退出码。参数定义集中在 Python CLI，用户参考见[命令行参数](../../docs/命令行参数.md#umi-calib)；标定板 `--tag-size-mm` 和套件的夹爪标签尺寸分别说明。
 
@@ -51,21 +51,21 @@ A/B 只求解和返回测量；验收策略决定是否可用；安装是独立�
 | [`validation/gravity.py`](validation/gravity.py) | D 的独立工作目录、退出码/来源/参数校验、原始证据 |
 | [`validation/trajectory.py`](validation/trajectory.py) | 工作镜头轨迹子进程、两镜头共用的板参考比较、每轮重建的初始化与融合诊断 |
 | [`solve/board_pnp.py`](solve/board_pnp.py) | KB4 PnP、覆盖度、带视频时间的板参考 |
-| [`umi/reconstruction/estimation/trajectory_metrics.py`](../reconstruction/estimation/trajectory_metrics.py) | 一对一时间匹配、非有限位置过滤、退化检查、ATE/尺度 |
+| [`validation/trajectory_metrics.py`](validation/trajectory_metrics.py) | 一对一时间匹配、非有限位置过滤、退化检查、ATE/尺度 |
 | [`acceptance.py`](acceptance.py) | 纯策略：测量 → 检查项 → 验收结论 |
 | [`result_io.py`](result_io.py) | schema 3 记录、显式 JSON、来源校验、原子保存、候选发布 |
 | [`reports.py`](reports.py) | 只展示，不读取 registry、不实例化执行器、不恢复工作目录 |
 | [`devices.py`](devices.py) | 安装与设备命令；启用状态快照；调用现有 registry |
 | [`devices.py`](devices.py) | 只读检查 front/rear 版本与套件固定绑定，返回带类型的报告结构；显示由 reports 负责，不代替实拍组合验收 |
-| [`rear_workflow.py`](rear_workflow.py) | 环境镜头 C 的轨迹生成器：复用场景录像准备、`umi/reconstruction/mapping.py` 建图与固定地图融合，调用共享 workflow |
+| [`rear_workflow.py`](rear_workflow.py) | 环境镜头 C 的轨迹生成器：复用场景录像准备、`umi/reconstruction/orb_mapping.py` 建图与固定地图融合，调用共享 workflow |
 
 函数显式接收所需的板、IMU、重力或轨迹参数组。A/B 的两个公开入口共用一个内部执行函数，执行器统一记录异常所属步骤。
 
-板几何由 `pipeline/inputs.load_board()` 将唯一布局 [`hardware/calibration_targets/aprilgrid.json`](../../hardware/calibration_targets/aprilgrid.json) 与本次 `--tag-size-mm` 实测边长合并。布局中的标签族和黑边需符合当前 Basalt/OpenCV 检测器；传给 Basalt 的板文件只含 `tagCols`、`tagRows`、`tagSpacing`、`tagSize`（米）。A4/A3 打印资产与自检记录放在 `prints/`，不作为求解配置；`umi-calib check` 核对这些记录与布局是否一致。详见 [标定板说明](../../hardware/calibration_targets/README.md)。
+板几何由 `pipeline/inputs.load_board()` 将唯一布局 [`hardware/calibration_targets/aprilgrid.json`](../../hardware/calibration_targets/aprilgrid.json) 与本次 `--tag-size-mm` 实测边长合并。布局中的标签族和黑边需符合当前 Basalt/OpenCV 检测器；传给 Basalt 的板文件只含 `tagCols`、`tagRows`、`tagSpacing`、`tagSize`（米）。A4/A3 打印资产与自检记录放在 `prints/`，不作为求解配置；`umi-calib.sh check` 核对这些记录与布局是否一致。详见 [标定板说明](../../hardware/calibration_targets/README.md)。
 
 C 的轨迹配置在板几何解析后通过 `Configuration.load_trajectory_validation(tag_size_m=...)` 生成，将实测尺寸派生到 `shared.orb.initial_tag.size_m`；run、verify、环境镜头 Scene 与 recheck 使用同一规则，配置快照和检查点均记录派生后的值。板参考通过球面 KB4 反投影保留超 90° 的射线方向，再由 `minimum_bearing_z` 筛选可用于前向 PnP 的角点；不再调用会截断半径的 `cv2.fisheye.undistortPoints`。拟合诊断仍单独记录 OpenCV 和自带 ORB-SLAM3 反投影限制，不把它们当成全视野真值。时间匹配/退化的数值保护在 `trajectory_metrics.py`，覆盖归一化半径由相机规格推导，不再作为 YAML 调参项。
 
-C 同时显式覆盖 `standalone.input.mode: handheld`、`standalone.poster_fusion: false`；环境镜头 C 的场景后端另关闭海报建图/尺度修正/任务融合，避免任务默认开关改变独立验证的输入要求。对应配置隔离已有回归。registry、状态查询、场景和独立流程共用 `umi/devices/calibration_assets.py` 的 rear 身份、来源与验收检查，原片来源核验只在有录像时执行。
+前摄标定 C 直接在当前进程通过 `prepare_recording()` 与 `local_orb.reconstruct_prepared()` 运行轨迹验收，环境镜头 C 则关闭海报建图/尺度修正/任务融合后复用 `orb_mapping.py` 建图与固定地图融合，确保任务默认开关不改变独立验证输入。对应配置隔离已有回归。registry、状态查询和场景共用 `umi/devices/calibration_assets.py` 的 rear 身份、来源与验收检查，原片来源核验只在有录像时执行。
 
 `workflow` 串联流程，`pipeline/steps` 管步骤执行与恢复，`pipeline/runtime` 管运行资源。`validation` 产生验证测量，`acceptance` 根据测量与门限给出验收结论；运行记录中的 `execution`、`evaluation` 字段名保持稳定。
 
@@ -81,7 +81,7 @@ C 同时显式覆盖 `standalone.input.mode: handheld`、`standalone.poster_fusi
 
 `PASS`、`FAIL`、中文阶段名只用于展示。断点使用 `estimate_intrinsics`、`estimate_camera_imu`、`measure_gravity`、`validate_trajectory` 等稳定 ID。环境镜头登记文件需要的 PASS 文案在发布边界转换。
 
-必需步骤失败、中断，或 C 证据无效/不足 → `incomplete`；有完整证据但质量不合格 → `rejected`。二者都不自动安装。`umi-calib install --allow-rejected` 只允许覆盖完整结果的质量拒绝，不能覆盖缺证据、错误身份或已变化参数。
+必需步骤失败、中断，或 C 证据无效/不足 → `incomplete`；有完整证据但质量不合格 → `rejected`。二者都不自动安装。`umi-calib.sh install --allow-rejected` 只允许覆盖完整结果的质量拒绝，不能覆盖缺证据、错误身份或已变化参数。
 
 D 工具以 REPORT_ONLY 调用，重力残差超过默认 0.3 m/s² 给 WARN；无静止窗口也给诊断提醒。工具失败、缺输出、非法 JSON、输入哈希或参数不符都是执行错误。每次重算使用唯一工作目录，不回读旧成功文件。
 
@@ -91,7 +91,7 @@ C 默认在 1 μs 内匹配同一视频时钟的样本，不插值、不猜帧�
 
 内部轨迹引擎通过 `segment_engine.retry.maximum_scale_change_ratio` 检查每个有位置约束的分段相对自身初始化的尺度变化，默认上限 2 倍，双向对称。超限轮次重建且不能选中，全部轮次不合格则 C 不完整。该上限是大幅发散保护，尚需多录像验证；不是精度门限。C 子进程保留工作数据，由外层完成验收后统一清理，因此 C 拒绝时地图和定位现场仍在。
 
-样例内参与外参仅用于工作镜头健全性检查；可选 `--compare-sample` 的 C 轨迹仅作对照，失败不改变候选验收。内部名称为 sample，调用轨迹引擎时使用它的 `factory` 选择值。
+样例内参与外参仅用于工作镜头健全性检查；历史结果中可选的样例 C 轨迹仅供只读比较，失败不改变候选验收。内部名称为 sample，调用轨迹引擎时使用它的 `factory` 选择值。
 
 ## 持久化与恢复
 
@@ -112,9 +112,9 @@ calibration_result/
 
 `recheck` 校验现有证据与参数绑定，只允许改变验收门限，保留完整先前验收记录。不调用算法、不安装、不依赖当前 registry 默认参数。安装重新校验操作类型、设备/镜头、参数与清单、证据指纹和完成状态。run/recheck/install 共用输出旁的锁；安装在持有结果锁时再进入 registry 锁。
 
-成功且可用的结果默认清理 work；失败、不完整和中断保留现场。中断保存状态后继续传播信号。工作镜头与环境镜头都支持自动续跑。`umi-calib run` 支持 `--workers`、`--cores` 和 `--keep-work`。
+成功且可用的结果默认清理 work；失败、不完整和中断保留现场。中断保存状态后继续传播信号。工作镜头与环境镜头都支持自动续跑。`umi-calib.sh run` 支持 `--workers`、`--cores` 和 `--keep-work`。
 
-A/C 的独立板角点分别缓存到 `work/{A,C}_board.npz`。缓存绑定录像准备身份、抽帧、上采样、检测代码与 OpenCV 版本，与相机参数无关；求解参数改变时可复用角点，PnP 仍使用本次参数重算。先查角点缓存，再按需准备图像；同轮已准备的数据不重复校验。要保留这些中间数据用于调参，给 `umi-calib run` 加 `--keep-work`。
+A/C 的独立板角点分别缓存到 `work/{A,C}_board.npz`。缓存绑定录像准备身份、抽帧、上采样、检测代码与 OpenCV 版本，与相机参数无关；求解参数改变时可复用角点，PnP 仍使用本次参数重算。先查角点缓存，再按需准备图像；同轮已准备的数据不重复校验。要保留这些中间数据用于调参，给 `umi-calib.sh run` 加 `--keep-work`。
 
 首次或尚未完成 A/B 求解时，可在后台提前检测 C 角点。限定到至少 8 个可用核心、至少 2 个检测线程才启用；后台最多使用可用核心的四分之一、上限 8 个线程，且降低调度优先级。`--cores` 生效后才计算线程预算。仅重跑 C 或执行 `verify` 时使用正常检测预算。后台只返回角点和耗时，主流程统一提交记录；失败、中断时取消剩余帧并等待线程退出，再释放输出锁。
 
@@ -132,12 +132,12 @@ Basalt 保留 bag 输入、KB4、噪声先验和 `--fixed-scale-opt-offset`。�
 
 ```bash
 ./test.sh --all
-./umi-calib run hardware/calibration_runs/CAMERA_SERIAL/YYYYMMDD/front --dry-run
+./umi-calib.sh run hardware/calibration_runs/CAMERA_SERIAL/YYYYMMDD/front --dry-run
 ```
 
 测试覆盖真实 D 工具、时间匹配、灰度像素、数值环境镜头后端、恢复/中断、安装边界和只读报告。真实回归状态见 [架构与验证](../../docs/dev/标定架构与验证.md)，不能用模拟替代工作镜头与环境镜头整套实测。操作见 [标定指南](../../docs/02-相机与夹爪标定.md)，配置见 [参数说明](../../config/README.md)。
 
-宽度测量辅助入口由 [umi/perception/gripper/video_tools.py](../perception/gripper/video_tools.py) 共用原片读取与标签叠加编码。`preview-width` 输出逐帧标签视频。`detect-width` 在固定 ROI 内采样，输出 CSV 并默认保存带标签和 ROI 框的 MP4。两者均使用基础环境。
+宽度测量辅助入口由 [umi/perception/gripper/video.py](../perception/gripper/video.py) 共用原片读取与标签叠加编码。`preview-width` 输出逐帧标签视频。`detect-width` 在固定 ROI 内采样，输出 CSV 并默认保存带标签和 ROI 框的 MP4。两者均使用基础环境。
 
 ## 内参来源选择
 
@@ -149,4 +149,4 @@ factory 的硬条件包括：有效单调前向模型、1440 分辨率下转换 
 
 运行结果通过 `intrinsics_source` 记录实际参数来源。工厂参数包要求引擎 `--capabilities` 报告 `forward_v1/85°`；项目构建默认启用此实现，两种来源共用同一引擎。1920 全镜头仍仅诊断。
 
-运行预算统一在 `config/operations/runtime.yaml`，单次运行用 `--cores`、`--workers` 或环境变量调整。夹爪标签检测预算位于 `config/operations/gripper_tag_detection.yaml`。`--show-config` 以 JSON 展示配置来源与实际 CPU/线程预算。正常运行时终端输出精简资源摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。
+运行预算统一在 `config/operations/runtime.yaml`，单次运行用 `--cores`、`--workers` 或环境变量调整；夹爪标签检测参数统一位于 `config/algorithms/reconstruction/common.yaml` 的 `measurements.gripper_tags`。`--show-config` 以 JSON 展示配置来源与实际 CPU/线程预算。正常运行时终端输出精简资源摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。

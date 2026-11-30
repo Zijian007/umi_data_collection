@@ -48,8 +48,8 @@ from umi.devices import calibration_assets as calibration
 from umi.devices.calibration_assets import SAMPLE_CAMERA_JSON
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import locked, read_yaml, write_json, write_yaml
-from umi.reconstruction.estimation import trajectory_metrics
+from umi.infra.files import locked, read_yaml, write_json, write_yaml
+from umi.calibration.validation import trajectory_metrics
 from umi.scene.collection import kit as kit_inputs
 
 # Parallel PNG decoding must preserve ROS messages and close failed outputs.
@@ -148,7 +148,7 @@ class CalibrationDirectoryTests(unittest.TestCase):
                 with self.subTest(name=name), \
                      patch.object(calib_cli.runtime, 'use_calibration_environment') as environment, \
                      patch.object(calib_cli.workflow, 'run') as run, redirect_stderr(io.StringIO()):
-                    self.assertEqual(calib_cli.main(['run', str(root/name), '--force'], prepare_environment=True), 2)
+                    self.assertEqual(calib_cli.main(['run', str(root/name), '--recompute'], prepare_environment=True), 2)
                 environment.assert_not_called()
                 run.assert_not_called()
             self.assertEqual(list(root.iterdir()), [])
@@ -175,12 +175,6 @@ class CalibrationDirectoryTests(unittest.TestCase):
                 prepare.assert_not_called()
                 environment.assert_not_called()
             self.assertEqual(list(root.iterdir()), [])
-
-    def test_rear_rejects_front_sample_comparison_before_environment_preparation(self):
-        with patch.object(calib_cli.runtime, 'use_calibration_environment') as environment, \
-             redirect_stderr(io.StringIO()):
-            self.assertEqual(calib_cli.main(['run', 'rear', '--compare-sample'], prepare_environment=True), 2)
-        environment.assert_not_called()
 
     def test_removed_selectors_and_missing_folder_are_argument_errors(self):
         for arguments in (['calibrate-rear', 'rear'], ['run'], ['run', 'rear', '--lens', 'rear'],
@@ -276,7 +270,7 @@ class BackgroundProcessTests(unittest.TestCase):
                               'Path(sys.argv[1]).write_text(str(os.getpid()))\nthreading.Event().wait(60)\n')
             cancelled = threading.Event()
             with ThreadPoolExecutor(1) as pool:
-                future = pool.submit(calibration_runtime.run_logged, [sys.executable, script, ready], root/'child.log', cancelled=cancelled)
+                future = pool.submit(calibration_runtime.run_calibration_command, [sys.executable, script, ready], root/'child.log', cancelled=cancelled)
                 try:
                     deadline = time.monotonic()+5
                     while not ready.exists() and time.monotonic() < deadline:
@@ -290,7 +284,7 @@ class BackgroundProcessTests(unittest.TestCase):
                 os.kill(int(ready.read_text()), 0)
             never = root/'never'
             with self.assertRaises(CancelledError):
-                calibration_runtime.run_logged([sys.executable, script, never], root/'cancelled.log', cancelled=cancelled)
+                calibration_runtime.run_calibration_command([sys.executable, script, never], root/'cancelled.log', cancelled=cancelled)
             self.assertFalse(never.exists())
 
 
@@ -502,7 +496,7 @@ class SolverLogTests(unittest.TestCase):
         parameters = config.load('calibration').values.checks
         metrics = dict(corners_per_frame=100., mean_reprojection_px=0.9, rms_reprojection_px=5.0)
         rows = []
-        acceptance.solver_fit_items(rows, 'A', metrics, parameters.intrinsics_minimum_corners, parameters.intrinsics_reprojection_px)
+        acceptance.solver_fit_items(rows, 'A', metrics, parameters.intrinsics_minimum_corners, parameters.intrinsics_mean_reprojection_px)
         results = {row['check']: row['result'] for row in rows}
         self.assertEqual(results['内参：重投影误差均值 (px)'], 'OK')
         self.assertEqual(results['内参：重投影误差 RMS (px)'], 'INFO')
@@ -757,7 +751,7 @@ class DiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             self.write_visual(output/'debug/reconstruction/try_1/front/loc/frames.csv')
-            summary = dict(tries=[{'try': 1, 'usable': False, 'reason': 'scale divergence'}])
+            summary = dict(attempts=[{'try': 1, 'usable': False, 'reason': 'scale divergence'}])
             result = trajectory.read_attempts(output, summary, self.reference, self.board)
             self.assertFalse(result[0]['selected'])
             self.assertIn('fusion_unavailable', result[0])
@@ -772,25 +766,52 @@ class DiagnosticTests(unittest.TestCase):
             execution = ExecutionOptions(RunPaths(Path(tmp)), None, 1)
             execution.paths.work.mkdir(parents=True)
             video = Path('C.insv')
-            output = execution.paths.work/'C_traj_candidate/C'
+            output = execution.paths.work / 'C_traj_candidate'
             output.mkdir(parents=True)
-            (output/'details').mkdir()
-            (output/'details/summary.json').write_text(json.dumps(dict(status='failed', reason='scale divergence', tries=[{'try':1, 'usable':False}])))
-            self.write_visual(output/'debug/reconstruction/try_1/front/loc/frames.csv')
-            with patch.object(trajectory.runtime, 'run_logged', return_value=1) as run, \
+            (output / 'attempts.json').write_text(json.dumps(dict(chosen=None, attempts=[{'try': 1, 'usable': False}], reason='scale divergence')))
+            self.write_visual(output / 'debug/reconstruction/try_1/front/loc/frames.csv')
+            prepared = SimpleNamespace(video_times_s=np.array([0., 1.]))
+            with patch.object(trajectory.registry, 'read_insv_serial', return_value='cam-serial'), \
+                 patch.object(trajectory, 'prepare_recording', return_value=prepared) as prep, \
+                 patch.object(trajectory.local_orb, 'reconstruct_prepared', side_effect=trajectory.local_orb.LocalReconstructionFailed('scale divergence', True)), \
                  patch.object(trajectory.board_pnp, 'board_reference', return_value=self.reference):
                 result = trajectory.trajectory_check(video, {}, execution, grid={}, board=self.board,
-                    trajectory_configuration=config.load('calibration').load_trajectory_validation(tag_size_m=.0357), calibration_json=SAMPLE_CAMERA_JSON,
-                    bundle='factory', tag='candidate')
-            self.assertIn('--keep-work', run.call_args.args[0])
-            command = run.call_args.args[0]
-            child = config.load('trajectory', Path(command[command.index('--config')+1]))
-            self.assertEqual(child.values.orb.initial_tag_size_m, .0357)
+                    trajectory_configuration=config.load('calibration').load_trajectory_validation(tag_size_m=.0357),
+                    calibration_json=SAMPLE_CAMERA_JSON, bundle='factory', tag='candidate')
+            self.assertEqual(prep.call_args.args[2].shared.orb.initial_tag.size_m, .0357)
             self.assertEqual(result['status'], 'trajectory_failed')
             self.assertEqual(result['reason'], 'scale divergence')
             self.assertEqual(len(result['diagnostics']), 1)
             self.assertNotIn('diagnostic_output', result)
             json.dumps(result, allow_nan=False)
+
+    def test_calibration_c_in_process_uses_cores_and_camera_extrinsics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            execution = ExecutionOptions(RunPaths(root), '2-3', 1)
+            execution.paths.work.mkdir(parents=True)
+            execution.paths.output.mkdir(parents=True, exist_ok=True)
+            video = root / 'VID.insv'
+            prepared = SimpleNamespace(video_times_s=np.array([0.]))
+            fused = SimpleNamespace(T_reference_imu=np.eye(4)[None, ...],
+                                    evidence=dict(independent=dict(constraint_fraction=dict(full=1.))))
+            measured = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
+            from umi.core.geometry import imu_from_camera
+            expected_center = (np.eye(4) @ imu_from_camera(measured))[:3, 3]
+            with patch.object(trajectory.registry, 'read_insv_serial', return_value='cam-serial'), \
+                 patch.object(trajectory, 'prepare_recording', return_value=prepared) as prep, \
+                 patch.object(trajectory.local_orb, 'reconstruct_prepared', return_value=(fused, {'try': 1, 'usable': True})), \
+                 patch.object(trajectory.board_pnp, 'read_kb4', return_value=[]), \
+                 patch.object(trajectory.board_pnp, 'board_reference', return_value={'idx': [0], 'n_frames': 1}), \
+                 patch.object(trajectory_metrics, 'compare', return_value={'status': 'ok', 'ate_se3_rmse_mm': 5.0}) as compare:
+                check = trajectory.trajectory_check(
+                    video, {}, execution, calibration_json=SAMPLE_CAMERA_JSON, bundle='factory', tag='test',
+                    grid={}, board=config.load('calibration').values.board,
+                    trajectory_configuration=config.load('calibration').load_trajectory_validation())
+            self.assertEqual(prep.call_args.kwargs['cores'], '2-3')
+            self.assertEqual(check['status'], 'ok')
+            self.assertEqual(check['ate_se3_rmse_mm'], 5.0)
+            np.testing.assert_allclose(compare.call_args.args[2], [expected_center])
 
 
 """Boundary tests for evidence freshness, installed identity and checkpoint dependencies."""
@@ -863,7 +884,7 @@ class CheckpointContractTests(unittest.TestCase):
             (deps/'env.sh').write_text(f'export UMI_PY="{fake}"\n')
             for command in ('verify', 'preview-width', 'detect-width'):
                 with self.subTest(command=command):
-                    result=subprocess.run([str(calibration_runtime.REPO/'umi-calib'),command,'missing.insv'],
+                    result=subprocess.run([str(calibration_runtime.REPO/'umi-calib.sh'),command,'missing.insv'],
                         env=dict(os.environ,UMI_DEPS=str(deps)),capture_output=True,text=True)
                     self.assertEqual(result.returncode,0)
                     self.assertIn('umi.apps.calib',result.stdout)
@@ -889,7 +910,7 @@ class GravityFailureTests(unittest.TestCase):
                     self.assertNotEqual(dest,old)
                     if mode=='malformed': (dest/'imu_calib_physical_check.json').write_text('{')
                     return 5 if mode=='refused' else 0
-                with patch.object(calibration_runtime,'run_logged',side_effect=command):
+                with patch.object(calibration_runtime,'run_calibration_command',side_effect=command):
                     with self.assertRaises(json.JSONDecodeError if mode == 'malformed' else RuntimeError):
                         gravity.validate_gravity(dataset,calibration_assets.SAMPLE_CAMERA_JSON,cfg,execution)
                 self.assertEqual((old/'imu_calib_physical_check.json').read_text(),'{"status":"REPORT_ONLY"}')
@@ -912,7 +933,7 @@ class SolverAdapterTests(unittest.TestCase):
                     (directory/'calibration.json').write_bytes(initial)
                     (directory/'corners.cereal').write_text('solver cache')
                 return 0
-            with patch.object(calibration_runtime,'run_logged',side_effect=command):
+            with patch.object(calibration_runtime,'run_calibration_command',side_effect=command):
                 a=basalt.estimate_intrinsics(root/'A',{},execution)
                 self.assertFalse((a.calibration_json.parent/'corners.cereal').exists())
                 b=basalt.estimate_camera_imu(root/'B',{},a,config.load('calibration').values.imu,execution)
@@ -924,7 +945,7 @@ class SolverAdapterTests(unittest.TestCase):
     def test_rear_cli_uses_explicit_exit_code_and_preserves_options(self):
         from umi.apps import calib as cli
         with patch('umi.calibration.workflow.run',return_value=1) as run:
-            self.assertEqual(cli.main(['run','/data/rear','--resume','--workers','2']),1)
+            self.assertEqual(cli.main(['run','/data/rear','--workers','2']),1)
             self.assertEqual(run.call_args.args[0].lens,'rear')
             self.assertEqual(run.call_args.args[0].workers,2)
 
@@ -1024,7 +1045,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result['kit']['arms']['right']['front']['version'], self.measured['calibration_version'])
 
     def test_current_kit_allows_independent_sources_and_frozen_binding_still_checks_identity(self):
-        from umi.scene.inputs.recordings import select_camera
+        from umi.devices.camera_selection import select_calibrated_camera
         factory_rear = self.add_rear(source='factory')
         self.kit()
         path = kit_inputs.KITS / 'test/kit.yaml'
@@ -1034,11 +1055,12 @@ class InventoryTests(unittest.TestCase):
         self.assertTrue(inventory.kit_status('test')['ok'])
         # A historical fixed binding with no separate rear source still uses
         # the front source, so a mismatched rear file must fail verification.
-        scene = SimpleNamespace(devices={'camera': dict(calibration=self.measured['calibration_version'],
+        scene = SimpleNamespace(tag_layout=None, devices={'camera': dict(calibration=self.measured['calibration_version'],
                                                          intrinsics_source='measured')}, mode='dual',
                                 rear_calibrations={'camera': registry.rear_path('camera', factory_rear)})
         with patch.object(registry, 'read_insv_serial', return_value='camera'), self.assertRaisesRegex(ValueError, '来源'):
-            select_camera(Path('video.insv'), scene)
+            select_calibrated_camera(Path('video.insv'), scene.devices, dual=True,
+                                     rear_calibrations=scene.rear_calibrations, check_forward_kb4=lambda: None)
 
     def test_corrupt_historical_version_does_not_hide_valid_version_or_poison_kit(self):
         path = Path(registry.read_front_version('camera', self.factory['calibration_version'])['json'])
@@ -1138,7 +1160,7 @@ class ResultReportTests(unittest.TestCase):
                 doc = result_io.load_result(out)
                 text = reports.render(doc)
             self.assertIn('结论：PASS', text)
-            self.assertIn('./umi-calib install', text)
+            self.assertIn('./umi-calib.sh install', text)
             self.assertEqual(before, {str(p.relative_to(out)):p.read_bytes() for p in out.rglob('*') if p.is_file()})
             self.assertFalse((out/'run/work').exists())
 
@@ -1194,7 +1216,7 @@ class ResultReportTests(unittest.TestCase):
                     result_io.write(out, doc)
                 from contextlib import nullcontext
 
-                from umi.infra.file_store import locked
+                from umi.infra.files import locked
                 lock = locked(out.parent, name=f'.{out.name}.calibration.lock') if case == 'locked' else nullcontext()
                 with lock, patch.object(registry, 'register') as register:
                     self.assertEqual(devices.install_bundle(out, True, camera_serial='other' if case == 'serial' else None), 2)

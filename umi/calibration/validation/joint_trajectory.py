@@ -10,15 +10,14 @@ from umi.calibration.pipeline.inputs import rear_validation_parameters
 from umi.calibration.validation.visual_scale import estimate_scale
 from umi.core.geometry import imu_from_camera
 from umi.core.timing import video_to_imu_seconds
-from umi.devices import selection
+from umi.devices import camera_selection as selection
 from umi.devices.calibration_assets import read_basalt
 from umi.infra.provenance import file_hash
-from umi.reconstruction import mapping
-from umi.reconstruction.estimation import trajectory_metrics
+from umi.reconstruction import orb_mapping as mapping
+from umi.calibration.validation import trajectory_metrics
 from umi.reconstruction.estimation.fixed_map import fusion
-from umi.reconstruction.estimation.fixed_map.parameters import FixedMapParameters
-from umi.scene.inputs.recordings import prepare_recording
-from umi.store.models import CalibratedCamera, Scene
+from umi.reconstruction.prepare_recording import prepare_recording
+from umi.devices.camera_selection import CalibratedCamera
 
 
 def compare_map_and_fusion(ref, times, indices, mapped, fused):
@@ -59,20 +58,10 @@ def compare_c(lens, video, paths, serial, trajectory, reference, candidate, work
     camera = CalibratedCamera(
         serial=serial, selected=chosen, measurements=measured, files=dict(paths, mask=assets.front_mask)
     )
-    scene = Scene(
-        work / 'scene.yaml',
-        'joint_C',
-        'shared_front',
-        'left',
-        {'left': video},
-        {},
-        trajectory,
-        rear_validation_parameters(),
-        {},
-    )
-    rec = prepare_recording(video, camera, scene, work / 'recording', defer_lens_videos=True)
+    options = rear_validation_parameters()
+    rec = prepare_recording(video, camera, trajectory.values, work / 'recording', defer_lens_videos=True)
     atlas = mapping.build(rec, lens, work / 'map')
-    _, raw = mapping.choose_map(rec, lens, atlas.archive, work / 'localize', scene)
+    _, raw = mapping.choose_map(rec, lens, atlas.archive, work / 'localize', options)
     fp = trajectory.values.fusion
     times = rec.video_times_s
     imu_t = video_to_imu_seconds(times, measured[lens]['cam_time_offset_ns'])
@@ -86,7 +75,7 @@ def compare_c(lens, video, paths, serial, trajectory, reference, candidate, work
     b = right[a]
     chord = np.linalg.norm(ref['p'][ia[b]] - ref['p'][ia[a]], axis=1)
     bias = mapping.estimate_gyro_bias(rec.imu[:, 1:4], fp)
-    map_parameters = scene.parameters.for_algorithm(mapping.MapPlacementParameters)
+    map_parameters = options
 
     def replay(ext, placement, graph_parameters):
         placed = raw.placed(placement, reference_frame='scene')
@@ -96,8 +85,8 @@ def compare_c(lens, video, paths, serial, trajectory, reference, candidate, work
             {lens: placed},
             {lens: ext},
             graph_parameters,
-            trajectory.values.zupt,
-            scene.parameters.for_algorithm(FixedMapParameters),
+            trajectory.values.shared.zupt,
+            options,
         )
         pos = (solution.T_reference_imu @ np.linalg.inv(ext))[:, :3, 3]
         metrics = trajectory_metrics.compare(ref, times, pos)

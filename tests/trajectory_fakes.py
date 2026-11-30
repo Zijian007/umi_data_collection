@@ -4,9 +4,19 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+
+import numpy as np
+
+from umi.perception.orb.merge import merge as REAL_MERGE
 from umi.reconstruction.estimation.constraint_quality import scale_consistency
+from umi.reconstruction.estimation.fusion.data import FusionOutput
 
 REAL_RUN = subprocess.run
+
+
+def fusion_output(evidence, trajectory: Path | None = None) -> FusionOutput:
+    tum = np.loadtxt(trajectory, ndmin=2) if trajectory is not None else np.empty((0, 8))
+    return FusionOutput(tum, evidence)
 
 
 class FakeEngines:
@@ -16,6 +26,7 @@ class FakeEngines:
         self.bad_tries = set()
         self.scale_changes = {}
         self.failures = {}
+        self.video_frames = {}
         self.map_returncode = 0
         self.map_count = 1
         self.orb = root / 'orb'
@@ -23,12 +34,12 @@ class FakeEngines:
             path = self.orb / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fake engine')
-        self.environment = dict(UMI_PY=sys.executable, UMI_PY_TOOLS=sys.executable,
+        self.environment = dict(UMI_PY=sys.executable,
                                 ORB3_DIR=str(self.orb), ORB3_VOCAB=str(self.orb / 'Vocabulary/ORBvoc.txt'))
 
     def fuse(self, request, **kwargs):
         """Stand-in for ``fusion_runner.execute``; writes the files the real worker produces."""
-        from umi.reconstruction.segment import fusion_runner
+        from umi.reconstruction.local_orb import fusion_runner
         directory = request.output
         self.calls.append(('fuse', request, kwargs))
         if self.failures.get('fuse', 0):
@@ -38,19 +49,32 @@ class FakeEngines:
         chains = [[[0, self.frames-1], 'full']]
         if number in self.bad_tries:
             chains = [[[0, self.frames//2-1], 'full'], [[self.frames//2, self.frames-1], 'full']]
-        (directory / 'fuse_info.json').write_text(json.dumps(dict(
+        evidence = dict(
             scale_consistency=scale_consistency([dict(lens='front', chain=0, sid=0,
                 scale_initial=1., scale_final=self.scale_changes.get(number, 1.))]),
-            frames=self.frames, init_lens='front', chains=dict(front=chains))))
-        (directory / 'traj_tum.txt').write_text(''.join(
+            frames=self.frames, init_lens='front', chains=dict(front=chains))
+        (directory / 'fuse_info.json').write_text(json.dumps(evidence))
+        trajectory = directory / 'traj_tum.txt'
+        trajectory.write_text(''.join(
             f'{1+k*1001/30000:.9f} {k*.01:.6f} 0 0 0 0 0 1\n' for k in range(self.frames)))
+        return fusion_output(evidence, trajectory)
+
+    def merge(self, sources, output):
+        self.calls.append(('merge', list(sources), {}))
+        if self.failures.get('merge'):
+            raise OSError(f'merge failed ({self.failures["merge"]})')
+        return REAL_MERGE(sources, output)
 
     def patches(self, run=None, fuse=None):
         """Patch the external-engine and fusion-worker boundaries together."""
         from unittest.mock import patch
-        from umi.perception import runtime
-        from umi.reconstruction.segment import fusion_runner
-        return (patch.object(runtime.subprocess, 'run', side_effect=run or self),
+        from umi.infra import execution
+        from umi.perception.orb import merge as orb_merge
+        from umi.perception.video import lens as make_lens_video
+        from umi.reconstruction.local_orb import fusion_runner
+        return (patch.object(execution.subprocess, 'run', side_effect=run or self),
+                patch.object(make_lens_video.subprocess, 'run', side_effect=run or self),
+                patch.object(orb_merge, 'merge', side_effect=self.merge),
                 patch.object(fusion_runner, 'execute', side_effect=fuse or self.fuse))
 
     def write_dataset(self, output: Path) -> None:
@@ -65,10 +89,17 @@ class FakeEngines:
         command = list(map(str, command))
         if command[-1:] == ['--capabilities'] and Path(command[0]).name == 'x3_mono_slam':
             return SimpleNamespace(returncode=0, stdout='{}')
+        if command and Path(command[0]).name == 'ffprobe':
+            target = str(Path(command[-1]))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({'streams': [{'nb_read_frames': str(self.video_frames.get(target, self.frames))}]}),
+            )
         output = kwargs['stdout']
-        if 'umi.perception.tools.make_lens_video' in command:
-            pos = command.index('umi.perception.tools.make_lens_video')
-            target = Path(command[pos + 3])
+        if 'ffmpeg' in command:
+            target = Path(command[-1])
+            if '-frames:v' in command:
+                self.video_frames[str(target)] = int(command[command.index('-frames:v') + 1])
             self.calls.append(('video', command, kwargs))
             code = self.failures.get('video', 0)
             if not code:
@@ -92,9 +123,4 @@ class FakeEngines:
                 f'{k},{k*1001/30000:.9f},2,1,{k*.01:.6f},0,0,0,0,0,1\n' for k in range(self.frames)))
             output.write(f'TRACKED {self.frames} / {self.frames}\n')
             return SimpleNamespace(returncode=self.map_returncode if kind == 'map' else 0)
-        if 'umi.perception.tools.merge_frames' in command:
-            self.calls.append(('merge', command, kwargs))
-            if self.failures.get('merge'):
-                return SimpleNamespace(returncode=self.failures['merge'])
-            return REAL_RUN(command, **kwargs)
         raise AssertionError(f'unexpected external command: {command}')

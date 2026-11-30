@@ -8,21 +8,24 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_yaml
+from umi.infra.files import read_yaml, write_yaml
 from umi.infra.terminal import Console
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.batch import read_batch
-from umi.scene.collection.configuration import SceneOverrides, read_collection
+from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.collection.resolve import read_collection
 from umi.scene.errors import MapCompatibilityError, MapUnavailableError, fallback_record
-from umi.scene.inputs import recordings
-from umi.scene.inputs.identity import configuration_identity
+from umi.scene.task.inputs import prepare as recordings
+from umi.scene.collection.resolve import configuration_identity
 from umi.scene.maps import build as map_build
 from umi.scene.maps import epochs as map_epochs
 from umi.scene.maps import versions
 from umi.store import layout
-from umi.store.cache import matches_map_inputs
+from umi.scene.maps.versions import matches_map_inputs
 from umi.store.layout import locked
-from umi.store.models import BuildSceneResult, CalibratedCamera, Episode
+from umi.scene.models import BuildSceneResult
+from umi.devices.camera_selection import CalibratedCamera
+from umi.scene.models import Episode
 
 console = Console('场景')
 

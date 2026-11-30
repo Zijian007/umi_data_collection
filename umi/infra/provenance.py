@@ -45,6 +45,24 @@ def file_hash(path: Path) -> str:
         return cached
 
 
+def artifact_hashes(directory: Path, roots: tuple[str, ...]) -> dict:
+    """directory 下指定文件或子树内文件的相对路径 → SHA256。"""
+    return {str(path.relative_to(directory)): file_hash(path)
+            for root in (directory / name for name in roots)
+            for path in ([root] if root.is_file() else sorted(root.rglob('*'))) if path.is_file()}
+
+
+def validate_assets(directory: Path, hashes: dict) -> None:
+    """核对资产清单：非空、不越界、文件存在且内容未变。"""
+    if not isinstance(hashes, dict) or not hashes:
+        raise ValueError('资产清单为空')
+    root = directory.resolve()
+    for name, digest in hashes.items():
+        target = (root / name).resolve()
+        if not target.is_relative_to(root) or not target.is_file() or file_hash(target) != digest:
+            raise ValueError(f'资产缺失、越界或内容已变：{name}')
+
+
 @functools.lru_cache(maxsize=1)
 def git_revision() -> dict:
     """当前代码的 git 提交号与 umi/ 下是否有未提交改动；仅写入结果供追溯，不参与缓存判定。"""

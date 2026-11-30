@@ -1,6 +1,4 @@
-"""INSV extraction -- one Insta360 X3 360 4K60 recording -> frame timestamps + IMU, in the EuRoC layout the trajectory tool reads.
-
-    python -m umi.devices.x3.extraction <VID_..._00_NNN.insv> --out <dir>
+"""INSV extraction -- one Insta360 X3 360 4K60 recording -> frame timestamps + IMU, in the EuRoC layout.
 
 writes
     <dir>/mav0/cam0/data.csv        "#timestamp [ns],filename" -- one row per selected frame
@@ -21,9 +19,7 @@ The frame-timing check compares against the configured sampling grid; default st
 
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -152,24 +148,3 @@ def extract(insv: Path, out: Path, with_sha256: bool = True, *, frame_step: int 
                         "first_frame_timestamp (device-asserted)"}
     (out / "extract_manifest.json").write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
     return man
-
-
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("insv", type=Path)
-    ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--no-sha256", action="store_true", help="skip hashing the source (saves ~10 s per GB)")
-    a = ap.parse_args(argv)
-    try:
-        man = extract(a.insv, a.out, with_sha256=not a.no_sha256)
-    except Refused as e:
-        print(f"REFUSED: {e}", file=sys.stderr)
-        return 2
-    f, i = man["frames"], man["imu"]
-    print(f"frames {f['n_frames_used']} (of {f['n_frames_recorded']} recorded)  duration {f['duration_s']:.1f} s  "
-          f"regular={f['regular']}  imu {i['n_samples']} @ {i['rate_hz']:.1f} Hz")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

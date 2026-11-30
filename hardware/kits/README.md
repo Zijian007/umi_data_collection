@@ -92,7 +92,7 @@ rear 工厂推导沿用 front 时差，标记 `NOT_EVALUATED`；它不等于通�
 
 ## 更新当前参数与历史结果
 
-通过统一的 `umi-calib install <结果目录>` 登记 front 或 rear 后，自动更新该相机、该镜头、该来源的当前选择。每个组合只有一份当前参数；更新一项不会改动另一镜头或另一来源。无需再编辑 kit 的版本号或执行版本激活命令。
+通过统一的 `umi-calib.sh install <结果目录>` 登记 front 或 rear 后，自动更新该相机、该镜头、该来源的当前选择。每个组合只有一份当前参数；更新一项不会改动另一镜头或另一来源。无需再编辑 kit 的版本号或执行版本激活命令。
 
 每次从批次 `collection.yaml` 发起 run 都重新解析当前参数，计算开始后固定本次选择。参数变化时重新核对地图与结果复用条件；需要时自动重建。历史地图和运行结果保留自己的参数副本、哈希与内部身份，已有记录不会被新安装改写。registry 只保留每个镜头、每种来源的当前安装；被替代的固定版本目录不再作为日常配置项或历史读取入口。
 
@@ -103,14 +103,14 @@ kit 使用 `intrinsics.front/rear` 选择参数来源，运行时读取各镜头
 来源只在 kit 中逐镜头选择，没有全局覆盖开关。切换来源就修改对应镜头的 `intrinsics.front/rear`；缺失或不匹配的登记资产直接报错。
 
 ```bash
-./umi-calib devices
-./umi-calib devices --kit kit_002
-./umi-calib devices --kit kit_002 --require-rear --json
-./umi-scene run scenes/test_shelf/20261120_002 --show-config
+./umi-calib.sh devices
+./umi-calib.sh devices --kit kit_002
+./umi-calib.sh devices --kit kit_002 --require-rear --json
+./umi-scene.sh run scenes/test_shelf/20261120_002 --show-config
 ```
 
 `devices` 默认展示每个镜头、每种来源的当前参数，不展开历史版本。`--require-rear` 要求已独立验收的 rear，工厂推导不会使该检查通过；普通查询会标明“需原片推导、未独立验收”。JSON 保留实际参数身份供排障。检查只覆盖相机参数和选择，不代表夹爪安装资产或双镜头组合实测已验收。
 
 ## 海报采集
 
-需要独立验收的环境镜头时，按[双镜头标定](../../docs/02-相机与夹爪标定.md#双镜头标定与海报接入)完成 rear 求解与登记，再将 `intrinsics.rear` 设为对应来源。布局填写在 `poster.layout`，任务的海报开关写在批次的 `backend` 下。[场景后端配置](../../docs/03-场景处理.md#选择轨迹估计后端)
+需要独立验收的环境镜头时，按[双镜头标定](../../docs/02-相机与夹爪标定.md#双镜头标定与海报接入)完成 rear 求解与登记，再将 `intrinsics.rear` 设为对应来源。布局填写在 `poster.layout`，任务的海报开关写在批次的 `backend` 下。[场景后端配置](../../docs/03-场景配置与运行.md#选择轨迹估计后端)

@@ -32,7 +32,7 @@ from umi.devices.x3.factory_geometry import (
     read_factory,
 )
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import atomic_file, write_json
+from umi.infra.files import atomic_file, write_json
 
 METHOD_VERSION = 4
 MAX_BOARD_FRAMES = 24

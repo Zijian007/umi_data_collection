@@ -42,7 +42,7 @@ QUICK_TESTS=(
     test_poster_vio.FeatureGeometryTests test_poster_vio.SpecialistTaskTests
     test_poster_vio.BaseTagDetectionTests test_poster_vio.BaseTagWorkflowTests test_poster_vio.CrossCameraBaseTagTests
     test_perception.CameraFrameTests test_perception.CameraGeometryTests
-    test_segment.VideoParametersTests
+    test_local_orb.VideoParametersTests
 )
 
 usage() {
@@ -57,7 +57,7 @@ usage() {
     echo "  UMI_TEST_JOBS=N  无指定目标时并行运行 Python 测试模块，默认 8；设为 1 恢复串行"
     echo "  -h, --help   显示帮助信息"
     echo ""
-    echo "示例: $0 --unit test_segment.RearAssetsTests test_calibration.InventoryTests"
+    echo "示例: $0 --unit test_local_orb.ReconstructionTests test_calibration.InventoryTests"
 }
 
 if [ $# -gt 1 ] && [ "$1" != "--unit" ]; then
@@ -130,10 +130,10 @@ fi
 if [ "$RUN_CHECKS" -eq 1 ]; then
     echo ""
     echo "[自检] 运行 CLI 运行时自检..."
-    ./umi-calib check
+    ./umi-calib.sh check
     (
         source "$DEPS_DIR/env.sh"
-        PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" "$UMI_PY" -m umi.apps.health
+        PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" "$UMI_PY" -m umi.apps.check
     )
     if command -v c++ >/dev/null 2>&1; then
         KB4_TEST=$(mktemp)

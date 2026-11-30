@@ -30,7 +30,6 @@ class CalibrationRequest:
     keep_work: bool = False
     force: bool = False
     install: bool = False
-    compare_sample: bool = False
     config: Path | None = None
     dry_run: bool = False
     workers: int | None = None

@@ -195,10 +195,8 @@ def read_imu_and_meta(imu_insv: Path) -> dict:
     first-frame timestamp or the gyro ranges -- this path never falls back to a default scale.
     """
     imu_insv = Path(imu_insv)
-    tr = parse_trailer(imu_insv)
-    recs = records_by_id(tr)
-    g = tr.get("gyro") or {}
-    if g.get("layout") != "i16x6" or RECORD_GYRO not in recs or RECORD_METADATA not in recs:
+    recs = records_by_id(parse_trailer(imu_insv))
+    if RECORD_GYRO not in recs or RECORD_METADATA not in recs:
         raise ImuReadError("REFUSED: IMU record layout not i16x6 or metadata missing")
     # Read only the byte ranges the trailer advertises (gyro ~1.4 MB, metadata a few kB); an .insv
     # is hundreds of MB to several GB and must never be read whole.
@@ -208,6 +206,9 @@ def read_imu_and_meta(imu_insv: Path) -> dict:
         gyro_buf = fh.read(rec["size"])
         fh.seek(recs[RECORD_METADATA]["offset"])
         meta_buf = fh.read(recs[RECORD_METADATA]["size"])
+    g = parse_gyro(gyro_buf)
+    if g.get("layout") != "i16x6" or len(gyro_buf) != rec["size"]:
+        raise ImuReadError("REFUSED: IMU record layout not i16x6 or metadata missing")
     n = rec["size"] // 20
     arr = np.frombuffer(gyro_buf, dtype=np.dtype([("ts", "<u8"), ("v", "<u2", (6,))]), count=n)
     meta = parse_metadata_record(meta_buf)

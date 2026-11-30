@@ -22,8 +22,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from scipy.spatial.transform import Rotation as Rot
 
-from umi.config import loader as config
-from umi.core.geometry import imu_from_camera
+from umi.config.reconstruction import load_reconstruction
+from umi.core.geometry import poster_plane_frame_transform
 from umi.core.timing import (
     canonical_to_video_seconds,
     euroc_ns_to_seconds,
@@ -31,10 +31,10 @@ from umi.core.timing import (
     video_to_imu_seconds,
 )
 from umi.devices import calibration_assets
-from umi.perception.poster.geometry import camera_model, transform
+from umi.perception.poster.geometry import camera_model, transform_points
 from umi.perception.poster.quality import cull_decision, position_support_metrics
-from umi.reconstruction.backends.scene_map import visual_gaps
-from umi.reconstruction import mapping
+from umi.reconstruction.backends.scene_map.diagnostics import visual_gaps
+from umi.reconstruction import orb_mapping as mapping
 from umi.reconstruction.estimation.constraint_quality import (
     maximum_support_gap,
     position_support,
@@ -43,7 +43,6 @@ from umi.reconstruction.estimation.constraint_quality import (
 )
 from umi.reconstruction.estimation.fixed_map import fusion, geometry
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.reconstruction.estimation.fixed_map.parameters import FixedMapParameters, MapPlacementParameters
 from umi.reconstruction.estimation.fusion import alignment, graph as fusion_graph
 from umi.reconstruction.estimation.fusion.alignment import (
     AlignmentResult,
@@ -52,15 +51,11 @@ from umi.reconstruction.estimation.fusion.alignment import (
     estimate_lens_alignment,
     sampling_stability,
 )
-from umi.reconstruction.estimation.fusion.data import MapAnchor, MapPlacements, TrajectorySeed
-from umi.reconstruction.estimation.fusion.poster_initialization import PosterSeed
-from umi.reconstruction.estimation.fusion.poster_localization import write_map_pose_priors
+from umi.reconstruction.estimation.fusion.data import MapAnchor, MapPlacements
 from umi.reconstruction.estimation.inertial import camera_gyro_rotations
-from umi.scene import publication as trajectory_writers
-from umi.scene.collection import configuration as scene_inputs
-from umi.scene.collection.configuration import load_scene_parameters
-from umi.store.models import ArmTrajectory
-from umi.store.result_io import task_poster_frame
+from umi.scene.task import publish as trajectory_writers
+from umi.scene.task.publish import ArmTrajectory
+from umi.store.task_results import task_poster_frame
 
 # Fixed-observation numerical regression against the pre-configuration solver.
 #
@@ -80,14 +75,14 @@ GOLDEN = [
 
 
 def _fusion_progress_test_initializer(*args):
-    from umi.reconstruction.segment import fusion_runner
+    from umi.reconstruction.local_orb import fusion_runner
 
     fusion_runner._initialize_worker(*args)
     fusion_runner.fuse = _fusion_progress_worker
 
 
 def _fusion_progress_worker(acknowledged, *, progress):
-    from umi.reconstruction.segment.fusion_runner import FusionFailed
+    from umi.reconstruction.local_orb.fusion_runner import FusionFailed
 
     progress('running')
     deadline = time.monotonic() + 5
@@ -108,45 +103,6 @@ def fusion_motion(t):
     return rotation, position, acceleration
 
 
-class PosterLocalizationTests(unittest.TestCase):
-    def test_hints_use_each_maps_scale_and_only_bracketed_frames(self):
-        frame_rate = 30000 / 1001
-        times = np.arange(60) / frame_rate
-        body = np.broadcast_to(np.eye(4), (len(times), 4, 4)).copy()
-        body[:, :3, :3], body[:, :3, 3], _ = fusion_motion(times)
-        supported = np.r_[np.arange(1, 28), np.arange(38, 58)]
-        seed = PosterSeed(TrajectorySeed(times, body, np.zeros((len(times), 3))), times[supported],
-                          np.zeros(3), np.zeros(3), {})
-        calibration = dict(q_xyzw=Rotation.from_euler('y', .27).as_quat(), p=[.04, -.01, .02])
-        camera = body @ imu_from_camera(calibration)
-        keyframes = supported[::3]
-        expected = {}
-        maps = []
-        for index, scale in ((0, .45), (1, 1.7), (2, .7)):
-            rotation = Rotation.from_euler('z', .41 * (index + 1)).as_matrix()
-            translation = np.array([-.5, .2, .1]) * (index + 1)
-            positions = (camera[:, :3, 3] - translation) @ rotation / scale
-            quaternions = Rotation.from_matrix(rotation.T @ camera[:, :3, :3]).as_quat()
-            expected[index] = positions, quaternions
-            if index == 2:
-                positions = positions.copy()
-                positions[keyframes[2::4], 0] += .25
-            maps.append(dict(index=index, keyframes=[
-                dict(time=times[k], position=positions[k], quaternion=quaternions[k]) for k in keyframes]))
-        params = config.load('trajectory').values.fusion
-        with tempfile.TemporaryDirectory() as directory:
-            paths, evidence = write_map_pose_priors(maps, seed, calibration, frame_rate, params, Path(directory))
-            self.assertEqual(set(paths), {0, 1})
-            self.assertEqual(evidence[2]['status'], 'placement_rejected')
-            for index, path in paths.items():
-                rows = np.loadtxt(path)
-                positions, quaternions = expected[index]
-                np.testing.assert_array_equal(rows[:, 0], supported)
-                np.testing.assert_allclose(rows[:, 1:4], positions[supported], atol=1e-8)
-                delta = Rotation.from_quat(rows[:, 4:8]).inv() * Rotation.from_quat(quaternions[supported])
-                np.testing.assert_allclose(delta.magnitude(), 0, atol=1e-8)
-
-
 class MappingGyroTests(unittest.TestCase):
     def test_rotation_uses_camera_axes_and_restarts_after_an_imu_gap(self):
         times = np.r_[np.arange(0, 41), np.arange(75, 121)] / 1000
@@ -154,7 +110,7 @@ class MappingGyroTests(unittest.TestCase):
         imu[:, 0], imu[:, 3] = times, 2.
         exposures = np.array([-.01, .01, .03, .05, .08, .11, .13])
         extrinsic = Rotation.from_euler('x', .3).as_matrix()
-        rows, _ = camera_gyro_rotations(exposures, imu, extrinsic, config.load('trajectory').values.fusion)
+        rows, _ = camera_gyro_rotations(exposures, imu, extrinsic, load_reconstruction().fusion)
         np.testing.assert_array_equal(rows[:, :2], [[1, 0], [2, 0], [4, 1], [5, 1]])
         matrix = Rotation.from_quat(rows[:, 2:]).as_matrix()
         np.testing.assert_allclose(matrix[[0, 2]], np.repeat(np.eye(3)[None], 2, axis=0), atol=1e-12)
@@ -208,7 +164,7 @@ def zupt_motion_fixture():
 class VisualZuptTests(unittest.TestCase):
     def test_same_chain_visual_confirmation_filters_imu_candidates(self):
         aligned, placements, frame_rate, _, phases = zupt_motion_fixture()
-        parameters = config.load('trajectory').values.zupt
+        parameters = load_reconstruction().shared.zupt
         candidates = fusion_graph._detect_zero_velocity_frames(
             aligned.video_times_s, aligned.imu_video_times_s, aligned.gyro, aligned.acc,
             aligned.initial_gyro_bias, parameters)
@@ -227,11 +183,10 @@ class VisualZuptTests(unittest.TestCase):
         from gtsam.symbol_shorthand import V, X
 
         aligned, placements, _, velocity, phases = zupt_motion_fixture()
-        parameters = config.load('trajectory').values
-        parameters = replace(parameters, fusion=replace(parameters.fusion, node_stride=3))
+        parameters = load_reconstruction().with_overrides({'shared.solver.node_stride': 3})
         quiet = lambda *args, **kwargs: None
         off = fusion_graph.optimize_fused_trajectory(aligned, placements,
-            replace(parameters, zupt=replace(parameters.zupt, enabled=False)), log=quiet)
+            parameters.with_overrides({'shared.zupt.enabled': False}), log=quiet)
         imu_only = fusion_graph.optimize_fused_trajectory(aligned, placements, parameters, log=quiet)
         visual = fusion_graph.optimize_fused_trajectory(aligned, placements, parameters, log=quiet,
                                                        confirm_zupt_visually=True)
@@ -264,7 +219,7 @@ class ConditionalRecoveryTests(unittest.TestCase):
 
         from umi.reconstruction.estimation.fusion.solver import _recover_states
 
-        parameters = config.load('trajectory').values.fusion
+        parameters = load_reconstruction().fusion
         imu_times = np.arange(-.002, 1.052, .001)
         acc = np.tile([0., 0., parameters.gravity_m_s2], (len(imu_times), 1))
         gyro = np.zeros_like(acc)
@@ -342,7 +297,7 @@ class FrontImuTimingTests(unittest.TestCase):
 
 class FusionRegressionTests(unittest.TestCase):
     def test_worker_reports_live_progress_and_preserves_failure(self):
-        from umi.reconstruction.segment import fusion_runner
+        from umi.reconstruction.local_orb import fusion_runner
 
         log = self.root / 'fuse.log'
         acknowledged = self.root / 'acknowledged'
@@ -409,7 +364,7 @@ class FusionRegressionTests(unittest.TestCase):
         path = self.root/'parameters.json'
         path.write_text(json.dumps(asdict(parameters)))
         output = self.root/'out'
-        from umi.reconstruction.segment import fusion_runner
+        from umi.reconstruction.local_orb import fusion_runner
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (.500794, .498606, -.501155, .499441), (.0147, -.0093, -.0163), output, Path(camera), path,
             refine_initialization=refine)
@@ -423,7 +378,7 @@ class FusionRegressionTests(unittest.TestCase):
         return tum, json.loads((output/'fuse_info.json').read_text())
 
     def test_explicit_refinement_reaches_graph_and_published_evidence(self):
-        trajectory, info = self.solve(config.load('trajectory').values, refine=True)
+        trajectory, info = self.solve(load_reconstruction(), refine=True)
         self.assertTrue(np.isfinite(trajectory).all())
         self.assertEqual(trajectory.shape, (241, 8))
         self.assertIn('front', info['initialization_refinement'])
@@ -434,7 +389,7 @@ class FusionRegressionTests(unittest.TestCase):
         self.assertTrue(all(v['rms_after_m'] < v['rms_before_m'] for v in report['validation']))
 
     def test_defaults_match_original_fixed_observation_result(self):
-        trajectory, info = self.solve(config.load('trajectory').values)
+        trajectory, info = self.solve(load_reconstruction())
         self.assertEqual(trajectory.shape, (241,8))
         np.testing.assert_allclose(trajectory[[0,60,120,180,240]], GOLDEN, rtol=1e-7, atol=2e-7)
         self.assertEqual(info['chains']['front'], [[[0,240], 'full']])
@@ -463,16 +418,18 @@ class FusionRegressionTests(unittest.TestCase):
             for index, row in enumerate(selected):
                 writer.writerow(dict(row, frame_idx=index))
         # 保持原有一秒对齐窗口，并保证短测试录像有足够的位姿对。
-        parameters = config.load('trajectory', overrides={'video': {'frame_step': 4}, 'fusion': {'step': 15}}).values
+        parameters = load_reconstruction(overrides={'recording': {'video': {'frame_step': 4}}, 'shared': {'alignment': {'step_frames': 15}}})
         trajectory, info = self.solve(parameters)
         self.assertEqual(trajectory.shape, (121, 8))
         np.testing.assert_allclose(trajectory[:, 0], 1+np.arange(121)/(15000/1001), atol=1e-8)
         self.assertEqual(info['effective_parameters']['video']['frame_step'], 4)
 
     def test_changed_config_and_explicit_camera_reach_the_real_solver(self):
-        parameters = config.load('trajectory').values
-        parameters = replace(parameters, fusion=replace(parameters.fusion, node_stride=3, gyro_bias_rw=.00003),
-                             zupt=replace(parameters.zupt, enabled=False))
+        parameters = load_reconstruction().with_overrides({
+            'shared.solver.node_stride': 3,
+            'shared.imu.noise.gyro_bias_rw': .00003,
+            'shared.zupt.enabled': False,
+        })
         camera = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
         camera['value0']['T_imu_cam'][0]['px'] += .001
         path = self.root/'camera.json'
@@ -486,23 +443,23 @@ class FusionRegressionTests(unittest.TestCase):
         np.testing.assert_allclose(info['front_lever_prior'], lever.round(4))
 
     def test_library_calls_are_isolated_and_do_not_write_outputs(self):
-        from umi.reconstruction.estimation.fusion.data import load_inputs
+        from umi.reconstruction.local_orb.fusion_io import load_inputs
         from umi.reconstruction.estimation.fusion.solver import solve
         inputs = load_inputs(front_frames=self.frames, rear_frames=self.frames, imu_csv=self.imu,
             camera_json=calibration_assets.SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=[.500794,.498606,-.501155,.499441], rear_lever=[.0147,-.0093,-.0163], use_rear=False)
-        parameters = config.load('trajectory').values
+        parameters = load_reconstruction()
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
         quiet = lambda *args, **kwargs: None
         first = solve(inputs, parameters, log=quiet)
-        changed = replace(parameters, fusion=replace(parameters.fusion, node_stride=3))
+        changed = parameters.with_overrides({'shared.solver.node_stride': 3})
         self.assertEqual(solve(inputs, changed, log=quiet).evidence['nodes'], 81)
         again = solve(inputs, parameters, log=quiet)
         np.testing.assert_array_equal(first.T_world_imu, again.T_world_imu)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
 
     def test_dual_mode_uses_both_physically_consistent_lens_observations(self):
-        from umi.reconstruction.estimation.fusion.data import load_inputs
+        from umi.reconstruction.local_orb.fusion_io import load_inputs
         from umi.reconstruction.estimation.fusion.solver import solve
 
         rear_quaternion = [.500794, .498606, -.501155, .499441]
@@ -521,17 +478,16 @@ class FusionRegressionTests(unittest.TestCase):
         inputs = load_inputs(front_frames=self.frames, rear_frames=rear, imu_csv=self.imu,
             camera_json=calibration_assets.SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=rear_quaternion, rear_lever=rear_lever, use_rear=True)
-        parameters = config.load('trajectory').values
-        parameters = replace(parameters, input=replace(parameters.input, mode='dual'))
-        solved = solve(inputs, parameters, log=lambda *args, **kwargs: None)
+        parameters = load_reconstruction()
+        solved = solve(inputs, parameters, use_rear=True, log=lambda *args, **kwargs: None)
         self.assertEqual(solved.evidence['obs'], dict(rear=49, front=49))
         self.assertIsNotNone(solved.evidence['rear_lever_final'])
         self.assertTrue(np.isfinite(solved.T_world_imu).all())
 
     def test_negative_vectors_are_accepted_by_fusion_runner(self):
-        from umi.reconstruction.segment import fusion_runner
+        from umi.reconstruction.local_orb import fusion_runner
         path = self.root/'parameters.json'
-        path.write_text(json.dumps(asdict(config.load('trajectory').values)))
+        path.write_text(json.dumps(load_reconstruction().record()))
         output = self.root/'signed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (-.500794, -.498606, .501155, -.499441), (-.0147, .0093, .0163), output,
@@ -541,7 +497,7 @@ class FusionRegressionTests(unittest.TestCase):
         self.assertTrue((output/'traj_tum.txt').is_file())
 
     def test_failed_initialization_writes_evidence_without_trajectory(self):
-        from umi.reconstruction.segment import fusion_runner
+        from umi.reconstruction.local_orb import fusion_runner
         with self.frames.open() as stream:
             rows = list(csv.DictReader(stream))
         with self.frames.open('w') as stream:
@@ -550,7 +506,7 @@ class FusionRegressionTests(unittest.TestCase):
             for row in rows:
                 writer.writerow(dict(row, tx=0, ty=0, tz=0))
         parameters = self.root/'parameters.json'
-        parameters.write_text(json.dumps(asdict(config.load('trajectory').values)))
+        parameters.write_text(json.dumps(load_reconstruction().record()))
         output = self.root/'failed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (0, 0, 0, 1), (0, 0, 0), output, Path(calibration_assets.SAMPLE_CAMERA_JSON), parameters)
@@ -586,7 +542,7 @@ class FusionQualityTests(unittest.TestCase):
     def test_guard_configuration_must_be_finite_and_larger_than_one(self):
         for value in (0., 1., float('inf'), float('nan')):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                config.load('trajectory', overrides={'retry': {'maximum_scale_change_ratio': value}})
+                load_reconstruction(overrides={'segment_engine': {'retry': {'maximum_scale_change_ratio': value}}})
 
 
 # 联合细化用已知尺度验证；预测残差改善不能替代原始验收。
@@ -675,27 +631,13 @@ class RefinementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'IMU 完整覆盖'):
             self.refine()
 
-    def test_review_reports_rejection_without_publishing_trajectory(self):
-        from umi.config import loader as config
-        from umi.reconstruction.estimation.fusion.data import FusionInputs
-        from umi.reconstruction.segment.tools.initialization_review import review
-        observations = {k: (np.zeros(3), rot) for k, (_, rot) in self.lens['obs'].items()}
-        inputs = FusionInputs(dict(front=observations, rear={}), dict(front={}, rear={}), self.imu,
-            self.times, dict(q_xyzw=[0, 0, 0, 1], p=[0, 0, 0]), np.eye(3), np.zeros(3))
-        result = review(inputs, config.load('trajectory').values)
-        self.assertEqual(result['baseline']['status'], 'rejected')
-        self.assertEqual(result['refined']['status'], 'rejected')
-        self.assertEqual(result['rotation']['status'], 'measured')
-        self.assertEqual(result['actual_error'], 'not_measured')
-        json.dumps(result, allow_nan=False)
-
 
 # 物理一致运动与采样别名误差：稳定性检查不能挑一个窗口放行。
 
 
 class SamplingStabilityTests(unittest.TestCase):
     def setUp(self):
-        self.p = config.load('trajectory').values.fusion
+        self.p = load_reconstruction().fusion
         self.times = np.arange(301) / (30000 / 1001)
         ti = np.arange(-.1, self.times[-1]+.1, .002)
 
@@ -776,7 +718,7 @@ class SamplingStabilityTests(unittest.TestCase):
 
 class PosterSupportTests(unittest.TestCase):
     def test_culling_budget_cannot_erase_a_large_fraction_or_the_time_span(self):
-        parameters = config.load('trajectory').values.environment_tags
+        parameters = load_reconstruction().shared.poster
         frames, times = np.arange(20), np.arange(20)/10.
         mask = frames < 4
         self.assertEqual(cull_decision(mask, frames, times, parameters)['reason'], 'count_budget')
@@ -785,15 +727,15 @@ class PosterSupportTests(unittest.TestCase):
         self.assertTrue(decision['allowed'])
         self.assertEqual(decision['remaining_frames'], 19)
         self.assertEqual(cull_decision(mask, frames, times,
-            replace(parameters, tag_maximum_cull_fraction=0.))['reason'], 'count_budget')
+            replace(parameters, culling=replace(parameters.culling, maximum_fraction=0.)))['reason'], 'count_budget')
         times = np.r_[0., np.linspace(10., 10.1, 19)]
         self.assertEqual(cull_decision(frames == 0, frames, times, parameters)['reason'], 'time_coverage')
         self.assertEqual(cull_decision(frames > 1, frames, np.arange(20),
-            replace(parameters, tag_maximum_cull_fraction=.95))['reason'], 'remaining_frames')
+            replace(parameters, culling=replace(parameters.culling, maximum_fraction=.95)))['reason'], 'remaining_frames')
 
     def geometry(self, *, depth=1., collapsed=False, sigma=1.):
-        parameters = config.load('trajectory').values.environment_tags
-        parameters = replace(parameters, tag_corner_sigma_px=sigma)
+        parameters = load_reconstruction().shared.poster
+        parameters = replace(parameters, corners=replace(parameters.corners, sigma_px=sigma))
         model = camera_model(dict(camera_type='kb4', resolution=[1440, 1440],
                                   fx=520., fy=520., cx=720., cy=720., k=[0.]*4))
         square = np.array([[-.1, -.1, 0.], [.1, -.1, 0.], [.1, .1, 0.], [-.1, .1, 0.]])
@@ -802,7 +744,7 @@ class PosterSupportTests(unittest.TestCase):
             points[:] = 0.
         board = np.eye(4)
         board[2, 3] = depth
-        pixels = model.project(transform(board, points).reshape(-1, 3)).reshape(-1, 4, 2)
+        pixels = model.project(transform_points(board, points).reshape(-1, 3)).reshape(-1, 4, 2)
         result = position_support_metrics(np.array([np.eye(4)]*2), board, np.eye(4),
             points, pixels, model, np.array([.013, .013]), parameters)
         return result['frames'][0]
@@ -884,14 +826,13 @@ def recording():
 
 class SharedAlignmentTests(unittest.TestCase):
     def setUp(self):
-        self.parameters = load_scene_parameters(None)
-        self.trajectory = config.load('trajectory').values
+        self.parameters = load_reconstruction(None)
         self.obs, self.imu = recording()
 
     def solve(self, obs=None, imu=None):
         return geometry.metric_alignment(self.obs if obs is None else obs, np.eye(4),
-            self.imu if imu is None else imu, np.zeros(3), 9.81, self.parameters.for_algorithm(MapPlacementParameters),
-            fusion_parameters=self.trajectory.fusion)
+            self.imu if imu is None else imu, np.zeros(3), 9.81, self.parameters,
+            fusion_parameters=self.parameters.fusion)
 
     def test_bad_rotation_segments_do_not_corrupt_shared_scale(self):
         poses = self.obs.T_reference_camera.copy()
@@ -901,7 +842,7 @@ class SharedAlignmentTests(unittest.TestCase):
         result = self.solve(obs)
         self.assertAlmostEqual(result['scale'], 2.3, delta=.01)
         evidence = result['evidence']
-        self.assertLess(evidence['relative_scale_std'], self.parameters.maximum_scale_relative_std)
+        self.assertLess(evidence['relative_scale_std'], self.parameters.backends.scene_map.mapping.alignment.maximum_scale_relative_std)
         self.assertGreater(evidence['alignment']['chain_splits']['front']['rot'], 100)
         reliable = [item for item in evidence['alignment']['segments']['chains'] if item['good']]
         self.assertTrue(reliable)
@@ -933,7 +874,7 @@ class SharedAlignmentTests(unittest.TestCase):
             self.solve(obs)
         evidence = caught.exception.diagnostics
         self.assertTrue(any(item['good'] for item in evidence['segments']['chains']))
-        self.assertTrue(any(item['status'] == 'inconsistent' and item['rms_m'] > self.parameters.maximum_alignment_rms_m
+        self.assertTrue(any(item['status'] == 'inconsistent' and item['rms_m'] > self.parameters.backends.scene_map.mapping.alignment.maximum_rms_m
                             for item in evidence['fixed_map_validation']))
 
     def test_fixed_map_validation_reports_short_chain_as_insufficient(self):
@@ -968,13 +909,13 @@ class SharedAlignmentTests(unittest.TestCase):
             archive.write_bytes(b'unchanged visual atlas')
             diagnostics = dict(segments=dict(chains=[dict(scale=-2., good=False)]))
             camera = SimpleNamespace(serial='CAMERA_TEST', measurements={'front': dict(q_xyzw=[0, 0, 0, 1], p=[0, 0, 0])})
-            prepared = SimpleNamespace(camera=camera, imu=self.imu, context=SimpleNamespace(parameters=self.trajectory))
-            scene = SimpleNamespace(trajectory=SimpleNamespace(values=self.trajectory), parameters=self.parameters)
+            prepared = SimpleNamespace(camera=camera, imu=self.imu, parameters=self.parameters)
+            scene = SimpleNamespace(parameters=self.parameters)
             with patch.object(mapping, 'atlas_candidates', return_value=iter([(0, self.obs)])), \
                     patch.object(mapping, 'estimate_gyro_bias', return_value=np.zeros(3)), \
                     patch.object(mapping, 'metric_alignment', side_effect=geometry.MapAlignmentError('尺度冲突', diagnostics)), \
                     self.assertRaisesRegex(ValueError, '尺度冲突'):
-                mapping.choose_map(prepared, 'front', archive, root / 'localize', scene)
+                mapping.choose_map(prepared, 'front', archive, root / 'localize', scene.parameters)
             saved = json.loads((root / 'localize/m0/metric_alignment.json').read_text())
             self.assertEqual(saved['status'], 'failed')
             self.assertEqual(saved['diagnostics'], diagnostics)
@@ -986,9 +927,9 @@ class SharedAlignmentTests(unittest.TestCase):
             archive = root / 'map.osa'
             archive.write_bytes(b'unchanged visual atlas')
             camera = SimpleNamespace(serial='CAMERA_TEST', measurements={'front': dict(q_xyzw=[0, 0, 0, 1], p=[0, 0, 0])})
-            prepared = SimpleNamespace(camera=camera, imu=self.imu, context=SimpleNamespace(parameters=self.trajectory),
+            prepared = SimpleNamespace(camera=camera, imu=self.imu, parameters=self.parameters,
                                        video_times_s=np.arange(100, dtype=float))
-            scene = SimpleNamespace(trajectory=SimpleNamespace(values=self.trajectory), parameters=self.parameters)
+            scene = SimpleNamespace(parameters=self.parameters)
             placement_good = dict(scale=2., evidence=dict(rms_m=.01, relative_scale_std=.05, condition=10.,
                 alignment=dict(fixed_map_validation=[dict(status='verified', rms_m=.01)])))
             placement_weak = dict(scale=2., evidence=dict(rms_m=.02, relative_scale_std=.1, condition=20.,
@@ -997,7 +938,7 @@ class SharedAlignmentTests(unittest.TestCase):
             with patch.object(mapping, 'atlas_candidates', return_value=iter([(0, observations[0]), (1, observations[1])])), \
                     patch.object(mapping, 'estimate_gyro_bias', return_value=np.zeros(3)), \
                     patch.object(mapping, 'metric_alignment', side_effect=[placement_weak, placement_good]):
-                selected, _ = mapping.choose_map(prepared, 'front', archive, root / 'localize', scene)
+                selected, _ = mapping.choose_map(prepared, 'front', archive, root / 'localize', scene.parameters)
             self.assertEqual(selected['index'], 1)
             saved = json.loads((root / 'localize/m1/metric_alignment.json').read_text())
             self.assertEqual(saved['status'], 'ok')
@@ -1021,7 +962,7 @@ class CoordinateContractTests(unittest.TestCase):
     def test_poster_frame_follows_raw_recordings_and_layout_across_runs(self):
         def frame(left, layout, backend):
             refs = dict(left=dict(sha256=left, path=f'{backend}/left.insv'), right=dict(sha256='right'))
-            return task_poster_frame(SimpleNamespace(recording_refs=refs), layout)['frame_id']
+            return task_poster_frame({arm: ref['sha256'] for arm, ref in refs.items()}, layout)['frame_id']
 
         expected = frame('left', 'layout', 'scene_map')
         self.assertEqual(expected, frame('left', 'layout', 'poster_vio'))
@@ -1052,14 +993,14 @@ class CoordinateContractTests(unittest.TestCase):
     def test_viewer_places_points_keyframes_and_map_axes_in_board_frame(self):
         from scipy.spatial.transform import Rotation
 
-        from umi.apps.viewer.maps import _place_in_poster_frame
+        from umi.viewer.maps import _place_in_output_frame
         matrix = np.eye(4)
         matrix[:3, :3] = Rotation.from_euler('z', 90, degrees=True).as_matrix()
         matrix[:3, 3] = [1, 2, 3]
         item = dict(points=[[2, 0, 0]], bounds=[[0, 0, 0], [2, 1, 0]],
                     keyframes=[dict(position=[2, 0, 0], quaternion=[0, 0, 0, 1])],
                     alignment=dict(rotation=np.eye(3).tolist(), translation=[1, 0, 0], scale=2))
-        _place_in_poster_frame(item, matrix.tolist())
+        _place_in_output_frame(item, matrix.tolist())
         np.testing.assert_allclose(item['points'], [[1, 4, 3]])
         np.testing.assert_allclose(item['keyframes'][0]['position'], [1, 4, 3])
         np.testing.assert_allclose(Rotation.from_quat(item['keyframes'][0]['quaternion']).as_matrix(),
@@ -1073,8 +1014,9 @@ class CoordinateContractTests(unittest.TestCase):
         times = np.arange(3.)
         obs = VisualObservations(times, np.tile(np.eye(4), (3, 1, 1)), np.arange(3), 'visual_map')
         with self.assertRaisesRegex(ValueError, '场景坐标'):
+            defaults = load_reconstruction(None)
             fusion.fuse(times, np.zeros((3, 7)), dict(front=obs), dict(front=np.eye(4)),
-                        config.load('trajectory').values.fusion, config.load('trajectory').values.zupt, scene_inputs.load_scene_parameters(None).for_algorithm(FixedMapParameters))
+                        defaults.fusion, defaults.shared.zupt, defaults)
 
     def test_bimanual_result_rejects_two_different_scene_frames(self):
         track = ArmTrajectory(np.arange(3.), np.tile(np.eye(4), (3, 1, 1)), 'scene:first', {})
@@ -1082,3 +1024,61 @@ class CoordinateContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '同一个'):
                 trajectory_writers.write_bimanual_trajectory(dict(left=track, right=replace(track, frame_id='scene:second')), Path(temporary))
             self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_gravity_rotation_handles_antiparallel_and_parallel_vectors(self):
+        for g in (np.array([0.0, 0.0, 9.81]), np.array([0.0, 0.0, -9.81]), np.array([1.2, -3.4, 8.9])):
+            rot = geometry.gravity_rotation(g)
+            np.testing.assert_allclose(rot.T @ rot, np.eye(3), atol=1e-12)
+            self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=12)
+            np.testing.assert_allclose(rot @ g, [0.0, 0.0, -np.linalg.norm(g)], atol=1e-10)
+
+    def test_poster_plane_frame_transform_option_a_and_validation(self):
+        # 1.0 x 1.5 m landscape wall mounting: +X_board is up (-g along +X_board), +Y_board is operator-left, -Z_board is forward
+        T = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([-9.81, 0.0, 0.0]))
+        expected_R = np.array([
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ])
+        np.testing.assert_allclose(T[:3, :3], expected_R, atol=1e-12)
+        self.assertAlmostEqual(float(np.linalg.det(T[:3, :3])), 1.0, places=12)
+        np.testing.assert_allclose((T @ [0.5, 0.75, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
+        corners_board = np.array([[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.5, 0.0, 1.0], [0.0, 1.5, 0.0, 1.0]])
+        corners_out = (T @ corners_board.T).T[:, :3]
+        np.testing.assert_allclose(corners_out[:, 1], np.zeros(4), atol=1e-12)
+        np.testing.assert_allclose(np.sort(np.unique(np.round(corners_out[:, 0], 6))), [-0.75, 0.75])
+        np.testing.assert_allclose(np.sort(np.unique(np.round(corners_out[:, 2], 6))), [-0.5, 0.5])
+
+        # Flipped landscape mounting: +X_board points down
+        T_flip = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([9.81, 0.0, 0.0]))
+        np.testing.assert_allclose(T_flip[:3, :3], [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]], atol=1e-12)
+        self.assertAlmostEqual(float(np.linalg.det(T_flip[:3, :3])), 1.0, places=12)
+
+        # Wide sheet (width=1.5 > height=1.0): short edge is board +Y; y × z determines right-handed +X
+        T_wide = poster_plane_frame_transform((1.5, 1.0), gravity_in_board=np.array([0.0, -9.81, 0.0]))
+        np.testing.assert_allclose(T_wide[:3, :3], [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], atol=1e-12)
+        self.assertAlmostEqual(float(np.linalg.det(T_wide[:3, :3])), 1.0, places=12)
+        np.testing.assert_allclose((T_wide @ [0.75, 0.5, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
+
+        for bad_size in ((0.0, 1.5), (1.0, float('nan')), (1.0,)):
+            with self.assertRaisesRegex(ValueError, '海报尺寸无效'):
+                poster_plane_frame_transform(bad_size)
+        for bad_gravity in (np.zeros(3), np.array([0.0, np.nan, -9.81]), np.array([0.2, 0.0, 0.0])):
+            with self.assertRaisesRegex(ValueError, '重力向量无效'):
+                poster_plane_frame_transform((1.0, 1.5), gravity_in_board=bad_gravity)
+        for bad_origin in (np.zeros(2), np.array([0.5, np.nan, 0.0])):
+            with self.assertRaisesRegex(ValueError, '原点坐标无效'):
+                poster_plane_frame_transform((1.0, 1.5), origin_in_board=bad_origin)
+
+
+class ThreeBackendsExampleTests(unittest.TestCase):
+    def test_three_backends_comparison_example_converges(self):
+        from examples.compare_three_backends import run_comparison
+
+        results = run_comparison()
+        self.assertEqual(set(results), {'poster_vio', 'poster_independent', 'scene_map'})
+        for name, item in results.items():
+            with self.subTest(backend=name):
+                self.assertLess(item['pos_rmse_m'], 0.02)
+                self.assertLess(item['rot_rmse_deg'], 1.0)
+        self.assertLess(results['poster_independent']['scale_rel_error'], 0.02)

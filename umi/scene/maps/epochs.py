@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_yaml
+from umi.infra.files import read_yaml, write_yaml
 from umi.scene.errors import MapUnavailableError
 from umi.store import layout
 
 if TYPE_CHECKING:
-    from umi.scene.collection.configuration import SceneOverrides
+    from umi.scene.collection.resolve import SceneOverrides
 
 
 class MapEpochError(ValueError):
@@ -80,6 +80,13 @@ def _validate_sequence(value: int, label: str) -> int:
 def read_plan(path: Path) -> EpochPlan:
     """Read the optional batch ``.pipeline/map_epochs.yaml`` plan."""
     return parse_plan(read_yaml(path))
+
+
+def referenced_versions(batch: Path) -> tuple[str, ...]:
+    path = layout.metadata(batch, 'map_epochs.yaml')
+    if not path.is_file():
+        return ()
+    return tuple(epoch.map_version for epoch in read_plan(path).epochs if epoch.map_version)
 
 
 def parse_plan(document: dict) -> EpochPlan:
@@ -198,19 +205,21 @@ def select_many(tasks: Iterable[TaskCollection], epochs: Iterable[MapEpoch]) -> 
 
 
 @dataclass(frozen=True)
-class _MapEvent:
+class _DraftEvent:
+    name: str
     started_at_unix_s: float | None
-    epoch: str
-    records: list
-    recording: str | dict
+    recording: str | dict[str, str] | None = None
+
+    @property
+    def is_map(self) -> bool:
+        return self.recording is not None
 
 
 @dataclass(frozen=True)
-class _TaskEvent:
-    started_at_unix_s: float | None
-    task: str
-    records: list
-    recordings: dict
+class _MappingClip:
+    path: Path
+    mapping_parts: tuple[str, ...]
+    record: object
 
 
 def _record_value(record, key: str):
@@ -220,9 +229,7 @@ def _record_value(record, key: str):
     return getattr(record, key, None)
 
 
-def _relative_recording_path(record, batch: Path) -> str:
-    path = Path(_record_value(record, 'path')).expanduser().resolve()
-    batch = batch.resolve()
+def _relative_recording_path(path: Path, batch: Path) -> str:
     if not path.is_relative_to(batch):
         raise MapEpochError(f'录像不在批次目录内，无法写入 epoch 清单：{path}')
     return os.path.relpath(path, batch)
@@ -238,74 +245,63 @@ def _event_time(records: list) -> float | None:
     return min(values) if values and all(value is not None for value in values) else None
 
 
-def draft_plan(*, batch: Path, mode: str, mapping_records: list[dict], task_records: list[dict],
-               arm_serials: dict[str, str] | None = None) -> dict:
-    """Draft a map epoch plan from recorded video timestamps.
-
-    ``mapping_records`` contains ``path`` and optional ``serial`` fields.  A
-    mapping path is grouped as ``mapping/<epoch>/...``; a file directly under
-    ``mapping/`` is treated as its own shared-front candidate.  ``task_records``
-    contains ``task``, ``arm`` and a recording object.  The function is
-    deliberately conservative: it returns ``needs_review`` instead of writing
-    a plan whenever ordering or camera pairing is not provable.
-    """
-    if mode not in {'shared_front', 'dual'}:
-        raise MapEpochError(f'不支持的场景 mode：{mode}')
-    batch = batch.expanduser().resolve()
-    arm_serials = arm_serials or {}
-    reasons: list[str] = []
-    maps_by_epoch: dict[str, list] = {}
-    for item in mapping_records:
-        path = Path(_record_value(item, 'path')).expanduser().resolve()
+def _map_events(batch, mode, mapping_records, arm_serials, reasons):
+    mapping_root = (batch / 'mapping').resolve()
+    groups: dict[str, list[_MappingClip]] = {}
+    for record in mapping_records:
+        path = Path(_record_value(record, 'path')).expanduser().resolve()
         try:
-            relative = path.relative_to((batch / 'mapping').resolve())
+            parts = path.relative_to(mapping_root).parts
         except ValueError:
             reasons.append(f'建图录像不在 mapping/ 下：{path}')
             continue
-        parts = relative.parts
         if not parts:
             reasons.append(f'无法从建图录像推断 epoch：{path}')
             continue
-        if mode == 'shared_front':
-            epoch = parts[0] if len(parts) > 1 else path.stem
-        else:
-            if len(parts) < 2:
-                reasons.append(f'dual 建图需要 mapping/<epoch>/left|right/录像：{path}')
-                continue
-            epoch = parts[0]
-        maps_by_epoch.setdefault(epoch, []).append(item)
+        if mode == 'dual' and len(parts) < 2:
+            reasons.append(f'dual 建图需要 mapping/<epoch>/left|right/录像：{path}')
+            continue
+        epoch = parts[0] if len(parts) > 1 else path.stem
+        groups.setdefault(epoch, []).append(_MappingClip(path, parts, record))
 
-    map_events = []
-    for epoch, records in sorted(maps_by_epoch.items()):
+    events = []
+    for epoch, clips in sorted(groups.items()):
         if mode == 'shared_front':
-            if len(records) != 1:
-                reasons.append(f'地图 {epoch} 有 {len(records)} 段录像，shared_front 无法确定使用哪一段')
+            if len(clips) != 1:
+                reasons.append(f'地图 {epoch} 有 {len(clips)} 段录像，shared_front 无法确定使用哪一段')
                 continue
-            recording = _relative_recording_path(records[0], batch)
+            recording = _relative_recording_path(clips[0].path, batch)
         else:
-            by_arm: dict[str, list] = {'left': [], 'right': []}
-            for record in records:
-                path = Path(_record_value(record, 'path')).expanduser().resolve()
-                parts = path.relative_to((batch / 'mapping').resolve()).parts
-                arm = parts[1] if len(parts) > 1 and parts[1] in by_arm else None
-                serial = _record_value(record, 'serial')
-                if arm is None:
-                    arm = next((name for name, value in arm_serials.items() if value == serial), None)
-                if arm is None:
-                    reasons.append(f'地图 {epoch} 的录像无法判定 left/right：{path}')
-                    continue
-                by_arm[arm].append(record)
-            if any(len(values) != 1 for values in by_arm.values()):
-                reasons.append(f'地图 {epoch} 必须恰好包含一段 left 和一段 right 录像')
+            paired = _pair_mapping_clips(epoch, clips, arm_serials, reasons)
+            if paired is None:
                 continue
-            recording = {arm: _relative_recording_path(values[0], batch)
-                         for arm, values in by_arm.items()}
-            records = [by_arm['left'][0], by_arm['right'][0]]
-        started = _event_time(records)
+            clips = list(paired.values())
+            recording = {arm: _relative_recording_path(clip.path, batch) for arm, clip in paired.items()}
+        started = _event_time([clip.record for clip in clips])
         if started is None:
             reasons.append(f'地图 {epoch} 缺少可靠的录制开始时间')
-        map_events.append(_MapEvent(started, epoch, records, recording))
+        events.append(_DraftEvent(epoch, started, recording))
+    return events
 
+
+def _pair_mapping_clips(epoch, clips, arm_serials, reasons):
+    by_arm: dict[str, list[_MappingClip]] = {'left': [], 'right': []}
+    for clip in clips:
+        path_arm = clip.mapping_parts[1]
+        serial = _record_value(clip.record, 'serial')
+        arm = path_arm if path_arm in by_arm else next(
+            (name for name, value in arm_serials.items() if value == serial), None)
+        if arm is None:
+            reasons.append(f'地图 {epoch} 的录像无法判定 left/right：{clip.path}')
+            continue
+        by_arm[arm].append(clip)
+    if any(len(values) != 1 for values in by_arm.values()):
+        reasons.append(f'地图 {epoch} 必须恰好包含一段 left 和一段 right 录像')
+        return None
+    return {arm: values[0] for arm, values in by_arm.items()}
+
+
+def _task_events(task_records, reasons):
     task_events = []
     seen_tasks = set()
     for item in task_records:
@@ -335,54 +331,61 @@ def draft_plan(*, batch: Path, mode: str, mapping_records: list[dict], task_reco
         started = _event_time(list(selected.values()))
         if started is None:
             reasons.append(f'take {task} 缺少可靠的录制开始时间')
-        task_events.append(_TaskEvent(started, task, list(selected.values()), selected))
+        task_events.append(_DraftEvent(task, started))
 
-    events = [('map', event) for event in map_events] + [('task', event) for event in task_events]
+    return task_events
+
+
+def _order_events(events, reasons):
     if not events:
         reasons.append('没有发现地图录像或 take 录像')
-    if any(event.started_at_unix_s is None for _, event in events):
+    ordered = sorted((event for event in events if event.started_at_unix_s is not None),
+                     key=lambda event: event.started_at_unix_s)
+    if len(ordered) != len(events):
         reasons.append('存在没有嵌入开始时间的录像，不能用文件修改时间猜测采集顺序')
-    ordered_events = sorted((event for event in events if event[1].started_at_unix_s is not None),
-                            key=lambda item: item[1].started_at_unix_s)
-    for previous, current in zip(ordered_events, ordered_events[1:]):
-        if current[1].started_at_unix_s == previous[1].started_at_unix_s:
-            reasons.append(f'采集事件时间相同，无法确定先后：{previous[1].epoch if previous[0] == "map" else previous[1].task} / '
-                           f'{current[1].epoch if current[0] == "map" else current[1].task}')
-    map_times = [event.started_at_unix_s for kind, event in ordered_events if kind == 'map']
-    if map_times:
-        first_map_time = min(map_times)
-        for kind, event in ordered_events:
-            if kind == 'task' and event.started_at_unix_s < first_map_time:
-                reasons.append(f'take {event.task} 早于第一张地图，无法按往前最近规则绑定')
-    else:
+    for previous, current in zip(ordered, ordered[1:]):
+        if current.started_at_unix_s == previous.started_at_unix_s:
+            reasons.append(f'采集事件时间相同，无法确定先后：{previous.name} / {current.name}')
+    first_map_time = next((event.started_at_unix_s for event in ordered if event.is_map), None)
+    if first_map_time is None:
         reasons.append('没有可排序的地图事件')
+    else:
+        for event in ordered:
+            if not event.is_map and event.started_at_unix_s < first_map_time:
+                reasons.append(f'take {event.name} 早于第一张地图，无法按往前最近规则绑定')
+    return ordered
 
-    sequence_by_identity = {}
-    for sequence, (kind, event) in enumerate(ordered_events):
-        identity = event.epoch if kind == 'map' else event.task
-        sequence_by_identity[(kind, identity)] = sequence
-    # 没有可靠开始时间的事件不进入排序，也不进入草案（状态已是 needs_review）。
-    maps = [dict(epoch=event.epoch, map_version=None,
-                 sequence=sequence_by_identity[('map', event.epoch)], recording=event.recording)
-            for event in map_events if ('map', event.epoch) in sequence_by_identity]
-    tasks = [dict(task=event.task, sequence=sequence_by_identity[('task', event.task)])
-             for event in task_events if ('task', event.task) in sequence_by_identity]
-    status = 'ready' if not reasons and maps else 'needs_review'
-    return dict(status=status, reasons=list(dict.fromkeys(reasons)),
-                plan=dict(schema_version=1, maps=sorted(maps, key=lambda item: item['sequence']), tasks=sorted(tasks, key=lambda item: item['sequence'])),
-                events=[dict(kind=kind,
-                             sequence=sequence_by_identity.get((kind, event.epoch if kind == 'map' else event.task)),
-                             name=event.epoch if kind == 'map' else event.task,
-                             started_at_unix_s=event.started_at_unix_s)
-                        for kind, event in ordered_events])
+
+def draft_plan(*, batch: Path, mode: str, mapping_records: list[dict], task_records: list[dict],
+               arm_serials: dict[str, str] | None = None) -> dict:
+    """Draft an epoch plan from embedded timestamps and map recording/camera roles."""
+    if mode not in {'shared_front', 'dual'}:
+        raise MapEpochError(f'不支持的场景 mode：{mode}')
+    reasons: list[str] = []
+    maps = _map_events(batch.expanduser().resolve(), mode, mapping_records, arm_serials or {}, reasons)
+    tasks = _task_events(task_records, reasons)
+    ordered = _order_events(maps + tasks, reasons)
+    plan = dict(schema_version=1, maps=[], tasks=[])
+    events = []
+    for sequence, event in enumerate(ordered):
+        if event.is_map:
+            plan['maps'].append(dict(epoch=event.name, map_version=None, sequence=sequence,
+                                     recording=event.recording))
+        else:
+            plan['tasks'].append(dict(task=event.name, sequence=sequence))
+        events.append(dict(kind='map' if event.is_map else 'task', sequence=sequence, name=event.name,
+                           started_at_unix_s=event.started_at_unix_s))
+    status = 'ready' if not reasons and plan['maps'] else 'needs_review'
+    return dict(status=status, reasons=list(dict.fromkeys(reasons)), plan=plan, events=events)
 
 
 def build_epoch(batch: Path, name: str, *, force: bool = False, cores: str = '',
                 overrides: SceneOverrides | None = None) -> str:
     """Build the requested map and bind its version to the epoch after success."""
     from umi.scene.collection.batch import read_batch
-    from umi.scene.collection.configuration import resolve_path
-    from umi.scene.inputs import recordings
+    from umi.scene.collection.resolve import resolve_path
+    from umi.devices.x3 import metadata
+    from umi.devices import camera_selection
     from umi.scene.maps import build as map_build
     from umi.scene.maps import versions
 
@@ -420,7 +423,7 @@ def build_epoch(batch: Path, name: str, *, force: bool = False, cores: str = '',
             recording = resolve_path(batch, reference)
             if not recording.is_relative_to(batch):
                 raise ValueError(f'地图 epoch {epoch.epoch} 的 recording 必须位于批次目录内：{recording}')
-            metadata = recordings.inspect(recording)
+            metadata = metadata.inspect(recording)
             serial = metadata['serial']
             if serial not in session.arm_serials.values():
                 raise ValueError(f'地图 epoch {epoch.epoch} 的建图相机不属于当前套件：{serial}')
@@ -431,7 +434,7 @@ def build_epoch(batch: Path, name: str, *, force: bool = False, cores: str = '',
         if len(set(serials.values())) != len(serials):
             raise ValueError(f'地图 epoch {epoch.epoch} 的左右建图录像不能来自同一台相机')
         scene = replace(session.scene, recording_serials=serials, devices=devices,
-                        rear_calibrations=recordings.rear_files(devices), recordings=recording_paths)
+                        rear_calibrations=camera_selection.rear_files(devices), recordings=recording_paths)
         result = map_build.build_version(scene, force=force, cores=cores, map_epoch=name)
         if artifact_identity.file_hash(plan_path) != before:
             raise ValueError('地图 epoch 清单在建图期间发生变化，请重新运行')
@@ -440,3 +443,23 @@ def build_epoch(batch: Path, name: str, *, force: bool = False, cores: str = '',
             next(item for item in raw['maps'] if item['epoch'] == name)['map_version'] = version
             write_yaml(plan_path, raw)
         return version
+
+
+def map_epoch_identity(episode, *, selected_only: bool) -> str | None:
+    path = layout.metadata(episode.session.root, 'map_epochs.yaml')
+    if not path.is_file():
+        return None
+    if not selected_only:
+        return artifact_identity.file_hash(path)
+    decision = episode.map_selection or {}
+    if 'epoch' not in decision:
+        return artifact_identity.file_hash(path)
+    plan = read_yaml(path)
+    chosen = next((item for item in plan['maps'] if item['epoch'] == decision['epoch']), None)
+    task = next((item for item in plan['tasks'] if item['task'] == episode.root.name), None)
+    # Other tasks may publish their epochs concurrently; hash only the relevant
+    # recording and the decision that determines which epoch this task may use.
+    if decision['selection'] == 'latest_prior_map' and task is not None:
+        eligible = [item for item in plan['maps'] if item['sequence'] <= task['sequence']]
+        chosen = max(eligible, key=lambda item: item['sequence'], default=None)
+    return artifact_identity.canonical_hash(dict(map=chosen, task=task))

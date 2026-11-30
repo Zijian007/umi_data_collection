@@ -17,7 +17,7 @@ from pathlib import Path
 
 from umi.devices import calibration_assets
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import locked, write_json
+from umi.infra.files import locked, write_json
 from umi.infra.paths import REGISTRY_ROOT
 
 ROOT = REGISTRY_ROOT
@@ -176,7 +176,7 @@ def read_insv_identity(path: Path) -> dict:
     from umi.devices.x3.insv_reader import metadata_summary, parse_trailer, read_metadata
 
     path = Path(path)
-    tr = parse_trailer(path, gyro_parser=False)
+    tr = parse_trailer(path)
     if not tr.get("present"):
         raise RegistryError(f"{path.name} 缺少 Insta360 尾部数据；请使用原始 .insv，不能使用 Studio 导出视频")
     meta = metadata_summary(read_metadata(path, tr))
@@ -242,7 +242,7 @@ def get(serial: str, *, calibration: str | None = None, allow_retired: bool = Fa
     index_data = load_index()
     device_record = index_data['devices'].get(serial)
     if device_record is None:
-        raise UnknownCameraError(f'相机 {serial!r} 尚未登记；标定验收后执行 ./umi-calib install。')
+        raise UnknownCameraError(f'相机 {serial!r} 尚未登记；标定验收后执行 ./umi-calib.sh install。')
     if intrinsics_source is not None:
         calibration_assets.validate_intrinsics_source(intrinsics_source)
         if calibration is None:

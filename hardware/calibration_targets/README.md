@@ -28,10 +28,10 @@
 例如，A4 板实测外黑框边长为 23.9 mm：
 
 ```bash
-./umi-calib run <标定录像目录> --tag-size-mm 23.9
+./umi-calib.sh run <标定录像目录> --tag-size-mm 23.9
 ```
 
-`--tag-size-mm` 默认 24.0；使用 A3 板必须显式填写实测值，不能沿用默认值。`./umi-calib check` 检查打印记录的标签编码、黑边、行列和间距是否符合统一布局，以及 PDF/PNG 文件是否存在；实物尺寸和平整度仍需人工检查。
+`--tag-size-mm` 默认 24.0；使用 A3 板必须显式填写实测值，不能沿用默认值。`./umi-calib.sh check` 检查打印记录的标签编码、黑边、行列和间距是否符合统一布局，以及 PDF/PNG 文件是否存在；实物尺寸和平整度仍需人工检查。
 
 标定 C 段的 ORB 辅助初始化自动使用这个实测尺寸。日常场景建图或独立轨迹使用 `config/algorithms/reconstruction/common.yaml` 中的 `shared.orb.initial_tag.size_m`。
 

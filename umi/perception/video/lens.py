@@ -1,0 +1,181 @@
+"""镜头设置、遮手图与对齐数据集的 X3 镜头视频。"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from umi.config import operational_settings as operational
+from umi.config import parameter_models
+from umi.core.frame import CROP, LENS_HALF, calibrated_crop_xywh, crop_xywh, output_frame_rate, validate_video_parameters
+from umi.infra.execution import ProcessingError, run_stage_command
+from umi.infra.paths import PROJECT_ROOT
+from umi.perception.video.recording import RecordingPaths
+
+
+@dataclass(frozen=True)
+class LensSettings:
+    """镜头视频准备使用的环境、标定和遮手图。"""
+
+    environment: dict[str, str]
+    front_settings: Path
+    front_mask: Path
+    rear_settings: Path
+
+    def for_video(self, lens: str, path: Path) -> LensVideo:
+        if lens == 'front':
+            return LensVideo(lens, path, self.front_settings, self.front_mask)
+        return LensVideo(lens, path, self.rear_settings, None)
+
+
+@dataclass(frozen=True)
+class LensVideo:
+    lens: str
+    path: Path
+    settings: Path
+    mask: Path | None
+
+
+def prepare_lens_settings(environment: dict[str, str], *, lens_settings: dict[str, str], front_mask: Path,
+                          output: Path, video: parameter_models.VideoParameters) -> LensSettings:
+    """写显式指定的镜头设置与遮手图；不选择或回退任何镜头标定。"""
+    if 'front' not in lens_settings or set(lens_settings)-{'front', 'rear'}:
+        raise ValueError('视觉设置需要 front，且只允许 front/rear 镜头')
+    output.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for lens, text in lens_settings.items():
+        paths[lens] = output / f'{lens}.yaml'
+        paths[lens].write_text(text, encoding='utf-8')
+    mask = prepare_mask(front_mask, output / 'front_mask.png', video.size_px,
+                        crop=video.crop)
+    return LensSettings(
+        environment=dict(environment),
+        front_settings=paths['front'],
+        front_mask=mask,
+        rear_settings=paths.get('rear', paths['front']),
+    )
+
+
+def prepare_lens_videos(video: Path, paths: RecordingPaths, settings: LensSettings,
+                        parameters: parameter_models.ReconstructionParameters, *, lenses: tuple[str, ...],
+                        source_frame_start: int = 0) -> tuple[LensVideo, ...]:
+    """解码和裁切原片一次。所有建图/定位重试共用这些视频，不重复处理 INSV。"""
+    paths.lens_videos.mkdir(parents=True, exist_ok=True)
+    if not lenses or len(set(lenses)) != len(lenses) or set(lenses) - {'front', 'rear'}:
+        raise ProcessingError('准备镜头视频', '镜头列表必须由不重复的 front/rear 组成')
+    prepared = []
+    environment = operational.child_environment(settings.environment)
+    for lens in lenses:
+        stage = f'准备镜头视频（{lens}）'
+        output = paths.lens_videos / f'{lens}.mp4'
+        log = paths.logs / f'{lens}_video.log'
+        try:
+            render(
+                str(video),
+                str(paths.dataset / 'mav0'),
+                str(output),
+                LENS_HALF[lens],
+                video=parameters.recording.video,
+                source_frame_start=source_frame_start,
+                log=log,
+                stage=stage,
+                environment=environment,
+            )
+        except ProcessingError:
+            raise
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open('a', encoding='utf-8') as handle:
+                handle.write(f'{error}\n')
+            raise ProcessingError(stage, f'{error}；日志：{log}', return_code=3) from error
+        if not output.is_file() or output.stat().st_size == 0:
+            raise ProcessingError(stage, f'未生成镜头视频；日志：{log}', return_code=3)
+        prepared.append(settings.for_video(lens, output))
+    return tuple(prepared)
+
+
+def prepare_mask(source: Path, output: Path, size_px: int, *, crop=None) -> Path:
+    """按同一视野缩放遮手图；最近邻保留遮挡类别，原始设备资产只读。"""
+    import cv2
+
+    mask = cv2.imread(str(source), cv2.IMREAD_GRAYSCALE)
+    if mask is None or mask.shape[0] != mask.shape[1]:
+        raise ValueError(f'遮手图必须是可读取的正方形图像：{source}')
+    x, y, size, _ = calibrated_crop_xywh(crop)
+    cropped = (x, y, size) != (0, 0, CROP)
+    if cropped:
+        native = cv2.resize(mask, (CROP, CROP), interpolation=cv2.INTER_NEAREST)
+        mask = native[y:y+size, x:x+size]
+    if not cropped and mask.shape == (size_px, size_px):
+        return source
+    resized = cv2.resize(mask, (size_px, size_px), interpolation=cv2.INTER_NEAREST)
+    if not cv2.imwrite(str(output), resized):
+        raise ValueError(f'无法写入本次运行的遮手图：{output}')
+    return output
+
+
+def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models.VideoParameters,
+           source_frame_start: int = 0, log: Path | None = None,
+           stage: str = '准备镜头视频', environment: dict[str, str] | None = None) -> None:
+    """按父流程解析的视频参数裁切并转码单个镜头视频。"""
+    validate_video_parameters(video)
+    x, y, w, h = crop_xywh(half, video.crop)
+    with (Path(mav0) / 'cam0/data.csv').open(encoding='utf-8') as source:
+        n = sum(1 for row in csv.reader(source) if row and not row[0].startswith('#'))
+    if n < 1:
+        raise ValueError('镜头视频需要至少一个已登记的视频帧')
+    if source_frame_start < 0 or source_frame_start % video.frame_step:
+        raise ValueError('镜头视频的起始帧必须在原片抽帧网格内')
+    rate = output_frame_rate(video.frame_step)
+    trim = f'trim=start_frame={source_frame_start},' if source_frame_start else ''
+    select = f"select='not(mod(n\\,{video.frame_step}))'," if video.frame_step > 1 else ''
+    vf = (trim + select + f'setpts=N/({rate})/TB,crop={w}:{h}:{x}:{y}:exact=1,'
+          f'scale={video.size_px}:{video.size_px}:flags={video.resize_filter}')
+    command = ['nice', '-n', '10', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-y',
+               '-threads', str(operational.values('runtime')['decode_threads']),
+               '-i', insv, '-map', '0:v:0', '-vf', vf, '-frames:v', str(n), '-r', str(rate),
+               '-c:v', video.codec, '-crf', str(video.crf), '-preset', video.preset,
+               '-pix_fmt', video.pixel_format]
+    if video.codec == 'libx265':
+        command += ['-tag:v', 'hvc1']
+    if video.keep_audio:
+        audio_start = float((source_frame_start // video.frame_step) / rate)
+        command += ['-map', '0:a?', '-c:a', 'aac', '-b:a', f'{video.audio_bitrate_kbps}k',
+                    '-af', f'atrim=start={audio_start:.12f}:duration={float(n / rate):.12f},asetpts=PTS-STARTPTS']
+    else:
+        command += ['-an']
+    command += [out]
+    if log is not None:
+        run_stage_command(
+            command,
+            log,
+            stage=stage,
+            environment=environment if environment is not None else os.environ,
+            cwd=PROJECT_ROOT,
+            failure_code=3,
+        )
+    else:
+        subprocess.run(command, check=True)
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                            '-show_entries', 'stream=nb_read_frames', '-of', 'json', out],
+                           check=True, capture_output=True, text=True)
+    got = int(json.loads(probe.stdout)['streams'][0]['nb_read_frames'])
+    if got != n:
+        raise RuntimeError(f'{out}: wrote {got} frames, expected {n}')
+    with Path(out).open('rb') as source:
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+    manifest = dict(insv=os.path.basename(insv), half=half, crop_xywh=[x, y, w, h],
+                    size=video.size_px, step=video.frame_step, fps=str(rate), n_frames=n,
+                    sha256=digest, vf=vf, parameters=asdict(video), source_frame_start=source_frame_start)
+    Path(out).with_name(Path(out).stem + '_manifest.json').write_text(json.dumps(manifest, indent=1), encoding='utf-8')
+    summary = f'{half} {os.path.basename(out)} {n} {digest[:12]}'
+    if log is not None:
+        with log.open('a', encoding='utf-8') as handle:
+            handle.write(summary + '\n')
+    else:
+        print(summary)

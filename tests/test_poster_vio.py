@@ -6,6 +6,7 @@ import csv
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -17,35 +18,45 @@ import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from umi.config.parameter_models import (
+    PosterAcceptanceParameters,
+    PosterCornerParameters,
+    PosterCullingParameters,
+    PosterDetectionParameters,
+    PosterRearRotationRefinementParameters,
+    SharedPosterParameters,
+)
+from umi.core.geometry import poster_plane_frame_transform
 from umi.devices.x3.factory_geometry import Kb4Model
-from umi.perception.poster import geometry
+from umi.perception.poster import detection, geometry
 from umi.perception.poster import layout as tag_board
 from umi.perception.poster.geometry import camera_model, project_observations
-from umi.reconstruction.backends.poster_vio import base_tags
-from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+from umi.reconstruction.backends.poster_vio.observations import quality as observation_quality
+from umi.reconstruction.backends.poster_vio.observations import selection as observation_selection
+from umi.reconstruction.backends.poster_vio.constraints import base_tag as base_tags
+from umi.reconstruction.backends.poster_vio.constraints import graph
+from umi.reconstruction.backends.poster_vio.inputs import assets as vio_assets
+from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+from umi.reconstruction.backends.poster_vio.inputs.assets import track_cameras
+from umi.reconstruction.backends.poster_vio.inputs.prepare import PosterVioRequest
 from umi.reconstruction.backends.poster_vio import task as poster_vio
-from umi.reconstruction.backends.poster_vio import solver as refinement
-from umi.reconstruction.backends.poster_vio.frontend import (
+from umi.reconstruction.backends.poster_vio import solve as refinement
+from umi.reconstruction.backends.poster_vio.track import (
     FeatureCameraInput,
     bearing_inliers,
     match_revisits,
     subsample_observations,
-    track_cameras,
-    triangulate_batch,
-    triangulate_track,
+    track_frames,
 )
-from umi.reconstruction.backends.poster_vio.initialization import (
+from umi.reconstruction.backends.poster_vio.initialize import (
     align_inertial,
     inertial_tail_seed,
     robust_seed_poses,
-    seed_poses,
-    select_observations,
     single_tag_geometry,
 )
 from umi.reconstruction.backends.poster_vio.models import (
-    FeatureTrackingParameters,
+    ArmSolveInput,
     PosterVioObservation,
-    PosterVioParameters,
     PosterVioPolicy,
     PosterVioProblem,
     PosterVioQuality,
@@ -53,16 +64,34 @@ from umi.reconstruction.backends.poster_vio.models import (
     assess_observations,
     validate_problem,
     validate_result,
+    track_key,
 )
-from umi.reconstruction.backends.poster_vio.task import PosterVioRequest
-from umi.reconstruction.backends.poster_vio.solver import ArmSolveInput, solve_joint_poster_imu
+from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
+from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_track
+from umi.reconstruction.backends.poster_vio.observations.selection import select_tag_observations
+from umi.reconstruction.backends.poster_vio.solve import solve_joint_poster_imu as solve_prepared
+from umi.reconstruction.backends.poster_vio.task import _replay_arms
 from umi.reconstruction.estimation import poster_factors as factors
-from umi.scene import measurements, publication, routing
-from umi.scene.collection.configuration import load_scene_parameters
+from umi.scene.task.inputs import detections as measurements
+from umi.scene.task import run as publication
+from umi.scene.task import backend_inputs, routing
+from umi.config.reconstruction import load_reconstruction
 from umi.scene.collection.kit import gripper_paths
 from umi.store import layout
-from umi.store.models import TaskInputs
-from umi.store.result_io import result_paths
+from umi.scene.task.inputs.prepare import TaskInputs
+from umi.store.task_results import result_paths
+
+
+def solve_joint_poster_imu(problem, arms, seed, **options):
+    arms = _replay_arms(problem, arms)
+    problem = replace(problem, observations=tuple(item.observation for item in arms))
+    return solve_prepared(problem, arms, seed, **options)
+
+
+def selected_tag_frames(detections, board, measured, parameters):
+    ids, points, pixels, times = select_tag_observations(detections, board, measured['cam_time_offset_ns'], parameters)
+    frame_times, indices = np.unique(times, return_inverse=True)
+    return frame_times, indices, ids, points, pixels, times
 
 
 def observation(arm: str) -> PosterVioObservation:
@@ -144,10 +173,9 @@ class PosterVioContractTests(unittest.TestCase):
             detections.tag_ids, detections.corners_px, natural_tracks),))
         validate_problem(problem)
         result = solve_joint_poster_imu(problem, (ArmSolveInput(
-            'left', node_times, imu, seed, extrinsics['rear'],
-            model,
-            points, detections.corners_px, tag_indices,
-            trajectory.fusion, parameters.for_algorithm(PosterVioParameters)),), board_pose)
+            problem.observations[0], node_times, imu, seed, extrinsics['rear'],
+            model, points, tag_indices,
+            trajectory.fusion, parameters),), board_pose)
         self.assertEqual(result.quality.status, 'solved')
         self.assertLess(result.quality.reprojection_rms_px, 1e-3)
 
@@ -157,7 +185,7 @@ class PosterVioContractTests(unittest.TestCase):
 
 class PosterVioFrontendTests(unittest.TestCase):
     def setUp(self):
-        self.parameters = load_scene_parameters().for_algorithm(FeatureTrackingParameters)
+        self.parameters = load_reconstruction().backends.poster_vio
         self.model = Kb4Model(500., 500., 720., 720., 0., 0., 0., 0.)
         self.poses = np.tile(np.eye(4), (4, 1, 1))
         self.poses[:, 0, 3] = np.arange(4) * .05
@@ -218,6 +246,28 @@ class PosterVioFrontendTests(unittest.TestCase):
             self.assertTrue((track['pixels'] < 1440).all())
             self.assertGreater(track['initial_point_m'][2], 0.)
 
+    def test_gray_frames_feed_the_same_tracker_without_disk_access(self):
+        selected = np.array([0, 1, 3])
+        camera = FeatureCameraInput('rear', selected, self.times[selected], selected, self.poses,
+                                    np.eye(4), self.model)
+        decoded_diagnostics, memory_diagnostics = {}, {}
+        with patch('av.open', return_value=self.container()):
+            decoded = self.track_cameras(Path('generated.insv'), (camera,), diagnostics=decoded_diagnostics)
+
+        def read_frames(indices):
+            self.assertEqual(indices, {0, 1, 3})
+            return nullcontext((i, self.images[i], self.times[i]) for i in sorted(indices))
+
+        with (patch('av.open', side_effect=AssertionError('unexpected video access')),
+              patch.object(cv2, 'imread', side_effect=AssertionError('unexpected mask access'))):
+            memory = track_frames((camera,), read_frames, parameters=self.parameters, diagnostics=memory_diagnostics)
+        self.assertGreater(len(memory['rear']), 0)
+        self.assertEqual(memory_diagnostics, decoded_diagnostics)
+        for offline, online in zip(memory['rear'], decoded['rear'], strict=True):
+            self.assertEqual(offline.keys(), online.keys())
+            for key in offline:
+                np.testing.assert_array_equal(offline[key], online[key])
+
     def test_changed_pts_and_truncated_video_fail_without_silent_poster_only_fallback(self):
         for options in (dict(truncate=True), dict(changed_time=True)):
             with self.subTest(options=options), patch('av.open', return_value=self.container(**options)):
@@ -254,12 +304,12 @@ class PosterVioFrontendTests(unittest.TestCase):
             cv2.imwrite(str(mask_path), mask)
             streams = (
                 FeatureCameraInput('front', np.arange(4), self.times, front_nodes, poses,
-                    front_ext, front_model, mask_path=mask_path),
+                    front_ext, front_model),
                 FeatureCameraInput('rear', np.arange(4), self.times, rear_nodes, poses,
                     np.eye(4), self.model),
             )
             with patch('av.open', return_value=self.container()) as opened:
-                tracks = self.track_cameras(Path('generated.insv'), streams)
+                tracks = self.track_cameras(Path('generated.insv'), streams, masks={'front': mask_path})
             opened.assert_called_once()
         self.assertGreater(len(tracks['front']), 3)
         self.assertGreater(len(tracks['rear']), 3)
@@ -278,11 +328,10 @@ class PosterVioFrontendTests(unittest.TestCase):
             self.track_cameras(Path('generated.insv'), (stream,))
         opened.assert_not_called()
         with tempfile.TemporaryDirectory() as temporary:
-            from dataclasses import replace
             path = Path(temporary) / 'invalid.png'
             path.write_bytes(b'not an image')
             with patch('av.open') as opened, self.assertRaisesRegex(ValueError, '遮手图'):
-                self.track_cameras(Path('generated.insv'), (replace(stream, mask_path=path),))
+                self.track_cameras(Path('generated.insv'), (stream,), masks={'front': path})
             opened.assert_not_called()
 
     def test_front_tracks_stop_when_optical_flow_enters_hand_mask(self):
@@ -305,9 +354,10 @@ class PosterVioFrontendTests(unittest.TestCase):
                     mask[:, :720] = 255
                 cv2.imwrite(str(path), mask)
                 stream = FeatureCameraInput('front', np.arange(4), self.times, np.arange(4),
-                    self.poses, np.eye(4), self.model, mask_path=path)
+                    self.poses, np.eye(4), self.model)
                 with patch('av.open', return_value=self.container()):
-                    results.append(self.track_cameras(Path('generated.insv'), (stream,), minimum_track_length=2)['front'])
+                    results.append(self.track_cameras(Path('generated.insv'), (stream,), masks={'front': path},
+                                                    minimum_track_length=2)['front'])
         baseline, masked = results
         self.assertGreater(len(baseline), 3)
         self.assertGreater(len(masked), 3)
@@ -341,7 +391,9 @@ class PosterVioFrontendTests(unittest.TestCase):
             tracks = self.track_rear(Path('generated.insv'), np.arange(count), np.arange(count) * .1,
                 np.arange(count), poses, np.eye(4), self.model, max_features=12, maximum_tracks=3,
                 maximum_track_length=3, parameters=replace(self.parameters,
-                    poster_vio_natural_holdout_stride=0, poster_vio_revisit_enabled=False))
+                    holdout=replace(self.parameters.holdout, natural_stride=0),
+                    frontend=replace(self.parameters.frontend, revisit=replace(
+                        self.parameters.frontend.revisit, enabled=False))))
         self.assertEqual(len(tracks), 3)
         self.assertLess(tracks[0]['node_indices'][0], 6)
         self.assertGreaterEqual(tracks[-1]['node_indices'][0], 12)
@@ -514,10 +566,12 @@ class PosterVioInitializationTests(unittest.TestCase):
         from test_poster import poster_fusion_fixture as fixture
 
         _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
-        node_times, tag_indices, tag_ids, points, pixels, raw_times = select_observations(
+        node_times, tag_indices, tag_ids, points, pixels, raw_times = selected_tag_frames(
             detections, board, measured, parameters)
-        seeds, frame_rms = seed_poses(
-            node_times, tag_indices, points, pixels, extrinsics['rear'], camera_model(measured))
+        retained, seeds, frame_rms, _, _ = robust_seed_poses(
+            node_times, tag_indices, points, pixels, extrinsics['rear'], camera_model(measured), parameters)
+
+        np.testing.assert_array_equal(retained, node_times)
 
         self.assertEqual(seeds.shape, (len(node_times), 4, 4))
         self.assertEqual(frame_rms.shape, (len(node_times),))
@@ -530,12 +584,12 @@ class PosterVioInitializationTests(unittest.TestCase):
         from test_poster import poster_fusion_fixture as fixture
 
         _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
-        node_times, tag_indices, tag_ids, points, pixels, _ = select_observations(
+        node_times, tag_indices, tag_ids, points, pixels, _ = selected_tag_frames(
             detections, board, measured, parameters)
         with self.assertRaises(ValueError):
-            seed_poses(node_times[:2], tag_indices[tag_indices < 2],
-                       points[tag_indices < 2], pixels[tag_indices < 2],
-                       extrinsics['rear'], camera_model(measured))
+            robust_seed_poses(node_times[:2], tag_indices[tag_indices < 2],
+                              points[tag_indices < 2], pixels[tag_indices < 2],
+                              extrinsics['rear'], camera_model(measured), parameters)
 
     def test_each_frame_unprojects_once_with_or_without_the_shared_pnp_cache(self):
         from unittest.mock import patch
@@ -545,7 +599,7 @@ class PosterVioInitializationTests(unittest.TestCase):
         from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
 
         _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
-        times, indices, _, points, pixels, _ = select_observations(detections, board, measured, parameters)
+        times, indices, _, points, pixels, _ = selected_tag_frames(detections, board, measured, parameters)
         model = camera_model(measured)
         args = times, indices, points, pixels, extrinsics['rear'], model, parameters
 
@@ -566,7 +620,7 @@ class PosterVioInitializationTests(unittest.TestCase):
         from test_poster import poster_fusion_fixture as fixture
 
         _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
-        node_times, tag_indices, _, points, pixels, _ = select_observations(
+        node_times, tag_indices, _, points, pixels, _ = selected_tag_frames(
             detections, board, measured, parameters)
         # Keep exactly one tag observation per time to model a weak
         # reappearance after an occlusion; this must remain a gap.
@@ -581,7 +635,7 @@ class PosterVioInitializationTests(unittest.TestCase):
         from test_poster import poster_fusion_fixture as fixture
 
         _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
-        times, indices, _, points, pixels, _ = select_observations(detections, board, measured, parameters)
+        times, indices, _, points, pixels, _ = selected_tag_frames(detections, board, measured, parameters)
         weak_frame = len(times) // 2
         selected = indices != weak_frame
         selected[np.flatnonzero(~selected)[0]] = True
@@ -596,7 +650,52 @@ class PosterVioInitializationTests(unittest.TestCase):
         self.assertTrue(diagnostics['removed'][0]['single_tag_candidate'])
         self.assertTrue(diagnostics['budget']['allowed'])
         with self.assertRaisesRegex(ValueError, 'count_budget'):
-            robust_seed_poses(*args, replace(parameters, tag_maximum_cull_fraction=0.))
+            robust_seed_poses(*args, parameters.with_overrides({'shared.poster.culling.maximum_fraction': 0.}))
+
+    def test_whole_board_fast_path_matches_full_enumeration_and_falls_back_on_outliers(self):
+        from test_poster import poster_fusion_fixture as fixture
+        from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
+
+        _, _, _, _, extrinsics, _, parameters, detections, board, measured, _, _ = fixture()
+        times, indices, _, points, pixels, _ = selected_tag_frames(detections, board, measured, parameters)
+        model = camera_model(measured)
+
+        calls = 0
+
+        def tracking_solver(pts, pxs, cam, rms):
+            nonlocal calls
+            calls += 1
+            return solve_frame_candidates(pts, pxs, cam)
+
+        fast = robust_seed_poses(times, indices, points, pixels, extrinsics['rear'], model, parameters,
+                                 solve_candidates=tracking_solver)
+        ref = robust_seed_poses(times, indices, points, pixels, extrinsics['rear'], model, parameters,
+                                solve_candidates=FrameCandidateCache())
+        # Clean frames only need one whole-board solve instead of enumerating 32 pair hypotheses.
+        self.assertEqual(calls, len(times))
+        np.testing.assert_allclose(fast[1], ref[1], atol=1e-9)
+        np.testing.assert_array_equal(fast[3], ref[3])
+
+        corrupted_pixels = pixels.copy()
+        mid_frame = len(times) // 2
+        mid_rows = np.flatnonzero(indices == mid_frame)
+        corrupted_pixels[mid_rows[0]] += [80.0, -60.0]
+        calls_with_outlier = 0
+
+        def outlier_solver(pts, pxs, cam, rms):
+            nonlocal calls_with_outlier
+            calls_with_outlier += 1
+            return solve_frame_candidates(pts, pxs, cam)
+
+        with_outlier = robust_seed_poses(
+            times, indices, points, corrupted_pixels, extrinsics['rear'], model, parameters,
+            solve_candidates=outlier_solver)
+        # The corrupted frame falls back to pair hypotheses and rejects only the outlier tag.
+        self.assertGreater(calls_with_outlier, len(times))
+        np.testing.assert_array_equal(with_outlier[0], times)
+        self.assertFalse(with_outlier[3][mid_rows[0]])
+        self.assertTrue(np.all(with_outlier[3][mid_rows[1:]]))
+        np.testing.assert_allclose(with_outlier[1], fast[1], atol=1e-4)
 
     def test_single_tag_checks_orientation_while_leaving_camera_position_free(self):
         from test_poster import poster_fusion_fixture as fixture
@@ -626,10 +725,8 @@ class PosterVioInitializationTests(unittest.TestCase):
         imu[:, 1:4] = gyro_bias
         imu[:, 4:7] = orientation.T @ (acceleration - gravity) + acc_bias
         times = np.array([0., 1., 1.02, 1.73, 3.])
-        from umi.config import loader
-        from umi.scene.collection.configuration import load_scene_parameters
         seed, velocities, evidence = inertial_tail_seed(np.array([0., 1.]), poses, speeds, times,
-            imu, gravity, gyro_bias, acc_bias, parameters=load_scene_parameters(), fusion=loader.load('trajectory').values.fusion)
+            imu, gravity, gyro_bias, acc_bias, parameters=load_reconstruction(), fusion=load_reconstruction().fusion)
         self.assertEqual(evidence['method'], 'smoothed_endpoint_preintegration')
         np.testing.assert_allclose(seed[:2], poses, atol=1e-12)
         dt = times[2:, None] - 1.
@@ -660,14 +757,12 @@ class PosterVioInitializationTests(unittest.TestCase):
         from scipy.spatial.transform import Rotation
         from test_scene import scene_motion as motion
 
-        from umi.config.loader import load
-
         times, poses, imu = motion()
         board_from_world = np.eye(4)
         board_from_world[:3, :3] = Rotation.from_euler('xyz', [80., -30., 25.], degrees=True).as_matrix()
         board_from_world[:3, 3] = [-1., 2., .3]
         gravity, bias, velocities, evidence = align_inertial(
-            times, board_from_world @ poses, imu, load('trajectory').values.fusion)
+            times, board_from_world @ poses, imu, load_reconstruction().fusion)
         np.testing.assert_allclose(gravity, board_from_world[:3, :3] @ [0., 0., -9.81], atol=.02)
         self.assertLess(np.linalg.norm(bias), .02)
         self.assertEqual(velocities.shape, (len(times), 3))
@@ -676,14 +771,13 @@ class PosterVioInitializationTests(unittest.TestCase):
     def test_robust_seed_limits_an_isolated_position_jump_without_losing_motion(self):
         from test_scene import scene_motion as motion
 
-        from umi.config.loader import load
-        from umi.reconstruction.backends.poster_vio.initialization import fit_training_seed
+        from umi.reconstruction.estimation.metric_initialization import fit_training_seed
 
         times, truth, imu = motion()
         poses = truth.copy()
         poses[60, :3, 3] += [.4, -.25, 0.]
         original = poses.copy()
-        seed, gravity, bias, speeds, report = fit_training_seed(times, poses, imu, load('trajectory').values.fusion)
+        seed, gravity, bias, speeds, report = fit_training_seed(times, poses, imu, load_reconstruction().fusion)
         np.testing.assert_array_equal(original, poses)
         np.testing.assert_allclose(gravity, [0, 0, -9.81], atol=.04)
         self.assertLess(np.linalg.norm(bias), .05)
@@ -694,7 +788,7 @@ class PosterVioInitializationTests(unittest.TestCase):
     def test_imu_bridge_recovers_motion_within_gap_and_preserves_anchors(self):
         from test_scene import scene_motion as motion
 
-        from umi.reconstruction.backends.poster_vio.initialization import bridge_training_gaps
+        from umi.reconstruction.backends.poster_vio.initialize import bridge_training_gaps
 
         times, poses, imu = motion()
         velocities = np.gradient(poses[:, :3, 3], times, axis=0)
@@ -712,11 +806,10 @@ class PosterVioInitializationTests(unittest.TestCase):
     def test_robust_seed_rejects_weak_excitation_large_bias_and_missing_support(self):
         from test_scene import scene_motion as motion
 
-        from umi.config.loader import load
-        from umi.reconstruction.backends.poster_vio.initialization import fit_training_seed
+        from umi.reconstruction.estimation.metric_initialization import fit_training_seed
 
         times, poses, imu = motion()
-        parameters = load('trajectory').values.fusion
+        parameters = load_reconstruction().fusion
         bad_imu = imu.copy()
         bad_imu[:, 4] += 1.5
         with self.assertRaisesRegex(ValueError, '零偏.*超限'):
@@ -733,8 +826,6 @@ class PosterVioInitializationTests(unittest.TestCase):
     def test_slow_rotation_is_not_mistaken_for_gyro_bias(self):
         from scipy.spatial.transform import Rotation
 
-        from umi.config.loader import load
-
         times = np.linspace(.1, 1.9, 15)
         imu_times = np.linspace(0., 2., 1001)
         poses = np.tile(np.eye(4), (len(times), 1, 1))
@@ -743,32 +834,25 @@ class PosterVioInitializationTests(unittest.TestCase):
         gyro = np.tile([0., .019, 0.], (len(imu_times), 1))  # .015 motion + .004 bias
         acc = rotations.inv().apply(np.tile([0., 0., 9.81], (len(imu_times), 1)))
         imu = np.column_stack((imu_times, gyro, acc))
-        gravity, _, _, evidence = align_inertial(times, poses, imu, load('trajectory').values.fusion)
+        gravity, _, _, evidence = align_inertial(times, poses, imu, load_reconstruction().fusion)
         np.testing.assert_allclose(evidence['initial_gyro_bias_rad_s'], [0., .004, 0.], atol=1e-6)
         np.testing.assert_allclose(gravity, [0., 0., -9.81], atol=.005)
 
     def test_vio_quality_parameters_have_an_independent_expert_namespace(self):
-        from umi.scene.collection.configuration import load_scene_parameters
-
-        values = load_scene_parameters(overrides=dict(backends=dict(
+        values = load_reconstruction(overrides=dict(backends=dict(
             poster_vio=dict(minimum_training_observation_times=10, maximum_position_support_gap_s=.75),
             poster_independent=dict(maximum_position_support_gap_s=3.))))
-        self.assertEqual(values.poster_vio_minimum_tag_frames, 10)
-        self.assertEqual(values.poster_vio_maximum_position_support_gap_s, .75)
-        self.assertEqual(values.poster_maximum_position_support_gap_s, 3.)
+        self.assertEqual(values.backends.poster_vio.minimum_training_observation_times, 10)
+        self.assertEqual(values.backends.poster_vio.maximum_position_support_gap_s, .75)
+        self.assertEqual(values.backends.poster_independent.maximum_position_support_gap_s, 3.)
         with self.assertRaises(ValueError):
-            load_scene_parameters(overrides=dict(backends=dict(poster_vio=dict(minimum_training_observation_times=2))))
+            load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(minimum_training_observation_times=2))))
 
     def test_vio_frontend_refinement_and_holdout_settings_validate_and_snapshot(self):
-        from dataclasses import asdict
-
-        from umi.config.reconstruction import public_tree
-        from umi.scene.collection.configuration import load_scene_parameters
-
-        values = load_scene_parameters(overrides=dict(backends=dict(poster_vio=dict(
+        values = load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(
             frontend=dict(maximum_tracks=120, maximum_track_length=20),
             culling=dict(maximum_rounds=0, maximum_natural_fraction=0), holdout=dict(stride=0)))))
-        snapshot = public_tree(scene=asdict(values))['backends']['poster_vio']
+        snapshot = values.public_dict()['backends']['poster_vio']
         self.assertEqual(snapshot['frontend']['maximum_tracks'], 120)
         self.assertEqual(snapshot['culling']['maximum_rounds'], 0)
         self.assertEqual(snapshot['holdout']['stride'], 0)
@@ -778,17 +862,12 @@ class PosterVioInitializationTests(unittest.TestCase):
                          dict(culling=dict(maximum_natural_fraction=1.)),
                          dict(holdout=dict(stride=1)), dict(holdout=dict(stride=True))):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
-                load_scene_parameters(overrides=dict(backends=dict(poster_vio=settings)))
+                load_reconstruction(overrides=dict(backends=dict(poster_vio=settings)))
 
     def test_specialist_inspired_options_validate_in_expert_namespace(self):
-        from dataclasses import asdict
-
-        from umi.config.reconstruction import public_tree
-        from umi.scene.collection.configuration import load_scene_parameters
-
-        values = load_scene_parameters(overrides=dict(backends=dict(poster_vio=dict(keyframes=dict(maximum_dt_s=0.),
+        values = load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(keyframes=dict(maximum_dt_s=0.),
             frontend=dict(revisit=dict(enabled=False)), holdout=dict(natural_stride=0)))))
-        snapshot = public_tree(scene=asdict(values))['backends']['poster_vio']
+        snapshot = values.public_dict()['backends']['poster_vio']
         self.assertEqual(snapshot['keyframes']['maximum_dt_s'], 0.)
         self.assertFalse(snapshot['frontend']['revisit']['enabled'])
         self.assertEqual(snapshot['holdout']['natural_stride'], 0)
@@ -797,10 +876,19 @@ class PosterVioInitializationTests(unittest.TestCase):
                          dict(keyframes=dict(maximum_dt_s=-1.)),
                          dict(holdout=dict(natural_stride=1)), dict(culling=dict(precull_iterations=0))):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
-                load_scene_parameters(overrides=dict(backends=dict(poster_vio=settings)))
+                load_reconstruction(overrides=dict(backends=dict(poster_vio=settings)))
 
 
 """Bounded joint rejection, frozen holdout and temporal feature-budget tests."""
+
+
+
+def vio_input(task, *, prepare_detections=True):
+    inputs = backend_inputs.vio_input(task)
+    if not prepare_detections:
+        return inputs
+    snapshots = measurements.prepare_detection_group(task, inputs.arms, parallel=True)
+    return replace(inputs, detections=dict(zip(inputs.arms, snapshots)))
 
 
 class PosterVioRefinementTests(unittest.TestCase):
@@ -813,25 +901,33 @@ class PosterVioRefinementTests(unittest.TestCase):
 
     def prepared(self, *, features=False):
         if features:
-            with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.helper.feature_tracks):
-                return poster_vio_inputs.prepare_task_inputs(self.inputs)
-        return poster_vio_inputs.prepare_task_inputs(self.inputs)
+            with patch.object(vio_assets, 'track_cameras', side_effect=self.helper.feature_tracks):
+                return poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+        return poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
 
     def test_board_prior_uses_world_vertical_in_local_pose_coordinates(self):
         seed = np.eye(4)
         seed[:3, :3] = Rotation.from_euler('xyz', [.4, -.1, .8]).as_matrix()
         gravity = np.array([0., -9.81, 0.])
-        prior = refinement._board_pose_prior(seed, gravity, True)
+        prior = graph._board_pose_prior(seed, gravity, True)
 
         def cost(world_axis):
             pose = seed.copy()
             pose[:3, :3] = Rotation.from_rotvec(.01 * np.array(world_axis)).as_matrix() @ seed[:3, :3]
             values = gtsam.Values()
-            values.insert(refinement._BOARD_KEY, gtsam.Pose3(pose))
+            values.insert(graph._BOARD_KEY, gtsam.Pose3(pose))
             return prior.error(values)
 
         self.assertLess(cost([1, 0, 0]), 1e-6)
         self.assertGreater(cost([0, 1, 0]), 100.)
+
+    def test_solver_matches_observations_by_arm(self):
+        request, arms, seed = self.prepared()
+        problem = request.problem()
+        original = solve_joint_poster_imu(problem, arms, seed)
+        reordered = solve_joint_poster_imu(replace(problem, observations=problem.observations[::-1]), arms, seed)
+        for arm in problem.arms:
+            np.testing.assert_array_equal(original.trajectories[arm], reordered.trajectories[arm])
 
     def test_tilt_trigger_is_shared_and_holdout_uses_refined_board(self):
         request, arms, seed = self.prepared(features=True)
@@ -840,8 +936,9 @@ class PosterVioRefinementTests(unittest.TestCase):
         for arm in arms:
             tracks = tuple(dict(track, holdout_mask=np.arange(len(track['pixels'])) % 4 == 2)
                            for track in arm.natural_tracks)
-            tilted.append(replace(arm, gravity_m_s2=change @ arm.gravity_m_s2, natural_tracks=tracks,
-                                  parameters=replace(arm.parameters, poster_vio_board_tilt_minimum_gap_s=.01)))
+            tilted.append(replace(arm, gravity_m_s2=change @ arm.gravity_m_s2,
+                                  observation=replace(arm.observation, natural_tracks=tracks),
+                                  parameters=arm.parameters.with_overrides({'backends.poster_vio.board_tilt_minimum_gap_s': .01})))
         result = solve_joint_poster_imu(request.problem(), tuple(tilted), seed)
         self.assertEqual(result.quality.status, 'solved')
         for evidence in result.arm_evidence.values():
@@ -850,7 +947,7 @@ class PosterVioRefinementTests(unittest.TestCase):
             self.assertEqual(evidence['natural_holdout']['status'], 'passed')
             self.assertLess(evidence['natural_holdout']['metrics']['rms_px'], 1.)
         right = tilted[1]
-        tilted[1] = replace(right, parameters=replace(right.parameters, poster_vio_board_tilt_minimum_gap_s=5.))
+        tilted[1] = replace(right, parameters=right.parameters.with_overrides({'backends.poster_vio.board_tilt_minimum_gap_s': 5.}))
         fixed = solve_joint_poster_imu(request.problem(), tuple(tilted), seed)
         for evidence in fixed.arm_evidence.values():
             self.assertFalse(evidence['board_tilt']['applied'])
@@ -861,7 +958,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         pixels[indices] += [150., -100.]
         observation = replace(request.observations[0], tag_corners_px=pixels)
         return replace(request, observations=(observation, request.observations[1])), (
-            replace(arms[0], pixels=pixels), arms[1])
+            replace(arms[0], observation=replace(arms[0].observation, tag_corners_px=pixels)), arms[1])
 
     def test_isolated_bad_tag_is_removed_once_with_original_identity_and_metrics(self):
         request, arms, seed = self.prepared()
@@ -879,9 +976,9 @@ class PosterVioRefinementTests(unittest.TestCase):
     def test_possible_training_support_excludes_holdouts_and_keeps_lenses_separate(self):
         from types import SimpleNamespace
 
-        arm = SimpleNamespace(node_times=np.arange(7.), raw_times=np.array([2., 4.]),
-                              holdout=np.array([True, False]), initialization_mask=np.array([True, True]),
-                              single_tag_mask=np.array([False, False]))
+        tags = SimpleNamespace(times=np.array([2., 4.]), holdout=np.array([True, False]),
+                               initialized=np.array([True, True]), single_tag=np.array([False, False]))
+        arm = SimpleNamespace(initial=SimpleNamespace(node_times=np.arange(7.), tags=tags))
         track = dict(node_indices=np.array([1, 2]), holdout_mask=np.array([True, False]))
         lenses = dict(front=[track] * 2, rear=[track])
         self.assertEqual(poster_vio_inputs._potential_support_gap(arm, lenses), 4.)
@@ -893,25 +990,25 @@ class PosterVioRefinementTests(unittest.TestCase):
         from types import SimpleNamespace
 
         def arm(name):
-            return SimpleNamespace(arm=name, inertial={}, node_times=np.arange(5.), raw_times=np.empty(0),
-                                   holdout=np.empty(0, bool), initialization_mask=np.empty(0, bool),
-                                   single_tag_mask=np.empty(0, bool))
+            tags = SimpleNamespace(times=np.empty(0), holdout=np.empty(0, bool),
+                                   initialized=np.empty(0, bool), single_tag=np.empty(0, bool))
+            return SimpleNamespace(arm=name, initial=SimpleNamespace(inertial={}, node_times=np.arange(5.), tags=tags))
 
         track = dict(node_indices=np.array([2]), holdout_mask=np.array([False]))
-        params = self.inputs.episode.scene.parameters
-        self.assertEqual(params.poster_vio_maximum_position_support_gap_s, 2.)
+        params = self.inputs.episode.scene.parameters.backends.poster_vio
+        self.assertEqual(params.maximum_position_support_gap_s, 2.)
         for count in (2, 3):
             recovered, original = arm('left'), arm('right')
-            recovered.inertial['recovery_trigger'] = dict(acc_bias_norm_m_s2=1.5)
+            recovered.initial.inertial['recovery_trigger'] = dict(acc_bias_norm_m_s2=1.5)
             candidate = deepcopy(original)
             arms, tracked = [recovered, original], [({}, {}), ({}, {})]
             alternative = (dict(front=[track] * count), {})
             with patch.object(poster_vio_inputs, '_prepare_arm', return_value=candidate), \
                     patch.object(poster_vio_inputs, '_track_features', return_value=[alternative]):
                 poster_vio_inputs._recover_partner_coverage(
-                    self.inputs, arms, tracked, [None, None], None, None, None, {}, {})
+                    vio_input(self.inputs, prepare_detections=False), arms, tracked, [(None, None)] * 2, None, None, None, {})
             self.assertIs(arms[1], candidate if count == 3 else original)
-            self.assertEqual(arms[1].inertial['partner_coverage_recovery']['accepted'], count == 3)
+            self.assertEqual(arms[1].initial.inertial['partner_coverage_recovery']['accepted'], count == 3)
 
     def test_recovered_arm_gets_full_joint_fit_before_culling(self):
         request, arms, seed = self.prepared()
@@ -953,7 +1050,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         self.assertLess(bad.arm_evidence['left']['tag_metrics']['rms_px'], 1e-4)
         np.testing.assert_allclose(good.trajectories['left'], bad.trajectories['left'], atol=1e-8)
         with patch.object(publication, 'write_arm_result') as written, self.assertRaisesRegex(ValueError, '质量拒绝'):
-            poster_vio.replay_task(self.inputs, request=bad_request, arms=bad_arms, board_seed=bad_seed)
+            poster_vio.replay_task(vio_input(self.inputs), request=bad_request, arms=bad_arms, board_seed=bad_seed)
         written.assert_not_called()
 
     def test_natural_outlier_removal_preserves_other_camera_and_original_indices(self):
@@ -962,7 +1059,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         pixels = tracks[0]['pixels'].copy()
         pixels[2] += [100., -80.]
         tracks[0] = dict(tracks[0], pixels=pixels)
-        changed = replace(arms[0], natural_tracks=tuple(tracks))
+        changed = replace(arms[0], observation=replace(arms[0].observation, natural_tracks=tuple(tracks)))
         result = solve_joint_poster_imu(request.problem(), (changed, arms[1]), seed)
         self.assertEqual(result.quality.status, 'solved')
         audit = result.arm_evidence['left']['refinement']
@@ -972,22 +1069,22 @@ class PosterVioRefinementTests(unittest.TestCase):
                          sum(len(track['pixels']) for track in tracks if track['camera'] == 'rear'))
 
     def test_cumulative_budgets_do_not_reset_across_rounds(self):
-        request, arms, _ = self.prepared(features=True)
-        item, observation = arms[0], request.observations[0]
-        selection = refinement.initial_selection(item)
+        _, arms, _ = self.prepared(features=True)
+        item = arms[0]
+        selection = observation_selection.initial_selection(item)
         evidence = dict(tag_observation_rms_px=np.zeros(np.count_nonzero(selection['tags'])),
-            natural_residuals=[dict(key=list(refinement.track_key(track)), errors_px=np.zeros(len(track['pixels'])))
+            natural_residuals=[dict(key=list(track_key(track)), errors_px=np.zeros(len(track['pixels'])))
                                for track in item.natural_tracks])
         # Front has 33 original pixels: floor(.15 * 33) = 4 removals total.
         front = next(row for row in evidence['natural_residuals'] if row['key'] == ['front', 0])
         front['errors_px'][2:5] = 100.
-        first, decision = refinement.propose_cull(item, observation, selection, evidence)
+        first, decision = observation_selection.propose_cull(item, selection, evidence)
         self.assertEqual(decision['status'], 'refine')
         for row in evidence['natural_residuals']:
             key = tuple(row['key'])
             row['errors_px'] = np.zeros(np.count_nonzero(first['tracks'][key]))
         front['errors_px'][1:3] = 100.
-        _, decision = refinement.propose_cull(item, observation, first, evidence)
+        _, decision = observation_selection.propose_cull(item, first, evidence)
         self.assertEqual(decision['status'], 'rejected')
         self.assertIn('front_natural_count_budget', decision['reasons'])
 
@@ -996,11 +1093,11 @@ class PosterVioRefinementTests(unittest.TestCase):
         tracks = [dict(track, holdout_mask=np.arange(len(track['pixels'])) % 4 == 2)
                   for track in arms[0].natural_tracks]
         bad = tracks[0]
-        self.assertEqual(refinement.track_key(bad), ('front', 0))
+        self.assertEqual(track_key(bad), ('front', 0))
         pose = arms[0].seed_poses[bad['node_indices'][0]]
         camera_pose = pose @ np.linalg.inv(arms[0].natural_cameras['front'].T_cam_imu)
         bad['initial_point_m'] = (camera_pose @ [0., 0., -10., 1.])[:3]
-        changed = replace(arms[0], natural_tracks=tuple(tracks))
+        changed = replace(arms[0], observation=replace(arms[0].observation, natural_tracks=tuple(tracks)))
         result = solve_joint_poster_imu(request.problem(), (changed, arms[1]), seed)
         self.assertEqual(result.quality.status, 'solved')
         left = result.arm_evidence['left']
@@ -1016,7 +1113,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         # The recovery must fail closed if that camera cannot still be tested.
         without_holdout = tuple(dict(track, holdout_mask=np.zeros(len(track['pixels']), dtype=bool))
                                 if track['camera'] == 'front' else track for track in tracks)
-        result = solve_joint_poster_imu(request.problem(), (replace(changed, natural_tracks=without_holdout), arms[1]), seed)
+        result = solve_joint_poster_imu(request.problem(), (replace(changed, observation=replace(changed.observation, natural_tracks=without_holdout)), arms[1]), seed)
         self.assertEqual(result.quality.status, 'rejected')
         first = result.arm_evidence['left']['refinement']['rounds'][0]
         self.assertFalse(first['applied'])
@@ -1037,7 +1134,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         def capture(video, streams, **kwargs):
             calls.append((video.stem, streams))
             return {'front': (), 'rear': ()}
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=capture):
+        with patch.object(vio_assets, 'track_cameras', side_effect=capture):
             _, arms, _ = self.prepared()
         for (arm, streams), item in zip(calls, arms):
             rear = next(stream for stream in streams if stream.camera == 'rear')
@@ -1055,19 +1152,20 @@ class PosterVioRefinementTests(unittest.TestCase):
         changed = tuple(replace(item, tag_holdout_mask=None) for item in arms)
         result = solve_joint_poster_imu(request.problem(), changed, seed)
         self.assertEqual(result.arm_evidence['left']['holdout']['status'], 'not_prepared')
-        parameters = replace(self.inputs.episode.scene.parameters, poster_vio_minimum_tag_frames=100)
-        mask = refinement.select_holdout(request.observations[0].times_s, parameters)
+        parameters = self.inputs.episode.scene.parameters.with_overrides({
+            'backends.poster_vio.minimum_training_observation_times': 100})
+        mask = observation_selection.select_holdout_frames(request.observations[0].times_s, parameters)
         self.assertFalse(mask.any())
         for stride, expected in ((0, 'disabled'), (5, 'insufficient_evidence')):
             changed = tuple(replace(item, tag_holdout_mask=np.zeros(len(item.pixels), dtype=bool),
-                parameters=replace(item.parameters, poster_vio_holdout_stride=stride)) for item in arms)
+                parameters=item.parameters.with_overrides({'backends.poster_vio.holdout.stride': stride})) for item in arms)
             result = solve_joint_poster_imu(request.problem(), changed, seed)
             self.assertEqual(result.arm_evidence['left']['holdout']['status'], expected)
 
     def test_replayed_holdout_cannot_remove_endpoints_or_create_training_gaps(self):
         # The gap-rejection contract uses a strict policy, independently of local/default tuning.
-        self.inputs.episode.scene.parameters = replace(
-            self.inputs.episode.scene.parameters, poster_vio_maximum_observation_gap_s=.5)
+        self.inputs.episode.scene.parameters = self.inputs.episode.scene.parameters.with_overrides({
+            'backends.poster_vio.maximum_observation_gap_s': .5})
         request, arms, seed = self.prepared()
         nodes = np.unique(arms[0].tag_indices)
         for removed_nodes, reason in ((nodes[:1], '首尾'), (nodes[3:7], '时间覆盖')):
@@ -1078,20 +1176,20 @@ class PosterVioRefinementTests(unittest.TestCase):
     def test_holdout_selection_respects_whole_frames_local_gaps_and_training_capacity(self):
         parameters = self.inputs.episode.scene.parameters
         times = np.repeat(np.arange(17) * .1, 3)
-        held = refinement.select_holdout(times, parameters)
+        held = observation_selection.select_holdout_frames(times, parameters)
         np.testing.assert_array_equal(np.flatnonzero(held.reshape(-1, 3).all(axis=1)), [4, 9, 14])
         self.assertEqual(np.count_nonzero(held), 9)
-        limited = replace(parameters, poster_vio_minimum_tag_frames=16)
-        held = refinement.select_holdout(times, limited)
+        limited = parameters.with_overrides({'backends.poster_vio.minimum_training_observation_times': 16})
+        held = observation_selection.select_holdout_frames(times, limited)
         self.assertEqual(np.count_nonzero(held), 3)
-        strict = replace(parameters, poster_vio_maximum_observation_gap_s=.15)
-        self.assertFalse(refinement.select_holdout(times, strict).any())
+        strict = parameters.with_overrides({'backends.poster_vio.maximum_observation_gap_s': .15})
+        self.assertFalse(observation_selection.select_holdout_frames(times, strict).any())
 
     def test_round_limit_stops_without_applying_more_candidates(self):
         request, arms, seed = self.prepared()
         request, arms = self.corrupted_tags(request, arms, [5])
-        changed = tuple(replace(item, parameters=replace(item.parameters,
-                        poster_vio_maximum_cull_rounds=0)) for item in arms)
+        changed = tuple(replace(item, parameters=item.parameters.with_overrides(
+                        {'backends.poster_vio.culling.maximum_rounds': 0})) for item in arms)
         result = solve_joint_poster_imu(request.problem(), changed, seed)
         audit = result.arm_evidence['left']['refinement']
         self.assertEqual(result.quality.status, 'rejected')
@@ -1101,7 +1199,7 @@ class PosterVioRefinementTests(unittest.TestCase):
 
     def test_round_limit_allows_only_one_extra_solve_for_one_natural_track(self):
         request, arms, seed = self.prepared()
-        arms = tuple(replace(item, parameters=replace(item.parameters, poster_vio_maximum_cull_rounds=1))
+        arms = tuple(replace(item, parameters=item.parameters.with_overrides({'backends.poster_vio.culling.maximum_rounds': 1}))
                      for item in arms)
         natural = dict(kind='natural', camera='rear', track_id=7)
         cases = (
@@ -1111,7 +1209,7 @@ class PosterVioRefinementTests(unittest.TestCase):
             ('tag observation', [[natural], [dict(kind='tag')]], 'rejected', False, 2),
         )
         for name, rounds, expected, extended, solves in cases:
-            def propose(item, observation, selection, evidence, *, poses):
+            def propose(item, selection, evidence, *, poses):
                 removed = next(remaining) if item.arm == 'right' else []
                 return selection, dict(status='refine' if removed else 'clean', removed=removed,
                                        natural_recovery_cameras=[])
@@ -1129,17 +1227,15 @@ class PosterVioRefinementTests(unittest.TestCase):
                     self.assertFalse(audit['rounds'][-1]['applied'])
 
     def test_nonfinite_holdout_projection_cannot_pass_comparisons(self):
-        from umi.reconstruction.backends.poster_vio import solver
-
         request, arms, seed = self.prepared()
-        project = solver.project_observations
+        project = observation_quality.project_observations
         held_count = int(np.count_nonzero(arms[0].tag_holdout_mask))
         def nonfinite_holdout(board, cameras, points, model):
             prediction, camera_points = project(board, cameras, points, model)
             if len(points) == held_count:
                 prediction[:] = np.nan
             return prediction, camera_points
-        with patch.object(solver, 'project_observations', side_effect=nonfinite_holdout), \
+        with patch.object(observation_quality, 'project_observations', side_effect=nonfinite_holdout), \
                 self.assertRaisesRegex(ValueError, '留出投影'):
             solve_joint_poster_imu(request.problem(), arms, seed)
 
@@ -1193,6 +1289,30 @@ class FeatureGeometryTests(unittest.TestCase):
             else:
                 np.testing.assert_allclose(row, expected, atol=1e-8)
 
+    def test_shared_triangulation_preserves_parallax_and_conditioning_thresholds(self):
+        depth = 2.
+        point = np.array([0., 0., depth])
+        for name, threshold, angle in (
+            ('parallax', .5, np.deg2rad(.5)),
+            ('condition', 0., 2 * np.arctan(.001)),
+        ):
+            for scale, accepted in ((.9999, False), (1.0001, True)):
+                with self.subTest(gate=name, scale=scale):
+                    poses = np.repeat(np.eye(4)[None], 2, axis=0)
+                    poses[1, 0, 3] = depth * np.tan(angle * scale)
+                    nodes = np.arange(2)
+                    pixels = self.model.project(point - poses[:, :3, 3])
+                    single = triangulate_track(nodes, pixels, poses, np.eye(4), self.model,
+                                               minimum_parallax_deg=threshold)
+                    batch, = triangulate_batch([dict(node_indices=nodes, pixels=pixels)], poses,
+                                               np.eye(4), self.model, minimum_parallax_deg=threshold)
+                    if accepted:
+                        np.testing.assert_allclose(single, point, atol=1e-8)
+                        np.testing.assert_allclose(batch, point, atol=1e-8)
+                    else:
+                        self.assertIsNone(single)
+                        self.assertTrue(np.isnan(batch).all())
+
     def test_descriptor_revisit_also_requires_metric_position_and_time_consistency(self):
         point = np.array([.1, .05, 2.])
         bank = {3: dict(initial_point_m=point, descriptor=np.zeros(32, dtype=np.uint8), last_time_s=0.),
@@ -1204,13 +1324,12 @@ class FeatureGeometryTests(unittest.TestCase):
         self.assertEqual(match_revisits(pixels, descriptors, bank, np.eye(4), self.model, 6., maximum_gap_s=5.), {})
 
     def test_decoded_pts_rounding_does_not_reopen_a_track_on_its_last_node(self):
-        from umi.reconstruction.backends.poster_vio.frontend import _FeatureTracker
-        from umi.scene.collection.configuration import load_scene_parameters
+        from umi.reconstruction.backends.poster_vio.track import _FeatureTracker
 
         item = FeatureCameraInput('rear', np.array([0]), np.array([1.]), np.array([0]),
                                   np.eye(4)[None], np.eye(4), self.model)
         tracker = _FeatureTracker(item, max_features=10, maximum_tracks=10, minimum_track_length=2,
-                                  maximum_track_length=5, parameters=load_scene_parameters())
+                                  maximum_track_length=5, parameters=load_reconstruction().backends.poster_vio)
         descriptor = np.zeros(32, np.uint8)
         point = np.array([.1, .05, 2.])
         pixel = self.model.project(point[None]).astype(np.float32)
@@ -1218,13 +1337,12 @@ class FeatureGeometryTests(unittest.TestCase):
             tracker.bank[key] = dict(initial_point_m=point, descriptor=value, last_time_s=1.,
                                      node_indices=np.array([0]), pixels=pixel)
         with patch.object(cv2, 'goodFeaturesToTrack', return_value=pixel[:, None]), patch(
-                'umi.reconstruction.backends.poster_vio.frontend.describe', return_value={0: descriptor}):
+                'umi.reconstruction.backends.poster_vio.track.describe', return_value={0: descriptor}):
             tracker.consume(0, np.zeros((1920, 3840), dtype=np.uint8), 1. + 1e-10)
         self.assertEqual(tracker.stats['reassociations'], 0)
 
     def test_natural_holdout_pixels_do_not_enter_landmark_initialization(self):
-        from umi.reconstruction.backends.poster_vio.frontend import FeatureCameraInput, _FeatureTracker
-        from umi.scene.collection.configuration import load_scene_parameters
+        from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, _FeatureTracker
 
         poses = np.tile(np.eye(4), (10, 1, 1))
         poses[:, 0, 3] = np.arange(10) * .04
@@ -1234,7 +1352,7 @@ class FeatureGeometryTests(unittest.TestCase):
         item = FeatureCameraInput('rear', np.arange(10), np.arange(10) * .1, np.arange(10),
                                   poses, np.eye(4), self.model)
         tracker = _FeatureTracker(item, max_features=20, maximum_tracks=20, minimum_track_length=3,
-                                  maximum_track_length=40, parameters=load_scene_parameters())
+                                  maximum_track_length=40, parameters=load_reconstruction().backends.poster_vio)
         tracker.pending = [dict(track_id=0, node_indices=np.arange(10), pixels=pixels,
                                camera='rear', descriptor=None, revisit_count=0)]
         tracker.selected_index = 10
@@ -1257,7 +1375,7 @@ class SpecialistTaskTests(unittest.TestCase):
         pixels = detections.corners_half_px.copy()
         pixels[5] += [150., -100.]
         self.helper.detections['left'] = replace(detections, corners_half_px=pixels)
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         self.assertFalse(arms[0].tag_initialization_mask[5])
         result = solve_joint_poster_imu(request.problem(), arms, seed)
         self.assertEqual(result.quality.status, 'solved')
@@ -1269,7 +1387,7 @@ class SpecialistTaskTests(unittest.TestCase):
             np.testing.assert_array_equal(arrays['tag_initialization_mask'], arms[0].tag_initialization_mask)
 
     def test_single_tag_after_initialization_enters_graph_only_as_training_pixels(self):
-        from umi.reconstruction.backends.poster_vio.solver import initial_selection
+        from umi.reconstruction.backends.poster_vio.observations.selection import initial_selection
 
         detections = self.helper.detections['left']
         sample = detections.sample_indices[-1]
@@ -1277,7 +1395,7 @@ class SpecialistTaskTests(unittest.TestCase):
         usable = detections.usable.copy()
         usable[rows[1:]] = False
         self.helper.detections['left'] = replace(detections, usable=usable)
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         item = arms[0]
         single = item.single_tag_factor_mask
         self.assertEqual(int(single.sum()), 1)
@@ -1293,32 +1411,32 @@ class SpecialistTaskTests(unittest.TestCase):
         pixels[::3] += [150., -100.]
         self.helper.detections['left'] = replace(detections, corners_half_px=pixels)
         with self.assertRaisesRegex(ValueError, '鲁棒初始化'):
-            poster_vio_inputs.prepare_task_inputs(self.inputs)
+            poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
 
     def test_initialization_and_joint_rejection_share_the_original_budget(self):
         detections = self.helper.detections['left']
         pixels = detections.corners_half_px.copy()
         pixels[5] += [150., -100.]
         self.helper.detections['left'] = replace(detections, corners_half_px=pixels)
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         item = arms[0]
-        budget = int(np.ceil(item.parameters.tag_maximum_cull_fraction * np.count_nonzero(~item.tag_holdout_mask)))
+        budget = int(np.ceil(item.parameters.shared.poster.culling.maximum_fraction * np.count_nonzero(~item.tag_holdout_mask)))
         indices = np.flatnonzero(~item.tag_holdout_mask & item.tag_initialization_mask)[::3][:budget]
         pixels = item.pixels.copy()
         pixels[indices] += [150., -100.]
         request = replace(request, observations=(replace(request.observations[0], tag_corners_px=pixels), request.observations[1]))
-        result = solve_joint_poster_imu(request.problem(), (replace(item, pixels=pixels), arms[1]), seed)
+        result = solve_joint_poster_imu(request.problem(), (replace(item, observation=replace(item.observation, tag_corners_px=pixels)), arms[1]), seed)
         self.assertEqual(result.quality.status, 'rejected')
         record = result.arm_evidence['left']['refinement']
         self.assertEqual(record['cumulative_tag_removed'], 1)
         self.assertIn('tag_count_budget', record['rounds'][0]['reasons'])
 
     def test_refinement_warm_starts_remaining_states_and_keeps_time_keys_fixed(self):
-        from umi.reconstruction.backends.poster_vio import solver
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        from umi.reconstruction.backends.poster_vio import solve as solver
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         pixels = arms[0].pixels.copy()
         pixels[5] += [150., -100.]
-        arms = (replace(arms[0], pixels=pixels), arms[1])
+        arms = (replace(arms[0], observation=replace(arms[0].observation, tag_corners_px=pixels)), arms[1])
         request = replace(request, observations=(replace(request.observations[0], tag_corners_px=pixels), request.observations[1]))
         calls = []
         original = solver._solve_once
@@ -1335,13 +1453,13 @@ class SpecialistTaskTests(unittest.TestCase):
                 np.testing.assert_array_equal(grids[name], calls[0][1][name])
 
     def test_short_precull_solve_continues_warm_without_consuming_a_cull_round(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         changed = []
         for item in arms:
             poses = item.seed_poses.copy()
             poses[:, 0, 3] += .01
-            changed.append(replace(item, seed_poses=poses, parameters=replace(
-                item.parameters, poster_vio_precull_iterations=1)))
+            changed.append(replace(item, seed_poses=poses, parameters=item.parameters.with_overrides(
+                {'backends.poster_vio.culling.precull_iterations': 1})))
         result = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
         self.assertEqual(result.quality.status, 'solved')
         records = result.arm_evidence['left']['refinement']['rounds']
@@ -1351,11 +1469,11 @@ class SpecialistTaskTests(unittest.TestCase):
         self.assertFalse(any(record['applied'] for record in records))
 
     def test_short_precull_budget_matches_long_precull_solution(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
-        long_arms = tuple(replace(item, parameters=replace(
-            item.parameters, poster_vio_precull_iterations=8)) for item in arms)
-        short_arms = tuple(replace(item, parameters=replace(
-            item.parameters, poster_vio_precull_iterations=3)) for item in arms)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+        long_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
+            {'backends.poster_vio.culling.precull_iterations': 8})) for item in arms)
+        short_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
+            {'backends.poster_vio.culling.precull_iterations': 3})) for item in arms)
         long = solve_joint_poster_imu(request.problem(), long_arms, seed)
         short = solve_joint_poster_imu(request.problem(), short_arms, seed)
         self.assertEqual(long.quality.status, 'solved')
@@ -1366,13 +1484,13 @@ class SpecialistTaskTests(unittest.TestCase):
             np.testing.assert_allclose(short.trajectories[arm], long.trajectories[arm], atol=1e-8)
 
     def test_natural_holdout_corruption_rejects_without_changing_training_solution(self):
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.helper.feature_tracks):
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.helper.feature_tracks):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         changed = []
         for item in arms:
             tracks = tuple(dict(track, holdout_mask=np.arange(len(track['pixels'])) % 4 == 2)
                            for track in item.natural_tracks)
-            changed.append(replace(item, natural_tracks=tracks))
+            changed.append(replace(item, observation=replace(item.observation, natural_tracks=tracks)))
         good = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
         self.assertEqual(good.quality.status, 'solved')
         self.assertEqual(good.arm_evidence['left']['natural_holdout']['status'], 'passed')
@@ -1381,7 +1499,7 @@ class SpecialistTaskTests(unittest.TestCase):
             pixels = track['pixels'].copy()
             pixels[track['holdout_mask']] += [60., -40.]
             tracks.append(dict(track, pixels=pixels))
-        changed[0] = replace(changed[0], natural_tracks=tuple(tracks))
+        changed[0] = replace(changed[0], observation=replace(changed[0].observation, natural_tracks=tuple(tracks)))
         bad = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
         self.assertEqual(bad.quality.status, 'rejected')
         self.assertEqual(bad.arm_evidence['left']['natural_holdout']['status'], 'rejected')
@@ -1389,15 +1507,15 @@ class SpecialistTaskTests(unittest.TestCase):
             np.testing.assert_allclose(good.trajectories[arm], bad.trajectories[arm], atol=1e-8)
 
     def test_track_observation_cap_is_numerically_equivalent_on_synthetic_scene(self):
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.helper.feature_tracks):
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.helper.feature_tracks):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         capped_arms, capped_observations = [], []
         for arm, observation in zip(arms, request.observations):
             tracks = []
             for track in arm.natural_tracks:
                 nodes, pixels = subsample_observations(track['node_indices'], track['pixels'], 8)
                 tracks.append(dict(track, node_indices=nodes, pixels=pixels))
-            capped_arms.append(replace(arm, natural_tracks=tuple(tracks)))
+            capped_arms.append(replace(arm, observation=replace(arm.observation, natural_tracks=tuple(tracks))))
             capped_observations.append(replace(observation, natural_tracks=tuple(tracks)))
         capped_request = replace(request, observations=tuple(capped_observations))
         full = solve_joint_poster_imu(request.problem(), arms, seed)
@@ -1413,7 +1531,7 @@ class SpecialistTaskTests(unittest.TestCase):
             np.testing.assert_allclose(capped.trajectories[arm], full.trajectories[arm], atol=1e-6)
 
     def test_keyframes_and_conditional_recovery_match_dense_accelerated_motion(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         changed, observations, truths = [], [], {}
         for item, observation in zip(arms, request.observations):
             times = np.unique(np.round(np.r_[np.linspace(item.times_s[0], item.times_s[-1], 121),
@@ -1429,14 +1547,15 @@ class SpecialistTaskTests(unittest.TestCase):
             imu[:, 4] = acceleration
             velocity = np.column_stack((.12 + acceleration * times, np.zeros((len(times), 2))))
             velocity = velocity @ self.helper.board_pose[:3, :3]
-            changed.append(replace(item, times_s=times, seed_poses=body, seed_velocities=velocity,
-                tag_indices=indices, pixels=pixels, imu=imu))
-            observations.append(replace(observation, tag_corners_px=pixels))
+            obs = replace(observation, tag_corners_px=pixels)
+            changed.append(replace(item, observation=obs, times_s=times, seed_poses=body, seed_velocities=velocity,
+                tag_indices=indices, imu=imu))
+            observations.append(obs)
             truths[item.arm] = body
         request = replace(request, observations=tuple(observations))
         sparse = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
-        dense_arms = tuple(replace(item, parameters=replace(item.parameters,
-            poster_vio_keyframe_maximum_dt_s=0.)) for item in changed)
+        dense_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
+            {'backends.poster_vio.keyframes.maximum_dt_s': 0.})) for item in changed)
         dense = solve_joint_poster_imu(request.problem(), dense_arms, seed)
         self.assertEqual(sparse.quality.status, 'solved')
         for item in changed:
@@ -1497,11 +1616,11 @@ class PosterVioWorkflowTests(unittest.TestCase):
                                   recording_refs={arm: dict(sha256=arm) for arm in paths},
                                   session=SimpleNamespace(name='batch'))
         self.inputs = TaskInputs(episode, recordings, dict(left=0., right=.12), self.root / 'run',
-                                None, None, SimpleNamespace(write=lambda *a, **k: None), backend_services=routing.backend_services())
+                                None, None, SimpleNamespace(write=lambda *a, **k: None))
         self.inputs.directory.mkdir()
         self.patch_prepare = patch.object(measurements, 'prepare_detections', side_effect=self.prepare_detections)
-        self.patch_detection = patch.object(poster_vio_inputs.detection, 'cached', side_effect=self.detect)
-        self.patch_frontend = patch.object(poster_vio_inputs, 'track_cameras', return_value={'front': (), 'rear': ()})
+        self.patch_detection = patch.object(detection, 'cached', side_effect=self.detect)
+        self.patch_frontend = patch.object(vio_assets, 'track_cameras', return_value={'front': (), 'rear': ()})
         for patched in (self.patch_prepare, self.patch_detection, self.patch_frontend):
             patched.start()
             self.addCleanup(patched.stop)
@@ -1515,7 +1634,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
         cache = layout.metadata(episode.root, 'cache/environment_tags') / arm
         report = self.detect(episode.recordings[arm], cache)
         board = tag_board.load(episode.scene.tag_layout)
-        return poster_vio_inputs.detection.DetectionSnapshot(cache, board, self.detections[arm], report)
+        return detection.DetectionSnapshot(cache, board, self.detections[arm], report)
 
     def detect(self, video, cache, *args, **kwargs):
         observations = self.detections[video.stem]
@@ -1523,12 +1642,43 @@ class PosterVioWorkflowTests(unittest.TestCase):
         np.savez_compressed(cache / 'observations.npz', **observations.__dict__)
         return {}
 
+    def test_arm_seed_uses_observations_without_a_run_directory(self):
+        from umi.core.geometry import imu_from_camera
+        from umi.core.timing import video_to_imu_seconds
+        from umi.perception.poster.geometry import camera_model
+        from umi.reconstruction.backends.poster_vio.initialize import seed_arm
+        from umi.reconstruction.backends.poster_vio.models import NaturalCamera
+
+        inputs = vio_input(self.inputs, prepare_detections=False)
+        board = tag_board.load(inputs.tag_layout)
+        recording = inputs.recordings['left']
+        measured = recording.camera.measurements['rear']
+        rear = NaturalCamera(np.linalg.inv(imu_from_camera(measured)), camera_model(measured))
+        times = video_to_imu_seconds(recording.video_times_s,
+                                    recording.camera.measurements['front']['cam_time_offset_ns'])
+
+        with patch.object(Path, 'open', side_effect=AssertionError('seed must use in-memory observations')):
+            initial = seed_arm('left', self.detections['left'], board, recording.imu, times, rear,
+                               inputs.parameters, inputs.fusion, rear_offset_ns=measured['cam_time_offset_ns'],
+                               keyframe_maximum_dt_s=inputs.options.keyframes.maximum_dt_s)
+
+        self.assertFalse((inputs.directory / 'poster_vio').exists())
+        np.testing.assert_array_equal(initial.node_times[initial.tag_indices], initial.tags.times)
+        self.assertTrue(np.isfinite(initial.poses).all())
+
     def test_two_arms_arbitrary_poster_and_front_time_offset_recover_metric_poses(self):
         messages = []
         with patch.object(self.inputs.console, 'write', side_effect=lambda message, **kwargs: messages.append(message)):
-            request, arms, board_seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+            request, arms, board_seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+        events = []
+
+        def progress(event, **details):
+            events.append((event, details))
+            messages.append(poster_vio._solver_message(event, details))
+
         with patch.object(refinement, '_recover_final_states', wraps=refinement._recover_final_states) as recover:
-            result = solve_joint_poster_imu(request.problem(), arms, board_seed, progress=messages.append)
+            result = solve_joint_poster_imu(request.problem(), arms, board_seed, progress=progress)
+        self.assertTrue(any(event == 'iteration' and 'error_after' in details for event, details in events))
         recover.assert_called_once()
         self.assertEqual([message for message in messages if message.startswith('VIO 阶段')], [
             'VIO 阶段 · 准备每手初值', 'VIO 阶段 · 组装视觉观测', 'VIO 阶段 · 冻结求解输入',
@@ -1550,7 +1700,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
         inputs = replace(self.inputs, arm_cpu_sets={'left': '0', 'right': '1'})
         parameters = inputs.episode.scene.parameters
         self.addCleanup(setattr, inputs.episode.scene, 'parameters', parameters)
-        inputs.episode.scene.parameters = replace(parameters, poster_vio_front_map_enabled=True)
+        inputs.episode.scene.parameters = parameters.with_overrides({'backends.poster_vio.front_map.enabled': True})
         started = Event()
         stopped = []
 
@@ -1558,38 +1708,39 @@ class PosterVioWorkflowTests(unittest.TestCase):
             started.set()
             stopped.append(cancel_event.wait(timeout=5))
 
-        def detect(*args):
+        def detect(*args, **kwargs):
             self.assertTrue(started.wait(timeout=5))
             raise KeyboardInterrupt
 
-        with patch.object(poster_vio_inputs.front_map, 'build_and_localize', side_effect=build), \
-                patch.object(poster_vio_inputs, '_detect', side_effect=detect), self.assertRaises(KeyboardInterrupt):
-            poster_vio_inputs.prepare_task_inputs(inputs)
+        with patch.object(vio_assets, 'build_front_map', side_effect=build), \
+                patch.object(measurements, 'prepare_detection_group', side_effect=detect), self.assertRaises(KeyboardInterrupt):
+            routing._run_poster_vio(inputs, routing.MapSelection.without_map())
         self.assertEqual(stopped, [True, True])
         self.assertFalse((inputs.directory / 'poster_vio/inputs.json').exists())
 
     def test_optional_orb_execution_failure_keeps_frozen_base_inputs(self):
-        from umi.perception.models import OrbUnavailable, ProcessingError
+        from umi.infra.execution import ProcessingError
+        from umi.perception.orb.slam import OrbUnavailable
 
         scene = self.inputs.episode.scene
-        scene.parameters = replace(scene.parameters, poster_vio_front_map_enabled=True)
+        scene.parameters = scene.parameters.with_overrides({'backends.poster_vio.front_map.enabled': True})
         failure = OrbUnavailable('建图', 'fixture crashed', category='engine_failed', return_code=124)
-        with patch.object(poster_vio_inputs.front_map, 'prepare', side_effect=failure):
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        with patch.object(vio_assets, 'prepare_front_map', side_effect=failure):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         self.assertTrue(request.front_map_selection['retry_preparation'])
         self.assertEqual(request.front_map_selection['preparation_failures'][0]['return_code'], 124)
         self.assertFalse(any(item.front_maps for item in arms))
         self.assertEqual(solve_joint_poster_imu(request.problem(), arms, seed).quality.status, 'solved')
-        with patch.object(poster_vio_inputs.front_map, 'prepare', side_effect=ProcessingError('定位', 'malformed CSV')):
+        with patch.object(vio_assets, 'prepare_front_map', side_effect=ProcessingError('定位', 'malformed CSV')):
             with self.assertRaisesRegex(ProcessingError, 'malformed CSV'):
-                poster_vio_inputs.prepare_task_inputs(self.inputs)
+                poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
 
     def test_collection_switch_skips_kit_base_tag_assets(self):
         for index, arm in enumerate(('left', 'right'), start=2):
             self.inputs.recordings[arm].camera.base_tag = dict(
                 id=index, size_mm=13.0, dictionary='DICT_4X4_100')
         self.inputs.episode.scene.poster_vio_base_tag_enabled = False
-        request, _, _ = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, _, _ = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         self.assertEqual(request.base_tag_specs, {})
         for arm in ('left', 'right'):
             self.assertFalse((self.inputs.directory / f'poster_vio/{arm}/base_tag_observations.npz').exists())
@@ -1602,28 +1753,36 @@ class PosterVioWorkflowTests(unittest.TestCase):
             return object(), None, None
 
         with patch.object(publication, 'write_arm_result', side_effect=write):
-            solved = poster_vio.execute_task(self.inputs)
+            solved = poster_vio.execute_task(vio_input(self.inputs))
             self.assertFalse(written)
             result = publication.write_backend_result(self.inputs, solved)
         self.assertEqual(set(result.tracks), {'left', 'right'})
-        self.assertEqual(result.coordinate_record['reconstruction_backend'], 'poster_vio')
+        self.assertEqual(result.coordinates.backend, 'poster_vio')
+        self.assertEqual(result.coordinates.axes, 'poster_plane')
+        expected_gravity = self.board_pose[:3, :3].T @ [0., 0., -9.81]
+        expected_transform = poster_plane_frame_transform(
+            tag_board.load().sheet_size_m, gravity_in_board=expected_gravity)
+        np.testing.assert_allclose(result.coordinates.T_output_board, expected_transform, atol=1e-6)
         for arm, trajectory in written.items():
             recording = self.inputs.recordings[arm]
             expected_times = recording.video_times_s + .023
-            expected = np.linalg.inv(self.board_pose) @ self.poses(arm, expected_times)
+            expected = expected_transform @ np.linalg.inv(self.board_pose) @ self.poses(arm, expected_times)
             np.testing.assert_allclose(trajectory.T_reference_imu, expected, atol=1e-5)
+            np.testing.assert_allclose(
+                trajectory.evidence['poster_vio']['gravity_output_m_s2'],
+                expected_transform[:3, :3] @ expected_gravity, atol=1e-5)
             self.assertFalse(trajectory.tracked.any())
             self.assertFalse(trajectory.front_tracked.any())
             self.assertEqual(trajectory.evidence['environment_poster']['status'], 'fused')
 
     def test_map_quality_failure_reuses_both_frozen_arms_and_preserves_diagnostics(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         enhanced = tuple(replace(item, front_maps=(object(),)) for item in arms)
         baseline = solve_joint_poster_imu(request.problem(), arms, seed)
         rejected = replace(baseline, quality=replace(baseline.quality, status='rejected'))
         with patch.object(poster_vio, '_run_solver', side_effect=[rejected, baseline]) as solve, \
              patch.object(publication, 'write_arm_result', return_value=(object(), None, None)) as write:
-            result = poster_vio.replay_task(self.inputs, request=request, arms=enhanced, board_seed=seed)
+            result = poster_vio.replay_task(vio_input(self.inputs), request=request, arms=enhanced, board_seed=seed)
             publication.write_backend_result(self.inputs, result)
         self.assertEqual(write.call_count, 2)
         retry_arms = solve.call_args_list[1].args[2]
@@ -1632,41 +1791,41 @@ class PosterVioWorkflowTests(unittest.TestCase):
             self.assertIs(retry.imu, original.imu)
             self.assertIs(retry.pixels, original.pixels)
         directory = self.inputs.directory / 'poster_vio'
-        self.assertEqual(result.coordinate_record['front_map_selection']['selected'], 'without_front_maps')
+        self.assertEqual(result.evidence['front_map_selection']['selected'], 'without_front_maps')
         self.assertEqual(json.loads((directory/'front_map_attempt.json').read_text())['quality']['status'], 'rejected')
         self.assertEqual(json.loads((directory/'quality.json').read_text())['quality']['status'], 'solved')
         with patch.object(poster_vio, '_run_solver', side_effect=[rejected, rejected]) as solve, \
              patch.object(publication, 'write_arm_result') as write, self.assertRaises(poster_vio.PosterVioQualityError):
-            poster_vio.replay_task(self.inputs, request=request, arms=enhanced, board_seed=seed)
+            poster_vio.replay_task(vio_input(self.inputs), request=request, arms=enhanced, board_seed=seed)
         write.assert_not_called()
         self.assertEqual(solve.call_count, 2)
         self.assertIsNone(json.loads((directory/'front_map_selection.json').read_text())['selected'])
 
     def test_replay_publishes_both_arms_without_recomputing_observations(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         with patch.object(poster_vio, 'prepare_task_inputs', side_effect=AssertionError('must use frozen inputs')), \
              patch.object(publication, 'write_arm_result', return_value=(object(), None, None)) as write:
-            solved = poster_vio.replay_task(self.inputs, request=request, arms=arms, board_seed=seed)
+            solved = poster_vio.replay_task(vio_input(self.inputs), request=request, arms=arms, board_seed=seed)
             result = publication.write_backend_result(self.inputs, solved)
 
         self.assertEqual(set(result.tracks), {'left', 'right'})
-        self.assertEqual(result.coordinate_record['reconstruction_backend'], 'poster_vio')
+        self.assertEqual(result.coordinates.backend, 'poster_vio')
         self.assertEqual([call.args[1] for call in write.call_args_list], ['left', 'right'])
 
     def test_route_rejects_partial_replay_and_bad_second_arm_before_writing(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         with self.assertRaisesRegex(ValueError, '一起提供'):
-            poster_vio.replay_task(self.inputs, request=None, arms=arms, board_seed=seed)
+            poster_vio.replay_task(vio_input(self.inputs), request=None, arms=arms, board_seed=seed)
         bad_arm = replace(arms[1], times_s=arms[1].times_s + .1)
         with patch.object(publication, 'write_arm_result') as write, self.assertRaises(ValueError):
-            poster_vio.replay_task(self.inputs, request=request, arms=(arms[0], bad_arm), board_seed=seed)
+            poster_vio.replay_task(vio_input(self.inputs), request=request, arms=(arms[0], bad_arm), board_seed=seed)
         write.assert_not_called()
 
     def test_invalid_imu_cannot_be_hidden_by_clipping_observations(self):
         recording = self.inputs.recordings['left']
         self.inputs.recordings['left'] = SimpleNamespace(**(recording.__dict__ | {'imu': recording.imu[100:]}))
         with self.assertRaisesRegex(ValueError, '曝光'):
-            poster_vio_inputs.prepare_task_inputs(self.inputs)
+            poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
 
     def feature_tracks(self, video, streams, **kwargs):
         result = {}
@@ -1685,8 +1844,8 @@ class PosterVioWorkflowTests(unittest.TestCase):
         return result
 
     def test_arm_and_camera_landmarks_with_identical_ids_stay_in_separate_namespaces(self):
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.feature_tracks):
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.feature_tracks):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         solved = solve_joint_poster_imu(request.problem(), arms, seed)
         self.assertEqual(solved.quality.status, 'solved')
         for arm in request.arms:
@@ -1706,9 +1865,14 @@ class PosterVioWorkflowTests(unittest.TestCase):
         def write(inputs, arm, trajectory, coordinate):
             written[arm] = trajectory
             return object(), None, None
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.feature_tracks), \
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.feature_tracks), \
                 patch.object(publication, 'write_arm_result', side_effect=write):
-            poster_vio.execute_task(self.inputs)
+            result = poster_vio.execute_task(vio_input(self.inputs))
+        self.assertEqual(result.coordinates.axes, 'poster_plane')
+        expected_transform = poster_plane_frame_transform(
+            tag_board.load().sheet_size_m,
+            gravity_in_board=self.board_pose[:3, :3].T @ [0., 0., -9.81],
+        )
         for arm, trajectory in written.items():
             self.assertTrue(trajectory.front_tracked.any())
             self.assertFalse(trajectory.front_tracked.all())
@@ -1716,7 +1880,8 @@ class PosterVioWorkflowTests(unittest.TestCase):
             provenance = trajectory.evidence['frame_provenance']
             self.assertTrue(any('front' in row['visual_lenses'] for row in provenance))
             self.assertTrue(any('rear' in row['visual_lenses'] for row in provenance))
-            expected = np.linalg.inv(self.board_pose) @ self.poses(arm, self.inputs.recordings[arm].video_times_s + .023)
+            expected = expected_transform @ np.linalg.inv(self.board_pose) @ self.poses(
+                arm, self.inputs.recordings[arm].video_times_s + .023)
             np.testing.assert_allclose(trajectory.T_reference_imu, expected, atol=1e-5)
 
     def test_rear_features_never_become_front_support(self):
@@ -1728,9 +1893,9 @@ class PosterVioWorkflowTests(unittest.TestCase):
             written[arm] = trajectory
             return object(), None, None
 
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=rear_only), \
+        with patch.object(vio_assets, 'track_cameras', side_effect=rear_only), \
                 patch.object(publication, 'write_arm_result', side_effect=write):
-            poster_vio.execute_task(self.inputs)
+            poster_vio.execute_task(vio_input(self.inputs))
         for trajectory in written.values():
             self.assertTrue(trajectory.tracked.any())
             self.assertFalse(trajectory.front_tracked.any())
@@ -1738,18 +1903,18 @@ class PosterVioWorkflowTests(unittest.TestCase):
                                 for row in trajectory.evidence['frame_provenance']))
 
     def test_replay_rejects_front_extrinsic_inconsistent_with_frozen_camera(self):
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=self.feature_tracks):
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.feature_tracks):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         cameras = dict(arms[0].natural_cameras)
         changed_ext = cameras['front'].T_cam_imu.copy()
         changed_ext[0, 3] += .02
         cameras['front'] = replace(cameras['front'], T_cam_imu=changed_ext)
         bad_arm = replace(arms[0], natural_cameras=cameras)
         with self.assertRaisesRegex(ValueError, 'front.*标定'):
-            poster_vio.replay_task(self.inputs, request=request, arms=(bad_arm, arms[1]), board_seed=seed)
+            poster_vio.replay_task(vio_input(self.inputs), request=request, arms=(bad_arm, arms[1]), board_seed=seed)
 
     def test_request_natural_tracks_are_validated_even_when_not_on_arm_input(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         invalid_tracks = (
             dict(track_id=1, node_indices=np.array([0., .5]), pixels=np.zeros((2, 2)), initial_point_m=np.ones(3)),
             dict(track_id=1.5, node_indices=np.array([0, 2]), pixels=np.zeros((2, 2)), initial_point_m=np.ones(3)),
@@ -1762,7 +1927,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
                 solve_joint_poster_imu(changed.problem(), arms, seed)
 
     def test_gyro_and_bad_imu_contracts_fail_before_gtsam(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         for imu in (np.empty((0, 7)), np.full_like(arms[0].imu, np.nan), arms[0].imu[::-1]):
             with self.subTest(imu_shape=imu.shape), self.assertRaisesRegex(ValueError, 'IMU'):
                 solve_joint_poster_imu(request.problem(), (replace(arms[0], imu=imu), arms[1]), seed)
@@ -1773,14 +1938,15 @@ class PosterVioWorkflowTests(unittest.TestCase):
         imu[:, 4:7] = Rotation.from_euler('x', 30., degrees=True).apply(imu[:, 4:7])
         self.inputs.recordings['right'] = SimpleNamespace(**(recording.__dict__ | {'imu': imu}))
         with self.assertRaisesRegex(ValueError, '重力方向'):
-            poster_vio_inputs.prepare_task_inputs(self.inputs)
+            poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
 
     def test_finite_optimizer_output_does_not_bypass_pixel_quality_gate(self):
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         pixels = arms[0].pixels.copy()
         pixels[5] += [150., -100.]
-        changed_arm = replace(arms[0], pixels=pixels, parameters=replace(
-            arms[0].parameters, poster_vio_maximum_cull_rounds=0))
+        changed_arm = replace(arms[0], observation=replace(arms[0].observation, tag_corners_px=pixels),
+                              parameters=arms[0].parameters.with_overrides(
+            {'backends.poster_vio.culling.maximum_rounds': 0}))
         changed_request = replace(request, observations=(replace(request.observations[0], tag_corners_px=pixels),
                                                          request.observations[1]))
         solved = solve_joint_poster_imu(changed_request.problem(), (changed_arm, arms[1]), seed)
@@ -1792,10 +1958,10 @@ class PosterVioPublicationTests(unittest.TestCase):
     def test_no_map_workflow_publication_reuse_viewer_and_atomic_failure(self):
         from test_poster import PosterIndependentWorkflowTests
 
-        from umi.apps.viewer import maps
-        from umi.scene import run as workflow
+        from umi.viewer import maps
+        from umi.scene import schedule as workflow
         from umi.scene.maps import binding as lifecycle_binding
-        from umi.store.result_io import read_arm_summary
+        from umi.store.task_results import read_arm_summary
 
         boundary = PosterIndependentWorkflowTests('runTest')
         boundary.setUp()
@@ -1813,23 +1979,24 @@ class PosterVioPublicationTests(unittest.TestCase):
         plan = helper.batch_root / '.pipeline/map_epochs.yaml'
         plan.write_text('invalid: [this map plan must not be read')
         with patch.object(lifecycle_binding, 'bind_map', side_effect=AssertionError('must not bind a map')), \
-                patch.object(workflow.runtime, 'validate_engines', side_effect=AssertionError('must not require ORB')), \
-                patch.object(poster_vio_inputs, 'track_cameras', side_effect=numerical.feature_tracks):
+                patch('umi.scene.task.run.validate_engines', side_effect=AssertionError('must not require ORB')), \
+                patch.object(vio_assets, 'track_cameras', side_effect=numerical.feature_tracks):
             result = workflow.run_episode(helper.episode_path)
         self.assertEqual(result['status'], 'ok')
         output = helper.task_root / 'results'
-        manifest = json.loads((output / 'data/episode.json').read_text())
-        run = result_paths(output).run
-        self.assertEqual(manifest['kind'], 'umi_poster_episode')
-        self.assertIsNone(manifest['map'])
+        manifest = json.loads((output / 'episode.json').read_text())
+        run = result_paths(output).evidence
+        self.assertEqual(manifest['kind'], 'umi_scene_episode')
+        self.assertEqual(manifest['schema_version'], 8)
+        self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertIsNone(manifest['inputs']['map_epoch_plan_sha256'])
-        self.assertEqual(manifest['scene']['reconstruction_backend'], 'poster_vio')
+        self.assertEqual(manifest['coordinates']['backend'], 'poster_vio')
         self.assertFalse(manifest['arm_results']['left']['fusion']['scene_map_priors_used'])
         for arm in ('left', 'right'):
-            summary = read_arm_summary(output / 'data' / arm)
+            summary = read_arm_summary(output / arm)
             self.assertEqual(summary['mode'], 'poster')
-            self.assertEqual(maps.load(output / 'data' / arm, summary)['maps'], [])
+            self.assertEqual(maps.load(output / arm, summary)['maps'], [])
             with (run / arm / 'details/frames.csv').open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertTrue(any(row['front_lens_tracked'] == '1' for row in rows))
@@ -1864,7 +2031,7 @@ class PosterVioPublicationTests(unittest.TestCase):
 class CrossCameraBaseTagTests(unittest.TestCase):
     def setUp(self):
         self.model = Kb4Model(500., 510., 720., 720., .01, -.001, 0., 0.)
-        self.params = SimpleNamespace(tag_huber=2., tag_corner_sigma_px=1., tag_sigma_per_radius_px=0.)
+        self.params = SimpleNamespace(corners=SimpleNamespace(huber=2., sigma_px=1., sigma_per_radius_px=0.))
         self.observer = gtsam.Pose3(gtsam.Rot3.RzRyRx(.03, -.02, .01), np.array([.1, -.1, .02]))
         self.owner = gtsam.Pose3(gtsam.Rot3.RzRyRx(-.03, .04, -.01), np.array([.2, .03, .1]))
         self.mount = gtsam.Pose3(gtsam.Rot3.RzRyRx(.12, -.09, .03), np.array([.05, -.02, .6]))
@@ -1910,8 +2077,8 @@ class CrossCameraBaseTagTests(unittest.TestCase):
     def test_joint_mount_optimization_converges_from_biased_seed(self):
         observer, owner, tag = [gtsam.symbol(c, 0) for c in ('x', 'y', 't')]
         corners = factors.base_tag_corners_m(self.size)
-        own_pixels = self.model.project(factors.transform(self.ext @ self.mount.matrix(), corners))
-        cross_pixels = self.model.project(factors.transform(
+        own_pixels = self.model.project(factors.transform_points(self.ext @ self.mount.matrix(), corners))
+        cross_pixels = self.model.project(factors.transform_points(
             self.ext @ self.observer.inverse().matrix() @ self.owner.matrix() @ self.mount.matrix(), corners))
         graph, values = gtsam.NonlinearFactorGraph(), gtsam.Values()
         for key, pose in ((observer, self.observer), (owner, self.owner)):
@@ -1933,11 +2100,11 @@ class CrossCameraBaseTagTests(unittest.TestCase):
 
 class BaseTagWorkflowTests(unittest.TestCase):
     def prepared(self):
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper = PosterVioWorkflowTests('runTest')
         helper.setUp()
         self.addCleanup(helper.doCleanups)
-        request, arms, seed = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
         request = replace(request, clock_offsets_s={'left': -.023, 'right': .12779 - .023})
         specs = {arm: dict(id=i + 2, size_m=.08) for i, arm in enumerate(request.arms)}
         truth_mounts = {}
@@ -1958,14 +2125,14 @@ class BaseTagWorkflowTests(unittest.TestCase):
                     observer_pose = helper.poses(obs.arm, np.array([time]))[0]
                     owner_pose = helper.poses(target, np.array([owner_time]))[0]
                     camera_tag = camera.T_cam_imu @ np.linalg.inv(observer_pose) @ owner_pose @ truth_mounts[target]
-                    pixels = camera.model.project(factors.transform(camera_tag, factors.base_tag_corners_m(.08)))
+                    pixels = camera.model.project(factors.transform_points(camera_tag, factors.base_tag_corners_m(.08)))
                     rows.append((target, float(time), specs[target]['id'], pixels))
             observations.append(replace(obs, base_tag_target_arms=tuple(r[0] for r in rows),
                 base_tag_times_s=np.array([r[1] for r in rows]), base_tag_ids=np.array([r[2] for r in rows]),
                 base_tag_corners_px=np.array([r[3] for r in rows])))
         request = replace(request, observations=tuple(observations), base_tag_specs=specs)
-        arms = tuple(replace(item, T_imu_base_tag=gtsam.Pose3(truth_mounts[item.arm]).retract(
-            np.array([.01, -.01, .01, .001, -.001, .001])).matrix()) for item in arms)
+        arms = tuple(replace(item, observation=obs, T_imu_base_tag=gtsam.Pose3(truth_mounts[item.arm]).retract(
+            np.array([.01, -.01, .01, .001, -.001, .001])).matrix()) for item, obs in zip(arms, observations))
         return request, arms, seed, truth_mounts
 
     def test_full_vio_joint_optimization_uses_asynchronous_cross_factors_and_warm_start(self):
@@ -2016,19 +2183,20 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_original_base_tag_cull_budget_never_resets(self):
         request, arms, _, _ = self.prepared()
         item, obs = arms[0], request.observations[0]
-        selected = dict(refinement.initial_selection(item), base_tags=np.ones(len(obs.base_tag_times_s), bool))
+        selected = observation_selection.initial_selection(item)
+        self.assertTrue(selected['base_tags'].all())
         # More than half of one target's observed pixels are corrupted.
         records = [dict(status='used', observation=i, rms_px=100.) for i in range(0, len(obs.base_tag_times_s), 2)]
         evidence = dict(tag_observation_rms_px=np.zeros(np.count_nonzero(selected['tags'])), natural_residuals=[],
                         base_tag=dict(observations=records))
-        _, decision = refinement.propose_cull(item, obs, selected, evidence)
+        _, decision = observation_selection.propose_cull(item, selected, evidence)
         self.assertEqual(decision['status'], 'rejected')
         self.assertTrue(any('base_tag' in reason for reason in decision['reasons']))
 
     def test_too_large_mount_correction_rejects_the_joint_result(self):
         request, arms, seed, _ = self.prepared()
-        arms = tuple(replace(item, parameters=replace(item.parameters,
-            poster_vio_base_tag_maximum_translation_correction_m=1e-6)) for item in arms)
+        arms = tuple(replace(item, parameters=item.parameters.with_overrides(
+            {'backends.poster_vio.base_tag.maximum_translation_correction_m': 1e-6})) for item in arms)
         result = solve_joint_poster_imu(request.problem(), base_tags.expand_nodes(request.problem(), arms), seed)
         self.assertEqual(result.quality.status, 'rejected')
         self.assertTrue(any(row['base_tag']['corrections']['status'] == 'rejected'
@@ -2050,7 +2218,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
 
     def production_fixture(self, *, pairs=(), self_frames=None, single=False, outside_only=False):
         from umi.perception.poster import geometry
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper = PosterVioWorkflowTests('runTest')
         helper.setUp()
         self.addCleanup(helper.doCleanups)
@@ -2086,7 +2254,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
                     owner_time = time + helper.inputs.offsets_s[arm] - helper.inputs.offsets_s[target]
                     camera_tag = (ext @ np.linalg.inv(helper.poses(arm, np.array([time]))[0])
                                   @ helper.poses(target, np.array([owner_time]))[0] @ mounts[target])
-                    corners = model.project(factors.transform(camera_tag, factors.base_tag_corners_m(.08)))
+                    corners = model.project(factors.transform_points(camera_tag, factors.base_tag_corners_m(.08)))
                     rows.append((sample, helper.inputs.recordings[target].camera.base_tag['id'], corners))
             count = len(rows)
             measured = replace(data, sample_indices=np.array([r[0] for r in rows], dtype=int),
@@ -2099,13 +2267,14 @@ class BaseTagWorkflowTests(unittest.TestCase):
         return helper, mounts, detect
 
     def test_production_preparation_freezes_working_lens_pixels_and_mounts(self):
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
         helper, mounts, detect = self.production_fixture(pairs=(('left', 'right'), ('right', 'left')))
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect):
-            request, arms, _ = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        with patch.object(detection, 'cached', side_effect=detect), \
+                patch.object(base_tags, 'expand_nodes', wraps=base_tags.expand_nodes) as expand, \
+                patch.object(poster_vio, '_run_solver', wraps=poster_vio._run_solver) as solve:
+            result = poster_vio.execute_task(vio_input(helper.inputs))
+        expand.assert_called_once()
+        self.assertEqual(result.coordinates.backend, 'poster_vio')
+        _, request, arms, _ = solve.call_args.args
         for item in arms:
             np.testing.assert_allclose(item.T_imu_base_tag, mounts[item.arm], atol=1e-5)
             self.assertAlmostEqual(request.clock_offsets_s[item.arm], helper.inputs.offsets_s[item.arm] - .023)
@@ -2115,16 +2284,29 @@ class BaseTagWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(archive['base_tag_times_s']), len(archive['base_tag_ids']))
                 self.assertEqual(set(archive['base_tag_target_arms']), {'left', 'right'})
                 self.assertEqual(archive['base_tag_corners_px'].shape[1:], (4, 2))
-            self.assertTrue((Path(path).parent / 'base_tag_observations.npz').is_file())
+            self.assertTrue((path.parent / 'base_tag_observations.npz').is_file())
+
+    def test_failed_mount_reports_which_arm_was_rejected(self):
+        helper, _, detect = self.production_fixture(pairs=(('left', 'right'),))
+        with (patch.object(detection, 'cached', side_effect=detect),
+              patch.object(base_tags, 'estimate_static_tag_extrinsic', side_effect=ValueError('invalid mount')),
+              self.assertRaisesRegex(poster_vio.PosterVioQualityError, 'right base tag 安装拟合失败') as error):
+            poster_vio.execute_task(vio_input(helper.inputs))
+
+        self.assertIs(type(error.exception), poster_vio.PosterVioQualityError)
+        report = json.loads((helper.inputs.directory / 'poster_vio/inputs_failure.json').read_text())
+        self.assertEqual((report['stage'], report['arm'], report['reason']), ('base_tag_mount', 'right', 'invalid mount'))
+        self.assertEqual(report['diagnostics']['left']['base_tag_mount_status'], 'no_cross_camera_observations')
+        self.assertEqual(report['diagnostics']['right']['base_tag_self_evidence']['status'], 'rejected')
 
     def test_single_hand_skips_base_detection_and_fitting_with_declared_tag(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(single=True)
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect) as detector, \
-                patch.object(poster_vio_inputs, 'estimate_static_tag_extrinsic') as fit:
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        with patch.object(detection, 'cached', side_effect=detect) as detector, \
+                patch.object(base_tags, 'estimate_static_tag_extrinsic') as fit:
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
         self.assertTrue(all(call.args[2].lens != 'front' for call in detector.call_args_list))
         fit.assert_not_called()
         self.assertEqual(request.arms, ('left',))
@@ -2138,11 +2320,11 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_self_only_sparse_observations_do_not_fit_or_reject_trajectories(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(self_frames={'left': 1, 'right': 1})
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect), \
-                patch.object(poster_vio_inputs, 'estimate_static_tag_extrinsic') as fit:
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        with patch.object(detection, 'cached', side_effect=detect), \
+                patch.object(base_tags, 'estimate_static_tag_extrinsic') as fit:
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
         fit.assert_not_called()
         result = solve_joint_poster_imu(request.problem(), arms, seed)
         self.assertEqual(result.quality.status, 'solved')
@@ -2156,12 +2338,12 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_one_way_cross_sighting_only_fits_owner_mount(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper, mounts, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'left': 1})
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect), \
-                patch.object(poster_vio_inputs, 'estimate_static_tag_extrinsic',
-                             wraps=poster_vio_inputs.estimate_static_tag_extrinsic) as fit:
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        with patch.object(detection, 'cached', side_effect=detect), \
+                patch.object(base_tags, 'estimate_static_tag_extrinsic',
+                             wraps=base_tags.estimate_static_tag_extrinsic) as fit:
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
         self.assertEqual(fit.call_count, 1)
         self.assertIsNone(arms[0].T_imu_base_tag)
         np.testing.assert_allclose(arms[1].T_imu_base_tag, mounts['right'], atol=1e-5)
@@ -2175,12 +2357,12 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_cross_sighting_outside_overlap_does_not_require_mount(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), outside_only=True,
                                                    self_frames={'left': 1, 'right': 1})
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect), \
-                patch.object(poster_vio_inputs, 'estimate_static_tag_extrinsic') as fit:
-            request, arms, seed = poster_vio_inputs.prepare_task_inputs(helper.inputs)
+        with patch.object(detection, 'cached', side_effect=detect), \
+                patch.object(base_tags, 'estimate_static_tag_extrinsic') as fit:
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
         fit.assert_not_called()
         result = solve_joint_poster_imu(request.problem(), arms, seed)
         self.assertEqual(result.quality.status, 'solved')
@@ -2191,11 +2373,11 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_required_owner_still_needs_sufficient_self_observations(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1})
-        with patch.object(poster_vio_inputs.detection, 'cached', side_effect=detect), \
+        with patch.object(detection, 'cached', side_effect=detect), \
                 self.assertRaisesRegex(ValueError, 'right.*自身观测'):
-            poster_vio_inputs.prepare_task_inputs(helper.inputs)
+            poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
 
     def test_numerical_replay_ignores_self_only_mounts_and_bad_self_residuals(self):
         request, arms, seed, _ = self.prepared()
@@ -2233,7 +2415,7 @@ class BaseTagDetectionTests(unittest.TestCase):
 
 class FrontMapPixelTests(unittest.TestCase):
     def test_scale_and_timing_follow_each_map_across_tracking_gaps(self):
-        from umi.reconstruction.backends.poster_vio import front_map
+
 
         camera = dict(q_xyzw=[0., 0., 0., 1.], p=[.02, 0., 0.], cam_time_offset_ns=4_000_000)
         video_times = np.arange(10) / 30
@@ -2251,9 +2433,11 @@ class FrontMapPixelTests(unittest.TestCase):
                 for i, label in enumerate(['a', 'b', 'a', 'lost', 'b', 'a', 'b', 'still', 'still', 'still']):
                     x = i * .2 if label == 'a' else (i * .4 - 3 if label == 'b' else 0.)
                     writer.writerow([i, int(label != 'lost'), 2, label, x, 0., 0., 0., 0., 0., 1., packed])
-            with patch.object(front_map.mapping, 'build'), patch.object(
-                    front_map.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=path),)):
-                maps = front_map.prepare(recording, item, Path(tmp), 1)
+            with patch.object(vio_assets.mapping, 'orb_context', return_value=SimpleNamespace(
+                    engine=SimpleNamespace(directory=Path(tmp) / 'missing'), environment={})), \
+                 patch.object(vio_assets.mapping, 'build'), patch.object(
+                    vio_assets.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=path),)):
+                maps = vio_assets.prepare_front_map(recording, item, Path(tmp), 1)
         self.assertEqual([m.label for m in maps], ['a', 'b'])
         for segment, indices, scale in zip(maps, ([0, 2, 5], [1, 4, 6]), (.5, .25)):
             np.testing.assert_array_equal(segment.nodes(item.times_s), indices)
@@ -2282,7 +2466,7 @@ class FrontMapPixelTests(unittest.TestCase):
         np.testing.assert_allclose(map_factor_covariance(base, R, C, lever, scale), jac @ base @ jac.T, atol=1e-10)
 
     def test_front_map_factor_derivatives_and_key_namespaces(self):
-        from umi.reconstruction.backends.poster_vio.front_map import map_factor, placement_keys
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import map_factor, placement_keys
 
         rng = np.random.default_rng(42)
         pose, placement = [gtsam.Pose3.Expmap(rng.normal(size=6) * .3) for _ in range(2)]
@@ -2313,7 +2497,7 @@ class FrontMapPixelTests(unittest.TestCase):
                                    py_factor.linearize(zero).jacobian()[0], atol=1e-12)
 
     def test_map_support_propagates_board_map_and_log_scale_jointly(self):
-        from umi.reconstruction.backends.poster_vio.map_support import placement_jacobian
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import placement_jacobian
 
         rng = np.random.default_rng(68)
         board, placement = [gtsam.Pose3.Expmap(rng.normal(size=6)) for _ in range(2)]
@@ -2333,11 +2517,11 @@ class FrontMapPixelTests(unittest.TestCase):
         np.testing.assert_allclose(placement_jacobian(relative, scale*point, M), numerical, atol=1e-8)
 
     def test_map_position_support_requires_metric_observability_and_pose_consistency(self):
-        from umi.reconstruction.backends.poster_vio.front_map import FrontMap
-        from umi.reconstruction.backends.poster_vio.map_support import assess_segment
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import FrontMap
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import assess_segment
 
-        item = SimpleNamespace(parameters=SimpleNamespace(tag_maximum_position_std_m=.05,
-                               tag_maximum_rotation_std_deg=5.),
+        item = SimpleNamespace(parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
+                               acceptance=SimpleNamespace(maximum_position_std_m=.05, maximum_rotation_std_deg=5.)))),
                                fusion_parameters=SimpleNamespace(maximum_relative_scale_std=.2))
         observations = FrontMap('m0', np.array([0., 1.]), np.zeros((2, 3)), np.tile(np.eye(3), (2, 1, 1)),
                                 np.tile(np.eye(6)*1e-6, (2, 1, 1)), 1., np.eye(4))
@@ -2357,8 +2541,8 @@ class FrontMapPixelTests(unittest.TestCase):
         self.assertEqual(evaluate(joint)['supported_imu_times_s'], [0.])
 
     def test_unanchored_map_cannot_supply_position_support(self):
-        from umi.reconstruction.backends.poster_vio import map_support
-        from umi.reconstruction.backends.poster_vio.front_map import FrontMap, placement_keys
+        from umi.reconstruction.backends.poster_vio.constraints import front_map
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import FrontMap, placement_keys
 
         board_key = gtsam.symbol('l', 0)
         map_key, scale_key = placement_keys(0, 0)
@@ -2374,19 +2558,20 @@ class FrontMapPixelTests(unittest.TestCase):
         seg = FrontMap('m0', np.zeros(1), np.zeros((1, 3)), np.eye(3)[None], np.eye(6)[None]*1e-6, 1., np.eye(4))
         item = SimpleNamespace(arm='left', front_maps=(seg,), times_s=seg.times_s,
             fusion_parameters=SimpleNamespace(maximum_relative_scale_std=.2),
-            parameters=SimpleNamespace(tag_maximum_position_std_m=.05, tag_maximum_rotation_std_deg=5.),
+            parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
+                acceptance=SimpleNamespace(maximum_position_std_m=.05, maximum_rotation_std_deg=5.)))),
             natural_cameras={'front': SimpleNamespace(T_cam_imu=np.eye(4))})
         joint = SimpleNamespace(graph=graph, board_key=board_key, arms=(item,),
                                 keys_by_arm={'left': SimpleNamespace(pose=lambda index: pose_key)})
         evidence = dict(final_scale=1.)
         solved = SimpleNamespace(arm_evidence={'left': {'front_maps': [evidence]}})
-        map_support.evaluate(joint, values, solved)
+        front_map.evaluate_support(joint, values, solved)
         self.assertEqual(evidence['position_support']['supported_imu_times_s'], [])
         graph.add(gtsam.PriorFactorPose3(board_key, gtsam.Pose3(), noise))
-        map_support.evaluate(joint, values, solved)
+        front_map.evaluate_support(joint, values, solved)
         self.assertEqual(evidence['position_support']['status'], 'uncertain_scale')
         graph.add(gtsam.PriorFactorVector(scale_key, np.zeros(1), gtsam.noiseModel.Isotropic.Sigma(1, .01)))
-        map_support.evaluate(joint, values, solved)
+        front_map.evaluate_support(joint, values, solved)
         self.assertEqual(evidence['position_support']['supported_imu_times_s'], [0.])
         # A fixed board has zero gauge uncertainty, including when a separate
         # natural landmark has unobservable depth in the full training graph.
@@ -2398,12 +2583,12 @@ class FrontMapPixelTests(unittest.TestCase):
                 jacobians[0] = np.eye(2, 3)
             return state.atPoint3(point_key)[:2]
         graph.add(gtsam.CustomFactor(gtsam.noiseModel.Unit.Create(2), [point_key], bearing))
-        map_support.evaluate(joint, values, solved)
+        front_map.evaluate_support(joint, values, solved)
         self.assertEqual(evidence['position_support']['supported_imu_times_s'], [0.])
 
     def test_effective_covariance_floors_orb_map_drift_and_rejects_outliers(self):
-        from umi.reconstruction.backends.poster_vio.front_map import FrontMap, effective_covariance
-        from umi.reconstruction.backends.poster_vio.map_support import assess_segment
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import FrontMap, effective_covariance
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import assess_segment
 
         fusion = SimpleNamespace(maximum_relative_scale_std=.2, visual_rotation_sigma_deg=.5, position_sigma_m=.004)
         scale = .25
@@ -2412,8 +2597,8 @@ class FrontMapPixelTests(unittest.TestCase):
         np.testing.assert_allclose(np.diag(eff)[:3], 1e-8 + np.deg2rad(.5) ** 2)
         np.testing.assert_allclose(np.diag(eff)[3:], 1e-7 + (.004 / scale) ** 2)
 
-        item = SimpleNamespace(parameters=SimpleNamespace(tag_maximum_position_std_m=.05,
-                               tag_maximum_rotation_std_deg=5.),
+        item = SimpleNamespace(parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
+                               acceptance=SimpleNamespace(maximum_position_std_m=.05, maximum_rotation_std_deg=5.)))),
                                fusion_parameters=fusion)
         observations = FrontMap('m0', np.array([0., 1., 2.]), np.zeros((3, 3)), np.tile(np.eye(3), (3, 1, 1)),
                                 np.tile(raw, (3, 1, 1)), scale, np.eye(4))
@@ -2424,8 +2609,77 @@ class FrontMapPixelTests(unittest.TestCase):
         self.assertEqual(report['supported_imu_times_s'], [0., 1.])
         self.assertFalse(report['frames'][2]['position_supported'])
 
+    def test_front_map_alignment_rejects_scale_drift_and_pose_distortion(self):
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import align_observations
+
+        node_times = np.round(np.arange(16) / 30., 9)
+        seeds = np.repeat(np.eye(4)[None, ...], 16, axis=0)
+        seeds[:, 0, 3] = np.arange(16) * 0.08
+        seeds[:, 1, 3] = np.sin(np.arange(16) * 0.25) * 0.04
+        mount = np.eye(4)
+        eye = np.eye(6)
+        # Consistent segment (scale = 0.5) must be accepted cleanly.
+        consistent_rows = [
+            (float(node_times[i]), (seeds[i, :3, 3] * 2.0).tolist(), np.eye(3).tolist(), eye)
+            for i in range(16)
+        ]
+        rejections = []
+        accepted = align_observations(dict(m0=consistent_rows), node_times, seeds, mount, rejections=rejections)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(rejections, [])
+
+        # Split-half 30% scale drift (scale 2.0 first half -> 1.4 second half) must be rejected.
+        drifted_rows = []
+        base_pos = seeds[7, :3, 3] * 2.0
+        for i in range(16):
+            pos = (seeds[i, :3, 3] * 2.0) if i < 8 else (base_pos + (seeds[i, :3, 3] - seeds[7, :3, 3]) * 2.6)
+            drifted_rows.append((float(node_times[i]), pos.tolist(), np.eye(3).tolist(), eye))
+        rejections = []
+        self.assertEqual(align_observations(dict(m0=drifted_rows), node_times, seeds, mount, rejections=rejections), ())
+        self.assertEqual(len(rejections), 1)
+        self.assertIn('scale_drift', rejections[0]['reasons'])
+
+        # Rotation discrepancy (> 3 deg RMS) and position discrepancy (> 45 mm RMS) must be rejected.
+        skewed_rot = Rotation.from_euler('z', 10., degrees=True).as_matrix()
+        bad_pose_rows = []
+        for i in range(16):
+            rot = np.eye(3) if i < 8 else skewed_rot
+            shift = np.array([0., 0., 0.16 if i >= 8 else 0.])
+            bad_pose_rows.append((float(node_times[i]), (seeds[i, :3, 3] * 2.0 + shift).tolist(), rot.tolist(), eye))
+        rejections = []
+        self.assertEqual(align_observations(dict(m0=bad_pose_rows), node_times, seeds, mount, rejections=rejections), ())
+        self.assertTrue({'position_rms', 'rotation_rms'} <= set(rejections[0]['reasons']))
+
+    def test_posterior_front_map_gate_rejects_low_support_and_scale_drift(self):
+        from umi.reconstruction.backends.poster_vio.constraints.front_map import validate_posterior_support
+        from umi.reconstruction.backends.poster_vio.task import _quality_rejection_detail
+
+        arms = (SimpleNamespace(arm='left'),)
+
+        def run_gate(observations, supported, init_s, final_s, status='evaluated'):
+            seg = dict(map='m0', observations=observations, initial_scale=init_s, final_scale=final_s,
+                       position_support=dict(status=status, supported_imu_times_s=list(range(supported))))
+            solved = SimpleNamespace(arm_evidence={'left': {'front_maps': [seg], 'refinement': {}, 'holdout': {}, 'natural_holdout': {}}})
+            rejected = validate_posterior_support(arms, solved)
+            return rejected, seg, _quality_rejection_detail(solved)
+
+        rejected, seg, _ = run_gate(278, 278, 0.3624, 0.3852)
+        self.assertFalse(rejected)
+        self.assertEqual(seg['quality']['status'], 'accepted')
+
+        rejected, seg, detail = run_gate(278, 158, 1.5066, 1.9789)
+        self.assertTrue(rejected)
+        self.assertEqual(seg['quality']['status'], 'rejected')
+        self.assertEqual(seg['quality']['reasons'], ['low_supported_fraction', 'scale_drift'])
+        self.assertIn('工作镜头地图 m0 质量拒绝', detail)
+        self.assertIn('56.8%', detail)
+
+        rejected, seg, _ = run_gate(100, 95, 1.0, 1.25)
+        self.assertTrue(rejected)
+        self.assertEqual(seg['quality']['reasons'], ['scale_drift'])
+
     def test_front_map_prepare_materializes_symlinks_for_reuse(self):
-        from umi.reconstruction.backends.poster_vio import front_map
+
 
         camera = dict(q_xyzw=[0., 0., 0., 1.], p=[0., 0., 0.], cam_time_offset_ns=0)
         video_times = np.arange(3) / 30
@@ -2445,9 +2699,11 @@ class FrontMapPixelTests(unittest.TestCase):
                 (directory / 'front' / 'front.mp4').symlink_to(external)
                 return SimpleNamespace()
 
-            with patch.object(front_map.mapping, 'build', side_effect=fake_build), patch.object(
-                    front_map.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
-                front_map.prepare(recording, item, fm_dir, 1)
+            with patch.object(vio_assets.mapping, 'orb_context', return_value=SimpleNamespace(
+                    engine=SimpleNamespace(directory=Path(tmp) / 'missing'), environment={})), \
+                 patch.object(vio_assets.mapping, 'build', side_effect=fake_build), patch.object(
+                    vio_assets.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
+                vio_assets.prepare_front_map(recording, item, fm_dir, 1)
             external.unlink()
             materialized = fm_dir / 'front' / 'front.mp4'
             self.assertFalse(materialized.is_symlink())
@@ -2457,7 +2713,7 @@ class FrontMapPixelTests(unittest.TestCase):
     def test_vectorized_kb4_inertial_validation_and_position_support_parity(self):
         from umi.core.geometry import validate_transforms
         from umi.perception.poster.geometry import residual_and_jacobians
-        from umi.perception.poster.quality import PosterTagParameters, corner_sigma_px, position_support_metrics
+        from umi.perception.poster.quality import corner_sigma_px, position_support_metrics
         from umi.reconstruction.estimation.inertial import integrate_gyro_rotation, preintegrate_samples
 
         # 1. KB4 project / unproject round-trip including center & empty input.
@@ -2516,9 +2772,17 @@ class FrontMapPixelTests(unittest.TestCase):
         self.assertAlmostEqual(dt_tot, 0.2178 - 0.0123)
 
         # 4. Vectorized position_support_metrics matches per-sighting reference.
-        params = PosterTagParameters(12., 3, 1., 10., 1.345, 5., 0.05, 5., 0.15, 0.7, False, 0.1, 2.)
+        params = SharedPosterParameters(
+            PosterDetectionParameters(12., 3),
+            PosterCornerParameters(1., 10., 1.345),
+            PosterAcceptanceParameters(5., 0.05, 5., 1.0),
+            PosterCullingParameters(0.15, 0.7),
+            PosterRearRotationRefinementParameters(False, 0.1, 2.0),
+        )
         board = np.eye(4)
         cam_from_imu = np.eye(4)
+        cam_from_imu[:3, :3] = Rotation.from_euler('y', 2., degrees=True).as_matrix()
+        cam_from_imu[:3, 3] = [.02, 0., .01]
         body = np.eye(4)
         body[:3, 3] = [0., 0., -1.2]
         points = np.array([
@@ -2527,16 +2791,22 @@ class FrontMapPixelTests(unittest.TestCase):
             [[-0.3, 0.2, 0.], [-0.1, 0.2, 0.], [-0.1, 0.4, 0.], [-0.3, 0.4, 0.]],
         ])
         bodies = np.tile(body, (3, 1, 1))
-        pixels = np.stack([model.project(p - body[:3, 3]) for p in points])
+        pixels, _ = project_observations(board, bodies @ np.linalg.inv(cam_from_imu), points, model)
         pixels[2] += 4.5  # trigger Huber downweight
         times = np.array([1.0, 1.0, 1.0])
         got = position_support_metrics(bodies, board, cam_from_imu, points, pixels, model, times, params)['frames'][0]
+        projected = project_observations(board, bodies @ np.linalg.inv(cam_from_imu), points, model)
+        reused = position_support_metrics(
+            bodies, board, cam_from_imu, points, pixels, model, times, params, projected=projected)['frames'][0]
+        for key in ('position_std_m', 'rotation_std_deg', 'rms_px'):
+            self.assertAlmostEqual(got[key], reused[key], places=12)
+        self.assertEqual(got['position_supported'], reused['position_supported'])
         jacs, ress, errs = [], [], []
         for i in range(3):
             res, jac, _ = residual_and_jacobians(bodies[i], board, cam_from_imu, points[i], pixels[i], model)
             sig = np.repeat(corner_sigma_px(pixels[i], model, params), 2)
             wh = res / sig
-            w = min(1., params.tag_huber / max(np.linalg.norm(wh), 1e-12))
+            w = min(1., params.corners.huber / max(np.linalg.norm(wh), 1e-12))
             jacs.append(jac / sig[:, None] * np.sqrt(w))
             ress.append(wh * np.sqrt(w))
             errs.extend(np.linalg.norm(res.reshape(-1, 2), axis=1))
@@ -2549,20 +2819,14 @@ class FrontMapPixelTests(unittest.TestCase):
         self.assertAlmostEqual(got['rms_px'], float(np.sqrt(np.mean(np.square(errs)))), places=12)
 
     def test_front_map_split_natural_evidence_parity_and_inertial_cache(self):
-        from umi.reconstruction.backends.poster_vio import front_map
-        from umi.reconstruction.backends.poster_vio.solver import (
-            NaturalCamera,
-            _build_arm_inertial,
-            _natural_evidence,
-            _natural_pixel_error,
-            _point_key,
-            _solve_once,
-            graph_indices,
-            graph_input,
-            natural_camera,
-            natural_support_nodes,
-            track_key,
+        from umi.reconstruction.backends.poster_vio.constraints.graph import (
+            _build_arm_inertial, _point_key, graph_indices, graph_input,
         )
+        from umi.reconstruction.backends.poster_vio.models import NaturalCamera, natural_camera, track_key
+        from umi.reconstruction.backends.poster_vio.observations.quality import (
+            _natural_pixel_error, evaluate_natural_training, natural_support_nodes,
+        )
+        from umi.reconstruction.backends.poster_vio.solve import _solve_once
         from umi.reconstruction.estimation.inertial import InertialGraphKeys
 
         # 1. front_map.build_and_localize + align_observations matches prepare (incl. symlink materialization).
@@ -2589,25 +2853,29 @@ class FrontMapPixelTests(unittest.TestCase):
                 (directory / 'front' / 'front.mp4').symlink_to(external)
                 return SimpleNamespace()
 
-            with patch.object(front_map.mapping, 'build', side_effect=fake_build), patch.object(
-                    front_map.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
-                split_loc = front_map.build_and_localize(recording, root / 'fm_split', 1)
+            with patch.object(vio_assets.mapping, 'orb_context', return_value=SimpleNamespace(
+                    engine=SimpleNamespace(directory=Path(tmp) / 'missing'), environment={})), \
+                 patch.object(vio_assets.mapping, 'build', side_effect=fake_build), patch.object(
+                    vio_assets.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
+                split_loc = vio_assets.build_front_map(recording, root / 'fm_split', 1)
                 external.unlink()
                 mat = root / 'fm_split' / 'front' / 'front.mp4'
                 self.assertFalse(mat.is_symlink())
                 self.assertEqual(mat.read_bytes(), b'video')
-                maps_split = front_map.align_observations(recording, item, split_loc)
+                maps_split = vio_assets.align_front_map(recording, item, split_loc)
 
             external.write_bytes(b'video')
-            with patch.object(front_map.mapping, 'build', side_effect=fake_build), patch.object(
-                    front_map.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
-                maps_full = front_map.prepare(recording, item, root / 'fm_full', 1)
+            with patch.object(vio_assets.mapping, 'orb_context', return_value=SimpleNamespace(
+                    engine=SimpleNamespace(directory=Path(tmp) / 'missing'), environment={})), \
+                 patch.object(vio_assets.mapping, 'build', side_effect=fake_build), patch.object(
+                    vio_assets.slam, 'relocalize_all_maps', return_value=(SimpleNamespace(frames_csv=frames_csv),)):
+                maps_full = vio_assets.prepare_front_map(recording, item, root / 'fm_full', 1)
             self.assertEqual(len(maps_split), len(maps_full))
             np.testing.assert_allclose(maps_split[0].positions, maps_full[0].positions)
             np.testing.assert_allclose(maps_split[0].initial_pose, maps_full[0].initial_pose)
             self.assertAlmostEqual(maps_split[0].initial_scale, maps_full[0].initial_scale)
 
-        # 2. Vectorized _natural_evidence matches per-observation _natural_pixel_error reference.
+        # 2. Vectorized evaluate_natural_training matches per-observation _natural_pixel_error reference.
         model = Kb4Model(460., 460., 720., 720., -0.02, 0.005, 0., 0.)
         cam_front = NaturalCamera(np.eye(4), model)
         cam_rear = NaturalCamera(np.diag([-1., 1., -1., 1.]), model)
@@ -2635,9 +2903,10 @@ class FrontMapPixelTests(unittest.TestCase):
             arm='left', times_s=np.arange(5, dtype=float) * 0.1,
             natural_tracks=tracks,
             natural_cameras={'front': cam_front, 'rear': cam_rear},
-            parameters=SimpleNamespace(tag_maximum_reprojection_rms_px=5.0),
+            parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
+                acceptance=SimpleNamespace(maximum_reprojection_rms_px=5.0)))),
         )
-        got_ev = _natural_evidence(mock_item, 0, body_poses, values)
+        got_ev = evaluate_natural_training(mock_item, body_poses, lambda camera, track_id: values.atPoint3(_point_key(0, camera, track_id)))
         # Scalar reference check
         ref_residuals = []
         ref_errors_by_cam = {'front': [], 'rear': []}
@@ -2665,14 +2934,11 @@ class FrontMapPixelTests(unittest.TestCase):
         np.testing.assert_array_equal(got_ev.supported_nodes, natural_support_nodes(ref_nodes_by_cam['rear']))
 
         # 3. Cached inertial subgraph produces identical _solve_once result and leaves cached Values untouched.
-        from umi.config.loader import load as load_config
-        from umi.config.reconstruction import defaults as reconstruction_defaults
-        from umi.reconstruction.backends.poster_vio.models import PosterVioObservation, PosterVioParameters, PosterVioProblem
-        from umi.reconstruction.backends.poster_vio.solver import ArmSolveInput, _board_pose_prior
+        from umi.reconstruction.backends.poster_vio.models import PosterVioObservation, PosterVioProblem
+        from umi.reconstruction.backends.poster_vio.constraints.graph import _board_pose_prior
 
-        scene_dict = reconstruction_defaults().scene
-        vio_params = PosterVioParameters(**{k: scene_dict[k] for k in PosterVioParameters.__dataclass_fields__ if k in scene_dict})
-        fusion = load_config('trajectory').values.fusion
+        vio_params = load_reconstruction()
+        fusion = vio_params.fusion
         times_s = np.arange(6, dtype=float) * 0.1
         imu_t = np.linspace(-0.01, 0.55, 120)
         imu_data = np.zeros((len(imu_t), 7))
@@ -2687,14 +2953,15 @@ class FrontMapPixelTests(unittest.TestCase):
         b_pts = np.concatenate([tag_pts] * 4, axis=0)
         t_idx = np.repeat([0, 2, 4, 5], 2)
         b_pix = model.project((b_pts.reshape(-1, 3) - seed[t_idx, :3, 3][:, None, :].repeat(4, axis=1).reshape(-1, 3))).reshape(-1, 4, 2)
+        obs = PosterVioObservation('left', times_s[t_idx], np.zeros(len(t_idx), dtype=int), b_pix)
         arm_in = ArmSolveInput(
-            arm='left', times_s=times_s, imu=imu_data, seed_poses=seed, T_cam_imu=np.eye(4),
-            camera_model=model, board_points_m=b_pts, pixels=b_pix, tag_indices=t_idx,
+            observation=obs, times_s=times_s, imu=imu_data, seed_poses=seed, T_cam_imu=np.eye(4),
+            camera_model=model, board_points_m=b_pts, tag_indices=t_idx,
             fusion_parameters=fusion, parameters=vio_params,
             gravity_m_s2=np.array([0., 0., -fusion.gravity_m_s2]),
             initial_acc_bias=np.zeros(3), seed_velocities=np.zeros((6, 3)), initial_gyro_bias=np.zeros(3),
         )
-        prob = PosterVioProblem(('left',), (PosterVioObservation('left', times_s[t_idx], np.zeros(len(t_idx), dtype=int), b_pix),))
+        prob = PosterVioProblem(('left',), (obs,))
         gnodes = {'left': graph_indices(arm_in)}
         bprior = _board_pose_prior(np.eye(4), arm_in.gravity_m_s2, False)
         cache = {'left': _build_arm_inertial(graph_input(arm_in, gnodes['left']), InertialGraphKeys(0))}
@@ -2710,8 +2977,8 @@ class FrontMapPixelTests(unittest.TestCase):
         import sys
         import threading
         import time
-        from umi.perception import runtime
-        from umi.reconstruction.backends.poster_vio import front_map
+        from umi.infra import execution as runtime
+
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2722,7 +2989,7 @@ class FrontMapPixelTests(unittest.TestCase):
             try:
                 with runtime.cancellation_scope(event):
                     with self.assertRaises(runtime.OperationCancelled):
-                        runtime.run_logged(
+                        runtime.run_stage_command(
                             [sys.executable, '-c', 'import time; time.sleep(30)'],
                             root / 'sleep.log', stage='睡眠取消测试', environment={},
                         )
@@ -2732,10 +2999,10 @@ class FrontMapPixelTests(unittest.TestCase):
 
             pre_cancelled = threading.Event()
             pre_cancelled.set()
-            with patch.object(front_map.mapping, 'build') as build_mock, patch.object(
-                    front_map.slam, 'relocalize_all_maps') as loc_mock:
+            with patch.object(vio_assets.mapping, 'build') as build_mock, patch.object(
+                    vio_assets.slam, 'relocalize_all_maps') as loc_mock:
                 with self.assertRaises(runtime.OperationCancelled):
-                    front_map.build_and_localize(SimpleNamespace(), root / 'fm_cancel', 1, cancel_event=pre_cancelled)
+                    vio_assets.build_front_map(SimpleNamespace(), root / 'fm_cancel', 1, cancel_event=pre_cancelled)
                 build_mock.assert_not_called()
                 loc_mock.assert_not_called()
 
@@ -2743,34 +3010,44 @@ class FrontMapPixelTests(unittest.TestCase):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        from umi.infra import orb_install
-        from umi.perception import slam
-        from umi.perception.models import LensVideo, ProcessingError
-        from umi.reconstruction.backends.poster_vio import front_map
+        from umi.perception.orb import install
+        from umi.perception.orb import slam
+        from umi.infra.execution import ProcessingError
+        from umi.perception.video.lens import LensVideo
+
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             orb_dir = root / 'orb'
-            exe = orb_install.orb_executable(orb_dir)
+            exe = install.orb_executable(orb_dir)
             exe.parent.mkdir(parents=True)
 
             # 1. orb_capabilities: missing binary -> {}
-            self.assertEqual(orb_install.orb_capabilities(orb_dir), {})
+            self.assertEqual(install.orb_capabilities(orb_dir), {})
 
             exe.write_text('#!/bin/sh\n')
-            orb_install._CAPABILITIES_CACHE.clear()
-            cap_json = json.dumps({'schema_version': 1, 'inprocess_localization': True})
-            with patch.object(orb_install.subprocess, 'run',
+            install._CAPABILITIES_CACHE.clear()
+            capabilities = dict(schema_version=1, inprocess_localization=True,
+                                kb4_geometry='forward_v1', maximum_ray_angle_degrees=85)
+            engine_env = {'ORB3_DIR': str(orb_dir)}
+            cap_json = json.dumps(capabilities)
+            with patch.object(install.subprocess, 'run',
                               return_value=SimpleNamespace(stdout=cap_json)) as run_mock:
-                self.assertEqual(orb_install.orb_capabilities(orb_dir).get('inprocess_localization'), True)
-                self.assertEqual(orb_install.orb_capabilities(orb_dir).get('inprocess_localization'), True)
+                self.assertEqual(install.orb_capabilities(orb_dir).get('inprocess_localization'), True)
+                self.assertEqual(install.orb_capabilities(orb_dir).get('inprocess_localization'), True)
                 self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(install.require_forward_kb4(engine_env), capabilities)
+                self.assertEqual(run_mock.call_count, 2)
 
             # Non-matching context or bad JSON -> False / {}
             exe.write_text('#!/bin/sh\necho changed\n')
-            with patch.object(orb_install.subprocess, 'run', return_value=SimpleNamespace(stdout='not-json')):
-                self.assertEqual(orb_install.orb_capabilities(orb_dir), {})
-            self.assertFalse(slam.supports_inprocess_localization(SimpleNamespace(settings=None)))
+            with patch.object(install.subprocess, 'run', return_value=SimpleNamespace(stdout='not-json')):
+                self.assertEqual(install.orb_capabilities(orb_dir), {})
+                with self.assertRaisesRegex(ValueError, '前向 KB4'):
+                    install.require_forward_kb4(engine_env)
+            missing = slam.OrbContext(slam.OrbEngine(root / 'missing', root / 'vocab'), {},
+                                      SimpleNamespace(), 0)
+            self.assertFalse(slam.supports_inprocess_localization(missing))
 
             # Set up synthetic context with inprocess_localization=True
             vocab = root / 'ORBvoc.txt'
@@ -2782,17 +3059,8 @@ class FrontMapPixelTests(unittest.TestCase):
             mask_png = root / 'mask.png'
             mask_png.write_bytes(b'mask')
 
-            ctx = SimpleNamespace(
-                frame_count=4,
-                cores=None,
-                parameters=SimpleNamespace(orb=SimpleNamespace(aruco_dictionary=0, initial_tag_id=13, initial_tag_size_m=0.16)),
-                settings=SimpleNamespace(
-                    orb_directory=orb_dir,
-                    vocabulary=vocab,
-                    tools_python='/bin/python',
-                    environment={},
-                ),
-            )
+            ctx = slam.OrbContext(slam.OrbEngine(orb_dir, vocab), {},
+                                  SimpleNamespace(initial_tag=SimpleNamespace(dictionary=0, id=13, size_m=0.16)), 4)
             video = LensVideo('front', video_path, settings_yaml, mask_png)
 
             def _write_csv(path: Path, with_info: bool):
@@ -2804,7 +3072,7 @@ class FrontMapPixelTests(unittest.TestCase):
 
             commands = []
 
-            def fake_run_logged(command, log, *, stage, environment, cwd=None, stderr=None, check=True):
+            def fake_run_stage_command(command, log, *, stage, environment, cwd=None, stderr=None, check=True):
                 log.parent.mkdir(parents=True, exist_ok=True)
                 commands.append(list(command))
                 if './x3_mono_slam' in command:
@@ -2822,13 +3090,10 @@ class FrontMapPixelTests(unittest.TestCase):
                     if stderr is not None:
                         stderr.write_text('', encoding='utf-8')
                     return 0
-                out_merged = Path(command[command.index('--out') + 1])
-                _write_csv(out_merged, with_info=True)
-                log.write_text('merged ok\n', encoding='utf-8')
-                return 0
+                raise AssertionError(f'unexpected command: {command}')
 
             with patch.object(slam, 'supports_inprocess_localization', return_value=True), patch.object(
-                    slam.runtime, 'run_logged', side_effect=fake_run_logged):
+                    slam.execution, 'run_stage_command', side_effect=fake_run_stage_command):
                 out_dir = root / 'single_pass'
                 (out_dir / 'logs').mkdir(parents=True)
                 atlases, locs = slam.build_and_localize_maps((video,), ctx, out_dir, front_information_stride=5)
@@ -2855,7 +3120,7 @@ class FrontMapPixelTests(unittest.TestCase):
                 return 0
 
             with patch.object(slam, 'supports_inprocess_localization', return_value=True), patch.object(
-                    slam.runtime, 'run_logged', side_effect=fake_missing_loc):
+                    slam.execution, 'run_stage_command', side_effect=fake_missing_loc):
                 bad_dir = root / 'missing_loc'
                 (bad_dir / 'logs').mkdir(parents=True)
                 with self.assertRaises(ProcessingError):
@@ -2877,17 +3142,19 @@ class FrontMapPixelTests(unittest.TestCase):
                 reloc_m.assert_called_once()
 
             # front_map.build_and_localize uses single-pass when capable and materializes symlinks
-            fm_rec = SimpleNamespace(context=ctx, lens_video=lambda lens: video)
+            fm_rec = SimpleNamespace(orb_engine=ctx.engine, lens_settings=ctx,
+                                     parameters=SimpleNamespace(shared=SimpleNamespace(orb=ctx.parameters)), frame_count=4, cores='',
+                                     lens_video=lambda lens: video)
 
             def fake_single_pass(videos, c, d, *, front_information_stride=0):
                 (d / 'front').mkdir(parents=True)
                 (d / 'front/front.mp4').symlink_to(video_path.resolve())
                 return ('atlas',), (SimpleNamespace(frames_csv=d / 'front/loc/frames.csv'),)
 
-            with patch.object(front_map.slam, 'supports_inprocess_localization', return_value=True), patch.object(
-                    front_map.slam, 'build_and_localize_maps', side_effect=fake_single_pass) as single_mock:
+            with patch.object(vio_assets.slam, 'supports_inprocess_localization', return_value=True), patch.object(
+                    vio_assets.slam, 'build_and_localize_maps', side_effect=fake_single_pass) as single_mock:
                 fm_dir = root / 'fm_single'
-                front_map.build_and_localize(fm_rec, fm_dir, 5)
+                vio_assets.build_front_map(fm_rec, fm_dir, 5)
                 single_mock.assert_called_once()
                 self.assertFalse((fm_dir / 'front/front.mp4').is_symlink())
                 self.assertEqual((fm_dir / 'front/front.mp4').read_bytes(), b'video')

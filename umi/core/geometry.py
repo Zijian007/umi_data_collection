@@ -10,6 +10,20 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 
+def fit_point_similarity(source, target, *, with_scale: bool = True) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit target ≈ scale · rotation · source + translation to matched 3D points."""
+    source_center, target_center = source.mean(axis=0), target.mean(axis=0)
+    a, b = source - source_center, target - target_center
+    u, singular, vt = np.linalg.svd(b.T @ a / len(a))
+    signs = np.array([1., 1., 1. if np.linalg.det(u @ vt) >= 0 else -1.])
+    rotation = (u * signs) @ vt
+    scale = 1.0
+    if with_scale:
+        variance = np.mean(np.sum(a * a, axis=1))
+        scale = float(singular @ signs / variance) if variance > 0 else float('nan')
+    return scale, rotation, target_center - scale * rotation @ source_center, singular
+
+
 def skew(vector) -> np.ndarray:
     """Return the cross-product matrix of a three-vector."""
     x, y, z = vector
@@ -121,3 +135,36 @@ def relative_pose_series(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     if first.shape != second.shape or first.ndim != 3 or first.shape[1:] != (4, 4):
         raise ValueError('相对位姿需要相同形状的 N×4×4 轨迹')
     return np.linalg.inv(first) @ second
+
+
+def poster_plane_frame_transform(
+    sheet_size_m: tuple[float, float],
+    *,
+    gravity_in_board: np.ndarray | None = None,
+    origin_in_board: np.ndarray | None = None,
+) -> np.ndarray:
+    """构建贴合海报平面的右手 4×4 变换（+Z 在纸面内垂直长边向上，+Y 垂直海报正面朝外指向工作区，+X = +Y × +Z 沿长边指向操作者右侧）。"""
+    if len(sheet_size_m) != 2:
+        raise ValueError('海报尺寸无效，无法构建海报平面坐标系')
+    width, height = float(sheet_size_m[0]), float(sheet_size_m[1])
+    if not (np.isfinite(width) and np.isfinite(height) and width > 0 and height > 0):
+        raise ValueError('海报尺寸无效，无法构建海报平面坐标系')
+    u_short = np.array([1.0, 0.0, 0.0]) if width <= height else np.array([0.0, 1.0, 0.0])
+    if gravity_in_board is None:
+        sign = 1.0
+    else:
+        gravity = np.asarray(gravity_in_board, dtype=float)
+        if gravity.ndim != 1 or gravity.shape != (3,) or not np.isfinite(gravity).all() or float(np.linalg.norm(gravity)) < 1.0:
+            raise ValueError('重力向量无效，无法确定海报 +Z 朝向')
+        sign = 1.0 if float((-gravity) @ u_short) >= 0.0 else -1.0
+    z = sign * u_short
+    y = np.array([0.0, 0.0, -1.0])
+    x = np.cross(y, z)
+    rotation = np.vstack((x, y, z))
+    if origin_in_board is None:
+        origin = np.array([width * 0.5, height * 0.5, 0.0])
+    else:
+        origin = np.asarray(origin_in_board, dtype=float)
+        if origin.ndim != 1 or origin.shape != (3,) or not np.isfinite(origin).all():
+            raise ValueError('原点坐标无效，无法构建海报平面坐标系')
+    return transform(rotation, -rotation @ origin)

@@ -2,14 +2,65 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 from argparse import ArgumentParser
 from collections.abc import Callable
 from contextlib import contextmanager
+from pathlib import Path
+
+from umi.infra.paths import PROJECT_ROOT
 
 _print_lock = threading.Lock()
+_STATE_COLORS = {
+    '完成': '32', '预检': '32', '成功': '32',
+    '开始': '36', '复用': '36', '计划': '36', '总进度': '36',
+    '资源': '36', '登记': '36', '预览': '36', '同步': '36',
+    '同步中': '36', '输入就绪': '36', '进行中': '36',
+    '提醒': '33', '回退': '33', '中断': '33', '日志': '33', '诊断': '33',
+    '失败': '31;1', '错误': '31;1',
+}
+
+
+def use_color(stream=None) -> bool:
+    """Return whether ANSI styling should be emitted to ``stream``."""
+    target = sys.stderr if stream is None else stream
+    if not bool(getattr(target, 'isatty', lambda: False)()):
+        return False
+    if os.environ.get('NO_COLOR') not in (None, ''):
+        return False
+    return os.environ.get('TERM') != 'dumb'
+
+
+def style(text: str, code: str, *, enabled: bool) -> str:
+    """Wrap ``text`` in an ANSI SGR sequence only when styling is enabled."""
+    return f'\033[{code}m{text}\033[0m' if enabled else text
+
+
+def display_path(path: Path | str) -> str:
+    """Shorten paths under the repository root while preserving external paths."""
+    raw = str(path)
+    try:
+        resolved = Path(raw).resolve()
+        if resolved.is_relative_to(PROJECT_ROOT):
+            return str(resolved.relative_to(PROJECT_ROOT))
+    except OSError:
+        pass
+    return raw
+
+
+def format_duration(seconds: float) -> str:
+    """Format elapsed seconds compactly as ``Xs`` or ``Xm YYs``."""
+    if seconds < 60.0:
+        return f'{seconds:.1f}s'
+    total = int(round(seconds))
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f'{minutes}m {secs:02d}s'
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours}h {minutes}m {secs:02d}s'
 
 
 class Console:
@@ -64,8 +115,20 @@ class Console:
         timestamp = time.strftime("%H:%M:%S ")
         line = timestamp + "".join(f"[{label}]" for label in labels) + " " + message
         if visible:
+            rendered = line
+            if use_color(sys.stderr):
+                parts = [style(timestamp.rstrip(), '2', enabled=True) + ' ', style(f'[{self.tool}]', '2', enabled=True)]
+                if recording:
+                    parts.append(style(f'[{recording}]', '36', enabled=True))
+                if step is not None:
+                    parts.append(style(f'[{step[0]}/{step[1]}]', '2', enabled=True))
+                if attempt is not None:
+                    parts.append(style(f'[第 {attempt} 次]', '2', enabled=True))
+                if state:
+                    parts.append(style(f'[{state}]', _STATE_COLORS.get(state, '36'), enabled=True))
+                rendered = ''.join(parts) + ' ' + message
             with _print_lock:
-                print(line, file=sys.stderr, flush=True)
+                print(rendered, file=sys.stderr, flush=True)
                 self._last_visible = time.monotonic()
         if self._line_sink:
             try:
@@ -78,6 +141,13 @@ class Console:
                                       terminal=line))
             except Exception:
                 pass
+
+    def section(self, title: str) -> None:
+        """Print a visual section header to stderr without altering log sinks."""
+        header = style(f'── {title} ──', '1;36', enabled=use_color(sys.stderr))
+        with _print_lock:
+            print(f'\n{header}', file=sys.stderr, flush=True)
+            self._last_visible = time.monotonic()
 
     @contextmanager
     def heartbeat(self, message: str, *, step: tuple[int, int] | None = None, interval_s: float = 15):

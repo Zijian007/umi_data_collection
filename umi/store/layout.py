@@ -6,8 +6,8 @@ from pathlib import Path
 
 from umi.config.collection_schema import normalize_collection
 from umi.infra import provenance
-from umi.infra.file_store import locked as storage_lock
-from umi.infra.file_store import read_yaml
+from umi.infra.files import locked as storage_lock
+from umi.infra.files import read_yaml
 
 INTERNAL_DIRECTORIES = frozenset({
     'archive', 'cache', 'runs', 'versions', 'maps', 'mapping', 'videos',
@@ -16,6 +16,7 @@ INTERNAL_DIRECTORIES = frozenset({
 
 
 INTERNAL = '.pipeline'
+SCENE_LOCK_NAME = '.scene.lock'
 LEGACY_USER_FILES = {'scene.yaml', 'batch.yaml', 'task.yaml'}
 
 
@@ -67,7 +68,7 @@ def maps(root: Path) -> Path:
 
 
 def locked(root: Path, *, blocking: bool = False):
-    return storage_lock(internal(root), blocking=blocking)
+    return storage_lock(internal(root), SCENE_LOCK_NAME, blocking=blocking)
 
 
 def task_configuration(root: Path) -> dict:
@@ -135,10 +136,11 @@ def read_state(root: Path) -> dict:
         run = (root / attempt['run']).resolve()
         if not run.is_relative_to(metadata(root, 'runs').resolve()):
             raise ValueError('任务运行记录超出所属目录')
-        error = run / 'error.json'
+        evidence = run / 'evidence' if (run / 'evidence').is_dir() else run
+        error = evidence / 'error.json'
         if error.is_file():
             attempt['reason'] = json.loads(error.read_text()).get('reason', '')
-        report = run / 'preflight_report.json'
+        report = evidence / 'preflight_report.json'
         if report.is_file():
             attempt['preflight_report'] = run_reference(root, report)
     return state

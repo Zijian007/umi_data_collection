@@ -2,58 +2,60 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 from umi.config import audio_sync as sync_config
-from umi.config import loader as algorithm_config
 from umi.config import reconstruction
 from umi.config.collection_schema import (
-    PROCESSING_FIELDS,
-    apply_task_backend,
+    collection_declaration,
     normalize_collection,
     task_modes,
     uses_edge_trim,
 )
+from umi.config.reconstruction import load_reconstruction
 from umi.core.arms import resolve_arms
-from umi.infra.file_store import read_yaml
+from umi.infra.files import read_yaml
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.batch import episode_paths, mapping_records
-from umi.scene.collection.configuration import (
+from umi.scene.collection.resolve import (
     SceneOverrides,
     batch_declaration,
     default_audio_sync_enabled,
-    load_scene_parameters,
     read_collection,
     read_scene,
     resolve_task_configuration,
 )
+from umi.config.collection_schema import apply_task_backend
 from umi.scene.collection.kit import KitSelection, select_kit, validate_kit
 from umi.store import layout
 from umi.store.layout import configured_batches
-from umi.store.models import Scene
+from umi.scene.models import Scene
 
 DEFAULT_SOURCES = tuple(map(str, reconstruction.DEFAULT_PATHS))
 
 
 def _backend_report(scene) -> dict:
     parameters = scene.parameters
+    setting_values = parameters.record()
     map_uses_poster = scene.scene_map_poster_constraint_enabled
     trim = scene.recording_trim
 
-    def option(field):
-        return dict(value=getattr(parameters, field), source=scene.processing_option_sources.get(field, 'project'))
+    def option(path):
+        value = setting_values
+        for part in path.split('.'):
+            value = value[part]
+        return dict(value=value, source=scene.processing_option_sources.get(path, 'project'))
 
     return dict(
         mode=scene.reconstruction_mode,
         **(dict(auto_order=list(scene.auto_order)) if scene.reconstruction_mode == 'auto' else {}),
-        scene_map=dict(poster_constraint=parameters.tag_fusion_method if map_uses_poster else 'off'),
+        scene_map=dict(poster_constraint=parameters.backends.scene_map.poster.tag_fusion_method if map_uses_poster else 'off'),
         poster_vio=dict(base_tag=scene.poster_vio_base_tag_enabled,
-                        front_map=dict(enabled=option('poster_vio_front_map_enabled')),
-                        maximum_observation_gap_s=parameters.poster_vio_maximum_observation_gap_s),
-        poster_independent=dict(front_map=dict(pixel_weights=option('poster_independent_front_map_pixel_weights')),
-                                maximum_position_support_gap_s=parameters.poster_maximum_position_support_gap_s,
-                                maximum_gravity_difference_deg=parameters.poster_maximum_gravity_difference_deg),
+                        front_map=dict(enabled=option('backends.poster_vio.front_map.enabled')),
+                        maximum_observation_gap_s=parameters.backends.poster_vio.maximum_observation_gap_s),
+        poster_independent=dict(maximum_position_support_gap_s=parameters.backends.poster_independent.maximum_position_support_gap_s,
+                                maximum_gravity_difference_deg=parameters.backends.poster_independent.maximum_gravity_difference_deg),
         edge_trim=dict(enabled=trim.get('enabled', False),
                        minimum_missing_duration_s=trim.get('minimum_missing_duration_s', 1.0),
                        scene_map_applies=uses_edge_trim(scene, 'scene_map')),
@@ -64,19 +66,19 @@ def _position_support_report(scene: Scene, arms: tuple[str, ...]) -> dict:
     report = {}
     candidates = scene.auto_order if scene.reconstruction_mode == 'auto' else (scene.reconstruction_mode,)
     if 'poster_independent' in candidates:
-        maximum_gap_s = scene.parameters.poster_maximum_position_support_gap_s
-        source = scene.position_support_gap_sources.get('poster_maximum_position_support_gap_s')
+        maximum_gap_s = scene.parameters.backends.poster_independent.maximum_position_support_gap_s
+        source = scene.position_support_gap_sources.get('backends.poster_independent.maximum_position_support_gap_s')
         report['poster_independent'] = dict(retry_target_s=maximum_gap_s, acceptance_maximum_s=maximum_gap_s,
                                             source=source)
     if 'poster_vio' in candidates:
-        report['poster_vio'] = dict(acceptance_maximum_s=scene.parameters.poster_vio_maximum_position_support_gap_s,
-                                     source=scene.position_support_gap_sources.get('poster_vio_maximum_position_support_gap_s'))
+        report['poster_vio'] = dict(acceptance_maximum_s=scene.parameters.backends.poster_vio.maximum_position_support_gap_s,
+                                     source=scene.position_support_gap_sources.get('backends.poster_vio.maximum_position_support_gap_s'))
     if scene.reconstruction_mode == 'scene_map' and len(arms) == 1:
-        maximum_gap_s = scene.parameters.maximum_visual_gap_s
-        source = scene.position_support_gap_sources.get('maximum_visual_gap_s')
+        maximum_gap_s = scene.parameters.backends.scene_map.localization.maximum_visual_gap_s
+        source = scene.position_support_gap_sources.get('backends.scene_map.localization.maximum_visual_gap_s')
         report['scene_map_single_arm_fallback'] = dict(retry_target_s=maximum_gap_s, source=source)
     if report:
-        return dict(retry_uses_poster_position_support=scene.trajectory.values.retry.use_poster_position_support,
+        return dict(retry_uses_poster_position_support=scene.parameters.segment_engine.retry.use_poster_position_support,
                     backends=report)
     return {}
 
@@ -88,10 +90,10 @@ def _report_targets(paths: list[Path]) -> list[Path]:
         requested_path = requested_path.expanduser().resolve()
         if not requested_path.exists():
             raise ValueError(f'配置展示路径不存在：{requested_path}')
-        if requested_path.is_file():
-            layout.reject_legacy_user_file(requested_path)
-            if requested_path.name not in {'collection.yaml', 'manifest.yaml', 'episode.yaml'}:
-                raise ValueError('请指定场景、批次、任务目录或对应 YAML 清单')
+        if requested_path.is_file() and requested_path.name not in {
+            'collection.yaml', 'manifest.yaml', 'episode.yaml', *layout.LEGACY_USER_FILES
+        }:
+            raise ValueError('请指定场景、批次、任务目录或对应 YAML 清单')
         directory = layout.owner(requested_path) if requested_path.is_file() else requested_path
         if directory.parent.name == 'tasks' and directory.parent.parent.name == layout.INTERNAL:
             directory = layout.owner(directory / 'episode.yaml')
@@ -121,16 +123,20 @@ def _declares(document, path: tuple[str, ...]) -> bool:
     return True
 
 
-def _project_defaults_used(document: dict | None, task: str | None, *, auto_enabled: bool) -> list[str]:
+def _project_defaults_used(document: dict | None, task: str | None, *, auto_enabled: bool,
+                           cli_backend: str | None = None) -> list[str]:
     if document is None:
         return []
+    document = collection_declaration(document)
     task_document = (document.get('tasks') or {}).get(task) if task else None
     task_paths = {('backend', 'mode'): ('backend', 'mode'),
                   ('backend', 'auto_order'): ('backend', 'auto_order'),
                   ('backend', 'poster_vio', 'base_tag'): ('backend', 'poster_vio', 'base_tag'),
                   ('sync', 'mode'): ('sync',)}
     return ['.'.join(path) for path in DEFAULTABLE_FIELDS
-            if (auto_enabled or path != ('backend', 'auto_order')) and not _declares(document, path)
+            if (auto_enabled or path != ('backend', 'auto_order'))
+            and not (cli_backend is not None and path[0] == 'backend' and path[:2] in (('backend', 'mode'), ('backend', 'auto_order')))
+            and not _declares(document, path)
             and not (path in task_paths and _declares(task_document, task_paths[path]))]
 
 
@@ -191,6 +197,8 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
         collection = normalize_collection(document)
     scene = read_scene(scene_path, collection=collection, overrides=overrides)
     _, modes = task_modes(collection)
+    if overrides is not None and overrides.backend is not None:
+        modes = {name: overrides.backend for name in modes}
     task_arms = None
     task_effective = {}
     if task_root is not None:
@@ -209,11 +217,8 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
                         reference_arm=manifest.get('mapping_reference_arm', next(iter(frozen_mapping))))
     audio_algorithm = collection['audio_sync_algorithm']
     audio_parameters, audio_sources = sync_config.load_with_sources(audio_algorithm)
-    trajectory = scene.trajectory.snapshot()
-    effective_tree = reconstruction.public_tree(trajectory=trajectory['values'], scene=asdict(scene.parameters),
-                                                declaration=overrides.values if overrides else None, for_scene=True)
-    default_tree = reconstruction.public_tree(trajectory=asdict(algorithm_config.load('trajectory', standalone=False).values),
-                                              scene=asdict(load_scene_parameters()), for_scene=True)
+    effective_tree = scene.parameters.public_dict(for_scene=True)
+    default_tree = load_reconstruction().public_dict(for_scene=True)
     return dict(
         target=str(task_root or directory), scope='task' if task_root else 'batch', sources=dict(
             defaults=list(DEFAULT_SOURCES),
@@ -222,9 +227,6 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
             override=overrides.snapshot() if overrides else None),
         effective=dict(mode=scene.mode, reconstruction_mode=scene.reconstruction_mode,
             backend=_backend_report(scene),
-            processing_options={name: dict(value=getattr(scene.parameters, field),
-                                           source=scene.processing_option_sources[field])
-                                for name, field in PROCESSING_FIELDS.items()},
             batch_audio_sync_enabled=default_audio_sync_enabled(collection.get('audio_sync_enabled')),
             batch_audio_sync_algorithm=audio_algorithm,
             audio_sync_parameters=sync_config.snapshot(audio_parameters),
@@ -236,8 +238,12 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
             map_layout=collection['scene']['layout'],
             tag_layout=str(scene.tag_layout) if scene.tag_layout else None,
             environment_tag_policy=scene.environment_tag_policy,
-            project_defaults_used=_project_defaults_used(document, task_root.name if task_root else None,
-                                                         auto_enabled=scene.reconstruction_mode == 'auto'),
+            project_defaults_used=_project_defaults_used(
+                document,
+                task_root.name if task_root else None,
+                auto_enabled=scene.reconstruction_mode == 'auto',
+                cli_backend=overrides.backend if overrides else None,
+            ),
             changed_from_defaults=_changed_values(effective_tree, default_tree),
             reconstruction=effective_tree),
         selection=(dict(kit=selection.kit, arms=list(task_arms or selection.expected_arms),

@@ -6,9 +6,9 @@ versions.  Raw recordings are hard-linked (not symlinked) so ingest path
 checks see each variant as an independent batch.
 
     python tests/golden/golden.py prepare
-    python tests/golden/golden.py run      [--backend B ...]   # uses ./umi-scene
+    python tests/golden/golden.py run      [--backend B ...]   # uses ./umi-scene.sh
     python tests/golden/golden.py snapshot OUT [--backend B ...]
-    python tests/golden/golden.py compare  BASE NEW [--position-tol M] [--rotation-tol DEG]
+    python tests/golden/golden.py compare  BASE NEW [--position-tol M] [--rotation-tol DEG] [--exact]
 
 Snapshots are written outside the repository (default ``~/umi_golden``).
 """
@@ -63,7 +63,7 @@ def prepare(backends: list[str]) -> None:
 def run(backends: list[str], extra: list[str]) -> int:
     failures = 0
     for backend in backends:
-        command = [str(PROJECT / 'umi-scene'), 'run', str(variant(backend)), '--force', *extra]
+        command = [str(PROJECT / 'umi-scene.sh'), 'run', str(variant(backend)), '--force', *extra]
         print('$', ' '.join(command), flush=True)
         failures += subprocess.call(command, cwd=PROJECT) != 0
     return failures
@@ -75,7 +75,7 @@ def _published_paths(batch: Path):
         raise SystemExit(f'{results} 不存在；先运行 run')
     if str(PROJECT) not in sys.path:
         sys.path.insert(0, str(PROJECT))
-    from umi.store.result_io import result_paths
+    from umi.store.task_results import result_paths
 
     return result_paths(results)
 
@@ -87,11 +87,11 @@ def snapshot(out: Path, backends: list[str], source: Path | None) -> None:
         target = out / backend
         if target.exists():
             shutil.rmtree(target)
-        sources = {name: paths.run / name for name in SNAPSHOT_FILES}
+        sources = {name: paths.evidence / name for name in SNAPSHOT_FILES}
         sources.update({'episode.json': paths.manifest, 'bimanual.csv': paths.data / 'bimanual.csv'})
         for arm in ARMS:
             sources[f'{arm}/trajectory.csv'] = paths.data / arm / 'trajectory.csv'
-            sources[f'{arm}/details/frames.csv'] = paths.run / arm / 'details/frames.csv'
+            sources[f'{arm}/details/frames.csv'] = paths.evidence / arm / 'details/frames.csv'
         for name, source_file in sources.items():
             if source_file.is_file():
                 output_file = target / name
@@ -116,14 +116,20 @@ def _angle_deg(a: list[float], b: list[float]) -> float:
 
 def _compare_trajectory(base: Path, new: Path) -> dict:
     a, b = _rows(base), _rows(new)
-    report = dict(rows=(len(a), len(b)))
+    report = dict(rows=(len(a), len(b)), csv_identical=base.read_bytes() == new.read_bytes())
     count = min(len(a), len(b))
     position, rotation = [], []
+    time_columns = {'row', 't_video_s', 't_episode_s'}
+    pose_columns = {'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'}
+    measurements = a[0].keys() | b[0].keys() if count else set()
+    measurements -= time_columns | pose_columns
     for left, right in zip(a[:count], b[:count]):
-        if abs(float(left['t_episode_s']) - float(right['t_episode_s'])) > 1e-6:
+        if any(left.get(key) != right.get(key) for key in time_columns):
             report['time_mismatch'] = True
             break
         position.append(math.dist([float(left[k]) for k in 'xyz'], [float(right[k]) for k in 'xyz']))
+        if any(left.get(key) != right.get(key) for key in measurements):
+            report['measurement_mismatch'] = True
         rotation.append(_angle_deg([float(left[k]) for k in ('qx', 'qy', 'qz', 'qw')],
                                    [float(right[k]) for k in ('qx', 'qy', 'qz', 'qw')]))
     if position:
@@ -134,12 +140,16 @@ def _compare_trajectory(base: Path, new: Path) -> dict:
 
 
 def _summary(episode: dict) -> dict:
-    scene = episode.get('scene') or {}
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    from umi.store.task_results import result_routing, scene_reference
+
+    scene = scene_reference(episode)
     quality = scene.get('quality') or {}
-    default_backend = {'umi_poster_episode': 'poster_independent', 'umi_local_episode': 'independent',
-                       'umi_scene_episode': 'scene_map'}.get(episode.get('kind'))
-    return dict(status=episode.get('status'), backend=scene.get('reconstruction_backend', default_backend),
-                scope=scene.get('scope'), rows=episode.get('rows'),
+    return dict(status=episode.get('status'), backend=scene.get('reconstruction_backend', 'scene_map'),
+                scope=scene.get('scope', 'shared_scene'), rows=episode.get('rows'),
+                attempts=[(item['backend'], item['status'], item.get('category'))
+                          for item in result_routing(episode)['attempts']],
                 common_interval_s=episode.get('common_interval_s'),
                 quality_status=quality.get('status'),
                 reprojection_rms_px=quality.get('reprojection_rms_px'),
@@ -147,7 +157,16 @@ def _summary(episode: dict) -> dict:
                       for arm, result in (episode.get('arm_results') or {}).items()})
 
 
-def compare(base: Path, new: Path, position_tol: float, rotation_tol: float) -> int:
+def _same_frame_support(left: Path, right: Path) -> bool:
+    if not (left.is_file() and right.is_file()):
+        return left.is_file() == right.is_file()
+    # Two independent cold builds assign different IDs to the same physical map.
+    generated_fields = {'map_version', 'map_frame_id'}
+    return ([{key: value for key, value in row.items() if key not in generated_fields} for row in _rows(left)]
+            == [{key: value for key, value in row.items() if key not in generated_fields} for row in _rows(right)])
+
+
+def compare(base: Path, new: Path, position_tol: float, rotation_tol: float, *, exact: bool = False) -> int:
     failures = 0
     for backend in sorted(p.name for p in base.iterdir() if p.is_dir()):
         print(f'== {backend}')
@@ -159,20 +178,33 @@ def compare(base: Path, new: Path, position_tol: float, rotation_tol: float) -> 
         for key in summary_a:
             if summary_a[key] != summary_b[key]:
                 print(f'  {key}: {summary_a[key]!r} -> {summary_b[key]!r}')
-        if (summary_a['status'], summary_a['backend'], summary_a['rows']) != \
-           (summary_b['status'], summary_b['backend'], summary_b['rows']):
+        matching = ('status', 'backend', 'rows', 'scope', 'attempts', 'common_interval_s')
+        if any(summary_a[key] != summary_b[key] for key in matching):
             failures += 1
+        if exact:
+            a, b = base / backend / 'bimanual.csv', new / backend / 'bimanual.csv'
+            if a.is_file() != b.is_file() or (a.is_file() and a.read_bytes() != b.read_bytes()):
+                print('  双手轨迹 CSV 不一致')
+                failures += 1
         for arm in ARMS:
             path_a, path_b = base / backend / arm / 'trajectory.csv', new / backend / arm / 'trajectory.csv'
             if not path_a.exists():
+                if path_b.exists():
+                    print(f'  {arm}: 基线缺少该手的轨迹')
+                    failures += 1
                 continue
             if not path_b.exists():
                 print(f'  {arm}: trajectory missing'); failures += 1
                 continue
             report = _compare_trajectory(path_a, path_b)
-            bad = (report['rows'][0] != report['rows'][1] or report.get('time_mismatch')
+            bad = (report['rows'][0] != report['rows'][1] or report.get('time_mismatch') or report.get('measurement_mismatch')
                    or report.get('position_max_m', 0) > position_tol
                    or report.get('rotation_max_deg', 0) > rotation_tol)
+            if exact:
+                frame_file = Path(arm) / 'details/frames.csv'
+                same_support = _same_frame_support(base / backend / frame_file, new / backend / frame_file)
+                report['frame_support_identical'] = same_support
+                bad = bad or not report['csv_identical'] or not same_support
             failures += bool(bad)
             print(f'  {arm}: {"FAIL" if bad else "ok"} ' + json.dumps(report))
     print('RESULT:', 'FAIL' if failures else 'PASS')
@@ -195,6 +227,7 @@ def main() -> int:
     command.add_argument('new', type=Path)
     command.add_argument('--position-tol', type=float, default=1e-4, help='米；默认 0.1 mm')
     command.add_argument('--rotation-tol', type=float, default=0.01, help='度')
+    command.add_argument('--exact', action='store_true', help='核对轨迹 CSV 字节与逐帧支持字段')
     args = parser.parse_args()
     backends = list(getattr(args, 'backend', None) or BACKENDS)
     if args.command == 'prepare':
@@ -204,7 +237,7 @@ def main() -> int:
     elif args.command == 'snapshot':
         snapshot(args.out.expanduser(), backends, args.source)
     else:
-        return compare(args.base.expanduser(), args.new.expanduser(), args.position_tol, args.rotation_tol)
+        return compare(args.base.expanduser(), args.new.expanduser(), args.position_tol, args.rotation_tol, exact=args.exact)
     return 0
 
 

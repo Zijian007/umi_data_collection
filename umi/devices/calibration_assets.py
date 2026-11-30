@@ -23,6 +23,12 @@ def read_basalt(path: Path) -> dict:
     return parse_basalt(raw_data, label=str(path))
 
 
+def basalt_pose(measured: dict) -> dict:
+    transform = measured['T_imu_cam'][0]
+    return dict(q_xyzw=[transform[key] for key in ('qx', 'qy', 'qz', 'qw')],
+                p=[transform[key] for key in ('px', 'py', 'pz')])
+
+
 def parse_basalt(raw_data: dict, *, label: str) -> dict:
     """Validate an in-memory measurement with the same rules as a frozen file."""
     import numpy as np
@@ -30,14 +36,12 @@ def parse_basalt(raw_data: dict, *, label: str) -> dict:
     path = label
     raw_data = raw_data.get("value0") or raw_data
     try:
-        imu_cam_extrinsics = raw_data["T_imu_cam"][0]
         camera_intrinsics = raw_data["intrinsics"][0]
         resolution = raw_data["resolution"][0]
         cam_time_offset_ns = int(raw_data["cam_time_offset_ns"])
         intrinsics_params = camera_intrinsics["intrinsics"]
         parsed_calibration = {
-            "q_xyzw": [imu_cam_extrinsics["qx"], imu_cam_extrinsics["qy"], imu_cam_extrinsics["qz"], imu_cam_extrinsics["qw"]],
-            "p": [imu_cam_extrinsics["px"], imu_cam_extrinsics["py"], imu_cam_extrinsics["pz"]],
+            **basalt_pose(raw_data),
             "fx": intrinsics_params["fx"], "fy": intrinsics_params["fy"],
             "cx": intrinsics_params["cx"], "cy": intrinsics_params["cy"],
             "k": [intrinsics_params["k1"], intrinsics_params["k2"], intrinsics_params["k3"], intrinsics_params["k4"]],
@@ -61,7 +65,7 @@ def parse_basalt(raw_data: dict, *, label: str) -> dict:
 
 def make_result(calib_json: Path, out_dir: Path, *, provenance: dict) -> dict:
     """新标定结果只携带最终参数和身份清单，不复制数值摘要或算法。"""
-    from umi.infra.file_store import write_json
+    from umi.infra.files import write_json
     measured = read_basalt(calib_json)
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / 'calibration.json'
@@ -204,7 +208,7 @@ def read_rear(path: Path, *, serial: str, expected_source: str | None = None, vi
         raise ValueError('环境镜头需要匹配的 camera_serial 和 lens: rear')
     if (metadata.get('kind') != 'umi_rear_calibration' or not isinstance(validation, dict)
             or not str(validation.get('verdict', '')).startswith('PASS')):
-        raise ValueError('缺少通过验收的环境镜头测量（PASS）；请执行 umi-calib run <rear目录>')
+        raise ValueError('缺少通过验收的环境镜头测量（PASS）；请执行 ./umi-calib.sh run <rear目录>')
     measured = parse_basalt(metadata, label=str(path))
     rear_source = intrinsics_source(metadata)
     require_intrinsics_source(dict(intrinsics_source=rear_source), expected_source, label='环境镜头')

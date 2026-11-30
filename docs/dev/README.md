@@ -4,70 +4,74 @@
 
 配置和资产的职责见[权威来源](SSOT与权威来源.md)，变换方向、时钟与优化变量见[算法实现约定](算法实现约定.md)。
 
-海报后端的地图融合开关、双板精度与货架回退结果见[地图融合交接](海报后端地图融合交接.md)。
-
 ## 从入口沿流程阅读
 
-三个命令入口都是薄壳脚本，执行 `python -m umi.apps.<名称>`；`apps/` 只解析参数并调用对应流程。
+命令入口负责参数解析与调度。标定、场景和单条录像使用 `umi.apps`，查看器从 `umi.viewer` 启动。
 
 | 流程 | 阅读入口 |
 |---|---|
 | 标定 | [标定代码指南](../../umi/calibration/README.md)：`umi/apps/calib.py` → `calibration/workflow.run()` / `verify()` |
-| 场景任务 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/scene.py` → `scene/run.run()` → `scene/run.run_episodes()` 与按需地图绑定 |
-| 任务后端 | `scene/run.execute_episode()` → `scene/routing.execute()` → `scene_map` / `poster_independent` / `poster_vio`（`auto` 由 `_AutoRoute` 按顺序尝试） |
-| 内部逐段引擎 | [逐段引擎指南](../../umi/reconstruction/segment/README.md)：`umi/apps/segment.py` → `segment/workflow.run_batch()` → `run_recording()` → `attempts.run_attempts()` |
-| 无场景地图的 VIO | [poster_vio 代码指南](../../umi/reconstruction/backends/poster_vio/README.md)：`reconstruction/backends/poster_vio/preparation.prepare_task_inputs()` → `reconstruction/backends/poster_vio/solver.solve_joint_poster_imu()` |
-| 三维查看 | [查看器代码指南](../../umi/apps/viewer/README.md)：`apps/viewer/server.main()` → `RecordingCatalog` → 浏览器播放状态 |
+| 场景任务 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/scene.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
+| 任务后端 | `scene/task/run.run_take()` → `scene/task/routing.choose()` → [scene_map](../../umi/reconstruction/backends/scene_map/README.md) / [poster_independent](../../umi/reconstruction/backends/poster_independent/README.md) / [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)（`auto` 由 `_AutoRoute` 按顺序尝试） |
+| 本地 ORB 重建 | `scene` 回退或前摄标定 C 调用 `local_orb/reconstruct.reconstruct_prepared()` → `attempts.run_attempts()`。环境检查用 `python -m umi.apps.check`。[重建指南](../../umi/reconstruction/local_orb/README.md) |
+| 共用估计与因子 | [estimation 代码指南](../../umi/reconstruction/estimation/README.md)：三个后端及 `local_orb/` 共用的惯性、初始化、对齐与因子原语 |
+| 三维查看 | [查看器代码指南](../../umi/viewer/README.md)：`viewer/server.main()` → `viewer/recordings.RecordingCatalog` → 浏览器播放状态 |
+| 数据导出 | [导出模块指南](../../umi/export/README.md)：`umi/apps/export.py` → `export/dataset.export_dataset()` → `export/episode.load_episode()` |
 | 共用视觉 | [视觉代码指南](../../umi/perception/README.md)：录像准备、ORB 建图/定位、海报检测 |
 | 相机数据 | [extraction.py](../../umi/devices/x3/extraction.py) 提取时间戳和 IMU；[frame.py](../../umi/core/frame.py) 定义录制几何、裁剪、帧率和时钟约定 |
 | 设备选择 | [registry.py](../../umi/devices/registry.py) 读取内部序列号、选择标定与夹爪并核对哈希 |
 
-`workflow.py` 展示顺序、阶段衔接与失败收尾；阶段函数返回具名结果。标定的 `acceptance.py` 决定验收，`result_io.py` 保存和校验记录，`reports.py` 只负责展示；第三方进程、依赖与日志在 `pipeline/runtime.py`，Basalt 适配在 `solve/basalt.py`。场景发布和报告在 `scene/publication.py`，运行审计在 `scene/task_state.py`，阶段缓存在 `umi/store/cache.py`；`umi/perception/decoding.py` 一次解码向多个检测器分发帧。标定的完整数据流、状态、恢复与登记契约见[标定架构与验证](标定架构与验证.md)。
+`workflow.py` 展示顺序、阶段衔接与失败收尾；阶段函数返回具名结果。标定的 `acceptance.py` 决定验收，`result_io.py` 保存和校验记录，`reports.py` 只负责展示；第三方进程、依赖与日志在 `pipeline/runtime.py`，Basalt 适配在 `solve/basalt.py`。场景发布和报告在 `scene/task/publish.py`，运行审计在 `store/runs.py`，阶段缓存在 `umi/store/cache.py`；`umi/perception/video/decode.py` 一次解码向多个检测器分发帧。标定的完整数据流、状态、恢复与登记契约见[标定架构与验证](标定架构与验证.md)。
 
 ## 分层结构
 
-一次采集任务从 scene/run.py 进入。场景负责批次、地图版本、候选顺序与发布。重建代码集中在 reconstruction/，其中 backends/ 实现三个可选后端，segment/ 提供单段重建，estimation/ 提供共用的地图几何与融合。标定和任务流程通过这些入口获取轨迹。查看器读取已发布的轨迹结果。
+一次采集任务从 `scene/task/run.py` 进入。场景负责批次、地图版本、候选顺序与发布。重建代码集中在 `reconstruction/`，其中 `backends/` 实现三个可选后端，`local_orb/` 从单条录像建图与定位，`prepare_recording.py` 准备原片数据，`estimation/` 提供共用的地图几何与融合。查看器通过 `store/` 读取已发布的轨迹结果。
 
 `umi/` 按依赖方向分层，上层可以依赖下层，下层不得依赖上层。[`.importlinter`](../../.importlinter) 声明这些层，CI 用 `lint-imports` 检查；类型标注专用导入（`if TYPE_CHECKING:`）不计入。
 
 | 层（上 → 下） | 目录 | 职责 |
 |---|---|---|
-| apps | [umi/apps](../../umi/apps) | 命令入口 `calib.py`、`scene.py`、`segment.py`、环境检查 `health.py` 和查看器 `viewer/`；只解析参数、调用流程、格式化输出 |
+| apps | [umi/apps](../../umi/apps) | 命令入口 `calib.py`、`scene.py`、`export.py`、`eval.py` 与环境自检 `check.py` |
+| viewer / export | [umi/viewer](../../umi/viewer) · [umi/export](../../umi/export) | 只读 `store/`：查看器提供浏览器播放与地图预览，导出模块将已发布双手结果导出为 LeRobot 数据集；两者同层且不互相依赖 |
 | calibration | [umi/calibration](../../umi/calibration) | 标定与验收流程 |
-| scene | [umi/scene](../../umi/scene) | 批次准备、地图、任务后端、轨迹发布与固定夹具评估 |
+| scene | [umi/scene](../../umi/scene) | 批次准备、任务清单、地图、后端选择与轨迹发布 |
 | backends | [umi/reconstruction/backends](../../umi/reconstruction/backends) | scene_map、poster_independent、poster_vio 的观测到轨迹流程 |
-| segment | [umi/reconstruction/segment](../../umi/reconstruction/segment) | 内部逐段重建引擎与融合工作进程 |
-| estimation | [umi/reconstruction/estimation](../../umi/reconstruction/estimation) | 数值算法：`fusion/`（独立视觉惯性融合）、`fixed_map/`（固定地图融合与海报尺度）、`poster_factors.py`（共用海报因子）、`inertial.py`、地图米制化 `mapping.py` |
-| store | [umi/store](../../umi/store) | 批次磁盘布局、阶段缓存 `StageCache`、结果读取，以及场景数据模型 `models.py` |
+| local_orb | [umi/reconstruction/local_orb](../../umi/reconstruction/local_orb) | 本地 ORB 建图、重定位、选轮与融合工作进程 |
+| orb_mapping | [umi/reconstruction/orb_mapping.py](../../umi/reconstruction/orb_mapping.py) | ORB 地图候选、定位、米制化和放置 |
+| recording | [umi/reconstruction/prepare_recording.py](../../umi/reconstruction/prepare_recording.py) | 原片时间戳、IMU、镜头视频和准备缓存 |
+| estimation | [umi/reconstruction/estimation](../../umi/reconstruction/estimation) | 数值算法：`fusion/`（独立视觉惯性融合）、`fixed_map/`（固定地图融合与海报尺度）、`poster_factors.py`（共用海报因子）、`inertial.py` |
+| backend_result | [umi/reconstruction/backend_result.py](../../umi/reconstruction/backend_result.py) | 后端轨迹、独立帧网格、输出坐标和验收证据 |
+| evaluation | [umi/evaluation.py](../../umi/evaluation.py) | 已发布双手轨迹与实测固定夹具参考的比较 |
+| store | [umi/store](../../umi/store) | 批次磁盘布局、阶段缓存 `StageCache`、场景和独立录像结果读取和 TUM 轨迹读写 |
 | perception | [umi/perception](../../umi/perception) | 解码、录像准备、ORB 建图/定位、海报检测与 PnP、音频同步 `audio/`、夹爪标签 `gripper/` |
-| devices | [umi/devices](../../umi/devices) | X3 原片读取 `x3/`、相机登记表、标定资产与来源、轨迹用标定选择 `selection.py` |
+| devices | [umi/devices](../../umi/devices) | X3 原片读取 `x3/`、相机登记表、标定资产与来源、标定选择 `camera_selection.py` 与夹爪资产 `gripper_assets.py` |
 | config | [umi/config](../../umi/config) | 配置加载、参数模型、`collection.yaml` 与场景参数 schema、运行与用户设置 |
-| infra | [umi/infra](../../umi/infra) | 路径、终端、文件读写（含 TUM 轨迹）、缓存标记、内容哈希、ORB 安装布局、并发工具 |
+| infra | [umi/infra](../../umi/infra) | 路径、终端、通用文件读写、缓存读写与复用范围、内容哈希、并发与进程执行 |
 | core | [umi/core](../../umi/core) | 位姿几何、时间轴、录制帧约定和使用手校验 |
 
-流程之间也有方向：标定 → 场景 → 内部逐段引擎。环境镜头标定复用场景的录像准备与地图能力，场景的 `poster_independent` 复用逐段引擎的重建；反方向的依赖不允许。
+环境镜头标定和场景共同调用 `reconstruction/prepare_recording.py`。标定 C 的独立录像入口、`poster_independent` 和 `scene_map` 的单手回退复用 `local_orb` 的重建。
 
 安装资源（conda 环境锁、ORB-SLAM3 补丁与构建脚本、Basalt 预编译包）在顶层 [setup/](../../setup)，不属于 Python 包；KIWI 许可与改编说明在 [第三方来源](PROVENANCE.md#kiwi)。
 
 ### 新增代码放哪里
 
-- 位姿几何、时钟换算和录制规格等公共约定放 `core/`。通用文件读写放 `infra/`，TUM 轨迹读写入口见 [file_store.py](../../umi/infra/file_store.py)。
+- 位姿几何、时钟换算和录制规格等公共约定放 `core/`。通用文件读写在 `infra/files.py`，TUM 轨迹读写在 `store/tum.py`。
 - 设备或标定文件的读写放 `devices/`。提取图像和音频观测放 `perception/`，求解与验收数值放 `estimation/`。
-- 一个算法需要的参数，在算法旁定义窄参数类（如 `PosterVioParameters`），由 `SceneParameters.for_algorithm()` 投影，算法不直接依赖配置文件结构。
+- 场景参数按录制、共享、后端和测量分组。估计器接收 `umi/config/parameter_models.py` 中按用途定义的类型，例如 `PosterVioParameters`。算法无需读取 YAML 或逐字段查找配置。
 - 场景编排和发布放 `scene/`，标定编排放 `calibration/`，后端专用求解放 `reconstruction/backends/`；命令行参数与输出格式放 `apps/`。
 - 跨层引用前先看 `lint-imports` 是否通过；需要反向依赖时，通常说明该代码应下移一层。
 
 ### 融合工作进程
 
-独立融合由 [`segment/fusion_runner.py`](../../umi/reconstruction/segment/fusion_runner.py) 执行：重建阶段调用 `execute(FusionRequest, ...)`，它在一次性的 spawn 工作进程里调用 `fuse()`。不用线程是因为 GTSAM 的 Python 绑定在优化期间持有 GIL，线程会让左右手融合串行；工作进程保留双手并行、`--cores` 的 CPU 绑定、nice、崩溃隔离，并把 stdout/stderr 写入 `logs/fuse.log`。输入、输出与失败诊断（`alignment_failure.json`、`poster_failure.json`）仍通过文件交换。
+重建阶段调用 `execute(FusionRequest, ...)`，在一次性的 spawn 工作进程里执行 `fuse()`。GTSAM 的 Python 绑定在优化期间持有 GIL，工作进程让左右手融合能并行，同时支持 `--cores` 的 CPU 绑定、nice 和崩溃隔离。stdout/stderr 写入 `logs/fuse.log`。输入、输出与失败诊断（`alignment_failure.json`、`poster_failure.json`）通过文件交换。 [fusion_runner.py](../../umi/reconstruction/local_orb/fusion_runner.py)
 
 ## 缓存与复用
 
 缓存和结果复用**只依据数据输入**：原片内容、所选标定与资产、参数与配置。代码和外部引擎的版本不参与判断，也不需要维护任何源文件清单。
 
-- 场景算法或引擎变化后，用 `umi-scene run --force` 重算本次实际执行的阶段。标定用 `umi-calib run --recompute` 建立新版本。阶段缓存的时间检查见 `umi/infra/file_store.py`。
-- 结果、地图清单、逐段引擎设置和标定记录写入 `code_revision`（git 提交号及 `umi/` 是否有未提交改动），只用于追溯。
-- 原片、设备资产、配置及结果文件的完整性用 `file_hash()` 的原始字节 SHA256 校验。数组缓存统一用 `file_store.read_npz_cache()` / `write_npz_cache()`：完成标记记录输入身份（按 JSON 规范形式比较）和数组文件哈希。
+- 场景算法或引擎变化后，用 `umi-scene.sh run --force` 重算实际执行的阶段。场景运行和直接调用 `scene/maps/build.py` 的 `build_version(force=True)` 都通过 `infra/cache.py` 设定复用范围。运行开始前的缓存会跳过，同次运行生成的缓存可以复用。建图重试用 `StageCache.stage(refresh=True)` 重做指定阶段。标定用 `umi-calib.sh run --recompute` 建立新版本。
+- 结果、地图清单、本地重建设置和标定记录写入 `code_revision`（git 提交号及 `umi/` 是否有未提交改动），只用于追溯。
+- `infra/provenance.py` 统一计算文件 SHA256、生成资产哈希清单，并核对文件路径和内容完整性。数组缓存通过 `infra.cache` 的 `read_npz_cache()` 和 `write_npz_cache()` 读写。完成标记记录输入身份和数组文件哈希，输入身份按 JSON 规范形式比较。
 
 ## 参数管理
 
@@ -79,9 +83,11 @@
 
 [terminal.py](../../umi/infra/terminal.py) 统一输出格式，调用为 `runtime.console.write(...)`。阶段负责进度，报告负责结果；标签依次表示工具、录像、步骤、重建次数和执行状态。标定验收 `PASS` / `FAIL` 与执行“完成 / 失败”分别展示。引擎原始日志保留原文。
 
+`infra.execution.run_to_log()` 负责启动子进程和重定向日志。`run_stage_command()` 为重建阶段提供带阶段名的错误，标定的 `pipeline.runtime.run_calibration_command()` 提供心跳和退出码。
+
 ## 验证
 
-完成[安装](../01-安装与日常使用.md)与标定组件安装后，可直接通过根目录的统一脚本一键测试：
+完成[快速开始与日常采集](../01-快速开始与日常采集.md)与标定组件安装后，可直接通过根目录的统一脚本一键测试：
 
 ```bash
 ./test.sh        # 一键测试：主单元测试 (unittest，含宽度映射) + 前端测试 (node)
@@ -130,11 +136,11 @@ Node 只用于查看器前端测试，运行查看器不需要 Node。Python 测
 
 | 内容 | 维护位置 |
 |---|---|
-| 首次安装与一次采集的主流程 | [01 安装与日常使用](../01-安装与日常使用.md) |
+| 首次安装、日常主线与 Organizer 交接 | [01 快速开始与日常采集](../01-快速开始与日常采集.md) |
 | 标定录制、求解、验收和登记 | [02 相机与夹爪标定](../02-相机与夹爪标定.md) |
-| 场景/批次选项、配对、地图复用和排障 | [03 场景处理](../03-场景处理.md) |
-| 查看器和结果字段 | [04 结果查看](../04-结果查看.md) |
-| 任务指令、双手同步与夹爪宽度 | [05 任务同步与夹爪测量](../05-任务同步与夹爪测量.md) |
+| 场景/批次选项、配对、建图专题和排障 | [03 场景配置与运行](../03-场景配置与运行.md) |
+| 查看器、结果字段与 LeRobot 导出 | [04 结果查看与导出](../04-结果查看与导出.md) |
+| 任务指令、双手同步与夹爪测量 | [05 任务同步与夹爪测量](../05-任务同步与夹爪测量.md) |
 | 资产目录、版本、坐标约定 | [设备与坐标](../principles/设备与坐标.md) |
 | 算法过程与当前验证边界 | [算法原理](../principles/算法原理.md) |
 | 内部模块职责和引擎输出 | 对应 umi 模块 README |

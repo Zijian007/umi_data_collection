@@ -18,9 +18,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from test_poster import poster_layout_fixture, poster_recording
 
-from umi.config import operational_settings as settings
+from umi.config import reconstruction
 from umi.config.collection_schema import normalize_collection
-from umi.config.loader import load
+from umi.config.reconstruction import load_reconstruction
 from umi.core import frame
 from umi.core.frame import output_frame_rate
 from umi.core.geometry import (
@@ -32,29 +32,29 @@ from umi.core.geometry import (
 )
 from umi.devices.x3 import extraction
 from umi.infra import provenance
-from umi.infra.file_store import read_tum, write_tum, write_yaml
+from umi.infra.files import write_yaml
 from umi.infra.terminal import Console
-from umi.perception.decoding import VideoDecode
-from umi.perception.gripper import frame_detection
-from umi.perception.gripper import frame_detection as sampled_detection
-from umi.perception.gripper.frame_detection import FrameDetector, crop_gray
-from umi.perception.gripper.marker_detection import CascadeMarkerDetector, FrameDetection, MarkerDetector
-from umi.perception.models import RecordingData, RecordingPaths
+from umi.perception.video.decode import VideoDecode
+from umi.perception.gripper import sampling
+from umi.perception.gripper import width as gripper_width
+from umi.perception.gripper.detection import CascadeMarkerDetector, FrameDetection, FrameDetector, MarkerDetector, crop_gray
+from umi.perception.video.recording import RecordingData, RecordingPaths
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import layout as tag_board
-from umi.perception.tools import make_lens_video, merge_frames
+from umi.perception.orb import merge as merge_frames
+from umi.perception.video import lens as make_lens_video
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
-from umi.scene import measurements
-from umi.scene import routing as estimation
-from umi.scene.collection import configuration as scene_inputs
-from umi.scene.inputs import trimming as trim
-from umi.scene.inputs import recordings
+from umi.scene.task.inputs import detections as measurements
+from umi.scene.task import routing as estimation
+from umi.scene.task.inputs import trim
+from umi.scene.task.inputs import prepare as recordings
 from umi.scene.maps import binding as estimation_binding
+from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
 from umi.store.cache import StageCache
-from umi.reconstruction.estimation.models import BackendResult
-from umi.store.models import TaskInputs
+from umi.reconstruction.backend_result import BackendResult
+from umi.scene.task.inputs.prepare import TaskInputs
 
 # 固定裁剪是既有标定的像素约定，简化几何实现时仍需严格保持。
 
@@ -150,12 +150,6 @@ class CameraGeometryTests(unittest.TestCase):
         self.assertNotIn('measured x direction', describe_tcp_frame(frame))
         self.assertEqual(describe_tcp_frame(dict(convention='asset_defined', description='legacy axes')), 'legacy axes')
 
-    def test_camera_extrinsics_do_not_require_or_invent_tcp(self):
-        from umi.reconstruction.segment import trajectory_results as run_metadata
-        extrinsics = run_metadata.load_extrinsics()
-        self.assertIn('T_imu_cam', extrinsics)
-        self.assertNotIn('T_cam_tcp', extrinsics)
-
     def test_optical_parallel_tcp_keeps_fingertip_positions_and_changes_only_basis(self):
         root = Path(__file__).resolve().parents[1]
         new = json.loads((root / 'tests/fixtures/grippers/handheld_v1/002/t_tcp_camera.json').read_text())
@@ -202,76 +196,6 @@ class CameraGeometryTests(unittest.TestCase):
         np.testing.assert_allclose(Rotation.from_quat(q).as_matrix(), expected[:, :3, :3], atol=1e-14)
         self.assertTrue(np.all(q[:, 3] >= 0))
         self.assertGreater(p[0, 0], 2.)  # 换算不会把场景原点移到本段起点。
-
-    def test_independent_result_records_the_selected_tcp_convention(self):
-        from umi.devices import calibration_assets
-        from umi.reconstruction.segment import trajectory_results as postprocess
-
-        root = Path(__file__).resolve().parents[1]
-        source = root / 'tests/fixtures/grippers/handheld_v1/003/t_tcp_camera.json'
-        new = json.loads(source.read_text())
-        sources = (
-            (root / 'tests/fixtures/grippers/handheld_v1/001/t_tcp_camera.json', 'asset_defined'),
-            (root / 'tests/fixtures/grippers/handheld_v1/002/t_tcp_camera.json', 'front_optical_parallel_v1'),
-            (source, 'genie_omnipicker_axes_v1'),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            fuse = directory / 'reconstruction/fuse'
-            fuse.mkdir(parents=True)
-            (fuse / 'fuse_info.json').write_text('{}')
-            times = np.arange(4) / 29.97 + 1.
-            positions = np.array([[2., 1., .5], [2.1, 1., .5], [2.2, 1.1, .5], [2.3, 1., .5]])
-            rotations = Rotation.from_euler('xyz', [[0., .1, 0.], [.1, .2, .3], [-.2, .4, 1.], [.3, -.2, 1.5]])
-            write_tum(fuse / 'traj_tum.txt', times, positions, rotations.as_quat(), 'test')
-            outputs = []
-            for i, (asset, expected) in enumerate(sources):
-                output = directory / f'output_{i}'
-                output.mkdir()
-                with patch.object(postprocess, 'plot'):
-                    summary = postprocess.write_trajectories(fuse.parent, {}, output, 'handheld', 'VID.insv',
-                        calib=dict(json=str(calibration_assets.SAMPLE_CAMERA_JSON), tcp_json=str(asset)))
-                self.assertEqual(summary['tcp_frame']['convention'], expected)
-                settings = json.loads((output / 'run_settings.json').read_text())
-                self.assertEqual(settings['assets']['camera_tcp_geometry']['tcp_frame'], summary['tcp_frame'])
-                self.assertIn(expected, (output / 'traj_tcp.txt').read_text())
-                outputs.append(np.loadtxt(output / 'traj_tcp.txt'))
-            np.testing.assert_array_equal(outputs[0][:, :4], outputs[1][:, :4])
-            np.testing.assert_array_equal(outputs[0][:, :4], outputs[2][:, :4])
-            camera = np.loadtxt(output / 'traj_camera.txt')
-            np.testing.assert_allclose(Rotation.from_quat(outputs[2][:, 4:]).as_matrix(),
-                                       Rotation.from_quat(camera[:, 4:]).as_matrix() @ camera_from_tcp(new)[:3, :3], atol=1e-8)
-
-    def test_camera_only_result_matches_camera_poses_without_tcp_artifacts(self):
-        from umi.reconstruction.segment import results as reports
-        from umi.reconstruction.segment import trajectory_results as postprocess
-        from umi.reconstruction.segment.trajectory_results import load_extrinsics
-
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            fuse = directory / 'reconstruction/fuse'
-            fuse.mkdir(parents=True)
-            (fuse / 'fuse_info.json').write_text('{}')
-            times = np.arange(4) / 29.97 + 1.
-            positions = np.array([[2., 1., .5], [2.1, 1., .5], [2.2, 1.1, .5], [2.3, 1., .5]])
-            rotations = Rotation.from_euler('xyz', [[0., .1, 0.], [.1, .2, .3], [-.2, .4, 1.], [.3, -.2, 1.5]])
-            write_tum(fuse / 'traj_tum.txt', times, positions, rotations.as_quat(), 'test')
-            with patch.object(postprocess, 'plot'):
-                summary = postprocess.write_trajectories(fuse.parent, {}, directory, 'handheld', 'camera.insv')
-            _, camera_positions, camera_quaternions = read_tum(directory / 'traj_camera.txt')
-            expected_positions, expected_quaternions = compose_pose_series(
-                positions, rotations.as_quat(), load_extrinsics()['T_imu_cam'])
-            np.testing.assert_allclose(camera_positions, expected_positions, atol=5.1e-7)  # TUM 位置保存六位小数。
-            np.testing.assert_allclose(camera_quaternions, expected_quaternions, atol=1e-8)
-            self.assertFalse((directory / 'traj_tcp.txt').exists())
-            self.assertEqual(summary['pose_frame'], 'camera')
-            self.assertIn('camera_path_length_m', summary)
-            self.assertNotIn('tcp_frame', summary)
-            settings = json.loads((directory / 'run_settings.json').read_text())
-            self.assertNotIn('camera_tcp_geometry', settings['assets'])
-            reports.show_recording(dict(summary, wall_s=1., out=str(directory)))
-            reports.write_result_report(directory, summary)
-            self.assertIn('相机', (directory / 'report.txt').read_text())
 
 
 # 裁剪后灰度转换的数值、范围、颜色语义与原始坐标。
@@ -361,7 +285,7 @@ class FrameProcessingTests(unittest.TestCase):
 # 小尺寸暗标签补检、原始坐标与歧义拒绝。
 
 
-FULL_SEARCH_INTERVAL = settings.values('gripper_tag_detection')['full_search_interval']
+FULL_SEARCH_INTERVAL = reconstruction.gripper_tag_detection_defaults()['full_search_interval']
 
 
 def dark_markers(tags: tuple[int, ...], *, size=(24, 14), sigma=.4, positions=(20, 120, 220)) -> np.ndarray:
@@ -673,8 +597,8 @@ class SharedDecodingTests(unittest.TestCase):
 
     def prepare(self, cache, *, settings=None, queries=None):
         decoder = VideoDecode(self.video)
-        frame_detection.cached_width(self.video, cache / 'width', self.digest, decoder=decoder)
-        sampled = sampled_detection.SampledDetectionCache(
+        gripper_width.prepare_scan(self.video, cache / 'width', self.digest, decoder=decoder)
+        sampled = sampling.SampledDetectionCache(
             self.video, cache, self.digest, self.queries if queries is None else queries, None)
         sampled.load(decoder=decoder)
         poster_detection.cached(self.video, cache / 'poster', settings or self.settings, decoder=decoder)
@@ -687,8 +611,8 @@ class SharedDecodingTests(unittest.TestCase):
             decoder.run()
         self.assertEqual(opened.call_count, 1)
         independent = self.root / 'independent'
-        frame_detection.cached_width(self.video, independent / 'width', self.digest)
-        reference = sampled_detection.SampledDetectionCache(self.video, independent, self.digest, self.queries, None)
+        gripper_width.prepare_scan(self.video, independent / 'width', self.digest)
+        reference = sampling.SampledDetectionCache(self.video, independent, self.digest, self.queries, None)
         reference.load()
         poster_detection.cached(self.video, independent / 'poster', self.settings)
         for actual, expected in (
@@ -708,8 +632,8 @@ class SharedDecodingTests(unittest.TestCase):
         decoder.run()
         paths = [next((cache / 'width').glob('*/detections.npz')), sampled.directory / 'quick.npz']
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
-        with patch.object(frame_detection.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
-                patch.object(sampled_detection.QuickDetection, 'consume', side_effect=AssertionError('quick cache')), \
+        with patch.object(gripper_width.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
+                patch.object(sampling.QuickDetection, 'consume', side_effect=AssertionError('quick cache')), \
                 patch('av.open', wraps=av.open) as opened:
             changed, _ = self.prepare(cache, settings=replace(self.settings, frame_step=3))
             changed.run()
@@ -722,7 +646,7 @@ class SharedDecodingTests(unittest.TestCase):
         cache = self.root / 'partial'
         decoder, original = self.prepare(cache)
         decoder.run()
-        with patch.object(frame_detection.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
+        with patch.object(gripper_width.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
                 patch.object(poster_detection.PosterDetection, 'consume', side_effect=AssertionError('poster cache')), \
                 patch('av.open', wraps=av.open) as opened:
             changed, sampled = self.prepare(cache, queries=self.times[1::2])
@@ -784,7 +708,7 @@ class SharedDecodingTests(unittest.TestCase):
             recording_refs=dict(left=dict(sha256=self.digest)),
             scene=SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT,
                                   environment_tag_detection=True,
-                                  parameters=scene_inputs.load_scene_parameters()))
+                                  parameters=load_reconstruction()))
         prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(width=Path('width.json'), tag_distance=Path('tags.json'))),
                                    video_times_s=self.queries)
         output = []
@@ -793,19 +717,19 @@ class SharedDecodingTests(unittest.TestCase):
         with patch('av.open', wraps=av.open) as opened:
             snapshot, = measurements.prepare_detection_group(inputs, ('left',), parallel=True)
         self.assertEqual(sum('检测完成' in line for line in output), 1)
-        self.assertIn('左 3/3 帧（海报 6 次）', output[-1])
+        self.assertIn('左手 3/3 帧（海报 6 次）', output[-1])
         self.assertFalse(any('快速检测' in line for line in output))
         output.clear()
         with patch('av.open', side_effect=AssertionError('already prepared')):
             cached_snapshot, = measurements.prepare_detection_group(
                 replace(inputs, detections={}), ('left',), parallel=True)
-        self.assertIn('左 3/3 帧（海报 6 次，缓存）', output[-1])
+        self.assertIn('左手 3/3 帧（海报 6 次，缓存）', output[-1])
         self.assertTrue(cached_snapshot.report['cache_reused'])
         self.assertEqual(opened.call_count, 1)
         self.assertTrue(len(snapshot.observations.video_times_s))
         cache = layout.metadata(episode.root, 'cache')
-        full = sampled_detection.SampledDetectionCache(self.video, cache, self.digest, self.queries, None)
-        clipped = sampled_detection.SampledDetectionCache(self.video, cache, self.digest, self.queries[1:], None)
+        full = sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries, None)
+        clipped = sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries[1:], None)
         with patch('av.open', side_effect=AssertionError('clipped quick scan should reuse source corners')), \
              patch.object(measurements, 'prepare_detections', side_effect=AssertionError('duplicate stage')):
             self.assertIs(measurements.prepare_task_detections(
@@ -817,17 +741,17 @@ class SharedDecodingTests(unittest.TestCase):
         np.testing.assert_array_equal(clipped.native_times_s, full.native_times_s[1:])
         with patch('av.open', side_effect=AssertionError('already prepared')):
             measurements.prepare_detections(episode, 'left', prepared)
-            self.assertIsNotNone(frame_detection.cached_width(self.video, cache / 'gripper_width', self.digest))
-            sampled_detection.SampledDetectionCache(self.video, cache, self.digest, self.queries, None).load()
+            self.assertIsNotNone(gripper_width.prepare_scan(self.video, cache / 'gripper_width', self.digest))
+            sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries, None).load()
             board = tag_board.load(tag_board.DEFAULT_LAYOUT)
             result = poster_detection.cached(self.video, cache / 'environment_tags/left',
                 poster_detection.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
-                                       minimum_side_px=episode.scene.parameters.tag_minimum_side_px), layout=board)
+                                       minimum_side_px=episode.scene.parameters.shared.poster.detection.minimum_side_px), layout=board)
         self.assertTrue(result['cache_reused'])
 
     def test_scene_map_without_poster_does_not_decode_tags_before_fallback(self):
         scene = SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT, environment_tag_detection=False,
-                                parameters=scene_inputs.load_scene_parameters())
+                                parameters=load_reconstruction())
         episode = SimpleNamespace(root=self.root / 'take_001', recordings={'left': self.video},
                                   recording_refs={'left': {'sha256': self.digest}}, scene=scene)
         recording = SimpleNamespace(camera=SimpleNamespace(files={}), video_times_s=self.times)
@@ -883,13 +807,13 @@ class TagTrimmingTests(unittest.TestCase):
         front = dict(rear, cam_time_offset_ns=23000000)
         recording = SimpleNamespace(camera=SimpleNamespace(measurements=dict(front=front, rear=rear)),
                                     video_times_s=times, imu=imu,
-                                    context=SimpleNamespace(parameters=trajectory))
-        accepted, rejected = trim.reliable_times(observations, board, recording, parameters)
+                                    parameters=trajectory)
+        accepted, rejected = trim.reliable_times(observations, board, recording, parameters.shared.poster)
         self.assertGreater(len(accepted), 3)
         np.testing.assert_allclose(accepted, observations.video_times_s - .01, atol=1e-9)
         # One tag cannot start/end the work interval, regardless of its pixel quality.
         single = replace(observations, usable=observations.usable & (np.arange(len(observations.tag_ids)) % 3 == 0))
-        accepted, rejected = trim.reliable_times(single, board, recording, parameters)
+        accepted, rejected = trim.reliable_times(single, board, recording, parameters.shared.poster)
         self.assertEqual(len(accepted), 0)
         self.assertEqual(rejected['insufficient_tags'], len(observations.video_times_s))
 
@@ -905,10 +829,9 @@ class TagTrimmingTests(unittest.TestCase):
         pixels = observations.corners_px[rows].reshape(-1, 2)
         solve = pnp.FrameCandidateCache()
         with patch.object(pnp, 'solve_frame_candidates', wraps=pnp.solve_frame_candidates) as solver:
-            pnp.solve_frame(points, pixels, camera_model(measured),
-                            parameters.tag_maximum_reprojection_rms_px, solve_candidates=solve)
-            pnp.solve_frame(points.copy(), pixels.copy(), camera_model(measured),
-                            2 * parameters.tag_maximum_reprojection_rms_px, solve_candidates=solve)
+            max_rms = parameters.shared.poster.acceptance.maximum_reprojection_rms_px
+            pnp.solve_frame(points, pixels, camera_model(measured), max_rms, solve_candidates=solve)
+            pnp.solve_frame(points.copy(), pixels.copy(), camera_model(measured), 2 * max_rms, solve_candidates=solve)
             solver.assert_called_once()
 
     def test_pnp_branch_jump_does_not_form_stable_boundary(self):
@@ -917,12 +840,12 @@ class TagTrimmingTests(unittest.TestCase):
         measured = dict(measured, q_xyzw=[0., 0., 0., 1.], p=[0., 0., 0.])
         recording = SimpleNamespace(camera=SimpleNamespace(measurements=dict(front=measured, rear=measured)),
                                     video_times_s=times, imu=imu,
-                                    context=SimpleNamespace(parameters=trajectory))
+                                    parameters=trajectory)
         bad = np.eye(4)
         bad[:3, :3] = np.diag([-1., -1., 1.])
         candidates = [(np.eye(4) if i % 2 == 0 else bad, 0.) for i in range(len(observations.video_times_s))]
         with patch.object(trim, 'solve_frame', side_effect=candidates):
-            accepted, rejected = trim.reliable_times(observations, board, recording, parameters)
+            accepted, rejected = trim.reliable_times(observations, board, recording, parameters.shared.poster)
         self.assertGreater(rejected['pnp_branch_jump'], 0)
         with self.assertRaises(ValueError):
             trim.stable_interval(accepted)
@@ -933,7 +856,7 @@ class TagTrimmingTests(unittest.TestCase):
                                 auto_order=('scene_map', 'poster_vio', 'poster_independent'),
                                 environment_tag_detection=True,
                                 reconstruction_mode=mode, tag_layout='board',
-                                parameters=SimpleNamespace(tag_minimum_side_px=6.))
+                                parameters=load_reconstruction())
         episode = SimpleNamespace(root=root / 'take_001', scene=scene,
                                   recordings={arm: root / f'{arm}.insv' for arm in arms})
         recordings = {arm: SimpleNamespace(video_times_s=np.arange(101) / 10., camera=SimpleNamespace(files={}))
@@ -966,18 +889,17 @@ class TagTrimmingTests(unittest.TestCase):
             inputs.episode.scene.recording_trim = {}
             self.assertEqual(trim.prepare(inputs), (inputs, None))
             inputs.episode.scene.recording_trim = dict(enabled=True)
-            result = BackendResult({}, {}, {})
+            result = BackendResult({}, {}, OutputCoordinates.from_record({}))
             with patch.object(trim, 'prepare', side_effect=AssertionError('must not trim')), \
                  patch.dict(estimation.ESTIMATORS, scene_map=lambda *args: result):
-                self.assertIs(estimation.execute(inputs, estimation_binding.MapSelection.without_map()).coordinate_record,
-                              result.coordinate_record)
+                self.assertIs(estimation.execute(inputs, estimation_binding.MapSelection.without_map()).result, result)
 
     def test_auto_prepares_trim_for_each_poster_backend(self):
         with tempfile.TemporaryDirectory() as temporary:
             inputs = self.inputs(Path(temporary), mode='auto')
             recordings = {'right': object()}
             candidates = {'right': object()}
-            result = BackendResult({}, {}, {})
+            result = BackendResult({}, {}, OutputCoordinates.from_record({}))
             seen = []
             def vio(current, selection):
                 seen.append(current)
@@ -988,14 +910,14 @@ class TagTrimmingTests(unittest.TestCase):
             with patch.object(trim, 'prepare', side_effect=lambda current: (
                     replace(current, recordings=recordings, poster_pnp_candidates=candidates), dict(status='applied'))) as prepare, \
                  patch.dict(estimation.ESTIMATORS, poster_vio=vio, poster_independent=independent):
-                estimation.execute(inputs, estimation_binding.MapSelection.without_map())
+                selected = estimation.execute(inputs, estimation_binding.MapSelection.without_map())
             self.assertEqual([call.args[0].directory.name for call in prepare.call_args_list],
                              ['00_poster_vio', '01_poster_independent'])
             self.assertEqual(len(seen), 2)
             for current in seen:
                 self.assertIs(current.recordings, recordings)
                 self.assertIs(current.poster_pnp_candidates, candidates)
-            self.assertEqual(result.coordinate_record['recording_trim']['status'], 'applied')
+            self.assertEqual(selected.trim['status'], 'applied')
 
     def test_auto_trims_scene_map_when_poster_constraint_is_enabled(self):
         for constraint in (True, False):
@@ -1005,7 +927,7 @@ class TagTrimmingTests(unittest.TestCase):
                 scene.scene_map_edge_trim = True
                 scene.scene_map_poster_constraint_enabled = constraint
                 cropped = replace(inputs, recordings={'left': object(), 'right': object()})
-                result = BackendResult({}, {}, {})
+                result = BackendResult({}, {}, OutputCoordinates.from_record({}))
                 seen = {}
 
                 def scene_map(current, selection):
@@ -1019,37 +941,41 @@ class TagTrimmingTests(unittest.TestCase):
                 with patch.object(trim, 'prepare', side_effect=lambda current: (
                         replace(current, recordings=cropped.recordings), dict(status='applied'))) as prepare, \
                      patch.dict(estimation.ESTIMATORS, scene_map=scene_map, poster_vio=vio):
-                    estimation.execute(inputs, estimation_binding.MapSelection.available(Path(temporary), {}))
+                    selected = estimation.execute(inputs, estimation_binding.MapSelection.available(Path(temporary), {}))
                 self.assertEqual(prepare.call_count, 2 if constraint else 1)
                 self.assertIs(seen['map'], cropped.recordings if constraint else inputs.recordings)
                 self.assertIs(seen['vio'], cropped.recordings)
-                self.assertEqual(result.coordinate_record['recording_trim']['status'], 'applied')
+                self.assertEqual(selected.trim['status'], 'applied')
 
     def test_output_frame_provenance_and_viewer_clock_after_head_trim(self):
         from test_scene import SceneWorkflowTests
 
-        from umi.reconstruction.estimation.models import FusedTrajectory
-        from umi.scene.publication import write_arm_trajectory
-        from umi.store.result_io import read_arm_settings, read_arm_summary
+        from umi.reconstruction.backend_result import FusedTrajectory
+        from umi.scene.task.publish import write_arm_trajectory
+        from umi.store.task_results import read_arm_settings, read_arm_summary
 
         fixture = SceneWorkflowTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         original = fixture.prepared_recordings[fixture.recording_paths['right']]
-        step = original.context.parameters.video.frame_step
+        step = original.parameters.recording.video.frame_step
         recording = replace(original, video_times_s=original.video_times_s[3:9], source_frame_start=3 * step)
         coordinate = dict(scope='local', frame_id='local:test', version=None)
         result = FusedTrajectory(np.tile(np.eye(4), (6, 1, 1)), np.ones(6, bool), np.ones(6, bool),
                                  dict(maximum_visual_gap_s=0.))
         directory = fixture.root / 'output/right'
-        track = write_arm_trajectory(recording, result, .5, coordinate, directory)
+        track = write_arm_trajectory(recording, result, .5, coordinate['frame_id'], directory)
         with (directory / 'details/frames.csv').open() as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([int(row['video_frame']) for row in rows], list(range(6)))
         self.assertEqual([int(row['source_video_frame']) for row in rows], list(range(3 * step, 9 * step, step)))
         np.testing.assert_allclose([float(row['t_video_s']) for row in rows], recording.video_times_s)
-        manifest = dict(kind='umi_local_episode', schema_version=5, status='local_ok', scene=coordinate,
-            map=None, arms=dict(right='right'), arm_results=dict(right=track.metadata),
+        manifest = dict(
+            kind='umi_scene_episode', schema_version=8, status='local_ok', scene_name='test',
+            coordinates=dict(frame_id='local:test', scope='local', backend='independent',
+                             source_map=None, T_output_map=None, axes=None, units='metres'),
+            routing=dict(requested_mode='independent', attempts=[dict(backend='scene_map', status='succeeded')]),
+            arms=dict(right='right'), arm_results=dict(right=track.metadata),
             tcp_frames=dict(right=track.tcp_frame), synchronization=dict(offsets_s=dict(right=.5)),
             inputs=dict(cameras=dict(right=dict(serial='SERIAL_right')), trajectory_parameters=dict(video={})))
         expected = float(recording.video_times_s[0] + .5)
@@ -1058,9 +984,10 @@ class TagTrimmingTests(unittest.TestCase):
         self.assertEqual(manifest['synchronization']['offsets_s']['right'], .5)
 
     def test_cropped_vio_features_keep_original_insv_indices(self):
-        from test_poster_vio import PosterVioWorkflowTests
+        from test_poster_vio import PosterVioWorkflowTests, vio_input
 
-        from umi.reconstruction.backends.poster_vio import preparation as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio.inputs import assets as vio_assets
+        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
         fixture = PosterVioWorkflowTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -1070,8 +997,8 @@ class TagTrimmingTests(unittest.TestCase):
         def capture(video, streams, *args, **kwargs):
             captured.extend(streams)
             return dict(front=(), rear=())
-        with patch.object(poster_vio_inputs, 'track_cameras', side_effect=capture):
-            poster_vio_inputs.prepare_task_inputs(fixture.inputs)
+        with patch.object(vio_assets, 'track_cameras', side_effect=capture):
+            poster_vio_inputs.prepare_task_inputs(vio_input(fixture.inputs))
         fronts = [item for item in captured if item.camera == 'front']
         self.assertEqual(len(fronts), 2)
         for item in fronts:
@@ -1085,10 +1012,15 @@ class TagTrimmingTests(unittest.TestCase):
             paths.lens_videos.mkdir(parents=True)
             cam = paths.dataset / 'mav0/cam0'
             cam.mkdir(parents=True)
-            parameters = load('trajectory').values
-            parameters = replace(parameters, video=replace(parameters.video, frame_step=2,
-                codec='libx264', crf=12, preset='ultrafast', keep_audio=False))
-            rate = output_frame_rate(parameters.video.frame_step)
+            from umi.config.reconstruction import load_reconstruction
+            parameters = load_reconstruction().with_overrides({
+                'recording.video.frame_step': 2,
+                'recording.video.codec': 'libx264',
+                'recording.video.crf': 12,
+                'recording.video.preset': 'ultrafast',
+                'recording.video.keep_audio': False,
+            })
+            rate = output_frame_rate(parameters.recording.video.frame_step)
             times = 5. + np.arange(12) / float(rate)
             rows = [f'{round((t + 1) * 1e9)},unused.png' for t in times]
             (cam / 'data.csv').write_text('# timestamp,filename\n' + '\n'.join(rows) + '\n')
@@ -1109,43 +1041,44 @@ class TagTrimmingTests(unittest.TestCase):
                 for packet in stream.encode():
                     container.mux(packet)
             original_bytes = video.read_bytes()
-            def render(source, context, *, lenses, source_frame_start=0):
+            def render(source, paths, settings, config_values, *, lenses, source_frame_start=0):
                 self.assertEqual(lenses, ('front',))
-                target = context.paths.lens_videos / 'front.mp4'
+                target = paths.lens_videos / 'front.mp4'
                 target.parent.mkdir(parents=True)
                 with patch.object(make_lens_video, 'crop_xywh', return_value=(0, 0, 32, 32)), \
                      patch.object(make_lens_video, 'validate_video_parameters'):
-                    make_lens_video.render(str(source), str(context.paths.dataset / 'mav0'), str(target), 'right',
-                                           video=replace(parameters.video, size_px=32),
+                    make_lens_video.render(str(source), str(paths.dataset / 'mav0'), str(target), 'right',
+                                           video=replace(parameters.recording.video, size_px=32),
                                            source_frame_start=source_frame_start)
 
             camera = SimpleNamespace(serial='fixture', measurements={'front': {}, 'rear': {}},
                                      selected=SimpleNamespace(assets=SimpleNamespace(front_mask=None)))
-            scene = SimpleNamespace(trajectory=SimpleNamespace(values=parameters), reconstruction_mode='poster_vio')
-            settings = SimpleNamespace(front_settings=None, rear_settings=None, front_mask=None)
+            scene = SimpleNamespace(parameters=parameters, reconstruction_mode='poster_vio')
+            settings = make_lens_video.LensSettings({}, root / 'front.yaml', root / 'mask.png', root / 'rear.yaml')
             cache = StageCache(root / 'cache')
-            with patch.object(recordings.recording_data, 'prepare', return_value=RecordingData(manifest, imu_file)), \
-                 patch.object(recordings.runtime, 'visual_settings', return_value=settings), \
-                 patch.object(recordings.selection, 'slam_settings_text', return_value=''), \
-                 patch.object(recordings.recording_data, 'prepare_lens_videos', side_effect=render) as encode:
-                original = recordings.prepare_recording(video, camera, scene, paths.output,
-                                                         cache=cache, defer_lens_videos=True)
+            from umi.reconstruction import prepare_recording as preparation
+            with patch.object(preparation.recording_data, 'prepare', return_value=RecordingData(manifest, imu_file)), \
+                 patch.object(preparation, 'prepare_lens_settings', return_value=settings), \
+                 patch.object(preparation, 'slam_settings_text', return_value=''), \
+                 patch.object(preparation, 'prepare_lens_videos', side_effect=render) as encode:
+                original = recordings.prepare_recording(video, camera, scene.parameters, paths.output,
+                                                         cache=cache, defer_lens_videos=True, require_slam=False)
                 cropped = trim.crop_recording(original, 3, 9)
-                self.assertFalse(cropped.context.paths.lens_videos.exists())
+                self.assertFalse(cropped.paths.lens_videos.exists())
                 self.assertIs(cropped.full_video_times_s, original.video_times_s)
                 encode.assert_not_called()
                 output_video = cropped.lens_video('front').path
                 self.assertEqual(cropped.lens_video('front').path, output_video)
-                rerun = recordings.prepare_recording(video, camera, scene, root / 'rerun',
-                                                      cache=cache, defer_lens_videos=True)
+                rerun = recordings.prepare_recording(video, camera, scene.parameters, root / 'rerun',
+                                                      cache=cache, defer_lens_videos=True, require_slam=False)
                 cached_video = trim.crop_recording(rerun, 3, 9).lens_video('front').path
                 self.assertEqual(cached_video.read_bytes(), output_video.read_bytes())
                 encode.assert_called_once()
-            self.assertFalse((cropped.context.paths.lens_videos / 'rear.mp4').exists())
+            self.assertFalse((cropped.paths.lens_videos / 'rear.mp4').exists())
             np.testing.assert_allclose(cropped.video_times_s, times[3:9], atol=1e-9, rtol=0)
             self.assertIs(cropped.imu, original.imu)
             self.assertEqual(cropped.source_frame_start, 6)
-            self.assertEqual(cropped.context.frame_count, 6)
+            self.assertEqual(cropped.frame_count, 6)
             self.assertEqual(video.read_bytes(), original_bytes)
             self.assertEqual(json.loads((paths.dataset / 'extract_manifest.json').read_text()), manifest)
             with av.open(str(output_video)) as container:
@@ -1154,5 +1087,17 @@ class TagTrimmingTests(unittest.TestCase):
                 self.assertAlmostEqual(float(frames[0].pts * frames[0].time_base), 0.)
                 for index, frame in enumerate(frames):
                     self.assertAlmostEqual(frame.to_ndarray(format='rgb24').mean(), (index + 3) * 18, delta=3)
-            selected = (cropped.context.paths.dataset / 'mav0/cam0/data.csv').read_text().splitlines()[1:]
+            selected = (cropped.paths.dataset / 'mav0/cam0/data.csv').read_text().splitlines()[1:]
             self.assertEqual(selected, rows[3:9])
+
+    def test_decoded_frame_reformatter_matches_gray_to_ndarray(self):
+        import av
+        from umi.perception.video.decode import _DecodedFrame
+
+        rgb = np.arange(64 * 48 * 3, dtype=np.uint8).reshape(48, 64, 3)
+        yuv = av.VideoFrame.from_ndarray(rgb, format='rgb24').reformat(format='yuvj420p')
+        expected = yuv.to_ndarray(format='gray')
+        actual = _DecodedFrame(
+            yuv, reformatter=av.video.reformatter.VideoReformatter(), reformat_threads=4
+        ).to_ndarray(format='gray')
+        np.testing.assert_array_equal(actual, expected)

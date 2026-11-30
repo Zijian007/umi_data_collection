@@ -9,32 +9,34 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from umi.config.collection_schema import normalize_collection
 from umi.core.arms import ARMS, read_arms, resolve_arms
 from umi.devices import registry
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_yaml
-from umi.scene import task_state
-from umi.scene.collection.configuration import (
+from umi.infra.files import read_yaml, write_yaml
+from umi.scene.collection import task as task_manifest
+from umi.scene.collection.resolve import (
     SceneOverrides,
     batch_declaration,
     read_collection,
     read_scene,
     require_keys,
     resolve_path,
-    resolve_task_configuration,
     validate_batch_name,
     validate_episode_name,
     validate_name,
 )
 from umi.scene.collection.kit import read_devices, read_kit, select_kit, validate_kit
 from umi.scene.errors import ITEM_FAILURES
-from umi.scene.inputs import recordings
+from umi.scene.collection import recordings as raw_recordings
+from umi.devices.x3 import metadata as x3_metadata
+from umi.devices import camera_selection
 from umi.scene.maps import epochs as map_epoch_selection
 from umi.scene.maps import versions as map_repository
 from umi.store import layout
 from umi.store.layout import batch_root, require_collection
-from umi.store.models import Episode, Scene, Session
+from umi.scene.models import Episode
+from umi.scene.models import Scene
+from umi.scene.models import Session
 
 
 def mapping_records(source: dict) -> dict:
@@ -58,7 +60,7 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
     require_keys(manifest_record, {'schema_version', 'scene', 'resolved_mode', 'map_policy', 'map', 'mapping', 'mapping_reference_arm', 'kit', 'expected_arms', 'description', 'intrinsics_source'},
                  {'schema_version', 'kit'}, 'session')
     if type(manifest_record['schema_version']) is not int or manifest_record['schema_version'] != 5:
-        raise ValueError('采集批次需要 schema_version: 5；旧批次请重新运行 umi-scene run 登记')
+        raise ValueError('采集批次需要 schema_version: 5；旧批次请重新运行 ./umi-scene.sh run 登记')
     if manifest_record.get('map_policy', 'latest_prior') != 'latest_prior':
         raise ValueError('批次 map_policy 目前只能是 latest_prior')
     scene_path = (root / 'collection.yaml').resolve()
@@ -91,14 +93,14 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
                 if binding is None:
                     raise ValueError('套件外的建图相机必须固定独立测量版本')
             devices[item['serial']] = binding
-        paths, serials = read_recordings(root, refs, verify=verify_mapping)
+        paths, serials = task_manifest.read_recordings(root, refs, verify=verify_mapping)
         mode = 'shared_front' if len(paths) == 1 else 'dual'
         reference = manifest_record.get('mapping_reference_arm', next(iter(paths)))
         if reference not in paths:
             raise ValueError('批次建图参考手必须属于本轮建图录像')
         devices = read_devices(devices)
         scene = replace(scene, mode=mode, recordings=paths, recording_serials=serials, devices=devices,
-                        reference_arm=reference, rear_calibrations=recordings.rear_files(devices))
+                        reference_arm=reference, rear_calibrations=camera_selection.rear_files(devices))
     if path.name != 'manifest.yaml' or root.parent != scene.root:
         raise ValueError('采集批次必须位于 scenes/<场景>/<批次>/')
     validate_batch_name(root.name)
@@ -114,7 +116,7 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
 
 
 if TYPE_CHECKING:
-    from umi.scene.collection.configuration import SceneOverrides
+    from umi.scene.collection.resolve import SceneOverrides
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,7 @@ class BatchInputs:
 
 def _validate_unregistered_directory(directory: Path) -> None:
     for entry in directory.iterdir():
-        if entry.name in ('.scene.lock', layout.INTERNAL) or entry.name == 'collection.yaml' and entry.is_file():
+        if entry.name in (layout.SCENE_LOCK_NAME, layout.INTERNAL) or entry.name == 'collection.yaml' and entry.is_file():
             continue
         if entry.name in {'pending', 'mapping'} and entry.is_dir():
             continue
@@ -170,7 +172,7 @@ def _mapping_paths(batch: Path, mode: str, clips: list[Path]) -> dict[str, Path]
 def _infer_mode(batch: Path, declaration: dict, clips: list[Path] | None = None) -> str:
     """Infer the internal map topology from the recordings or frozen map."""
     if clips is None:
-        clips = recordings.insv_files(batch / 'mapping')
+        clips = raw_recordings.insv_files(batch / 'mapping')
     if clips:
         mapping_root = (batch / 'mapping').resolve()
         relative = [clip.resolve().relative_to(mapping_root).parts for clip in clips]
@@ -218,7 +220,7 @@ def mapping_requirements(collection: dict, *, has_mapping: bool) -> tuple[bool, 
     their modes describe the tasks that need preparation; otherwise the batch
     default applies.
     """
-    from umi.config.collection_defaults import auto_order
+    from umi.config.collection_schema import auto_order
 
     batch = collection['reconstruction']
     default_order = auto_order()
@@ -247,7 +249,7 @@ def read_inputs(batch: Path, *, require_mapping: bool = True, include_mapping: b
     scene = replace(read_scene(declaration_path, collection=collection, overrides=overrides),
                     batch_root=batch)
     if mapping_clips is None:
-        mapping_clips = recordings.insv_files(batch / 'mapping')
+        mapping_clips = raw_recordings.insv_files(batch / 'mapping')
     map_required, _ = mapping_requirements(collection, has_mapping=bool(mapping_clips))
     if scene.mode == 'auto':
         epoch_recording = next((item['recording'] for item in epoch_maps or [] if item.get('recording')), None)
@@ -268,7 +270,7 @@ def read_inputs(batch: Path, *, require_mapping: bool = True, include_mapping: b
     kit_serials = {camera['serial'] for camera in kit['arms'].values()}
     mapping_records = {}
     for arm, clip in mapping_paths.items():
-        metadata = recordings.inspect(clip)
+        metadata = x3_metadata.inspect(clip)
         camera_binding = dict(serial=metadata['serial'])
         if metadata['serial'] not in kit_serials:
             camera_binding.update(registry.pin(metadata['serial']))
@@ -359,7 +361,7 @@ def prepare_epoch_plan(batch: Path, *, dry_run: bool, overrides: SceneOverrides 
     from umi.scene.collection.ingest import merge_epoch_plan, read_capture_order, save_epoch_plan
 
     _, document, collection = read_collection(batch)
-    mapping_clips = recordings.insv_files(batch / 'mapping') if (batch / 'mapping').is_dir() else []
+    mapping_clips = raw_recordings.insv_files(batch / 'mapping') if (batch / 'mapping').is_dir() else []
     plan_path = layout.metadata(batch, 'map_epochs.yaml')
     organizer = read_capture_order(batch, document=document, verify=not dry_run)
     if organizer is not None and not organizer['maps']:
@@ -405,7 +407,7 @@ def prepare_batch(batch: Path, *, dry_run: bool = False, intrinsics_source: str 
 
     collection_source = read_collection(batch)
     _, _, collection = collection_source
-    mapping_clips = recordings.insv_files(batch / 'mapping')
+    mapping_clips = raw_recordings.insv_files(batch / 'mapping')
     map_required, _ = mapping_requirements(collection, has_mapping=bool(mapping_clips))
     epoch_mode = epoch_plan is not None or layout.metadata(batch, 'map_epochs.yaml').is_file()
     # 普通批次建图后，mapping/ 可能已经整理或清理；内部清单中的冻结地图
@@ -438,7 +440,7 @@ def prepare_batch(batch: Path, *, dry_run: bool = False, intrinsics_source: str 
     if preview_recordings and not (report['errors'] or report['pending'] or report['ignored']):
         for path, references in preview_recordings.items():
             try:
-                previews[path] = episode_from_recordings(path, snapshot, references, collection=collection,
+                previews[path] = task_manifest.episode_from_recordings(path, snapshot, references, collection=collection,
                     map_epoch_override=map_epoch, allow_pending_map=True, epoch_plan=plan)
             except ITEM_FAILURES as error:
                 previews[path] = error
@@ -511,8 +513,9 @@ def episode_paths(paths: list[Path], *, exclude: Iterable[Path] = ()) -> list[Pa
         if any(path.is_relative_to(root) for root in excluded):
             continue
         if path.is_file():
-            layout.reject_legacy_user_file(path)
-            if path.name not in ('collection.yaml', 'manifest.yaml', 'episode.yaml'):
+            if path.name in layout.LEGACY_USER_FILES:
+                layout.reject_legacy_user_file(path)
+            elif path.name not in ('collection.yaml', 'manifest.yaml', 'episode.yaml'):
                 raise ValueError(f'请指定场景、套件、批次、任务目录或对应清单：{path}')
             if path.name == 'episode.yaml':
                 found.append(path)
@@ -560,91 +563,3 @@ def batch_video_sources(batch: Path) -> list[Path]:
     """只发现任务原片和待配对原片，跳过缓存、结果及其他内部目录。"""
     sources = [batch / 'pending'] if (batch / 'pending').is_dir() else []
     return sources + [source for task in batch_task_directories(batch) for source in task_video_sources(task)]
-
-
-def read_recordings(base: Path, recording_references: dict, *, verify: bool = True) -> tuple[dict[str, Path], dict[str, str]]:
-    require_keys(recording_references, set(ARMS), set(), 'recordings')
-    if not recording_references:
-        raise ValueError('至少需要一只手的录像')
-    recording_paths, serials = {}, {}
-    for arm, item in recording_references.items():
-        require_keys(item, {'serial', 'path', 'sha256', 'started_at_unix_s', 'duration_s'}, {'serial', 'path', 'sha256'}, '录像引用')
-        serials[arm] = registry.validate_id(item['serial'])
-        path = resolve_path(base, item['path'])
-        if path.suffix.lower() != '.insv' or (verify and not path.is_file()):
-            raise ValueError(f'需要原始 .insv 文件：{path}')
-        if not isinstance(item['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
-            raise ValueError('录像引用需要完整 SHA256')
-        if verify and artifact_identity.file_hash(path) != item['sha256']:
-            raise ValueError(f'录像已变化：SHA256 与导入记录不一致：{path}')
-        recording_paths[arm] = path
-    if len(set(recording_paths.values())) != len(recording_paths) or len(set(serials.values())) != len(serials):
-        raise ValueError('左右手必须使用不同设备的不同录像')
-    return recording_paths, serials
-
-
-def read_episode_document(path: Path) -> dict:
-    root = layout.owner(path)
-    document = read_yaml(path)
-    require_keys(document, {'schema_version', 'session', 'recordings'},
-                 {'schema_version', 'recordings'}, 'episode')
-    if type(document['schema_version']) is not int or document['schema_version'] != 5:
-        raise ValueError('任务清单需要 schema_version: 5；旧任务请重新运行 umi-scene run 登记')
-    session_path = layout.manifest(root.parent, 'manifest.yaml')
-    if 'session' in document and layout.manifest(resolve_path(root, document['session']), 'manifest.yaml') != session_path:
-        raise ValueError('任务必须直接位于所属采集批次目录下')
-    return document
-
-
-def read_episode(path: Path, *, verify: bool = True, overrides: SceneOverrides | None = None,
-                 map_epoch_override: str | None = None, allow_pending_map: bool = False) -> Episode:
-    path = layout.manifest(path, 'episode.yaml')
-    root = layout.owner(path)
-    episode_document = read_episode_document(path)
-    session_path = layout.manifest(root.parent, 'manifest.yaml')
-    collection_path = root.parent / 'collection.yaml'
-    collection = normalize_collection(read_yaml(collection_path)) if collection_path.is_file() else None
-    session = read_batch(session_path, overrides=overrides, collection=collection)
-    return episode_from_recordings(path, session, episode_document['recordings'], verify=verify,
-                                   map_epoch_override=map_epoch_override, allow_pending_map=allow_pending_map,
-                                   collection=collection)
-
-
-def episode_from_recordings(path: Path, session: Session, raw_recording_references: dict, *,
-                            verify: bool = True, map_epoch_override: str | None = None,
-                            allow_pending_map: bool = False, collection: dict | None = None,
-                            epoch_plan=None) -> Episode:
-    root = layout.owner(path)
-    if root.parent != session.root:
-        raise ValueError('任务必须直接位于采集批次的 <任务>/ 目录')
-    resolved = resolve_task_configuration(root, session.scene, session.expected_arms, session.map_version,
-                                          map_epoch_override=map_epoch_override, collection=collection,
-                                          epoch_plan=epoch_plan)
-    resolved.require_ready_map(allow_pending=allow_pending_map)
-    session = replace(session, scene=resolved.scene)
-    expected = resolved.expected_arms
-    # collection.yaml 的 arms（以及任务级 arms 子集）定义本次任务
-    # 实际消费的手。旧清单可能是在双手配置下生成的，即使后来把批次改成
-    # 单手，磁盘上的另一侧原片也不应阻断当前任务；过滤后再校验设备身份。
-    # 任务声明扩展批次手臂的情况已经由 resolve_task_configuration 拒绝，
-    # 因而这里的额外引用只能是历史清单中的未使用手臂。
-    require_keys(raw_recording_references, {'left', 'right'}, set(), 'recordings')
-    recording_references = {
-        arm: item for arm, item in raw_recording_references.items()
-        if arm in expected
-    }
-    recording_paths, serials = read_recordings(root, recording_references, verify=verify)
-    if any(serial != session.arm_serials[arm] for arm, serial in serials.items()):
-        raise ValueError('录像清单的设备身份与套件的左右手配置不一致')
-    return Episode(path, session, recording_paths, serials, expected, recording_references,
-                   resolved.instruction, resolved.synchronization, resolved.map_version, resolved.map_selection)
-
-
-def write_episode(path: Path, recording_refs: dict) -> None:
-    """保存自动登记结果；原片引用变化时使旧运行失效。"""
-    previous_record = read_yaml(path) if path.exists() else {}
-    task_record = dict(schema_version=5, recordings=recording_refs)
-    if task_record != previous_record:
-        write_yaml(path, task_record)
-        episode = read_episode(path, verify=False, allow_pending_map=True)
-        task_state.invalidate_task_state(episode.root)

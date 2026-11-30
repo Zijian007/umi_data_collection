@@ -1,4 +1,4 @@
-"""场景阶段缓存、内容指纹与运行审计。"""
+"""场景阶段缓存与运行审计。"""
 
 from __future__ import annotations
 
@@ -9,81 +9,65 @@ import stat
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
 from typing import Iterator
 
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import is_current, mark_used, write_json
+from umi.infra.cache import is_current, mark_used
+from umi.infra.files import write_json
 from umi.infra.terminal import Console
-from umi.store.models import CalibratedCamera, PreparedRecording, Scene
-from umi.store.result_io import artifact_hashes, validate_assets
-
-
-def preparation_inputs(video: Path, camera: CalibratedCamera, scene: Scene) -> dict:
-    """建图和任务共用；原片内容已确定设备，标定只决定生成哪些镜头。"""
-    return dict(recording_sha256=artifact_identity.file_hash(video),
-                lenses=sorted(camera.measurements), video=asdict(scene.trajectory.values.video))
-
-
-def visual_inputs(recording: PreparedRecording, lens: str) -> dict:
-    video = recording.lens_video(lens)
-    return dict(video=artifact_identity.file_hash(video.path),
-                settings=artifact_identity.file_hash(video.settings),
-                frames=recording.context.frame_count, lens=lens,
-                orb=asdict(recording.context.parameters.orb))
-
-
-# 地图只依赖镜头标定和遮手图；TCP、夹爪宽度和标签测距不参与建图，也不冻结进地图版本。
-MAP_CAMERA_ASSETS = ('front', 'front_manifest', 'rear', 'mask')
-
-
-def camera_identity(camera: CalibratedCamera) -> dict:
-    return dict(serial=camera.serial,
-                assets={name: digest for name, digest in camera.asset_hashes.items() if name not in ('width', 'tag_distance')},
-                intrinsics_source=camera.selected.intrinsics_source, calibration_version=camera.selected.calibration_id)
-
-
-def map_camera_identity(camera: CalibratedCamera) -> dict:
-    return dict(serial=camera.serial, intrinsics_source=camera.selected.intrinsics_source,
-                calibration_version=camera.selected.calibration_id,
-                assets={name: digest for name, digest in camera.asset_hashes.items()
-                        if name in MAP_CAMERA_ASSETS})
-
-
-def map_reuse_key(input_identity: dict) -> str:
-    """路径留在输入记录中供追溯，复用比较使用内容和影响计算的配置。"""
-    definition = {name: value for name, value in input_identity['definition'].items()
-                  if name not in ('mapping', 'devices')}
-    definition['devices'] = {
-        serial: {name: value for name, value in binding.items() if name != 'gripper'}
-        for serial, binding in input_identity['definition']['devices'].items()}
-    return artifact_identity.canonical_hash(dict(
-        schema_version=1, definition=definition,
-        recordings={arm: recording['sha256'] for arm, recording in input_identity['recordings'].items()},
-        cameras=input_identity['cameras']))
-
-
-def matches_map_inputs(previous: dict, current: dict) -> bool:
-    return previous.get('reuse_key') == current['reuse_key']
 
 
 console = Console('场景')
 
 
+def ready_assets(directory: Path, *, identity: dict | None = None) -> dict | None:
+    marker = directory / 'ready.json'
+    if not is_current(marker):
+        return None
+    manifest = json.loads(marker.read_text())
+    if identity is not None and manifest.get('inputs') != identity:
+        raise ValueError('缓存输入身份不匹配')
+    assets = manifest['assets']
+    artifact_identity.validate_assets(directory, assets)
+    return assets
+
+
+def publish_ready(staging: Path, directory: Path, assets: dict, *, identity: dict | None = None) -> None:
+    """Publish a fully populated sibling entry while the caller holds the owner lock."""
+    artifact_identity.validate_assets(staging, assets)
+    marker = dict(assets=assets)
+    if identity is not None:
+        marker['inputs'] = identity
+    write_json(staging / 'ready.json', marker)
+    displaced = directory.with_name(f'.{directory.name}-previous-{uuid.uuid4().hex}')
+    if directory.exists():
+        directory.rename(displaced)
+    try:
+        staging.rename(directory)
+    except BaseException:
+        if displaced.exists() and not directory.exists():
+            displaced.rename(directory)
+        raise
+    finally:
+        if directory.exists() and displaced.exists():
+            shutil.rmtree(displaced)
+
+
 class StageCache:
-    def __init__(self, root: Path, *, force: bool = False, audit=None):
+    def __init__(self, root: Path, *, audit=None, console: Console | None = None):
         self.root = root
-        self.force = force
         self.audit = audit
+        self._console = console
         self.timings: list[dict] = []
 
     @contextmanager
     def measure(self, stage: str, label: str) -> Iterator[dict]:
         started = time.monotonic()
         record = dict(stage=stage, label=label, status='computed')
-        console.write(label, state='开始')
+        target = self._console or console
+        target.write(label, state='开始', visible=False)
         try:
             yield record
         except BaseException:
@@ -92,8 +76,12 @@ class StageCache:
         finally:
             record['elapsed_s'] = time.monotonic() - started
             self.timings.append(record)
-            console.write(f'{label}；耗时 {record["elapsed_s"]:.1f} 秒',
-                          state={'cached': '复用', 'computed': '完成', 'failed': '失败'}[record['status']])
+            visible = record['status'] != 'cached' or record['elapsed_s'] >= 0.5
+            target.write(
+                f'{label} · {record["elapsed_s"]:.1f}s',
+                state={'cached': '复用', 'computed': '完成', 'failed': '失败'}[record['status']],
+                visible=visible,
+            )
 
     @contextmanager
     def stage(self, stage: str, label: str, identity: dict, directory: Path,
@@ -106,18 +94,15 @@ class StageCache:
         place = _link_read_only if link else _copy
         key = artifact_identity.canonical_hash(identity)
         cache_dir = self.root / stage / key
+        target = self._console or console
         with self.measure(stage, label) as timing:
             timing['cache_key'] = key
             assets = None
-            if not self.force and not refresh and is_current(cache_dir / 'ready.json'):
+            if not refresh:
                 try:
-                    manifest = json.loads((cache_dir / 'ready.json').read_text())
-                    if manifest['inputs'] != identity:
-                        raise ValueError('缓存输入身份不匹配')
-                    assets = manifest['assets']
-                    validate_assets(cache_dir, assets)
+                    assets = ready_assets(cache_dir, identity=identity)
                 except (OSError, ValueError, KeyError, TypeError) as error:
-                    console.write(f'{label}缓存无效，将重新计算：{error}', state='提醒')
+                    target.write(f'{label}缓存无效，将重新计算 · {error}', state='提醒')
                     if self.audit is not None:
                         self.audit.record(stage=stage, key=key, path=str(cache_dir), status='invalidated',
                                           reason=f'缓存校验失败：{error}')
@@ -135,17 +120,14 @@ class StageCache:
 
             try:
                 yield False
-                assets = artifact_hashes(directory, roots)
+                assets = artifact_identity.artifact_hashes(directory, roots)
                 if not assets:
                     raise ValueError(f'{label}未生成可缓存的产物')
                 staging = cache_dir.with_name(f'.{key}-{uuid.uuid4().hex}')
                 try:
                     for name in assets:
                         place(directory / name, staging / name)
-                    write_json(staging / 'ready.json', dict(inputs=identity, assets=assets))
-                    if cache_dir.exists():
-                        shutil.rmtree(cache_dir)
-                    staging.rename(cache_dir)
+                    publish_ready(staging, cache_dir, assets, identity=identity)
                     if self.audit is not None:
                         self.audit.record(stage=stage, key=key, path=str(cache_dir), status='computed',
                                           reason='未命中可用 ready.json，完成计算并发布缓存')

@@ -10,8 +10,7 @@ from types import MappingProxyType
 
 from ruamel.yaml.error import YAMLError
 
-from umi.core.frame import validate_roi
-from umi.infra.file_store import read_yaml
+from umi.infra.files import read_yaml
 from umi.infra.paths import CONFIG_ROOT
 
 DIRECTORY = CONFIG_ROOT / 'operations'
@@ -34,11 +33,6 @@ SCHEMA = {
         'frame_quality': (int, 2, 31), 'preview_crf': (int, 0, 63),
         'map_max_points': (int, 1, 50000),
     },
-    'gripper_tag_detection': {
-        **{k: (int, 1, None) for k in ('full_search_interval', 'candidate_limit',
-                                     'recovery_candidate_limit', 'recovery_batch_size')},
-        'roi_px': (tuple, None, None),
-    },
 }
 
 
@@ -52,9 +46,6 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
     if complete and values.keys() != schema.keys():
         raise ValueError(f'{kind} 缺少配置项：{sorted(schema.keys() - values.keys())}')
     for key, value in values.items():
-        if kind == 'gripper_tag_detection' and key == 'roi_px':
-            values[key] = validate_roi(value)
-            continue
         expected, lower, upper = schema[key]
         if (type(value) is not expected or expected is str and not value.strip()
                 or lower is not None and value < lower or upper is not None and value > upper):
@@ -121,7 +112,7 @@ def values(kind: str) -> MappingProxyType:
     return current(kind).values
 
 
-def child_environment(environment=None, *, kinds=('runtime', 'gripper_tag_detection')) -> dict:
+def child_environment(environment=None, *, kinds=('runtime',)) -> dict:
     """将已加载配置带入子进程；子进程不重新读取运行期间修改的本机文件。"""
     result = dict(os.environ if environment is None else environment)
     inherited = json.loads(result.get(SNAPSHOT_ENV, '{}'))
@@ -171,7 +162,6 @@ def execution_report(*, cores: str = '', workers=None, jobs: int = 1, calibratio
     config = values('runtime')
     cpus = available_cpus(cores)
     return dict(runtime=current('runtime').report(),
-                gripper_tag_detection=current('gripper_tag_detection').report(),
         resources=dict(available_cpus=cpus, cpu_count=len(cpus), jobs=jobs,
             calibration_workers=calibration_workers(workers, cores),
             decode_threads=config['decode_threads'],
@@ -185,7 +175,7 @@ def summary(*, cores: str = '', workers=None, jobs: int = 1, calibration: bool =
     resources = report['resources']
     budget = (f'，标定线程预算 {resources["calibration_workers"]}' if calibration else
               f'，双手并行预算 {"满足" if resources["dual_arm_eligible"] else "不足或多任务串行分手"}')
-    return ('配置：operations/runtime.yaml / operations/gripper_tag_detection.yaml'
+    return ('配置：operations/runtime.yaml'
             + f'；可用 CPU {resources["cpu_count"]}，任务并发 {jobs}，'
             f'解码线程 {resources["decode_threads"]}，OpenCV {resources["opencv_threads"]}'
             + budget + '；完整来源见 --show-config')

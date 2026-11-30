@@ -8,12 +8,16 @@ name = umi 分层：上层可依赖下层，下层不得依赖上层
 type = layers
 layers =
     umi.apps
+    umi.viewer | umi.export
     umi.calibration
     umi.scene
     umi.reconstruction.backends
-    umi.reconstruction.segment
-    umi.reconstruction.mapping
+    umi.reconstruction.local_orb
+    umi.reconstruction.orb_mapping
+    umi.reconstruction.prepare_recording
     umi.reconstruction.estimation
+    umi.reconstruction.backend_result
+    umi.evaluation
     umi.store
     umi.perception
     umi.devices
@@ -22,10 +26,36 @@ layers =
     umi.core
 
 [importlinter:contract:workflows]
-name = 流程之间：标定 > 场景 > 内部逐段引擎
+name = 流程之间：标定 > 场景 > 本地 ORB 重建
 type = layers
 layers =
     umi.calibration
     umi.scene
     umi.reconstruction.backends
-    umi.reconstruction.segment
+    umi.reconstruction.local_orb
+
+[importlinter:contract:viewer]
+name = Viewer reads stored results and recordings
+type = forbidden
+source_modules = umi.viewer
+forbidden_modules =
+    umi.scene
+    umi.reconstruction
+
+[importlinter:contract:export]
+name = Export reads stored results and recordings
+type = forbidden
+source_modules = umi.export
+forbidden_modules =
+    umi.scene
+    umi.reconstruction
+    umi.calibration
+    umi.viewer
+
+[importlinter:contract:backends_independent]
+name = 三套重建后端彼此独立，不得互相依赖
+type = independence
+modules =
+    umi.reconstruction.backends.poster_vio
+    umi.reconstruction.backends.poster_independent
+    umi.reconstruction.backends.scene_map

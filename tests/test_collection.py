@@ -12,16 +12,16 @@ from unittest.mock import patch
 import test_scene as scene_tests
 from registry_fakes import read_task_configuration, write_batch, write_kit, write_task, write_task_configuration
 
-from umi.apps.viewer.catalog import capture_status
+from umi.viewer.recordings import capture_status
 from umi.core.arms import read_arms
 from umi.devices import registry
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_json, write_yaml
-from umi.scene import run as workflow
+from umi.infra.files import read_yaml, write_json, write_yaml
+from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as episode_inputs
-from umi.scene.collection import configuration as scene_inputs
+from umi.scene.collection import task as episode_inputs
+from umi.scene.collection import resolve as scene_inputs
 from umi.scene.collection import ingest
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.ingest import read_capture_order, save_epoch_plan

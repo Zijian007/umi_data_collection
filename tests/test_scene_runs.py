@@ -21,35 +21,46 @@ import test_scene as scene_tests
 from registry_fakes import read_task_configuration, write_batch, write_kit, write_task_configuration
 
 from umi.apps import scene as cli
-from umi.apps.viewer.catalog import RecordingCatalog, capture_status
+from umi.viewer.recordings import RecordingCatalog
+from umi.viewer.recordings import capture_status
 from umi.devices import registry
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import mark_used, read_yaml, write_json, write_yaml
+from umi.infra.cache import mark_used
+from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.perception.audio.specialist_audio import AudioSyncEstimate
-from umi.reconstruction.backends import scene_map as episode_execution
-from umi.reconstruction.backends import scene_map as scene_reconstruction
+from umi.reconstruction.backends.scene_map import task as episode_execution
+from umi.reconstruction.backends.scene_map import task as scene_reconstruction
 from umi.reconstruction.estimation.fixed_map import poster
-from umi.reconstruction.estimation.models import BackendResult, FusedTrajectory
-from umi.scene import cleanup, task_state as episodes, measurements, publication, routing
-from umi.scene import publication as trajectory_writers
-from umi.scene import run as processing
-from umi.scene import run as workflow
+from umi.reconstruction.backend_result import BackendResult
+from umi.reconstruction.backend_result import FusedTrajectory
+from umi.scene.task.inputs import detections as measurements
+from umi.scene.maps import epochs as map_epoch_selection
+from umi.scene.task import backend_inputs, routing
+from umi.store import retention as cleanup, runs as episodes
+from umi.scene.task import run as trajectory_writers
+from umi.scene import schedule as processing
+from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batches
-from umi.scene.collection import batch as episode_inputs
+from umi.scene.collection import task as episode_inputs
 from umi.scene.collection import batch as processing_batch
 from umi.scene.collection import ingest
 from umi.scene.collection import kit as kit_inputs
-from umi.scene.collection.configuration import read_synchronization
-from umi.scene.inputs import recordings, synchronization
+from umi.config.reconstruction import load_reconstruction
+from umi.scene.collection.resolve import read_synchronization
+from umi.scene.task.inputs import preflight
+from umi.scene.task.inputs import prepare as recordings
+from umi.scene.task.inputs import sync as synchronization
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import epochs as processing_epochs
 from umi.scene.collection.batch import episode_paths as discover_episode_paths
-from umi.scene.collection.batch import read_episode as read_task_episode
+from umi.scene.collection.task import read_episode as read_task_episode
+from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
 from umi.store import layout as processing_layout
-from umi.store.models import TaskInputs
-from umi.store.result_io import pose_rows, result_paths
+from umi.scene.task.inputs.prepare import TaskInputs
+from umi.store.task_results import pose_rows
+from umi.store.task_results import result_paths
 
 # 三入口的配置驱动流程：原片到地图和结果、只读预览、补片与快照重跑。
 
@@ -70,20 +81,22 @@ class ProcessingTests(unittest.TestCase):
                 seen.append((value.recordings['left'], value.directory.name, value.work_directory.name))
                 return replace(value, recordings={'left': 'trimmed ' + value.recordings['left']}), {}
 
-            def select_map(value):
-                return replace(value, recordings={'left': 'map camera'}), chosen
+            def prepare(backend, value, selection):
+                if backend == 'scene_map':
+                    return routing.CandidateInputs(replace(value, recordings={'left': 'map camera'}), chosen)
+                return routing.CandidateInputs(value, selection)
 
             def reject(value, selection):
                 raise PosterVioQualityError('first candidate rejected')
 
             def accept(value, selection):
                 self.assertEqual(value.recordings['left'], 'trimmed map camera')
-                return BackendResult({}, {}, {})
+                return BackendResult({}, {}, OutputCoordinates.from_record({}))
 
             with patch.object(routing, 'uses_edge_trim', return_value=True), \
                     patch.object(routing.tag_trimming, 'prepare', side_effect=trim), \
                     patch.dict(routing.ESTIMATORS, poster_vio=reject, scene_map=accept):
-                routing.execute(inputs, routing.MapSelection.without_map(), resolve_map=select_map)
+                routing.execute(inputs, routing.MapSelection.without_map(), prepare=prepare)
             self.assertEqual(seen, [('original', '00_poster_vio', '00_poster_vio'),
                                     ('map camera', '01_scene_map', '01_scene_map')])
 
@@ -126,7 +139,7 @@ class ProcessingTests(unittest.TestCase):
         self.f.prepared_recordings[path] = self.f.prepared_recordings[original]
 
     def test_show_config_reads_batch_without_inspecting_videos_or_writing_snapshot(self):
-        with patch.object(batches.recordings, 'inspect') as inspect, \
+        with patch.object(batches.x3_metadata, 'inspect') as inspect, \
              redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(['run', str(self.batch), '--show-config', '--json']), 0)
         inspect.assert_not_called()
@@ -143,7 +156,7 @@ class ProcessingTests(unittest.TestCase):
 
     def test_runtime_overrides_survive_map_binding_and_preserve_reuse(self):
         from umi.scene.collection.config_report import effective_report
-        from umi.scene.collection.configuration import SceneOverrides
+        from umi.scene.collection.resolve import SceneOverrides
         override_path = self.f.root/'override.yaml'
         write_yaml(override_path, dict(
             backends=dict(scene_map=dict(mapping=dict(alignment=dict(maximum_scale_relative_std=.2)))),
@@ -155,12 +168,11 @@ class ProcessingTests(unittest.TestCase):
         batch = batch_inputs.read_batch(self.batch)
         map_path = batch.scene.map_root/'versions'/batch.map_version/'manifest.json'
         manifest = json.loads(map_path.read_text())
-        self.assertEqual(manifest['parameters']['maximum_scale_relative_std'], .2)
+        self.assertEqual(manifest['reconstruction_parameters']['backends']['scene_map']['mapping']['alignment']['maximum_scale_relative_std'], .2)
         self.assertEqual(manifest['runtime_overrides']['path'], str(override_path))
-        result_path = self.batch/'take_001/results/data/episode.json'
+        result_path = self.batch/'take_001/results/episode.json'
         result = json.loads(result_path.read_text())
-        self.assertEqual(result['inputs']['parameters']['gripper_width_max_gap_s'], .7)
-        self.assertFalse(result['inputs']['parameters']['poster_vio_per_tag_huber'])
+        self.assertEqual(result['inputs']['reconstruction_parameters']['measurements']['gripper_width']['maximum_interpolation_gap_s'], .7)
         self.assertNotIn('poster_vio_per_tag_huber',
                          result['inputs']['reuse_identity']['parameters']['scene_map']['parameters'])
         frozen_overrides = result['runtime_overrides']['values']
@@ -181,7 +193,10 @@ class ProcessingTests(unittest.TestCase):
             measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.8))))
         self.assertEqual(processing.run([self.batch], overrides=SceneOverrides.load(override_path))[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, batch.map_version)
-        self.assertEqual(json.loads(result_path.read_text())['inputs']['parameters']['gripper_width_max_gap_s'], .8)
+        self.assertEqual(
+            json.loads(result_path.read_text())['inputs']['reconstruction_parameters']['measurements']['gripper_width']['maximum_interpolation_gap_s'],
+            .8,
+        )
         report = effective_report([layout.metadata(self.batch / 'take_001', 'episode.yaml')])
         self.assertEqual(report[0]['target'], str(self.batch / 'take_001'))
         self.assertEqual(report[0]['effective']['mode'], 'shared_front')
@@ -200,13 +215,16 @@ class ProcessingTests(unittest.TestCase):
             self.assertNotEqual(batch.map_version, previous)
             previous = batch.map_version
             manifest_path = batch.scene.map_root / 'versions' / batch.map_version / 'manifest.json'
-            self.assertEqual(json.loads(manifest_path.read_text())['parameters']['maximum_scale_relative_std'], threshold)
+            self.assertEqual(
+                json.loads(manifest_path.read_text())['reconstruction_parameters']['backends']['scene_map']['mapping']['alignment']['maximum_scale_relative_std'],
+                threshold,
+            )
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main(command), 0)
             self.assertEqual(json.loads(output.getvalue())[0]['status'], 'skipped')
 
     def test_batch_snapshot_inspects_each_mapping_video_once(self):
-        with patch.object(batches.recordings, 'inspect', wraps=batches.recordings.inspect) as inspect:
+        with patch.object(batches.x3_metadata, 'inspect', wraps=batches.x3_metadata.inspect) as inspect:
             prepared = batches.read_inputs(self.batch)
             batches.save_record(prepared)
         self.assertEqual(inspect.call_count, 1)
@@ -224,8 +242,8 @@ class ProcessingTests(unittest.TestCase):
         manifest = layout.metadata(self.batch, 'manifest.yaml')
         session = batch_inputs.read_batch(manifest)
         self.assertIsNotNone(session.map_version)
-        self.assertTrue((self.batch / 'take_001/results/data/left/trajectory.csv').is_file())
-        self.assertTrue((self.batch / 'take_001/results/data/right/trajectory.csv').is_file())
+        self.assertTrue((self.batch / 'take_001/results/left/trajectory.csv').is_file())
+        self.assertTrue((self.batch / 'take_001/results/right/trajectory.csv').is_file())
         snapshot = manifest.read_bytes()
         again = processing.run([self.batch])
         self.assertEqual([item['status'] for item in again], ['skipped'])
@@ -264,8 +282,8 @@ class ProcessingTests(unittest.TestCase):
             for target in (self.batch, take):
                 with (
                     self.subTest(registered=registered, target=target),
-                    patch.object(recordings, 'check_episode',
-                                 return_value=recordings.EpisodeCheckReport(False, ['bad IMU'])) as check,
+                    patch.object(preflight, 'check_episode',
+                                 return_value=preflight.EpisodeCheckReport(False, ['bad IMU'])) as check,
                 ):
                     report = processing.run([target], dry_run=True)
                     self.assertEqual([item['status'] for item in report], ['failed'])
@@ -356,7 +374,7 @@ class ProcessingTests(unittest.TestCase):
                 patch.object(processing_batch, 'prepare_batch', side_effect=[rejected, accepted]), \
                 patch.object(batch_inputs, 'episode_paths', side_effect=discover), \
                 patch.object(workflow, 'run_episodes', return_value=[dict(status='ok')]) as run, \
-                patch.object(processing.cleanup, 'after_batch'):
+                patch.object(processing.retention, 'after_batch'):
             summaries = processing.run([self.f.scene.root])
         self.assertEqual([item['status'] for item in summaries], ['failed', 'ok'])
         self.assertEqual(summaries[0]['details'], [problem])
@@ -372,7 +390,7 @@ class ProcessingTests(unittest.TestCase):
                 patch.object(batch_inputs, 'episode_paths', return_value=selected), \
                 patch.object(processing_batch, 'prepare_batch', return_value=clean) as prepare, \
                 patch.object(workflow, 'run_episodes', return_value=[dict(status='ok')]) as run, \
-                patch.object(processing.cleanup, 'after_batch'):
+                patch.object(processing.retention, 'after_batch'):
             processing.run(selected)
         self.assertEqual(prepare.call_count, 2)
         self.assertEqual([call.args[0] for call in prepare.call_args_list],
@@ -435,7 +453,7 @@ class ProcessingTests(unittest.TestCase):
     def test_auto_builds_only_the_needed_epoch_after_poster_quality_rejections(self):
         from umi.perception.poster.layout import DEFAULT_LAYOUT
         from umi.reconstruction.backends import PosterIndependentQualityError, PosterVioQualityError
-        from umi.reconstruction.backends import poster_independent as poster_independent
+        from umi.reconstruction.backends.poster_independent import task as poster_independent
         from umi.reconstruction.backends.poster_vio import task as poster_vio
         from umi.scene.maps import build as map_build
 
@@ -467,7 +485,8 @@ class ProcessingTests(unittest.TestCase):
             self.assertIsNone(read_yaml(plan_path)['maps'][1]['map_version'])
             raise PosterIndependentQualityError('insufficient poster support')
 
-        with patch.object(poster_vio, 'execute_task', side_effect=PosterVioQualityError('too few tags')), \
+        with patch.object(measurements, 'prepare_detections', return_value=None), \
+                patch.object(poster_vio, 'execute_task', side_effect=PosterVioQualityError('too few tags')), \
                 patch.object(poster_independent, 'execute_task', side_effect=reject) as independent, \
                 patch.object(map_build, 'build_version', wraps=map_build.build_version) as build:
             result = processing.run([self.batch], jobs=2)
@@ -480,15 +499,16 @@ class ProcessingTests(unittest.TestCase):
         self.assertIsNone(unused['map_version'])
         for row in result:
             task = self.batch / row['name']
-            manifest = json.loads((task / 'results/data/episode.json').read_text())
-            self.assertEqual([attempt['backend'] for attempt in manifest['scene']['attempts']], order)
+            manifest = json.loads((task / 'results/episode.json').read_text())
+            self.assertEqual([attempt['backend'] for attempt in manifest['routing']['attempts']], order)
             self.assertTrue(manifest['inputs']['auto_map_attempted'])
             audit_path, = (self.batch / '.pipeline/tasks' / row['name'] / 'runs').glob('*/audit/run_manifest.json')
             audit = json.loads(audit_path.read_text())
             self.assertEqual(audit['input_hash'], artifact_identity.canonical_hash(manifest['inputs']))
         self.assertEqual([row['status'] for row in processing.run([self.batch], jobs=2)], ['skipped', 'skipped'])
 
-        with patch.object(poster_vio, 'execute_task', side_effect=PosterVioQualityError('too few tags')), \
+        with patch.object(measurements, 'prepare_detections', return_value=None), \
+                patch.object(poster_vio, 'execute_task', side_effect=PosterVioQualityError('too few tags')), \
                 patch.object(poster_independent, 'execute_task', side_effect=reject), \
                 patch.object(map_build, 'build_version', wraps=map_build.build_version) as rebuild:
             forced = processing.run([self.batch], force=True, jobs=2)
@@ -541,7 +561,7 @@ class ProcessingTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(['run', str(self.batch), '--status', '--json']), 0)
         self.assertEqual(json.loads(output.getvalue())['batches'][0]['map_status'],
-                         '批次尚未登记；运行 umi-scene run 后生成')
+                         '批次尚未登记；运行 ./umi-scene.sh run 后生成')
         processing_batch.prepare_batch(self.batch)
         write_yaml(self.batch / '.pipeline/map_epochs.yaml', dict(
             schema_version=1,
@@ -648,7 +668,7 @@ class ProcessingTests(unittest.TestCase):
     def test_root_programs_match_the_public_entry_points(self):
         project = Path(__file__).resolve().parents[1]
         self.assertEqual(sorted(path.name for path in project.glob('umi*') if path.is_file()),
-                         ['umi-calib', 'umi-scene', 'umi-view'])
+                         ['umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-scene.sh', 'umi-view.sh'])
 
     def test_task_discovery_skips_batches_already_handled_by_processor(self):
         from unittest.mock import Mock
@@ -707,8 +727,8 @@ class EpisodeLifecycleTests(unittest.TestCase):
         names = {item['name'] for item in RecordingCatalog(self.f.scene.root).scan()['recordings']}
         self.assertIn('lab/test_kit/20261104_001/take_001', names)
         result = take / 'results'
-        self.assertTrue((result / 'data/left/front.mp4').is_file())
-        metadata = json.loads((result / 'data/episode.json').read_text())
+        self.assertTrue((result / 'left/front.mp4').is_file())
+        metadata = json.loads((result / 'episode.json').read_text())
         self.assertEqual(metadata['instruction'], '双手把盒子放入托盘')
         self.assertTrue(metadata['synchronization']['confirmed'])
 
@@ -739,9 +759,9 @@ class EpisodeLifecycleTests(unittest.TestCase):
         write_yaml(self.f.episode_path,data)
         workflow.run_episode(self.f.episode_path)
         output=self.f.task_root/'results'
-        self.assertTrue((output / 'data/right/trajectory.csv').is_file())
-        self.assertFalse((output/'data/left').exists())
-        self.assertFalse((output / 'data/bimanual.csv').exists())
+        self.assertTrue((output / 'right/trajectory.csv').is_file())
+        self.assertFalse((output/'left').exists())
+        self.assertFalse((output / 'bimanual.csv').exists())
         status = capture_status(self.f.task_root)
         self.assertEqual(tuple(status['expected_arms']), ('right',))
         self.assertTrue(status['current'])
@@ -787,8 +807,8 @@ class EpisodeLifecycleTests(unittest.TestCase):
         report = self.f.task_root / state['attempt']['preflight_report']
         self.assertTrue(report.is_file())
         self.assertTrue(json.loads(report.read_text())['passed'])
-        with patch('umi.reconstruction.mapping.localize',side_effect=AssertionError('cached localization must be reused')), \
-                patch.object(publication, 'reuse_episode', return_value=None):
+        with patch('umi.reconstruction.orb_mapping.localize',side_effect=AssertionError('cached localization must be reused')), \
+                patch('umi.scene.task.run.reuse_episode', return_value=None):
             workflow.run_episode(self.f.episode_path)
 
     def test_force_recomputes_cached_stages_and_result(self):
@@ -805,18 +825,18 @@ class EpisodeLifecycleTests(unittest.TestCase):
         workflow.run_episode(self.f.episode_path)
         output = self.f.task_root / 'results'
         before = {name: (output / name).read_bytes() for name in
-                  ('data/left/trajectory.csv', 'data/right/trajectory.csv', 'data/bimanual.csv')}
+                  ('left/trajectory.csv', 'right/trajectory.csv', 'bimanual.csv')}
         cache_root = layout.metadata(self.f.task_root, 'cache/localization')
         for filename in ('observations.npz', 'recovery.json'):
             with self.subTest(filename=filename):
                 next(cache_root.glob('*/' + filename)).write_bytes(b'broken')
                 with patch.object(scene_reconstruction.slam, 'localize_with_recovery',
                                   wraps=scene_reconstruction.slam.localize_with_recovery) as compute, \
-                        patch.object(publication, 'reuse_episode', return_value=None):
+                        patch('umi.scene.task.run.reuse_episode', return_value=None):
                     workflow.run_episode(self.f.episode_path)
                 self.assertEqual(compute.call_count, 1)
                 self.assertEqual({name: (output / name).read_bytes() for name in before}, before)
-                audit = json.loads((result_paths(output).run / 'diagnostics.json').read_text())['cache']['task']
+                audit = json.loads((result_paths(output).evidence / 'diagnostics.json').read_text())['cache']['task']
                 statuses = [item['status'] for item in audit if item['stage'] == 'localize']
                 self.assertEqual(statuses.count('invalidated'), 1)
                 self.assertEqual(statuses.count('computed'), 1)
@@ -831,7 +851,8 @@ class EpisodeLifecycleTests(unittest.TestCase):
 
         def localize(recording):
             return scene_reconstruction.localize_with_cache(
-                episode, 'right', recording, 'front', self.f.root / 'map.osa', 0, manifest)
+                backend_inputs.scene_map_input(TaskInputs(episode, {'right': recording}, {}, self.f.root, None, None, None)),
+                'right', recording, 'front', self.f.root / 'map.osa', 0, manifest)
 
         def observations(recording, lens, *args, **kwargs):
             raw = self.f.observations(recording, lens)
@@ -882,22 +903,22 @@ class EpisodeLifecycleTests(unittest.TestCase):
         self.assertEqual((self.f.task_root/'results').resolve(), output)
         state = layout.read_state(self.f.task_root)
         failed_run = self.f.task_root/state['attempt']['run']
-        self.assertTrue((failed_run/'left/trajectory.csv').is_file())
+        self.assertTrue((failed_run/'evidence/left/trajectory.csv').is_file())
         self.assertFalse((failed_run/'episode.json').exists())
         self.assertEqual(state['attempt']['status'], 'failed')
 
     def test_result_writer_failure_does_not_publish_partial_bimanual_result(self):
         workflow.run_episode(self.f.episode_path)
         output = (self.f.task_root/'results').resolve()
-        before = (output / 'data/episode.json').read_bytes()
-        with patch('umi.scene.publication.write_episode_result', side_effect=OSError('report write failed')):
+        before = (output / 'episode.json').read_bytes()
+        with patch('umi.scene.task.publish.write_episode_result', side_effect=OSError('report write failed')):
             with self.assertRaisesRegex(OSError, 'report write failed'):
                 workflow.run_episode(self.f.episode_path, force=True)
         self.assertEqual((self.f.task_root/'results').resolve(), output)
-        self.assertEqual((output / 'data/episode.json').read_bytes(), before)
+        self.assertEqual((output / 'episode.json').read_bytes(), before)
         state = layout.read_state(self.f.task_root)
         self.assertEqual(state['attempt']['status'], 'failed')
-        failure = self.f.task_root/state['attempt']['run']/'error.json'
+        failure = self.f.task_root/state['attempt']['run']/'evidence/error.json'
         self.assertEqual(json.loads(failure.read_text())['reason'], 'report write failed')
 
     def test_first_processing_binds_map_and_dry_run_does_not(self):
@@ -1062,7 +1083,7 @@ class EpisodeAnnotationTests(unittest.TestCase):
             run_result = workflow.run_episode(self.f.episode_path)
         estimate.assert_called_once()
         self.assertEqual(run_result['synchronization']['offsets_s']['right'], -.42)
-        result = json.loads((self.f.task_root / 'results/data/episode.json').read_text())
+        result = json.loads((self.f.task_root / 'results/episode.json').read_text())
         self.assertEqual(result['synchronization']['offsets_s']['right'], -.42)
         self.assertEqual(result['synchronization']['raw_audio_offset_s']['right'], .42)
         self.assertEqual(result['synchronization']['peak_ratio'], 2.4)
@@ -1076,14 +1097,14 @@ class EpisodeAnnotationTests(unittest.TestCase):
         self.f.build_scene()
         workflow.run_episode(self.f.episode_path)
         output = self.f.task_root / 'results'
-        before = {arm: np.array(list(pose_rows(output / 'data' / arm / 'trajectory.csv')), dtype=float) for arm in ('left', 'right')}
+        before = {arm: np.array(list(pose_rows(output / arm / 'trajectory.csv')), dtype=float) for arm in ('left', 'right')}
         data = self.configure()
         workflow.run_episode(self.f.episode_path)
         for arm in ('left', 'right'):
-            current = np.array(list(pose_rows(output / 'data' / arm / 'trajectory.csv')), dtype=float)
+            current = np.array(list(pose_rows(output / arm / 'trajectory.csv')), dtype=float)
             np.testing.assert_allclose(current[:, 1:], before[arm][:, 1:], atol=1e-9)
             np.testing.assert_allclose(current[:, 0], before[arm][:, 0]+(0. if arm=='left' else -.12), atol=1e-6)
-        result = json.loads((output / 'data/episode.json').read_text())
+        result = json.loads((output / 'episode.json').read_text())
         self.assertEqual(result['instruction'], data['instruction'])
         self.assertTrue(result['synchronization']['confirmed'])
         self.assertEqual(result['synchronization']['offsets_s']['right'], -.12)
@@ -1099,7 +1120,7 @@ class EpisodeAnnotationTests(unittest.TestCase):
         self.assertEqual(changed['synchronization'], original['synchronization'])
         self.assertFalse(episodes.task_status(read_task_episode(self.f.episode_path, verify=False))['current'])
         workflow.run_episode(self.f.episode_path)
-        result = json.loads((self.f.task_root / 'results/data/episode.json').read_text())
+        result = json.loads((self.f.task_root / 'results/episode.json').read_text())
         self.assertEqual(result['instruction'], '拿起盒子')
         self.assertEqual(result['synchronization']['offsets_s'], original['synchronization']['offsets_s'])
 
@@ -1131,10 +1152,15 @@ class EpisodeAnnotationTests(unittest.TestCase):
 
 class SharedPosterExecutionTests(unittest.TestCase):
     def run_arms(self, *, tag_fusion_enabled: bool, observed=('left', 'right')):
-        scene = SimpleNamespace(name='scene', environment_tag_detection=True,
-                                parameters=SimpleNamespace(tag_fusion_enabled=tag_fusion_enabled))
+        from umi.perception.poster import layout as tag_board
+
+        scene = SimpleNamespace(name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
+                                reconstruction_mode='scene_map',
+                                localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
+                                parameters=load_reconstruction().with_overrides({
+                                    'backends.scene_map.poster.tag_fusion_enabled': tag_fusion_enabled}))
         episode = SimpleNamespace(expected_arms=('left', 'right'), session=SimpleNamespace(name='batch'),
-                                  scene=scene, root=Path('take'),
+                                  scene=scene, root=Path('take'), recordings={'left': Path('left.insv'), 'right': Path('right.insv')},
                                   recording_refs={'left': {'sha256': 'a'}, 'right': {'sha256': 'b'}})
         baselines = {arm: FusedTrajectory(np.eye(4)[None], np.ones(1, bool), np.ones(1, bool), {})
                      for arm in ('left', 'right')}
@@ -1162,14 +1188,15 @@ class SharedPosterExecutionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(measurements, 'prepare_detections'), \
+                patch.object(routing, 'apply_scene_map_poster_policy', side_effect=lambda scene: scene), \
                 patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=reconstruct), \
                 patch.object(trajectory_writers, 'write_arm_result', side_effect=write), \
                 patch.object(poster, 'refine_shared_poster_pose', return_value=refined) as shared:
             task_inputs = TaskInputs(episode, {arm: SimpleNamespace(video_times_s=np.array([0.])) for arm in ('left', 'right')},
                 {'left': 0., 'right': 0.}, Path(directory), None, None,
-                SimpleNamespace(write=lambda *args, **kwargs: None), backend_services=routing.backend_services())
-            solved = episode_execution.execute_task(task_inputs, map_dir=Path(directory),
-                map_manifest=dict(frame_id='scene/v1'), coordinate_record=dict(frame_id='scene/v1'))
+                SimpleNamespace(write=lambda *args, **kwargs: None))
+            solved = routing._run_scene_map(task_inputs, routing.MapSelection.available(
+                Path(directory), dict(version='v1', frame_id='scene/v1')))
             result = trajectory_writers.write_backend_result(task_inputs, solved)
         return result, calls, written, shared, inputs, refined, baselines
 
@@ -1178,14 +1205,14 @@ class SharedPosterExecutionTests(unittest.TestCase):
         self.assertEqual(calls, [('left', True), ('right', True)])
         shared.assert_called_once_with([inputs['left'], inputs['right']])
         for arm in refined:
-            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [-1., -2., -3.])
+            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [2.75, 3., -1.5])
         self.assertEqual(result.tracks, {'left': 'left-track', 'right': 'right-track'})
-        self.assertEqual(result.coordinate_record['scope'], 'task_poster')
+        self.assertEqual(result.coordinates.scope, 'task_poster')
 
     def test_one_observing_hand_places_both_trajectories(self):
         result, _, written, *_ = self.run_arms(tag_fusion_enabled=True, observed=('left',))
-        self.assertEqual(result.coordinate_record['scope'], 'task_poster')
-        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [-1., -2., -3.])
+        self.assertEqual(result.coordinates.scope, 'task_poster')
+        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [2.75, 3., -1.5])
         self.assertEqual(written['right'].evidence['environment_poster']['status'], 'not_observed_shared_board')
 
     def test_missing_alignment_rejects_map_candidate(self):
@@ -1197,6 +1224,73 @@ class SharedPosterExecutionTests(unittest.TestCase):
         self.assertEqual(calls, [('left', False), ('right', False)])
         shared.assert_not_called()
         self.assertEqual(written, baselines)
+
+    def test_shared_poster_with_wall_board_rotates_to_z_up_output_frame(self):
+        from scipy.spatial.transform import Rotation
+
+        from umi.core.geometry import poster_plane_frame_transform
+        from umi.perception.poster import layout as tag_board
+
+        board_layout = tag_board.load()
+        scene = SimpleNamespace(
+            name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
+            reconstruction_mode='scene_map',
+            localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
+            parameters=load_reconstruction().with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+        )
+        episode = SimpleNamespace(
+            expected_arms=('left', 'right'), session=SimpleNamespace(name='batch'),
+            scene=scene, root=Path('take'), recordings={'left': Path('left.insv'), 'right': Path('right.insv')},
+            recording_refs={'left': {'sha256': 'a'}, 'right': {'sha256': 'b'}},
+        )
+        board = np.eye(4)
+        board[:3, :3] = Rotation.from_euler('xyz', [90., 15., -20.], degrees=True).as_matrix()
+        board[:3, 3] = [0.4, -0.8, 1.2]
+        baselines = {arm: FusedTrajectory(np.eye(4)[None], np.ones(1, bool), np.ones(1, bool), {})
+                     for arm in ('left', 'right')}
+        inputs = {arm: SimpleNamespace(arm=arm) for arm in ('left', 'right')}
+        refined = {arm: FusedTrajectory(np.eye(4)[None], np.ones(1, bool), np.ones(1, bool),
+                       dict(environment_poster=dict(status='fused', T_scene_board=board.tolist(),
+                                                    layout=dict(asset_hash='fixture'))))
+                   for arm in ('left', 'right')}
+
+        def reconstruct(episode, arm, *args, defer_poster_fusion, **kwargs):
+            return scene_reconstruction.ArmReconstruction(baselines[arm], inputs[arm] if defer_poster_fusion else None)
+
+        written = {}
+
+        def write(task_inputs, arm, fusion_result, *args):
+            written[arm] = fusion_result
+            return f'{arm}-track', None, None
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(measurements, 'prepare_detections'), \
+                patch.object(routing, 'apply_scene_map_poster_policy', side_effect=lambda s: s), \
+                patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=reconstruct), \
+                patch.object(trajectory_writers, 'write_arm_result', side_effect=write), \
+                patch.object(poster, 'refine_shared_poster_pose', return_value=refined):
+            task_inputs = TaskInputs(
+                episode, {arm: SimpleNamespace(video_times_s=np.array([0.])) for arm in ('left', 'right')},
+                {'left': 0., 'right': 0.}, Path(directory), None, None, SimpleNamespace(write=lambda *args, **kwargs: None),
+            )
+            solved = routing._run_scene_map(task_inputs, routing.MapSelection.available(
+                Path(directory), dict(version='v1', frame_id='scene/v1')))
+            result = trajectory_writers.write_backend_result(task_inputs, solved)
+
+        to_board = np.linalg.inv(board)
+        gravity_board = to_board[:3, :3] @ np.array([0., 0., -scene.parameters.fusion.gravity_m_s2])
+        expected_board = poster_plane_frame_transform(board_layout.sheet_size_m, gravity_in_board=gravity_board)
+        expected_map = expected_board @ to_board
+        self.assertEqual(result.coordinates.scope, 'task_poster')
+        self.assertEqual(result.coordinates.axes, 'poster_plane')
+        np.testing.assert_allclose(result.coordinates.T_output_board, expected_board, atol=1e-10)
+        np.testing.assert_allclose(result.coordinates.T_output_map, expected_map, atol=1e-10)
+        w, h = board_layout.sheet_size_m
+        corners_board = np.array([[0., 0., 0., 1.], [w, 0., 0., 1.], [w, h, 0., 1.], [0., h, 0., 1.]])
+        corners_out = (expected_board @ corners_board.T).T[:, :3]
+        np.testing.assert_allclose(corners_out[:, 1], np.zeros(4), atol=1e-10)
+        for arm in ('left', 'right'):
+            np.testing.assert_allclose(written[arm].T_reference_imu[0], expected_map, atol=1e-10)
 
 
 # 双手并行的预算、输出一致性和失败发布；批次地图仅绑定一次。
@@ -1233,7 +1327,7 @@ class SceneSchedulingTests(unittest.TestCase):
         workflow.run_episode(self.f.episode_path, parallel_arms=False)
         output = self.f.task_root / 'results'
         before = {name: (output / name).read_bytes() for name in
-                  ('data/left/trajectory.csv', 'data/right/trajectory.csv', 'data/bimanual.csv')}
+                  ('left/trajectory.csv', 'right/trajectory.csv', 'bimanual.csv')}
         barrier = Barrier(2)
         original = scene_reconstruction.reconstruct_arm_in_scene
 
@@ -1243,10 +1337,13 @@ class SceneSchedulingTests(unittest.TestCase):
 
         with patch.object(recordings.settings.os, 'sched_getaffinity', return_value=set(range(8))), \
                 patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=together), \
-                patch.object(recordings, 'prepare_with_cache', wraps=recordings.prepare_with_cache) as prepare:
+                patch.object(recordings, 'prepare_recording', wraps=recordings.prepare_recording) as prepare:
             workflow.run_episode(self.f.episode_path, force=True)
         self.assertEqual({name: (output / name).read_bytes() for name in before}, before)
-        self.assertEqual([call.args[-1] for call in prepare.call_args_list], ['0,2,4,6', '1,3,5,7'])
+        self.assertEqual({call.args[0]: call.kwargs['cores'] for call in prepare.call_args_list}, {
+            self.f.recording_paths['left']: '0,2,4,6',
+            self.f.recording_paths['right']: '1,3,5,7',
+        })
 
     def test_failure_waits_for_peer_and_preserves_success(self):
         workflow.run_episode(self.f.episode_path, parallel_arms=False)
@@ -1269,9 +1366,9 @@ class SceneSchedulingTests(unittest.TestCase):
             workflow.run_episode(self.f.episode_path, force=True)
         self.assertTrue(finished.is_set())
         self.assertEqual((self.f.task_root / 'results').resolve(), previous)
-        failed = [path.parent for path in layout.metadata(self.f.task_root, 'runs').glob('*/error.json')]
+        failed = [path.parent.parent for path in layout.metadata(self.f.task_root, 'runs').glob('*/evidence/error.json')]
         self.assertEqual(len(failed), 1)
-        self.assertTrue((failed[0] / 'right/trajectory.csv').is_file())
+        self.assertTrue((failed[0] / 'evidence/right/trajectory.csv').is_file())
 
     def test_batch_binds_once_and_does_not_nest_arm_parallelism(self):
         second = self.second_task()
@@ -1309,8 +1406,8 @@ class SceneSchedulingTests(unittest.TestCase):
         self.assertEqual(bound[0][1], bound[1][1])
         first_scene, second_scene = (item[0].scene for item in bound)
         self.assertEqual(first_scene.reconstruction_mode, 'scene_map')
-        self.assertEqual(first_scene.parameters.tag_fusion_method, 'joint')
-        self.assertTrue(first_scene.parameters.tag_fusion_enabled)
+        self.assertEqual(first_scene.parameters.backends.scene_map.poster.tag_fusion_method, 'joint')
+        self.assertTrue(first_scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
         self.assertTrue(first_scene.recording_trim['enabled'])
         self.assertEqual(second_scene.reconstruction_mode, 'auto')
         self.assertFalse(second_scene.scene_map_poster_constraint_enabled)
@@ -1491,7 +1588,7 @@ class MapCleanupTests(unittest.TestCase):
         earlier, later = self.versions / '20261113_160000-ffffffff', self.versions / '20261113_160000-00000000'
         earlier.mkdir(); later.mkdir()
         os.utime(earlier, ns=(1, 1))
-        self.assertEqual(cleanup.kept_map_versions(self.batch) & {earlier.name, later.name}, {later.name})
+        self.assertEqual(cleanup.kept_map_versions(self.batch, map_epoch_selection.referenced_versions) & {earlier.name, later.name}, {later.name})
 
     def test_unreferenced_versions_go_but_bound_referenced_and_newest_stay(self):
         old = self.f.build_scene()['version']
@@ -1499,7 +1596,7 @@ class MapCleanupTests(unittest.TestCase):
         newer = self.f.build_scene(force=True)['version']
         (self.versions / '00000000_000000-orphaned').mkdir()
         removal = cleanup.Removal()
-        cleanup.prune_maps(self.batch, removal)
+        cleanup.prune_maps(self.batch, removal, protected_versions=map_epoch_selection.referenced_versions)
         # 当前结果仍引用旧版本，批次清单已绑定新版本。
         self.assertEqual([path.name for path in removal.paths], ['00000000_000000-orphaned'])
         self.assertEqual({path.name for path in self.versions.iterdir()}, {old, newer})
@@ -1509,7 +1606,7 @@ class MapCleanupTests(unittest.TestCase):
         (self.versions / '00000000_000000-orphaned').mkdir()
         removal = cleanup.Removal()
         with layout.locked(self.f.task_root):
-            cleanup.prune_maps(self.batch, removal)
+            cleanup.prune_maps(self.batch, removal, protected_versions=map_epoch_selection.referenced_versions)
         self.assertEqual(removal.paths, [])
         self.assertTrue(removal.skipped)
         self.assertTrue((self.versions / '00000000_000000-orphaned').is_dir())
@@ -1525,5 +1622,5 @@ class MapCleanupTests(unittest.TestCase):
         (task / 'results').symlink_to(run, target_is_directory=True)
 
         removal = cleanup.Removal()
-        cleanup.prune_maps(self.batch, removal)
+        cleanup.prune_maps(self.batch, removal, protected_versions=map_epoch_selection.referenced_versions)
         self.assertEqual(removal.paths, [])

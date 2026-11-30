@@ -9,7 +9,7 @@ from pathlib import Path
 from umi.calibration.models import CameraImuResult, IntrinsicsResult, Kb4, RunPaths, Step
 from umi.devices import calibration_assets as assets
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import atomic_file
+from umi.infra.files import atomic_file
 
 SCHEMA_VERSION = 3
 MEASUREMENT_VERSION = 1

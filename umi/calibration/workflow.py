@@ -37,8 +37,8 @@ from umi.config import loader as config
 from umi.devices import calibration_assets as assets
 from umi.devices.calibration_assets import validate_intrinsics_source as validate_source
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import atomic_file, locked
-from umi.perception.runtime import write_error_log
+from umi.infra.files import atomic_file, locked
+from umi.infra.execution import write_error_log
 
 
 def parameter_record(configuration, trajectory_configuration):
@@ -195,6 +195,141 @@ def _record_execution(paths, doc, configuration):
         doc['execution'].update(status='complete', error=None)
 
 
+class _CalibrationStages:
+    """Run the recorded A/B/C/D stages and own their shared prefetch state."""
+
+    def __init__(self, request, source, parameters, execution, runner, resources):
+        self.request = request
+        self.source = source
+        self.parameters = parameters
+        self.execution = execution
+        self.runner = runner
+        self.resources = resources
+        self.identities = {role: recordings.preparation_identity(video, role != 'D', request.lens)
+                           for role, video in source.recordings.items()}
+        self.datasets = {role: _prepare(role, video, execution, runner, self.identities[role], request.lens)
+                         for role, video in source.recordings.items()}
+        self.available = len(os.sched_getaffinity(0))
+        self.prepared_bag = None
+
+    def _background_execution(self):
+        return replace(self.execution, workers=min(self.execution.workers, self.available // 4, 8), timings={})
+
+    def _start_c_detection(self, completed):
+        # A C-only rerun can use the full detector allocation.
+        if (self.available < 8 or self.execution.workers < 2 or Step.TRAJECTORY in completed
+                or all(step in completed for step in (Step.INTRINSICS, Step.CAMERA_IMU))):
+            return None
+        cancelled = threading.Event()
+        pool = self.resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='calibration-C'))
+        self.resources.callback(cancelled.set)
+        return pool.submit(_detect_board, self.datasets['C'], self._background_execution(), self.parameters.board,
+                           'C', self.identities['C'], cancelled=cancelled, background=True)
+
+    def _start_ab_prefetch(self, directory):
+        if self.available < 16 or self.execution.workers < 4:
+            return None
+        # A corners and the B bag share a background lane only during a cold A solve.
+        cancelled = threading.Event()
+        prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='calibration-AB')
+        self.resources.callback(prefetch.shutdown, wait=True, cancel_futures=True)
+        self.resources.callback(cancelled.set)
+        background = self._background_execution()
+        detection = prefetch.submit(_detect_board, directory, background, self.parameters.board,
+                                    'A', self.identities['A'], cancelled=cancelled, background=True)
+        self.prepared_bag = prefetch.submit(basalt.prepare_bag, self.datasets['B'](), background,
+                                           name='camera_imu', log_name='camera_imu.log', cancelled=cancelled)
+        self.resources.callback(self.prepared_bag.cancel)
+        return detection
+
+    def _solve_a(self, factory_native):
+        directory = self.datasets['A']()
+        board = self.parameters.board
+        grid = self.source.grid
+        if self.request.intrinsics_source == 'factory':
+            solved, origin = factory_solver.generate(self.source, self.request.lens, self.execution,
+                self.parameters.imu, self.parameters.factory, native=factory_native)
+            found, timing = _detect_board(directory, self.execution, board, 'A', self.identities['A'])
+            self.execution.timings['A.detect'] = timing
+            coverage = board_pnp.measure_board_coverage(found, solved.kb4, grid, parameters=board)
+            validation = factory_solver.validate_images(found, solved.kb4, grid, self.parameters.factory)
+            return dict(result_io.intrinsics_measurement(replace(solved, board_metrics=coverage)),
+                        intrinsics_source='factory', factory=origin, image_validation=validation)
+
+        detection = self._start_ab_prefetch(directory)
+        solved = basalt.estimate_intrinsics(directory, grid, self.execution)
+        coverage = _coverage(directory, solved.calibration_json, self.execution, grid, board,
+                             role='A', source_identity=self.identities['A'], detection=detection)
+        return result_io.intrinsics_measurement(replace(solved, board_metrics=coverage))
+
+    def _solve_b(self, intrinsics):
+        initial = result_io.intrinsics_result(self.execution.paths.output, intrinsics)
+        with atomic_file(initial.calibration_json) as snapshot:
+            snapshot.write_text(intrinsics['calibration_snapshot'], encoding='utf-8')
+        directory = self.datasets['B']()
+        bag = None
+        if self.prepared_bag is not None:
+            with runtime.timed(self.execution.timings, 'camera_imu.bag_wait'):
+                bag = self.prepared_bag.result()
+        solved = basalt.estimate_camera_imu(directory, self.source.grid, initial,
+                                           self.parameters.imu, self.execution, prepared_bag=bag)
+        return dict(solver=solved.solver_metrics)
+
+    def run(self, doc, recording_sources, backend, trajectory_configuration, generator, factory_native):
+        request, source = self.request, self.source
+        execution, runner, paths = self.execution, self.runner, self.execution.paths
+        identities, datasets = self.identities, self.datasets
+        board = self.parameters.board
+        detection = self._start_c_detection(doc['execution']['steps'])
+        common = dict(grid=source.grid, lens=request.lens, intrinsics_source=request.intrinsics_source)
+        board_settings = asdict(board)
+        board_shared = {key: value for key, value in board_settings.items() if not key.endswith('_step')}
+
+        a_identity = dict(common, source=identities['A'], board=dict(
+            board_shared, intrinsics_step=board_settings['intrinsics_step']))
+        if request.intrinsics_source == 'factory':
+            a_identity.update(recordings=identities, factory=config.computation_values('calibration',
+                {'factory': asdict(self.parameters.factory)})['factory'])
+        a = runner.run(Step.INTRINSICS, a_identity, lambda: self._solve_a(factory_native))
+
+        b = runner.run(Step.CAMERA_IMU,
+            dict(common, source=identities['B'], intrinsics=artifact_identity.canonical_hash(a),
+                 imu=asdict(self.parameters.imu)),
+            lambda: self._solve_b(a), artifacts=(paths.calibration,))
+        solved = result_io.camera_imu_result(paths.output, b)
+        result_io.publish_candidate(paths.output, solved, source.camera_serial, request.lens, source.grid,
+            recording_sources, intrinsics_source=request.intrinsics_source, factory=a.get('factory'))
+        digest = artifact_identity.file_hash(paths.calibration)
+        doc['subject']['parameter_sha256'] = digest
+
+        validation_board = dict(board_shared, validation_step=board_settings['validation_step'])
+        if request.lens == 'front' or request.intrinsics_source == 'factory':
+            _compare_factory(source, datasets['C'], execution, runner,
+                dict(common, recordings=identities, calibration=digest, board=validation_board,
+                     method=factory.METHOD_VERSION),
+                board, detection, lens=request.lens, intrinsics_source=request.intrinsics_source)
+        runner.run(Step.GRAVITY, dict(common, source=identities['D'], calibration=digest,
+                                      gravity=asdict(self.parameters.gravity)),
+            lambda: asdict(gravity.validate_gravity(datasets['D'](), paths.calibration,
+                                                    self.parameters.gravity, execution)))
+        self._validate_trajectories(common, digest, validation_board, backend, trajectory_configuration,
+                                    generator, detection)
+
+    def _validate_trajectories(self, common, digest, validation_board, backend, trajectory_configuration,
+                               generator, detection):
+        paths = self.execution.paths
+        front = self.request.lens == 'front'
+        identity = dict(common, source=self.identities['C'], calibration=digest, board=validation_board,
+                        trajectory=trajectory_configuration.computation_hash, backend=backend,
+                        assets=trajectory.trajectory_assets() if front else backend)
+        video, dataset = self.source.recordings.c, self.datasets['C']
+        options = dict(grid=self.source.grid, board=self.parameters.board,
+                       trajectory_configuration=trajectory_configuration, detection=detection)
+        _validate(video, dataset, self.execution, self.runner, identity, paths.calibration, str(paths.output),
+                  generator=generator, **options)
+        self.runner.invalidate(Step.SAMPLE)
+
+
 def run(request: CalibrationRequest, *, trajectory_generator=None) -> int:
     resources = ExitStack()
     try:
@@ -206,7 +341,7 @@ def run(request: CalibrationRequest, *, trajectory_generator=None) -> int:
         factory_native = None
         if request.intrinsics_source == 'factory':
             factory_native = factory.sources(source.recordings, source.camera_serial)
-            from umi.infra.orb_install import require_forward_kb4
+            from umi.perception.orb.install import require_forward_kb4
             require_forward_kb4()
         trajectory_configuration = configuration.load_trajectory_validation(tag_size_m=source.grid['tagSize'])
         paths = RunPaths(request.output_directory)
@@ -217,8 +352,6 @@ def run(request: CalibrationRequest, *, trajectory_generator=None) -> int:
             from umi.calibration.rear_workflow import prepare_backend
             trajectory_generator, backend_identity = prepare_backend(source, paths.output, trajectory_configuration)
         provenance['backend'] = backend_identity
-        if request.compare_sample:
-            provenance['compare_sample'] = True
         sample_camera = assets.read_basalt(assets.SAMPLE_CAMERA_JSON) if request.lens == 'front' else None
         sources = dict(grid=source.grid, sample_camera=sample_camera,
             recordings={role: dict(path=str(video.resolve()), sha256=artifact_identity.file_hash(video)) for role, video in source.recordings.items()})
@@ -251,102 +384,9 @@ def run(request: CalibrationRequest, *, trajectory_generator=None) -> int:
         return 2
     try:
         with _record_execution(paths, doc, configuration):
-            identities = {role: recordings.preparation_identity(video, role != 'D', request.lens)
-                          for role, video in source.recordings.items()}
-            recording_preparers = {role: _prepare(role, video, execution, runner, identities[role], request.lens)
-                    for role, video in source.recordings.items()}
-            detection = None
-            available = len(os.sched_getaffinity(0))
-            completed = doc['execution']['steps']
-            # Only overlap a cold solve. A C-only rerun should use all requested detector workers.
-            if (available >= 8 and workers >= 2 and Step.TRAJECTORY not in completed
-                    and not all(step in completed for step in (Step.INTRINSICS, Step.CAMERA_IMU))):
-                cancelled = threading.Event()
-                pool = resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='calibration-C'))
-                resources.callback(cancelled.set)
-                background = replace(execution, workers=min(workers, available // 4, 8), timings={})
-                detection = pool.submit(_detect_board, recording_preparers['C'], background, configuration.values.board,
-                    'C', identities['C'], cancelled=cancelled, background=True)
-            common = dict(grid=source.grid,
-                          lens=request.lens, intrinsics_source=request.intrinsics_source)
-            board = asdict(configuration.values.board)
-            def board_identity(selected):
-                return {k: v for k, v in board.items() if not k.endswith('_step') or k == selected}
-            prepared_bag = None
-            def solve_a():
-                nonlocal prepared_bag
-                directory = recording_preparers['A']()
-                if request.intrinsics_source == 'factory':
-                    solved, origin = factory_solver.generate(source, request.lens, execution,
-                        configuration.values.imu, configuration.values.factory, native=factory_native)
-                    found, timing = _detect_board(directory, execution, configuration.values.board, 'A', identities['A'])
-                    execution.timings['A.detect'] = timing
-                    coverage = board_pnp.measure_board_coverage(found, solved.kb4, source.grid,
-                        parameters=configuration.values.board)
-                    validation = factory_solver.validate_images(found, solved.kb4, source.grid, configuration.values.factory)
-                    return dict(result_io.intrinsics_measurement(replace(solved, board_metrics=coverage)),
-                                intrinsics_source='factory', factory=origin, image_validation=validation)
-                a_detection = None
-                if available >= 16 and workers >= 4:
-                    # A corners then B bag share one lane, alongside the existing C detector.
-                    # Only start here: a reused A must not launch disposable work.
-                    cancelled_ab = threading.Event()
-                    prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='calibration-AB')
-                    resources.callback(prefetch.shutdown, wait=True, cancel_futures=True)
-                    resources.callback(cancelled_ab.set)
-                    background_ab = replace(execution, workers=min(workers, available // 4, 8), timings={})
-                    a_detection = prefetch.submit(_detect_board, directory, background_ab, configuration.values.board,
-                        'A', identities['A'], cancelled=cancelled_ab, background=True)
-                    prepared_bag = prefetch.submit(basalt.prepare_bag, recording_preparers['B'](), background_ab,
-                        name='camera_imu', log_name='camera_imu.log', cancelled=cancelled_ab)
-                    resources.callback(prepared_bag.cancel)
-                solved = basalt.estimate_intrinsics(directory, source.grid, execution)
-                return result_io.intrinsics_measurement(replace(solved, board_metrics=
-                    _coverage(directory, solved.calibration_json, execution, source.grid, configuration.values.board,
-                        role='A', source_identity=identities['A'], detection=a_detection)))
-            a_identity = dict(common, source=identities['A'], board=board_identity('intrinsics_step'))
-            if request.intrinsics_source == 'factory':
-                a_identity.update(recordings=identities, factory=config.computation_values('calibration',
-                    {'factory': asdict(configuration.values.factory)})['factory'])
-            a = runner.run(Step.INTRINSICS, a_identity, solve_a)
-            def solve_b():
-                initial = result_io.intrinsics_result(paths.output, a)
-                with atomic_file(initial.calibration_json) as temporary_record:
-                    temporary_record.write_text(a['calibration_snapshot'], encoding='utf-8')
-                directory = recording_preparers['B']()
-                prepared = None
-                if prepared_bag is not None:
-                    with runtime.timed(execution.timings, 'camera_imu.bag_wait'):
-                        prepared = prepared_bag.result()
-                solved = basalt.estimate_camera_imu(directory, source.grid, initial, configuration.values.imu, execution,
-                    prepared_bag=prepared)
-                return dict(solver=solved.solver_metrics)
-            b = runner.run(Step.CAMERA_IMU, dict(common, source=identities['B'], intrinsics=artifact_identity.canonical_hash(a),
-                imu=asdict(configuration.values.imu)), solve_b, artifacts=(paths.calibration,))
-            solved = result_io.camera_imu_result(paths.output, b)
-            result_io.publish_candidate(paths.output, solved, source.camera_serial, request.lens, source.grid,
-                sources['recordings'], intrinsics_source=request.intrinsics_source, factory=a.get('factory'))
-            digest = artifact_identity.file_hash(paths.calibration)
-            doc['subject']['parameter_sha256'] = digest
-            if request.lens == 'front' or request.intrinsics_source == 'factory':
-                _compare_factory(source, recording_preparers['C'], execution, runner,
-                    dict(common, recordings=identities, calibration=digest,
-                         board=board_identity('validation_step'), method=factory.METHOD_VERSION),
-                    configuration.values.board, detection, lens=request.lens, intrinsics_source=request.intrinsics_source)
-            runner.run(Step.GRAVITY, dict(common, source=identities['D'], calibration=digest,
-                gravity=asdict(configuration.values.gravity)),
-                lambda: asdict(gravity.validate_gravity(recording_preparers['D'](), paths.calibration, configuration.values.gravity, execution)))
-            c_identity = dict(common, source=identities['C'], calibration=digest, board=board_identity('validation_step'),
-                trajectory=trajectory_configuration.computation_hash, backend=provenance['backend'],
-                assets=trajectory.trajectory_assets() if request.lens == 'front' else backend_identity)
-            _validate(source.recordings.c, recording_preparers['C'], execution, runner, c_identity, paths.calibration, str(paths.output), grid=source.grid, board=configuration.values.board,
-                trajectory_configuration=trajectory_configuration, generator=trajectory_generator, detection=detection)
-            if request.compare_sample and request.lens == 'front':
-                _validate(source.recordings.c, recording_preparers['C'], execution, runner,
-                    dict(c_identity, calibration=artifact_identity.file_hash(assets.SAMPLE_CAMERA_JSON)), assets.SAMPLE_CAMERA_JSON, 'factory', grid=source.grid, board=configuration.values.board,
-                    trajectory_configuration=trajectory_configuration, is_sample=True, detection=detection)
-            else:
-                runner.invalidate(Step.SAMPLE)
+            stages = _CalibrationStages(request, source, configuration.values, execution, runner, resources)
+            stages.run(doc, sources['recordings'], provenance['backend'], trajectory_configuration,
+                       trajectory_generator, factory_native)
         code = _finish(paths, doc, configuration, keep_work=request.keep_work)
     finally:
         resources.close()

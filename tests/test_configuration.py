@@ -14,42 +14,40 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict, fields, replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import test_calibration_workflow as calibration_tests
-import test_segment as segment_tests
 from collection_defaults_fakes import defaults_document, patched_defaults
 from registry_fakes import legacy_bundle
+from trajectory_fakes import fusion_output
 
-from umi.apps import segment as cli
-from umi.apps.viewer import cache, maps, server
-from umi.apps.viewer import video as media
+from umi.viewer import cache
+from umi.viewer import maps
+from umi.viewer import server
+from umi.viewer import video as media
 from umi.calibration import result_io
 from umi.calibration import workflow as calibration_workflow
 from umi.calibration.models import CalibrationRequest, SegmentPaths
 from umi.calibration.pipeline import inputs
-from umi.config import collection_defaults
+from umi.config import collection_schema
 from umi.config import loader as config
 from umi.config import operational_settings as settings
 from umi.config import reconstruction as reconstruction_config
 from umi.config.collection_schema import normalize_collection, validate_collection_defaults
 from umi.devices import calibration_assets, registry
-from umi.devices import selection as trajectory_calibration
-from umi.infra.file_store import read_yaml, write_yaml
-from umi.perception import runtime as visual_runtime
+from umi.infra.files import read_yaml, write_yaml
+from umi.perception.orb import settings as orb_settings
 from umi.perception.gripper import distance as tag_distance
-from umi.perception.gripper import frame_detection, width_estimation
-from umi.perception.gripper.marker_detection import MarkerDetector
-from umi.perception.runtime import prepare_mask
-from umi.reconstruction.estimation.models import FusionArtifacts, TrajectoryRequest
-from umi.reconstruction.segment import attempts as reconstruction, results, workflow
-from umi.reconstruction.segment import attempts as runtime
-from umi.reconstruction.segment import workflow as reuse
-from umi.scene.inputs import recordings
-from umi.store.models import SceneParameters
+from umi.perception.gripper import detection, width
+from umi.perception.gripper.detection import MarkerDetector
+from umi.perception.video.lens import prepare_mask
+from umi.reconstruction.estimation.models import FusionArtifacts
+from umi.reconstruction.local_orb import attempts as reconstruction
+from umi.scene.task.inputs import prepare as recordings
+from umi.config.parameter_models import reconstruction_leaf_paths
 
 # Configuration boundaries, precedence, provenance and safe workflow behavior.
 
@@ -66,9 +64,9 @@ class ConfigTests(unittest.TestCase):
         return path
 
     def test_defaults_are_typed_immutable_and_preserve_operational_values(self):
-        p = config.load('trajectory').values
-        self.assertEqual(p.video.size_px, 720)
-        self.assertEqual((p.retry.max_tries, p.retry.minimum_full_fraction), (3, .95))
+        p = reconstruction_config.load_reconstruction()
+        self.assertEqual(p.recording.video.size_px, 720)
+        self.assertEqual((p.segment_engine.retry.maximum_tries, p.segment_engine.retry.target_localized_fraction), (3, .95))
         self.assertEqual((p.fusion.step, p.fusion.node_stride, p.fusion.refine_chain_pairs), (30, 5, 8))
         self.assertEqual((p.fusion.group_scale_ratio, p.fusion.split_rotation_deg), (1.25, 15))
         self.assertEqual((p.fusion.acc_noise, p.fusion.gyro_noise, p.fusion.gyro_bias_rw), (.002, .0002, .00002))
@@ -80,44 +78,25 @@ class ConfigTests(unittest.TestCase):
 
     def test_environment_tag_defaults_have_one_shared_source(self):
         from umi.config import reconstruction
-        from umi.scene.collection.configuration import load_scene_parameters
 
-        trajectory = config.load('trajectory')
-        scene = load_scene_parameters()
-        self.assertEqual(trajectory.sources, (str(reconstruction.COMMON_PATH), str(reconstruction.SEGMENT_DEFAULT_PATH)))
-        shared = [(path, targets) for path, targets in reconstruction.FIELDS.items()
-                  if path[:2] == ('shared', 'poster') and len(targets) == 2 and targets[0][0] == 'trajectory']
-        self.assertEqual(len(shared), 13)
-        defaults = reconstruction.defaults()
-        for path, (trajectory_target, scene_target) in shared:
-            with self.subTest(path='.'.join(path)):
-                self.assertEqual(getattr(trajectory.values.environment_tags, trajectory_target[-1]),
-                                 getattr(scene, scene_target[1]))
-                self.assertEqual(getattr(scene, scene_target[1]), defaults.scene[scene_target[1]])
-        calibration = config.load('calibration').values.imu
+        calibration_config = config.load('calibration')
+        trajectory = calibration_config.load_trajectory_validation()
+        unified = reconstruction.load_reconstruction()
+        self.assertEqual(trajectory.sources, (str(reconstruction.COMMON_PATH),))
+        self.assertEqual(trajectory.values.shared.poster, unified.shared.poster)
+        calibration = calibration_config.values.imu
         for name in config.CALIBRATION_IMU_FIELDS:
             self.assertEqual(getattr(calibration, name), getattr(trajectory.values.fusion, name))
 
-    def test_calibration_yaml_maps_its_public_check_names_to_the_snapshot(self):
+    def test_calibration_yaml_uses_canonical_check_field_names(self):
         path = self.overlay('checks:\n  intrinsics_mean_reprojection_px: 1.1\n  camera_imu_mean_reprojection_px: 1.3\n')
         resolved = config.load('calibration', path)
         expected = config.load('calibration', inline={
-            'checks': {'intrinsics_reprojection_px': 1.1, 'camera_imu_reprojection_px': 1.3}})
+            'checks': {'intrinsics_mean_reprojection_px': 1.1, 'camera_imu_mean_reprojection_px': 1.3}})
         self.assertEqual(resolved.values, expected.values)
         self.assertEqual(resolved.evaluation_hash, expected.evaluation_hash)
-        with self.assertRaisesRegex(ValueError, '未知字段'):
+        with self.assertRaisesRegex(ValueError, '未知'):
             config.load('calibration', self.overlay('checks:\n  intrinsics_reprojection_px: 1.1\n'))
-
-    def test_cli_only_overrides_explicit_fields(self):
-        path = self.overlay("standalone:\n  input:\n    mode: dual\n    allow_irregular_frames: true\nsegment_engine:\n  retry:\n    maximum_tries: 7\n")
-        with patch.object(workflow, 'run_batch', return_value=0) as run:
-            cli.main(['video.insv', '--config', str(path)])
-            request = config.resolve_trajectory_request(run.call_args.args[2])
-            self.assertEqual((request.mode, request.max_tries, request.allow_irregular), ('dual', 7, True))
-            cli.main(['video.insv', '--config', str(path), '--mode', 'handheld', '--max-tries', '1', '--no-allow-irregular'])
-            request = config.resolve_trajectory_request(run.call_args.args[2])
-            self.assertEqual((request.mode, request.max_tries, request.allow_irregular), ('handheld', 1, False))
-            self.assertEqual(request.configuration.snapshot()['cli_overrides'], dict(input=dict(mode='handheld', allow_irregular=False), retry=dict(max_tries=1)))
 
     def test_strict_validation_rejects_unknown_wrong_type_nonfinite_and_bad_ranges(self):
         bad = ["fusoin:\n  solver: {}", "shared:\n  solver:\n    stride: 5",
@@ -126,7 +105,7 @@ class ConfigTests(unittest.TestCase):
                "shared:\n  visual:\n    position_sigma_m: .inf",
                "recording:\n  video:\n    size_px: 719", "recording:\n  video:\n    size_px: 1442", "recording:\n  video:\n    size_px: 0",
                "recording:\n  video:\n    size_px: true", "recording:\n  video:\n    size_px: 720.0",
-               "recording:\n  video:\n    crf: 52", "recording:\n  video:\n    preset: \"made-up\"", "standalone:\n  input:\n    mode: rear",
+               "recording:\n  video:\n    crf: 52", "recording:\n  video:\n    preset: \"made-up\"",
                "segment_engine:\n  retry:\n    target_localized_fraction: 1.1", "segment_engine:\n  retry:\n    maximum_tries: 0",
                "segment_engine:\n  chains:\n    group_scale_ratio: 0.5",
                "shared:\n  imu:\n    initial_gyro_bias:\n      minimum_samples: 3000",
@@ -135,7 +114,7 @@ class ConfigTests(unittest.TestCase):
                "backends:\n  scene_map:\n    localization:\n      minimum_localized_fraction: 0.4", "trajectory:\n  fusion: {}"]
         for text in bad:
             with self.subTest(text=text), self.assertRaises(ValueError):
-                config.load('trajectory', self.overlay(text))
+                reconstruction_config.load_reconstruction(self.overlay(text), trajectory_only=True)
         for text in ["checks:\n  scale_warn: 0.2", "checks:\n  ate_warn_mm: 31",
                      "gravity:\n  distinct_direction_cosine: 1", "board:\n  minimum_bearing_z: 2",
                      "board:\n  minimum_pnp_tags: 2", "gravity:\n  minimum_window_span_fraction: 1.1"]:
@@ -144,61 +123,72 @@ class ConfigTests(unittest.TestCase):
 
     def test_invalid_yaml_missing_file_and_invalid_snapshot_fail_cleanly(self):
         for path in (self.root / 'missing', self.overlay('[fusion\n')):
+            with self.assertRaises((ValueError, OSError)):
+                reconstruction_config.load_reconstruction(path, trajectory_only=True)
+        for data in ([], {}, {'schema_version': 4}):
             with self.assertRaises(ValueError):
-                config.load('trajectory', path)
-        for data in ([], {}, {'schema_version': 1}):
-            with self.assertRaises(ValueError):
-                config.decode_parameters('trajectory', data)
+                reconstruction_config.decode_reconstruction(data)
 
     def test_yaml_rejects_duplicate_keys_at_any_level(self):
         for text in ('schema_version: 1\nschema_version: 1\n',
                      'shared:\n  alignment:\n    step_frames: 10\n    step_frames: 20\n'):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'duplicate key'):
-                config.load('trajectory', self.overlay(text))
+                reconstruction_config.load_reconstruction(self.overlay(text))
 
     def test_yaml_requires_mapping_roots_and_string_keys(self):
         for text in ('', '# empty', 'null', '[]', '42', '1: value',
                      'shared:\n  1: 2\n', 'shared: []', '{}\n---\n{}'):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                config.load('trajectory', self.overlay(text))
-        self.assertEqual(config.load('trajectory', self.overlay('{}')).values,
-                         config.load('trajectory').values)
+                reconstruction_config.load_reconstruction(self.overlay(text))
+        self.assertEqual(reconstruction_config.load_reconstruction(self.overlay('{}')),
+                         reconstruction_config.load_reconstruction())
 
     def test_yaml_boolean_semantics_and_safe_tags(self):
         for word in ('on', 'off', 'yes', 'no'):
             with self.subTest(word=word), self.assertRaises(ValueError):
-                config.load('trajectory', self.overlay(f'standalone:\n  input:\n    allow_irregular_frames: {word}'))
-        for text in ('%YAML 1.1\n---\nstandalone:\n  input:\n    allow_irregular_frames: on\n',
+                reconstruction_config.load_reconstruction(self.overlay(f'shared:\n  zupt:\n    enabled: {word}'))
+        for text in ('%YAML 1.1\n---\nshared:\n  zupt:\n    enabled: on\n',
                      'shared:\n  alignment:\n    step_frames: !!python/object/apply:builtins.int ["7"]',
                      'shared:\n  alignment:\n    step_frames: !custom 7'):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                config.load('trajectory', self.overlay(text))
+                reconstruction_config.load_reconstruction(self.overlay(text))
 
     def test_yaml_scientific_notation_and_complete_snapshot_roundtrip(self):
-        resolved = config.load('trajectory', self.overlay('shared:\n  imu:\n    noise:\n      gyro_noise: 2e-4\n  solver:\n    linear_tolerance: 1e-12'))
-        self.assertEqual(resolved.values.fusion.gyro_noise, .0002)
-        self.assertEqual(resolved.values.fusion.linear_tolerance, 1e-12)
-        for kind in ('calibration', 'trajectory'):
-            original = config.load(kind)
-            path = self.root / f'{kind}.yaml'
-            config.write_yaml(path, original.values)
-            restored = config.load(kind, path)
-            self.assertEqual(original.values, restored.values)
-            self.assertEqual(original.computation_hash, restored.computation_hash)
-            self.assertEqual(original.evaluation_hash, restored.evaluation_hash)
+        resolved = reconstruction_config.load_reconstruction(self.overlay(
+            'shared:\n  imu:\n    noise:\n      gyro_noise: 2e-4\n  solver:\n    linear_tolerance: 1e-12'))
+        self.assertEqual(resolved.fusion.gyro_noise, .0002)
+        self.assertEqual(resolved.fusion.linear_tolerance, 1e-12)
+        original_cal = config.load('calibration')
+        cal_path = self.root / 'calibration.yaml'
+        config.write_yaml(cal_path, original_cal.values)
+        restored_cal = config.load('calibration', cal_path)
+        self.assertEqual(original_cal.values, restored_cal.values)
+        self.assertEqual(original_cal.computation_hash, restored_cal.computation_hash)
+        self.assertEqual(original_cal.evaluation_hash, restored_cal.evaluation_hash)
+
+        original_rec = reconstruction_config.load_reconstruction()
+        rec_path = self.root / 'reconstruction.yaml'
+        config.write_yaml(rec_path, original_rec)
+        restored_rec = reconstruction_config.load_reconstruction(rec_path)
+        self.assertEqual(original_rec, restored_rec)
+
+    def _trajectory_cfg(self, text='', name='custom.yaml'):
+        path = self.overlay(text, name)
+        return config.Configuration(
+            'trajectory', reconstruction_config.load_reconstruction(path), (str(path),), '{}')
 
     def test_comments_key_order_location_and_integer_float_spelling_do_not_change_hashes(self):
-        a = config.load('trajectory', self.overlay(
-            "shared:\n  visual:\n    position_sigma_m: 1\n  alignment:\n    step_frames: 15\n", 'a.yaml'))
-        b = config.load('trajectory', self.overlay(
-            "# comment\nshared:\n  alignment:\n    step_frames: 15\n  visual:\n    position_sigma_m: 1.0\n", 'b.yaml'))
+        a = self._trajectory_cfg(
+            "shared:\n  visual:\n    position_sigma_m: 1\n  alignment:\n    step_frames: 15\n", 'a.yaml')
+        b = self._trajectory_cfg(
+            "# comment\nshared:\n  alignment:\n    step_frames: 15\n  visual:\n    position_sigma_m: 1.0\n", 'b.yaml')
         self.assertEqual((a.computation_hash, a.evaluation_hash), (b.computation_hash, b.evaluation_hash))
         self.assertNotEqual(a.sources, b.sources)
 
     def test_numerical_and_evaluation_hashes_are_independent(self):
-        default = config.load('trajectory')
-        notes = config.load('trajectory', self.overlay("segment_engine:\n  reporting:\n    warnings:\n      minimum_localized_fraction: 0.8"))
-        retry = config.load('trajectory', self.overlay("segment_engine:\n  retry:\n    target_localized_fraction: 0.8"))
+        default = self._trajectory_cfg('{}', 'default.yaml')
+        notes = self._trajectory_cfg("segment_engine:\n  reporting:\n    warnings:\n      minimum_localized_fraction: 0.8", 'notes.yaml')
+        retry = self._trajectory_cfg("segment_engine:\n  retry:\n    target_localized_fraction: 0.8", 'retry.yaml')
         self.assertEqual(notes.computation_hash, default.computation_hash)
         self.assertNotEqual(notes.evaluation_hash, default.evaluation_hash)
         self.assertNotEqual(retry.computation_hash, default.computation_hash)
@@ -220,31 +210,20 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(calibration.load_trajectory_validation().values.fusion.node_stride, 3)
 
     def test_c_applies_relative_trajectory_overrides_with_calibration_constraints(self):
-        tuning = self.overlay(
-            'shared:\n  orb:\n    initial_tag:\n      size_m: 0.024\n  solver:\n    node_stride: 3\n'
-            'standalone:\n  poster_fusion: true\n  input:\n    mode: dual\n', 'trajectory-tuning.yaml')
-        standalone = config.load('trajectory', tuning).values
-        self.assertTrue(standalone.environment_tags.tag_fusion_enabled)
-        self.assertEqual(standalone.input.mode, 'dual')
+        self.overlay(
+            'shared:\n  orb:\n    initial_tag:\n      size_m: 0.024\n  solver:\n    node_stride: 3\n',
+            'trajectory-tuning.yaml')
         c = config.load('calibration', self.overlay('trajectory_validation:\n  config: trajectory-tuning.yaml\n'))
         original = c.load_trajectory_validation()
         measured = c.load_trajectory_validation(tag_size_m=.0357)
-        self.assertEqual(original.values.orb.initial_tag_size_m, .024)
-        self.assertEqual(measured.values.orb.initial_tag_size_m, .0357)
+        self.assertEqual(original.values.shared.orb.initial_tag.size_m, .024)
+        self.assertEqual(measured.values.shared.orb.initial_tag.size_m, .0357)
         self.assertEqual(measured.values.fusion.node_stride, 3)
-        self.assertFalse(measured.values.environment_tags.tag_fusion_enabled)
-        self.assertEqual(measured.values.input.mode, 'handheld')
         self.assertNotEqual(original.computation_hash, measured.computation_hash)
-        self.assertEqual(measured.snapshot()['cli_overrides'], {'orb': {'initial_tag_size_m': .0357},
-            'environment_tags': {'tag_fusion_enabled': False}, 'input': {'mode': 'handheld'}})
+        self.assertEqual(measured.snapshot()['cli_overrides'], {'shared': {'orb': {'initial_tag': {'size_m': .0357}}}})
         config.write_yaml(self.root / 'child.yaml', measured.values)
-        child = config.load('trajectory', self.root / 'child.yaml')
-        self.assertEqual(child.values, measured.values)
-        from umi.reconstruction.segment.environment_assets import select_environment_assets
-        request = config.resolve_trajectory_request(TrajectoryRequest(configuration=child))
-        selected_assets = select_environment_assets(None, None, request)
-        self.assertIsNone(selected_assets.rear)
-        self.assertIsNone(selected_assets.poster)
+        child = reconstruction_config.load_reconstruction(self.root / 'child.yaml')
+        self.assertEqual(child, measured.values)
 
     def test_fixed_precision_and_geometry_fields_are_no_longer_tuning_options(self):
         for field, value in [('time_match_tolerance_ns', 1000), ('minimum_trajectory_spread_m', .000001),
@@ -254,17 +233,18 @@ class ConfigTests(unittest.TestCase):
 
     def test_retry_gate_changes_quality_assessment(self):
         info = self.root / 'fuse_info.json'
-        info.write_text(json.dumps(dict(frames=100, init_lens='front', chains=dict(front=[[[0,89],'full']]),
-            scale_consistency=dict(status='valid', maximum_change_ratio=1.0))))
-        result = FusionArtifacts(self.root / 'traj.txt', info)
-        p = config.load('trajectory').values.retry
-        self.assertTrue(reconstruction.assess_try(result, p)['suspicious'])
-        self.assertFalse(reconstruction.assess_try(result, replace(p, minimum_full_fraction=.8))['suspicious'])
+        evidence = dict(frames=100, init_lens='front', chains=dict(front=[[[0, 89], 'full']]),
+                        scale_consistency=dict(status='valid', maximum_change_ratio=1.0))
+        result = FusionArtifacts(self.root / 'traj.txt', info, fusion_output(evidence))
+        p = reconstruction_config.load_reconstruction()
+        self.assertTrue(reconstruction.assess_try(result, p.segment_engine.retry, p.shared.poster)['suspicious'])
+        self.assertFalse(reconstruction.assess_try(
+            result, replace(p.segment_engine.retry, target_localized_fraction=.8), p.shared.poster)['suspicious'])
 
     def test_slam_generation_uses_both_measurement_and_algorithm_config(self):
-        p = config.load('trajectory', self.overlay("shared:\n  orb:\n    features: 777\n    initial_fast: 21")).values
+        p = reconstruction_config.load_reconstruction(self.overlay("shared:\n  orb:\n    features: 777\n    initial_fast: 21"))
         camera = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
-        yaml = trajectory_calibration.slam_settings_text(camera, p)
+        yaml = orb_settings.slam_settings_text(camera, p)
         self.assertIn('ORBextractor.nFeatures: 777', yaml)
         self.assertIn('ORBextractor.iniThFAST: 21', yaml)
         self.assertIn('Camera1.fx: %.12f' % (camera['fx']/2), yaml)
@@ -277,15 +257,15 @@ class ConfigTests(unittest.TestCase):
 
         camera = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
         for rear in (False, True):
-            baseline = cv2.FileStorage(trajectory_calibration.slam_settings_text(
-                camera, config.load('trajectory').values, rear=rear), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
+            baseline = cv2.FileStorage(orb_settings.slam_settings_text(
+                camera, reconstruction_config.load_reconstruction(), rear=rear), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
             original = {key: baseline.getNode(f'Camera1.{key}').real() for key in ('fx', 'fy', 'cx', 'cy')}
             distortion = [baseline.getNode(f'Camera1.k{k}').real() for k in range(1, 5)]
             extrinsics = baseline.getNode('IMU.T_b_c1').mat()
             for size in (360, 960, 1440):
                 with self.subTest(rear=rear, size=size):
-                    p = config.load('trajectory', overrides={'video': {'size_px': size}}).values
-                    generated = cv2.FileStorage(trajectory_calibration.slam_settings_text(camera, p, rear=rear),
+                    p = reconstruction_config.load_reconstruction(overrides={'recording': {'video': {'size_px': size}}})
+                    generated = cv2.FileStorage(orb_settings.slam_settings_text(camera, p, rear=rear),
                                                 cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
                     self.assertEqual(generated.getNode('Camera.width').real(), size)
                     self.assertEqual(generated.getNode('Camera.height').real(), size)
@@ -328,13 +308,13 @@ class ConfigTests(unittest.TestCase):
     def test_child_video_tool_uses_explicit_values_without_reloading_defaults(self):
         from types import SimpleNamespace
 
-        from umi.perception.tools import make_lens_video
+        from umi.perception.video import lens as make_lens_video
         cam = self.root/'mav0/cam0'
         cam.mkdir(parents=True)
         (cam/'data.csv').write_text('#timestamp,filename\n1000000000,frame.png\n')
         video = self.root/'front.mp4'
         video.write_bytes(b'video')
-        video_parameters = config.load('trajectory', overrides={'video': {'size_px': 960, 'crf': 11, 'preset': 'slow'}}).values.video
+        video_parameters = reconstruction_config.load_reconstruction(overrides={'recording': {'video': {'size_px': 960, 'crf': 11, 'preset': 'slow'}}}).recording.video
         with patch.object(config, 'load', side_effect=AssertionError('unexpected defaults reload')), patch.object(make_lens_video.subprocess, 'run', return_value=SimpleNamespace(stdout='{"streams":[{"nb_read_frames":"1"}]}')) as run, contextlib.redirect_stdout(io.StringIO()):
             make_lens_video.render('source.insv', str(cam.parent), str(video), 'right', video=video_parameters)
         command = run.call_args_list[0].args[0]
@@ -363,44 +343,12 @@ class ConfigTests(unittest.TestCase):
             calibration_assets.describe(target, 'user')
 
 
-class SafetyTests(segment_tests.RecordingFixture):
-    @staticmethod
-    def tree_snapshot(root):
-        return {str(path.relative_to(root)): path.read_bytes()
-                for path in root.rglob('*') if path.is_file()}
-
-    def test_invalid_configuration_with_force_preserves_existing_results(self):
-        self.successful_result()
-        before = self.tree_snapshot(self.output)
-        path = self.root / 'bad.yaml'
-        path.write_text("shared:\n  imu:\n    noise:\n      acc_noise: -1")
-        with patch.object(trajectory_calibration, 'select_calibration') as select, patch.object(runtime.console, 'write'):
-            self.assertEqual(workflow.run_batch([str(self.video)], self.output.parent,
-                             TrajectoryRequest(config=path, force=True)), 1)
-        select.assert_not_called()
-        self.assertEqual(before, self.tree_snapshot(self.output))
-
-    def test_dry_run_with_force_creates_no_output_and_does_not_run_engines(self):
-        with patch.object(trajectory_calibration, 'select_calibration', return_value=self.selected), patch.object(visual_runtime, 'run_logged') as execute, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(workflow.run_batch([str(self.video)], self.output.parent,
-                             TrajectoryRequest(force=True, dry_run=True)), 0)
-        execute.assert_not_called()
-        self.assertFalse(self.output.parent.exists())
-        self.successful_result()
-        before = self.tree_snapshot(self.output)
-        with patch.object(trajectory_calibration, 'select_calibration', return_value=self.selected), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(workflow.run_batch([str(self.video)], self.output.parent,
-                             TrajectoryRequest(force=True, dry_run=True)), 0)
-        self.assertEqual(before, self.tree_snapshot(self.output))
-
-    def test_missing_engine_with_force_preserves_old_output(self):
-        self.successful_result()
-        marker = self.output / 'details/summary.json'
-        before = marker.read_bytes()
-        with patch.object(trajectory_calibration, 'select_calibration', return_value=self.selected), patch.dict(os.environ, {'ORB3_DIR':'/missing/engine'}), patch.object(runtime.console, 'write'):
-            summary = workflow.run_recording(self.video, self.output.parent, TrajectoryRequest(force=True))
-        self.assertEqual(summary['status'], 'failed')
-        self.assertEqual(marker.read_bytes(), before)
+class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.output = self.root / 'out'
 
     def test_calibration_dry_run_does_not_prepare_runtime_or_touch_output(self):
         segments = SegmentPaths(*(self.root / f'{name}.insv' for name in 'ABCD'))
@@ -420,20 +368,6 @@ class SafetyTests(segment_tests.RecordingFixture):
             self.assertEqual(calibration_workflow.run(request), 2)
         prepare.assert_not_called()
 
-    def test_video_size_change_invalidates_cached_trajectory(self):
-        self.successful_result()
-        path = self.root / 'resolution.yaml'
-        path.write_text('recording:\n  video:\n    size_px: 960\n')
-        fingerprint = self.fingerprint(TrajectoryRequest(config=path))
-        self.assertIn('算法参数已变化', reuse.reuse_decision(
-            self.output, fingerprint, notes=config.load('trajectory').values.notes).reason)
-
-    def test_missing_evidence_for_re_evaluation_requires_recomputation(self):
-        self.successful_result()
-        fp = self.fingerprint()
-        fp['evaluation_hash'] = 'changed'
-        self.assertIn('缺少', reuse.reuse_decision(self.output, fp, notes=config.load('trajectory').values.notes).reason)
-
 
 class EvaluationTests(unittest.TestCase):
     def test_calibration_recheck_updates_only_acceptance_and_refuses_algorithm_change(self):
@@ -445,7 +379,7 @@ class EvaluationTests(unittest.TestCase):
             before = camera.read_bytes()
             cfg = Path(temp) / 'strict.yaml'
             cfg.write_text("checks:\n  ate_fail_mm: 2.0\n  ate_warn_mm: 1.0")
-            with patch.object(calibration_workflow.runtime, 'run_logged') as execute:
+            with patch.object(calibration_workflow.runtime, 'run_calibration_command') as execute:
                 self.assertEqual(calibration_workflow.recheck(output, cfg), 1)
             execute.assert_not_called()
             install.assert_not_called()
@@ -476,33 +410,6 @@ class EvaluationTests(unittest.TestCase):
             report = result_io.load_result(Path(args.out))
             self.assertEqual(report['computation']['configuration']['values']['imu']['gyro_noise'], .0004)
             install.assert_not_called()
-
-    def test_trajectory_notes_update_reuses_trajectory_and_updates_parameter_records(self):
-        helper = segment_tests.WorkflowTests()
-        helper.setUp()
-        try:
-            helper.assertEqual(helper.run_recording()['status'], 'ok')
-            summary = results.load_summary(helper.output)
-            summary.update(quality_notes=[], quality_evidence=dict(full_fraction=1.0, map_position_starts_at_s=0.0),
-                           notes=[], frames={'regular': True},
-                           camera_map_chains=1, map_position_starts_at_s=0,
-                           tracking={'front_map_build_tracked':[100,100]})
-            results.finalize_result(helper.output, summary)
-            settings = helper.output / 'details/run_settings.json'
-            settings.write_text('{}')
-            trajectory = helper.output / 'traj_tcp.txt'
-            before = trajectory.read_bytes()
-            cfg = helper.root / 'notes.yaml'
-            cfg.write_text("segment_engine:\n  reporting:\n    warnings:\n      minimum_localized_fraction: 0.8")
-            with patch.object(reconstruction, 'run_attempts') as reconstruct:
-                self.assertEqual(helper.run_recording(TrajectoryRequest(config=cfg))['status'], 'skipped')
-            reconstruct.assert_not_called()
-            self.assertEqual(trajectory.read_bytes(), before)
-            effective = json.loads(settings.read_text())['parameters']['configuration']
-            self.assertEqual(effective['values']['notes']['minimum_full_fraction'], .8)
-            self.assertEqual(results.load_summary(helper.output)['parameters']['configuration'], effective)
-        finally:
-            helper.doCleanups()
 
 
 # 操作配置的冻结、覆盖、资源预算与缓存边界。
@@ -561,8 +468,7 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('runtime', {'unknown': 2}), ('viewer', {'port': 65536}),
                  ('viewer', {'preview_workers': 3, 'preview_pending': 2}),
                  ('viewer', {'preview_width': 721}), ('viewer', {'map_max_points': 50001}),
-                 ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')}),
-                 ('gripper_tag_detection', {'recovery_batch_size': -1})]
+                 ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')})]
         for kind, overlay in cases:
             with self.subTest(kind=kind, overlay=overlay):
                 self.overlay(kind, **overlay)
@@ -600,36 +506,54 @@ class OperationalSettingsTests(unittest.TestCase):
                 settings.execution_report(cores='40-42')
 
     def test_runtime_changes_reuse_detection_but_detection_changes_invalidate_final_inputs(self):
-        original = [function() for function in (frame_detection.identity, width_estimation.identity, tag_distance.identity)]
+        original = [function() for function in (detection.identity, width.identity, tag_distance.identity)]
         self.overlay('runtime', decode_threads=2, slam_timeout_base_s=900)
-        self.assertEqual(original, [function() for function in (frame_detection.identity, width_estimation.identity, tag_distance.identity)])
-        self.overlay('gripper_tag_detection', candidate_limit=48, full_search_interval=10)
-        for before, function in zip(original, (frame_detection.identity, width_estimation.identity, tag_distance.identity)):
-            self.assertNotEqual(before, function())
-        detector = MarkerDetector()
-        self.assertEqual(detector._candidate_limit, 48)
-        self.assertEqual(detector._full_search_interval, 10)
+        self.assertEqual(original, [function() for function in (detection.identity, width.identity, tag_distance.identity)])
+
+        document = read_yaml(reconstruction_config.COMMON_PATH)
+        document['measurements']['gripper_tags'].update(candidate_limit=48, full_search_interval=10)
+        common_override = self.root / 'common.yaml'
+        write_yaml(common_override, document)
+        with patch.object(reconstruction_config, 'COMMON_PATH', common_override):
+            reconstruction_config.clear_caches()
+            self.addCleanup(reconstruction_config.clear_caches)
+            for before, function in zip(original, (detection.identity, width.identity, tag_distance.identity)):
+                self.assertNotEqual(before, function())
+            detector = MarkerDetector()
+            self.assertEqual(detector._candidate_limit, 48)
+            self.assertEqual(detector._full_search_interval, 10)
+        reconstruction_config.clear_caches()
 
     def test_gripper_roi_default_is_shared_by_scene_width_commands_and_detection(self):
         from umi.apps import calib
-        from umi.perception.gripper import video_tools
-        from umi.scene.collection.configuration import load_scene_parameters
+        from umi.perception.gripper import video as gripper_video
 
         roi = (620, 990, 1330, 1240)
-        prior_identity = frame_detection.identity()
-        self.overlay('gripper_tag_detection', roi_px=list(roi))
-        self.assertEqual(load_scene_parameters().tag_distance_roi_px, list(roi))
-        self.assertEqual(load_scene_parameters(overrides=dict(tag_distance_roi_px=[1, 2, 3, 4])).tag_distance_roi_px,
-                         [1, 2, 3, 4])
-        self.assertNotEqual(frame_detection.identity(), prior_identity)
-        self.assertEqual(frame_detection.identity()['default_roi_px'], list(roi))
-        for command, function in (('preview-width', 'preview'), ('detect-width', 'monitor')):
-            with self.subTest(command=command), patch.object(video_tools, function, return_value={}) as called, \
-                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                for value, extra in ((roi, []), ([5, 6, 7, 8], ['--roi', '5', '6', '7', '8'])):
-                    self.assertEqual(calib.main([command, 'recording.insv', *extra]), 0)
-                    selected_roi = called.call_args.kwargs['roi'] if function == 'preview' else called.call_args.args[1]
-                    self.assertEqual(selected_roi, value)
+        prior_identity = detection.identity()
+        document = read_yaml(reconstruction_config.COMMON_PATH)
+        document['measurements']['gripper_tags']['roi_px'] = list(roi)
+        common_override = self.root / 'common.yaml'
+        write_yaml(common_override, document)
+        with patch.object(reconstruction_config, 'COMMON_PATH', common_override):
+            reconstruction_config.clear_caches()
+            self.addCleanup(reconstruction_config.clear_caches)
+            self.assertEqual(reconstruction_config.load_reconstruction().measurements.gripper_tags.roi_px, list(roi))
+            self.assertEqual(
+                reconstruction_config.load_reconstruction(
+                    overrides={'measurements': {'gripper_tags': {'roi_px': [1, 2, 3, 4]}}}
+                ).measurements.gripper_tags.roi_px,
+                [1, 2, 3, 4],
+            )
+            self.assertNotEqual(detection.identity(), prior_identity)
+            self.assertEqual(detection.identity()['default_roi_px'], list(roi))
+            for command, function in (('preview-width', 'preview'), ('detect-width', 'monitor')):
+                with self.subTest(command=command), patch.object(gripper_video, function, return_value={}) as called, \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    for value, extra in ((roi, []), ([5, 6, 7, 8], ['--roi', '5', '6', '7', '8'])):
+                        self.assertEqual(calib.main([command, 'recording.insv', *extra]), 0)
+                        selected_roi = called.call_args.kwargs['roi'] if function == 'preview' else called.call_args.args[1]
+                        self.assertEqual(selected_roi, value)
+        reconstruction_config.clear_caches()
 
     def test_viewer_content_changes_invalidate_only_related_artifacts(self):
         video = self.root / 'video.mp4'
@@ -708,11 +632,11 @@ class CollectionDefaultsTests(unittest.TestCase):
     def test_missing_file_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):
-                collection_defaults.load(Path(directory) / 'missing.yaml')
+                collection_schema.load_defaults(Path(directory) / 'missing.yaml')
 
     def test_project_file_uses_the_collection_layout(self):
-        config = collection_defaults.load()
-        self.assertEqual(config.path, collection_defaults.DEFAULT_PATH.resolve())
+        config = collection_schema.load_defaults()
+        self.assertEqual(config.path, collection_schema.DEFAULT_COLLECTION_PATH.resolve())
         self.assertEqual(set(config.values), {'audio_sync', 'map', 'backend'})
         self.assertEqual(config.report(), dict(path=str(config.path), values=dict(config.values)))
 
@@ -723,14 +647,14 @@ class CollectionDefaultsTests(unittest.TestCase):
                                   map=dict(layout='shared', reference_arm='right'),
                                   backend=dict(mode='poster_vio', auto_order=['poster_vio', 'scene_map'],
                                                poster_vio=dict(base_tag=False))))
-            config = collection_defaults.load(path)
+            config = collection_schema.load_defaults(path)
         self.assertEqual(config.values, dict(audio_sync=dict(enabled=False, algorithm='kiwi'),
                                              map=dict(layout='shared', reference_arm='right'),
                                              backend=dict(mode='poster_vio', auto_order=('poster_vio', 'scene_map'),
                                                           base_tag_enabled=False)))
 
     def test_invalid_missing_and_out_of_scope_fields_are_rejected(self):
-        default = read_yaml(collection_defaults.DEFAULT_PATH)
+        default = read_yaml(collection_schema.DEFAULT_COLLECTION_PATH)
         for path, value in (
                 (('sync', 'mode'), 'manual'),
                 (('sync', 'mode'), True),
@@ -902,7 +826,7 @@ class CollectionSchemaTests(unittest.TestCase):
                                  policy)
 
     def test_rejects_schema_version_and_conflicting_task_map_selectors(self):
-        with self.assertRaisesRegex(ValueError, '未知字段.*schema_version'):
+        with self.assertRaisesRegex(ValueError, '不支持 schema_version'):
             normalize_collection(dict(schema_version=1))
         document = self.base()
         document['tasks'] = dict(take_001=dict(map=dict(epoch='e', version='v')))
@@ -976,27 +900,24 @@ def _leaf_paths(values: dict, prefix=()):
 
 
 class ReconstructionSchemaTests(unittest.TestCase):
-    def test_every_internal_field_has_exactly_one_public_source(self):
-        trajectory = {('trajectory', *path) for path in _leaf_paths(asdict(config.load('trajectory').values))}
-        trajectory -= {('trajectory', 'schema_version')}
-        scene = {('scene', field.name) for field in fields(SceneParameters)}
-        # 内部版本号、collection.yaml 推导的策略开关和来自运行配置的 ROI 不属于算法参数文件。
-        scene -= {('scene', name) for name in ('schema_version', 'tag_distance_roi_px', *reconstruction_config.POSTER_POLICY_DEFAULTS)}
-        targets = [target for path, values in reconstruction_config.FIELDS.items() if path not in reconstruction_config.OPTIONAL
-                   for target in values]
-        self.assertEqual(len(targets), len(set(targets)))
-        self.assertEqual(set(targets), trajectory | scene)
+    def test_yaml_schema_matches_reconstruction_parameter_leaves(self):
+        paths = reconstruction_leaf_paths()
+        expected = {
+            path for path in paths.values()
+            if path != ('schema_version',) and path[:3] != ('backends', 'scene_map', 'poster')
+        }
+        self.assertEqual(reconstruction_config.YAML_LEAF_PATHS, expected)
 
     def test_project_defaults_are_complete_and_strict(self):
         document = read_yaml(reconstruction_config.COMMON_PATH)
         self.assertEqual(document['schema_version'], reconstruction_config.SCHEMA_VERSION)
-        common_fields = {key for key in reconstruction_config.FIELDS if key[0] not in ('backends', 'standalone')}
+        common_fields = {key for key in reconstruction_config.YAML_LEAF_PATHS if key[0] != 'backends'}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'common.yaml'
             for mutate, message in (
                     (lambda d: d['shared']['solver'].pop('node_stride'), '缺少字段'),
                     (lambda d: d['shared']['solver'].update(stride=5), '未知字段'),
-                    (lambda d: d.update(standalone=dict(input=dict(mode='dual'))), '不属于此文件'),
+                    (lambda d: d.update(backends=dict(poster_vio=dict(holdout=dict(stride=5)))), '不属于此文件'),
                     (lambda d: d.update(schema_version=2), 'schema_version'),
                     (lambda d: d.update(schema_version=4.0), 'schema_version'),
                     (lambda d: d.pop('schema_version'), 'schema_version'),
@@ -1009,7 +930,7 @@ class ReconstructionSchemaTests(unittest.TestCase):
 
     def test_backend_default_file_checks_its_own_fields(self):
         prefix = ('backends', 'poster_vio')
-        fields = {key for key in reconstruction_config.FIELDS if key[:2] == prefix}
+        fields = {key for key in reconstruction_config.YAML_LEAF_PATHS if key[:2] == prefix}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'poster_vio.yaml'
             document = read_yaml(reconstruction_config.BACKEND_PATHS['poster_vio'])
@@ -1022,40 +943,12 @@ class ReconstructionSchemaTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'poster_vio\.yaml.*poster_guidance.*未知字段'):
                 reconstruction_config._read_default_fields(path, fields, prefix=prefix)
 
-    def test_standalone_defaults_are_separate_from_scene_and_calibration(self):
-        from umi.scene.collection.configuration import apply_overrides, load_scene_parameters
-
-        values = dict(input=dict(mode='dual', allow_irregular=True),
-                      environment_tags=dict(tag_fusion_enabled=True), retry=dict(maximum_position_support_gap_s=9.))
-        with patch.object(reconstruction_config, '_standalone_defaults', return_value=values) as standalone_defaults:
-            scene, _ = apply_overrides(None, load_scene_parameters(), None)
-            calibration_c = config.load('calibration').load_trajectory_validation()
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / 'child.yaml'
-                config.write_yaml(path, calibration_c.values)
-                self.assertEqual(config.load('trajectory', path).values, calibration_c.values)
-            standalone_defaults.assert_not_called()
-            standalone = config.load('trajectory').values
-        for trajectory in (scene, calibration_c):
-            self.assertEqual(trajectory.values.input.mode, 'handheld')
-            self.assertFalse(trajectory.values.input.allow_irregular)
-            self.assertFalse(trajectory.values.environment_tags.tag_fusion_enabled)
-            self.assertNotIn(str(reconstruction_config.SEGMENT_DEFAULT_PATH), trajectory.sources)
-        self.assertEqual(standalone.input.mode, 'dual')
-        self.assertTrue(standalone.input.allow_irregular)
-        self.assertTrue(standalone.environment_tags.tag_fusion_enabled)
-        self.assertEqual(standalone.retry.maximum_position_support_gap_s, 9.)
-
     def test_public_tree_round_trips_the_resolved_values(self):
-        from umi.scene.collection.configuration import load_scene_parameters
-        trajectory = asdict(config.load('trajectory').values)
-        scene = asdict(load_scene_parameters())
-        tree = reconstruction_config.public_tree(trajectory=trajectory, scene=scene)
-        self.assertEqual(tree['schema_version'] if 'schema_version' in tree else None, None)
+        tree = reconstruction_config.load_reconstruction().public_dict()
+        self.assertNotIn('schema_version', tree)
         document = read_yaml(reconstruction_config.COMMON_PATH)
         document.pop('schema_version')
         document['backends'] = {name: read_yaml(path) for name, path in reconstruction_config.BACKEND_PATHS.items()}
-        document['standalone'] = read_yaml(reconstruction_config.SEGMENT_DEFAULT_PATH)['standalone']
         for path in reconstruction_config.OPTIONAL:
             tree_section = tree
             for key in path[:-1]:
@@ -1065,26 +958,26 @@ class ReconstructionSchemaTests(unittest.TestCase):
 
     def test_old_expert_paths_and_schema_are_rejected(self):
         with self.assertRaisesRegex(ValueError, 'schema_version: 4'):
-            reconstruction_config.split(dict(schema_version=3), label='expert', scene_overrides=True)
+            reconstruction_config.validate_overlay(dict(schema_version=3), label='expert', scene_overrides=True)
         for path in ('video', 'fusion', 'poster', 'mapping', 'localization'):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, f'{path} 是未知字段'):
-                reconstruction_config.split({path: {}}, label='expert', scene_overrides=True)
+                reconstruction_config.validate_overlay({path: {}}, label='expert', scene_overrides=True)
 
     def test_shared_poster_fields_reach_both_engines(self):
-        result = reconstruction_config.split(dict(shared=dict(poster=dict(acceptance=dict(maximum_position_std_m=.02)))), label='x')
-        self.assertEqual(result.trajectory, dict(environment_tags=dict(tag_maximum_position_std_m=.02)))
-        self.assertEqual(result.scene, dict(tag_maximum_position_std_m=.02))
+        parameters = reconstruction_config.load_reconstruction(
+            overrides=dict(shared=dict(poster=dict(acceptance=dict(maximum_position_std_m=.02)))))
+        self.assertEqual(parameters.shared.poster.acceptance.maximum_position_std_m, .02)
 
     def test_backend_gap_overrides_the_shared_default_regardless_of_yaml_order(self):
         document = dict(backends=dict(poster_independent=dict(maximum_position_support_gap_s=4.)),
                         shared=dict(poster=dict(acceptance=dict(maximum_position_support_gap_s=3.))))
         origins = {}
-        values = reconstruction_config.split(document, label='expert.yaml', gap_sources=origins).scene
-        self.assertEqual(values['poster_maximum_position_support_gap_s'], 4.)
-        self.assertEqual(values['poster_vio_maximum_position_support_gap_s'], 3.)
-        self.assertEqual(origins['poster_maximum_position_support_gap_s'],
+        values = reconstruction_config.validate_overlay(document, label='expert.yaml', gap_sources=origins)
+        self.assertEqual(values['backends']['poster_independent']['maximum_position_support_gap_s'], 4.)
+        self.assertEqual(values['backends']['poster_vio']['maximum_position_support_gap_s'], 3.)
+        self.assertEqual(origins['backends.poster_independent.maximum_position_support_gap_s'],
                          'expert.yaml:backends.poster_independent.maximum_position_support_gap_s')
-        self.assertEqual(origins['poster_vio_maximum_position_support_gap_s'],
+        self.assertEqual(origins['backends.poster_vio.maximum_position_support_gap_s'],
                          'expert.yaml:shared.poster.acceptance.maximum_position_support_gap_s')
 
     def test_segment_overlays_reject_scene_only_fields(self):
@@ -1092,6 +985,10 @@ class ReconstructionSchemaTests(unittest.TestCase):
             path = Path(directory) / 'segment.yaml'
             write_yaml(path, dict(backends=dict(scene_map=dict(localization=dict(minimum_localized_fraction=.4)))))
             with self.assertRaisesRegex(ValueError, '只用于场景流程'):
-                reconstruction_config.read_overlay(path, trajectory_only=True)
+                reconstruction_config.validate_overlay(read_yaml(path), label=str(path), trajectory_only=True)
             write_yaml(path, dict(shared=dict(poster=dict(acceptance=dict(maximum_position_std_m=.02)))))
-            self.assertEqual(reconstruction_config.read_overlay(path, trajectory_only=True).scene, {})
+            self.assertEqual(
+                reconstruction_config.validate_overlay(
+                    read_yaml(path), label=str(path), trajectory_only=True)['shared']['poster']['acceptance']['maximum_position_std_m'],
+                .02,
+            )

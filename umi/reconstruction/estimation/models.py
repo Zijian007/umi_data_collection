@@ -2,77 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from umi.perception.models import RecordingPaths as VisualPaths
-from umi.perception.models import VisualContext, VisualSettings
-from umi.store.coordinates import OutputCoordinates
+from umi.config.parameter_models import ReconstructionParameters
+from umi.perception.orb.slam import OrbContext, OrbEngine
+from umi.perception.video.lens import LensSettings
+from umi.perception.video.recording import RecordingPaths as VideoRecordingPaths
 
 if TYPE_CHECKING:
-    import numpy as np
-
-    from umi.config import loader as config
     from umi.reconstruction.estimation.fusion.data import FusionOutput
 
 
 @dataclass(frozen=True)
-class FusedTrajectory:
-    """IMU 位姿位于调用方声明的参考系；可为固定场景或单次局部坐标。"""
-    T_reference_imu: np.ndarray
-    tracked: np.ndarray
-    front_tracked: np.ndarray
-    evidence: dict
-
-
-@dataclass(frozen=True)
-class BackendResult:
-    """Validated IMU tracks on each recording's exposure grid."""
-
-    trajectories: dict[str, FusedTrajectory]
-    video_times_s: dict[str, np.ndarray]
-    coordinate_record: dict
-    source_map: InitVar[dict | None] = None
-    coordinates: OutputCoordinates = field(init=False)
-
-    def __post_init__(self, source_map):
-        object.__setattr__(self, 'coordinates', OutputCoordinates.from_record(self.coordinate_record, source_map=source_map))
-
-    @classmethod
-    def from_recordings(cls, trajectories, recordings, coordinate_record, *, source_map=None):
-        return cls(trajectories, {arm: recordings[arm].video_times_s for arm in trajectories},
-                   coordinate_record, source_map)
-
-
-@dataclass
-class BackendDiagnostics:
-    partial: BackendResult | None = None
-
-
-@dataclass(frozen=True)
-class TrajectoryRequest:
-    """One recording through the trajectory tool. The command line fills this in; other callers can too."""
-
-    mode: str | None = None
-    max_tries: int | None = None
-    cores: str = ""
-    keep_work: bool = False
-    force: bool = False
-    allow_irregular: bool | None = None
-    device: str = ""
-    tcp: Path | None = None
-    mask: Path | None = None
-    config: Path | None = None
-    dry_run: bool = False
-    configuration: config.Configuration | None = None
-    intrinsics_source: str | None = None
-    tag_layout: Path | None = None
-    rear_calibration: str | None = None
-
-
-@dataclass(frozen=True)
-class RecordingPaths(VisualPaths):
+class OrbRecordingPaths(VideoRecordingPaths):
     @property
     def reconstruction(self) -> Path:
         return self.debug / 'reconstruction'
@@ -82,35 +26,43 @@ class RecordingPaths(VisualPaths):
 
 
 @dataclass(frozen=True)
-class ReconstructionSettings(VisualSettings):
+class ReconstructionSettings:
     """独立轨迹额外使用的离线融合设置。"""
 
+    lens: LensSettings
+    engine: OrbEngine
     time_offset_ns: str
     rear_q_ic: str
     rear_lever: str
     camera_json: Path
     parameters_file: Path
     poster_manifest: Path | None = None
-    rear_manifest: Path | None = None
 
 
 @dataclass(frozen=True)
-class ReconstructionContext(VisualContext):
-    """Resolved engine inputs for standalone trajectories and scene fallback."""
+class ReconstructionContext:
+    """Resolved engine inputs for scene fallback and calibration trajectory validation."""
 
-    paths: RecordingPaths
+    paths: OrbRecordingPaths
     settings: ReconstructionSettings
+    parameters: ReconstructionParameters
+    frame_count: int
+    cores: str = ''
+    tag_fusion_enabled: bool = False
+    maximum_position_support_gap_s: float | None = None
     correct_poster_clock: bool = False
-    front_map_pixel_fusion: bool = False
-    poster_keyframe_maximum_dt_s: float = 0.0
     confirm_zupt_visually: bool = False
+
+    def orb_context(self) -> OrbContext:
+        lens = self.settings.lens
+        return OrbContext(self.settings.engine, lens.environment, self.parameters.shared.orb, self.frame_count, self.cores)
 
 
 @dataclass(frozen=True)
 class FusionArtifacts:
     trajectory: Path
     quality_report: Path
-    result: FusionOutput | None = None
+    result: FusionOutput
     input_identity: str | None = None
 
 

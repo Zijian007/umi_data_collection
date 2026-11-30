@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -13,11 +14,15 @@ import numpy as np
 from umi.core.frame import CROP, FPS_SRC, FPS_TOLERANCE, SRC_H, SRC_W
 from umi.core.timing import video_to_imu_seconds
 from umi.infra import provenance
-from umi.infra.file_store import mark_used, read_npz_cache, write_json, write_npz_cache
-from umi.perception.decoding import ScanProgress, VideoDecode
+from umi.infra.cache import mark_used, read_npz_cache, write_npz_cache
+from umi.infra.files import write_json
+from umi.perception.video.decode import ScanProgress, VideoDecode
 
 if TYPE_CHECKING:
     from umi.perception.poster.layout import TagBoardLayout
+
+_FOLLOW_MARGIN_PX = 160
+_REACQUISITION_MINIMUM_TAGS = 2
 
 
 @dataclass(frozen=True)
@@ -107,8 +112,11 @@ class TagObservations:
 def load_observations(path: Path) -> TagObservations:
     """恢复原始角点并校验数据契约；来源哈希和缓存身份由调用方核对。"""
     with np.load(path, allow_pickle=False) as archive:
-        observations = TagObservations(**{
-            name: archive[name] for name in TagObservations.__dataclass_fields__})
+        return _read_observations(archive)
+
+
+def _read_observations(arrays) -> TagObservations:
+    observations = TagObservations(**{field.name: arrays[field.name] for field in fields(TagObservations)})
     observations.validate()
     return observations
 
@@ -123,7 +131,7 @@ class DetectionSnapshot:
 
 class PosterDetector:
     def __init__(self, settings: DetectionSettings):
-        self.settings = settings
+        self.wanted_ids = frozenset(settings.ids)
         parameters = cv2.aruco.DetectorParameters()
         parameters.markerBorderBits = settings.border_bits
         parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -147,18 +155,18 @@ class PosterDetector:
         corners, ids, _ = self.detector.detectMarkers(image)
         if ids is None:
             return [], 0, 0
-        ids = ids.ravel()
-        unique, counts = np.unique(ids, return_counts=True)
-        repeated = set(unique[counts > 1].tolist()) & set(self.settings.ids)
+        ids = ids.ravel().tolist()
+        counts = Counter(ids)
+        repeated = sum(counts[tag_id] > 1 for tag_id in counts.keys() & self.wanted_ids)
         found, unknown = [], 0
-        for tag_id, polygon in zip(ids.tolist(), corners):
-            if tag_id not in self.settings.ids:
+        for tag_id, polygon in zip(ids, corners):
+            if tag_id not in self.wanted_ids:
                 unknown += 1
-            elif tag_id not in repeated:
+            elif counts[tag_id] == 1:
                 points = np.asarray(polygon, float).reshape(4, 2) + offset
                 if np.isfinite(points).all():
                     found.append((tag_id, points))
-        return sorted(found, key=lambda item: item[0]), len(repeated), unknown
+        return sorted(found, key=lambda item: item[0]), repeated, unknown
 
 
 class PosterDetection:
@@ -171,8 +179,7 @@ class PosterDetection:
         self.detector = PosterDetector(settings)
         self.frames, self.times, self.samples, self.ids, self.corners = [], [], [], [], []
         self.duplicates, self.unknowns = [], []
-        self.last_corners = {}
-        self.sample_count = 0
+        self.last_corners = []
         self.previous_time, self.updated = None, time.monotonic()
 
     def validate(self, streams) -> None:
@@ -197,10 +204,11 @@ class PosterDetection:
             return
         begin = SRC_H if self.settings.lens == 'front' else 0
         gray = np.ascontiguousarray(frame.to_ndarray(format='gray')[:, begin:begin + SRC_H])
+        sample_index = len(self.times)
         follow = None
-        if self.last_corners and self.sample_count % self.settings.full_frame_every:
-            points = np.concatenate(list(self.last_corners.values()), axis=0)
-            margin = 160
+        if self.last_corners and sample_index % self.settings.full_frame_every:
+            points = np.concatenate(self.last_corners, axis=0)
+            margin = _FOLLOW_MARGIN_PX
             follow = (int(np.floor(points[:, 0].min() - margin)),
                       int(np.floor(points[:, 1].min() - margin)),
                       int(np.ceil(points[:, 0].max() + margin + 1)),
@@ -210,12 +218,10 @@ class PosterDetection:
         # been occluded or moved. Reacquire on the full half-frame whenever a
         # follow-up scan does not recover a minimal two-tag board. The weak
         # ROI result is kept only when the full scan finds no better evidence.
-        if follow is not None and len(found) < 2:
+        if follow is not None and len(found) < _REACQUISITION_MINIMUM_TAGS:
             full_found, full_duplicate, full_unknown = self.detector.detect(gray, roi=None)
             if len(full_found) > len(found):
                 found, duplicate, unknown = full_found, full_duplicate, full_unknown
-        self.sample_count += 1
-        sample_index = len(self.times)
         self.frames.append(source_index)
         self.times.append(timestamp)
         self.duplicates.append(duplicate)
@@ -224,7 +230,7 @@ class PosterDetection:
             self.samples.append(sample_index)
             self.ids.append(tag_id)
             self.corners.append(points)
-        self.last_corners = {int(tag_id): points for tag_id, points in found}
+        self.last_corners = [points for _, points in found]
         if self.on_progress is not None:
             total = self.total if self.total is None or self.total >= len(self.times) else None
             self.on_progress(ScanProgress(len(self.times), total, timestamp, len(self.ids)))
@@ -252,12 +258,9 @@ def detect(video: Path, settings: DetectionSettings, *, progress: Callable[[str]
     return decoder.run()[0]
 
 
-def _visibility(observations: TagObservations, sample_indices: np.ndarray, frame_step: int) -> dict:
-    visible = np.zeros(len(observations.video_times_s), bool)
+def _visibility(edges: np.ndarray, sample_indices: np.ndarray) -> dict:
+    visible = np.zeros(len(edges) - 1, bool)
     visible[sample_indices] = True
-    # 每个采样点代表到下一采样点的区间，末帧使用名义采样周期。
-    # 这是采样可见性，不宣称跳过的源帧也不可见。
-    edges = np.r_[observations.video_times_s, observations.video_times_s[-1] + frame_step / FPS_SRC]
     transitions = np.diff(np.r_[False, ~visible, False].astype(int))
     longest = max((float(edges[end] - edges[start]) for start, end in
                    zip(np.flatnonzero(transitions == 1), np.flatnonzero(transitions == -1))), default=0.)
@@ -266,7 +269,14 @@ def _visibility(observations: TagObservations, sample_indices: np.ndarray, frame
 
 def report(observations: TagObservations, settings: DetectionSettings) -> dict:
     observations.validate()
+    return _visibility_report(observations, settings)
+
+
+def _visibility_report(observations: TagObservations, settings: DetectionSettings) -> dict:
     n = len(observations.video_times_s)
+    # 每个采样点代表到下一采样点的区间，末帧使用名义采样周期。
+    times = observations.video_times_s
+    edges = np.r_[times, times[-1] + settings.frame_step / FPS_SRC]
     valid = observations.usable
     counts = np.bincount(observations.sample_indices[valid], minlength=n)
     per_id = {}
@@ -274,18 +284,18 @@ def report(observations: TagObservations, settings: DetectionSettings) -> dict:
         selected = observations.tag_ids == tag_id
         sides = observations.side_px[selected]
         per_id[str(tag_id)] = dict(
-            detected=_visibility(observations, observations.sample_indices[selected], settings.frame_step),
-            usable=_visibility(observations, observations.sample_indices[selected & valid], settings.frame_step),
+            detected=_visibility(edges, observations.sample_indices[selected]),
+            usable=_visibility(edges, observations.sample_indices[selected & valid]),
             side_px_quantiles=np.quantile(sides, [.1, .5, .9]).tolist() if len(sides) else None)
     total = len(observations.tag_ids)
     return dict(kind='umi_environment_tag_visibility', schema_version=1, lens=settings.lens,
         dictionary=settings.dictionary, sampled_frames=n, observations=total,
         detection_schedule=dict(frame_step=settings.frame_step,
                                 full_frame_every=settings.full_frame_every,
-                                follow_window_margin_px=160,
-                                reacquisition_minimum_tags=2),
+                                follow_window_margin_px=_FOLLOW_MARGIN_PX,
+                                reacquisition_minimum_tags=_REACQUISITION_MINIMUM_TAGS),
         first_video_time_s=float(observations.video_times_s[0]), last_video_time_s=float(observations.video_times_s[-1]),
-        at_least_one_usable=_visibility(observations, observations.sample_indices[valid], settings.frame_step),
+        at_least_one_usable=_visibility(edges, observations.sample_indices[valid]),
         usable_ids_per_frame=counts.tolist(), usable_corners_per_frame=(counts * 4).tolist(),
         outside_calibrated_crop_fraction=float((~observations.in_calibrated_crop).mean()) if total else None,
         rejected_duplicate_ids=int(observations.duplicate_ids.sum()),
@@ -296,7 +306,7 @@ def report(observations: TagObservations, settings: DetectionSettings) -> dict:
         note='采样可见性报告；usable 仅表示像素尺寸及标定裁切筛选通过，不代表位姿可观测或轨迹精度。')
 
 
-def cached(video: Path, output: Path, settings: DetectionSettings, *, force: bool = False,
+def cached(video: Path, output: Path, settings: DetectionSettings, *,
            progress: Callable[[str], None] | None = None, layout: TagBoardLayout | None = None,
            decoder: VideoDecode | None = None, cache_audit=None,
            on_ready: Callable[[TagObservations, dict], None] | None = None,
@@ -315,11 +325,10 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *, force: boo
     key = provenance.canonical_hash(identity)
     cache_file, manifest_file = output / 'observations.npz', output / 'detection.json'
     observations = None
-    saved = None if force else read_npz_cache(cache_file, manifest_file, identity)
+    saved = read_npz_cache(cache_file, manifest_file, identity)
     if saved is not None:
         try:
-            observations = TagObservations(**{name: saved[0][name] for name in TagObservations.__dataclass_fields__})
-            observations.validate()
+            observations = _read_observations(saved[0])
         except (KeyError, TypeError, ValueError):
             observations = None
         if observations is not None:
@@ -332,9 +341,9 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *, force: boo
             if provenance.file_hash(video) != identity['recording_sha256']:
                 raise ValueError('原片在标签检测期间发生变化，未保存检测结果')
             write_npz_cache(cache_file, manifest_file, identity,
-                            **{name: getattr(observations, name) for name in TagObservations.__dataclass_fields__})
-        result = dict(report(observations, settings), identity_hash=key, recording=str(video),
-                      settings=asdict(settings), cache_reused=reused, observations_file=str(cache_file))
+                            **{field.name: getattr(observations, field.name) for field in fields(observations)})
+        result = dict(_visibility_report(observations, settings), identity_hash=key, recording=str(video),
+                      settings=identity['settings'], cache_reused=reused, observations_file=str(cache_file))
         if layout is not None:
             result['board_layout'] = layout.record()
             result['geometry_status'] = 'layout_known_pose_not_estimated'

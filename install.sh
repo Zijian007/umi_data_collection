@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh -- 一次性安装 X3 场景轨迹工具（umi-scene）的全部依赖。
+# install.sh -- 一次性安装 X3 场景轨迹工具（umi-scene.sh）的全部依赖。
 #
 #   bash install.sh                        # 装到 ./.deps（约 5 GB，首次 15-40 分钟，取决于网速和 CPU）
 #   UMI_DEPS=/some/dir bash install.sh     # 装到别处
@@ -89,9 +89,11 @@ O=$DEPS/src/ORB_SLAM3
 JOBS=$JOBS run_logged "$DEPS/logs/4_build.log" "$MM" run -p "$ENV" bash "$T/orbslam3/build_orbslam3.sh" "$DEPS"
 tail -4 "$DEPS/logs/4_build.log" 2>/dev/null || true
 
-step "5/5 写环境文件并自检"
-cat > "$DEPS/env.sh" <<EOF
-# 由 install.sh 生成；umi-scene 会自动 source。
+step "5/5 自检并发布环境文件"
+staging=$(mktemp -d "$DEPS/.install-XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+cat > "$staging/env.sh" <<EOF
+# 由 install.sh 生成；umi-scene.sh 会自动 source。
 export UMI_DEPS="$DEPS"
 export PATH="$ENV/bin:\$PATH"
 export UMI_PY="\${UMI_PY:-$ENV/bin/python}"
@@ -102,16 +104,18 @@ export OMP_NUM_THREADS="\${OMP_NUM_THREADS:-4}"
 export OPENBLAS_NUM_THREADS="\${OPENBLAS_NUM_THREADS:-4}"
 export MPLCONFIGDIR="\${MPLCONFIGDIR:-\${TMPDIR:-/tmp}/umi-traj-mpl}"
 EOF
+(
+  source "$staging/env.sh" &&
+    PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$ENV/bin/python" -m umi.apps.check
+) || fail "自检没通过（见上方检查结果）"
 {
   echo "installed $(date -u +%FT%TZ)"
   echo "commit $(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "${UMI_COMMIT:-unknown}")"
   echo "platform $PLAT micromamba $MAMBA_VERSION"
   sha256sum "$O/lib/libORB_SLAM3.so" "$O/Examples/Monocular-Inertial/x3_mono_slam" | sed 's|  .*/|  |'
-} > "$DEPS/BUILD_INFO.txt"
-(
-  source "$DEPS/env.sh"
-  PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$UMI_PY" -m umi.apps.health
-) || fail "自检没通过（见上面 FAIL 的那一行）"
+} > "$staging/BUILD_INFO.txt"
+mv -fT -- "$staging/BUILD_INFO.txt" "$DEPS/BUILD_INFO.txt"
+mv -fT -- "$staging/env.sh" "$DEPS/env.sh"
 echo
 echo "安装完成。用法："
-echo "  $ROOT/umi-scene run scenes/<场景>/<批次>"
+echo "  $ROOT/umi-scene.sh scenes/<场景>/<批次>"

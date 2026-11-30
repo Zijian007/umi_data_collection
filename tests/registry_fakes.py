@@ -4,7 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from umi.devices import calibration_assets
-from umi.infra.file_store import read_yaml, write_json, write_yaml
+from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.provenance import file_hash
 from umi.scene.collection import kit as kit_inputs
 
@@ -27,7 +27,7 @@ def device_record() -> dict:
 
 def write_kit(name: str, arms: dict, *, description='') -> dict:
     """Write an explicit test kit exactly as an operator writes kit.yaml."""
-    from umi.infra.file_store import write_yaml
+    from umi.infra.files import write_yaml
 
     arms = deepcopy(arms)
     directory = kit_inputs.KITS / name
@@ -67,7 +67,7 @@ def _scene_text(source: dict) -> dict:
 def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None) -> Path:
     """Write a manual declaration and persist its resolved test snapshot."""
     from umi.scene.collection import batch as batches
-    from umi.infra.file_store import write_yaml
+    from umi.infra.files import write_yaml
 
     if scene.suffix in ('.yaml', '.yml'):
         root = scene.parent.parent if scene.name == 'collection.yaml' else scene.parent
@@ -134,15 +134,16 @@ def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None
 def write_task(session, name: str, recording_paths: dict, *, expected_arms=None, instruction=None) -> Path:
     """Arrange a task record for tests of readers, maps and results; no CLI behavior."""
     from umi.store import layout
-    from umi.scene.inputs import recordings
-    from umi.infra.file_store import write_yaml
+    from umi.scene.collection import recordings as raw_recordings
+    from umi.devices.x3 import metadata as x3_metadata
+    from umi.infra.files import write_yaml
     import os
 
     directory = session.root / name
     task_record = dict(schema_version=5, recordings={})
     for arm, video in recording_paths.items():
-        metadata = recordings.inspect(video)
-        target = recordings.import_video(video, directory / arm, metadata=metadata, owned_root=directory)
+        metadata = x3_metadata.inspect(video)
+        target = raw_recordings.import_video(video, directory / arm, metadata=metadata, owned_root=directory)
         task_record['recordings'][arm] = dict(metadata, path=os.path.relpath(target, directory))
     configuration = {}
     if expected_arms is not None:

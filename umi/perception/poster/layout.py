@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,11 @@ class TagBoardLayout:
     @property
     def ids(self) -> tuple[int, ...]:
         return tuple(sorted(self.corners_m))
+
+    @property
+    def center_m(self) -> np.ndarray:
+        """Return the poster sheet geometric center in layout coordinates."""
+        return np.array([self.sheet_size_m[0] * 0.5, self.sheet_size_m[1] * 0.5, 0.0])
 
     def record(self) -> dict:
         return dict(board_id=self.board_id, dictionary=self.dictionary, border_bits=self.border_bits,
@@ -84,7 +90,19 @@ def load(path: Path = DEFAULT_LAYOUT) -> TagBoardLayout:
             or not isinstance(source['sha256'], str) or len(source['sha256']) != 64
             or any(c not in '0123456789abcdef' for c in source['sha256'])):
         raise ValueError('海报需要 PDF 来源路径和 SHA256')
-    markers = doc['markers']
+    corners = _read_corners(doc['markers'], sheet)
+    geometry = {key: doc[key] for key in (
+        'dictionary', 'border_bits', 'units', 'sheet_size_m', 'coordinate_frame', 'corner_order')}
+    geometry['markers'] = [{'id': tag_id, 'corners_m': corners[tag_id].tolist()} for tag_id in sorted(corners)]
+    return TagBoardLayout(
+        board_id=doc['board_id'], dictionary=doc['dictionary'], border_bits=doc['border_bits'],
+        sheet_size_m=tuple(sheet), corners_m=corners, geometry_status=doc['geometry_status'],
+        geometry_hash=provenance.canonical_hash(geometry), asset_hash=hashlib.sha256(raw).hexdigest(),
+        source_pdf=source,
+    )
+
+
+def _read_corners(markers, sheet: np.ndarray) -> dict[int, np.ndarray]:
     if not isinstance(markers, list) or not markers:
         raise ValueError('海报布局没有标签角点')
     corners = {}
@@ -110,8 +128,4 @@ def load(path: Path = DEFAULT_LAYOUT) -> TagBoardLayout:
             raise ValueError(f'海报 ID {tag_id} 角点须按检测器顺序构成正方形')
         points.setflags(write=False)
         corners[tag_id] = points
-    geometry = {key: doc[key] for key in ('dictionary', 'border_bits', 'units', 'sheet_size_m', 'coordinate_frame', 'corner_order')}
-    geometry['markers'] = [{'id': tag_id, 'corners_m': corners[tag_id].tolist()} for tag_id in sorted(corners)]
-    import hashlib
-    return TagBoardLayout(doc['board_id'], doc['dictionary'], doc['border_bits'], tuple(sheet), corners,
-                          doc['geometry_status'], provenance.canonical_hash(geometry), hashlib.sha256(raw).hexdigest(), source)
+    return corners

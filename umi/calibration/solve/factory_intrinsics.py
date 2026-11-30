@@ -14,7 +14,7 @@ from umi.devices.calibration_assets import optical_hash
 from umi.devices.x3 import factory_kb4
 from umi.devices.x3.factory_geometry import ENVIRONMENT_LENS_INDEX, WORKING_LENS_INDEX, Kb4Model, lens_model
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import write_json
+from umi.infra.files import write_json
 
 
 def initial_calibration(kb4: dict, imu) -> dict:

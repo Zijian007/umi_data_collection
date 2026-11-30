@@ -8,10 +8,12 @@ from pathlib import Path
 
 from umi.core.arms import ARMS, read_arms
 from umi.devices import calibration_assets, registry
-from umi.infra.file_store import read_yaml
+from umi.infra.files import read_yaml
 from umi.infra.paths import KITS_ROOT as KITS
 from umi.infra.paths import PROJECT_ROOT
-from umi.scene.collection.configuration import BATCH_FIELDS, require_keys, validate_name
+from umi.scene.collection.resolve import BATCH_FIELDS
+from umi.scene.collection.resolve import require_keys
+from umi.scene.collection.resolve import validate_name
 
 
 def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:

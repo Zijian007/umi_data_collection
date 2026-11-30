@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {nearestIndex, rotateQuaternion, formatTime, niceStep} from '../../umi/apps/viewer/static/math.mjs';
-import {TrajectoryScene} from '../../umi/apps/viewer/static/scene.mjs';
-import {CompanionVideo} from '../../umi/apps/viewer/static/paired.mjs';
-import {createPlayback} from '../../umi/apps/viewer/static/playback.mjs';
-import {tagDistanceReadout} from '../../umi/apps/viewer/static/measurements.mjs';
-import {frameQuality, qualitySegments} from '../../umi/apps/viewer/static/quality.mjs';
+import {nearestIndex, rotateQuaternion, formatTime, niceStep} from '../../umi/viewer/static/math.mjs';
+import {TrajectoryScene} from '../../umi/viewer/static/scene.mjs';
+import {CompanionVideo} from '../../umi/viewer/static/paired.mjs';
+import {createPlayback} from '../../umi/viewer/static/playback.mjs';
+import {tagDistanceReadout} from '../../umi/viewer/static/measurements.mjs';
+import {frameQuality, qualitySegments} from '../../umi/viewer/static/quality.mjs';
+import {seriesBounds, validSegments} from '../../umi/viewer/static/chart.mjs';
 
 test('tag distances retain missing values and follow each arm clock', () => {
   assert.deepEqual(tagDistanceReadout({times: [0]}, 0), {isVisible: false, text: '—'});
@@ -123,7 +124,7 @@ test('fitting both frames includes both origins without mixing their coordinates
   assert.deepEqual(scene.center, [101, 101, 101]);
 });
 
-import {FramePreview, VideoPreview} from '../../umi/apps/viewer/static/media.mjs';
+import {FramePreview, VideoPreview} from '../../umi/viewer/static/media.mjs';
 
 test('ready browser preview is loaded without polling again', async () => {
   const urls = [];
@@ -335,4 +336,36 @@ test('quality segments use each hand exposure timestamps and preserve explicit p
   assert.equal(frameQuality({constraint: 'full'}, summary), 'natural');
   assert.equal(frameQuality({constraint: 'rot', position_source: 'imu'}, summary), 'rot');
   assert.equal(frameQuality(undefined, summary), 'unknown');
+});
+
+test('posterBoard returns geometry when showPoster is true and fit includes poster corners', () => {
+  const board = {
+    size_m: [1.0, 1.5],
+    corners: [[-0.5, 0, 0.75], [0.5, 0, 0.75], [0.5, 0, -0.75], [-0.5, 0, -0.75]],
+    center: [0, 0, 0], top_midpoint: [0, 0, 0.75], normal: [0, -1, 0],
+  };
+  const scene = Object.create(TrajectoryScene.prototype);
+  scene.recording = {tracks: {tcp: {position: [[0, -0.1, 0], [0, -0.2, 0]]}}, poster_board: board};
+  scene.track = 'tcp'; scene.showMap = false; scene.showPoster = true;
+  assert.equal(scene.posterBoard(), board);
+  scene.fit();
+  assert.ok(scene.span >= 1.5);
+  scene.showPoster = false;
+  assert.equal(scene.posterBoard(), null);
+  scene.fit();
+  assert.ok(scene.span < 0.5);
+  scene.showPoster = true; scene.showMap = true; scene.map = {coordinates: 'map', bounds: [[0, 0, 0], [1, 1, 1]], keyframes: []};
+  assert.equal(scene.posterBoard(), null);
+});
+
+test('chart seriesBounds and validSegments handle zeroBase, signed heights, and null gaps', () => {
+  const speed = seriesBounds([0.1, 0.4, null], [0.2, 0.8], {zeroBase: true});
+  assert.equal(speed.min, 0);
+  assert.ok(Math.abs(speed.max - 0.8 * 1.15) < 1e-12);
+
+  const height = seriesBounds([-0.2, 0.3], [-0.4, 0.1], {zeroBase: false});
+  assert.ok(height.min < -0.4 && height.max > 0.3);
+
+  const segs = validSegments([0, 1, 2, 3, 4, 5], [10, 11, null, 12, null, 15], 1);
+  assert.deepEqual(segs, [[0, 1], [3], [5]]);
 });

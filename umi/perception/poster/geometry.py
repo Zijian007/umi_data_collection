@@ -23,7 +23,7 @@ def camera_model(measured):
     return Kb4Model(*(measured[k] for k in ('fx', 'fy', 'cx', 'cy')), *measured['k'])
 
 
-def transform(pose, points):
+def transform_points(pose, points):
     return np.asarray(points) @ pose[:3, :3].T + pose[:3, 3]
 
 
@@ -47,9 +47,9 @@ def rotation_correction_jacobian(correction, base_rotation, in_body, projection)
 
 
 def tag_camera_points(body, board, T_camera_imu, points):
-    world = transform(board, points)
-    in_body = transform(np.linalg.inv(body), world)
-    return in_body, transform(T_camera_imu, in_body)
+    world = transform_points(board, points)
+    in_body = transform_points(np.linalg.inv(body), world)
+    return in_body, transform_points(T_camera_imu, in_body)
 
 
 def tag_pose_jacobians(body, board, T_camera_imu, points, in_body, projection):
@@ -75,10 +75,18 @@ def residual_and_jacobians(body, board, T_camera_imu, points, pixels, model, *, 
 
 
 def project_observations(board, cameras, points, model):
-    world = transform(board, points)
+    world = transform_points(board, points)
     camera_points = np.einsum('nji,nkj->nki', cameras[:, :3, :3], world-cameras[:, None, :3, 3])
     pixels = model.project(camera_points.reshape(-1, 3)).reshape(-1, 4, 2)
     return pixels, camera_points
+
+
+def _group_rows(labels):
+    """Group rows by sorted label while keeping each group's input order."""
+    order = np.argsort(labels, kind='stable')
+    values, starts, counts = np.unique(labels[order], return_index=True, return_counts=True)
+    for label, start, count in zip(values, starts, counts):
+        yield label, order[start:start + count]
 
 
 def _frame_groups(cameras, frame_ids=None):
@@ -88,7 +96,7 @@ def _frame_groups(cameras, frame_ids=None):
         frame_ids = np.asarray(frame_ids)
         if frame_ids.shape != (len(cameras),):
             raise ValueError('海报观测帧索引维度无效')
-        return [np.flatnonzero(frame_ids == frame_id) for frame_id in np.unique(frame_ids)]
+        return [rows for _, rows in _group_rows(frame_ids)]
     groups = []
     start = 0
     for index in range(1, len(cameras) + 1):
@@ -115,18 +123,17 @@ def residual_metrics(prediction, pixels, frame_ids=None, tag_ids=None):
         if frame_ids.shape != (len(errors),):
             raise ValueError('海报观测帧索引维度无效')
         metrics['frame_rms_px'] = [
-            dict(frame=int(frame), observations=int(np.sum(frame_ids == frame)),
-                 rms_px=float(np.sqrt(np.mean(errors[frame_ids == frame] ** 2))))
-            for frame in np.unique(frame_ids)
+            dict(frame=int(frame), observations=len(rows),
+                 rms_px=float(np.sqrt(np.mean(errors[rows] ** 2))))
+            for frame, rows in _group_rows(frame_ids)
         ]
     if tag_ids is not None:
         tag_ids = np.asarray(tag_ids)
         if tag_ids.shape != (len(errors),):
             raise ValueError('海报观测 ID 维度无效')
         metrics['id_rms_px'] = {
-            str(int(tag_id)): dict(observations=int(np.sum(tag_ids == tag_id)),
-                                   rms_px=float(np.sqrt(np.mean(errors[tag_ids == tag_id] ** 2))))
-            for tag_id in np.unique(tag_ids)
+            str(int(tag_id)): dict(observations=len(rows), rms_px=float(np.sqrt(np.mean(errors[rows] ** 2))))
+            for tag_id, rows in _group_rows(tag_ids)
         }
     return metrics
 
@@ -168,7 +175,7 @@ def estimate_board(cameras, points, pixels, model, maximum_rms, frame_ids=None, 
                 camera_board = np.eye(4)
                 camera_board[:3, :3] = cv2.Rodrigues(rvec)[0]
                 camera_board[:3, 3] = tvec.ravel()
-                if np.all(transform(camera_board, object_points)[:, 2] > 0):
+                if np.all(transform_points(camera_board, object_points)[:, 2] > 0):
                     candidates.append(cameras[same_frame[0]] @ camera_board)
     if not candidates:
         raise PosterGeometryError('海报无有效正深度 PnP 初值（需要前向视野内角点）')

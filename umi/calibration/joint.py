@@ -21,10 +21,10 @@ from umi.core.geometry import imu_from_camera
 from umi.devices.calibration_assets import read_basalt
 from umi.devices.x3.factory_geometry import Kb4Model
 from umi.devices.x3.imu_reader import read_imu_and_meta
-from umi.infra.file_store import write_json
+from umi.infra.files import write_json
 from umi.infra.provenance import file_hash
 from umi.perception.poster import layout as posters
-from umi.scene.inputs.recordings import inspect
+from umi.devices.x3.metadata import inspect
 
 
 def _sources(directory, dual):
@@ -213,7 +213,7 @@ def run(args):
             ref,
             cams[lens],
             output / ('C_' + lens),
-            motion_noise=report['B_motion_noise']['pooled'] if args.compare_map_fusion else None,
+            motion_noise=None,
         )
 
     with ThreadPoolExecutor(2) as pool:

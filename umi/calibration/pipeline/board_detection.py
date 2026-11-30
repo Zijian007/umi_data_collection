@@ -13,7 +13,7 @@ import numpy as np
 
 from umi.config import loader as config
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import atomic_file
+from umi.infra.files import atomic_file
 
 # Kalibr and Basalt use a two-cell border and BL, BR, TR, TL corners.
 BLACK_BORDER_BITS = 2  # Kalibr / Basalt blackTagBorder

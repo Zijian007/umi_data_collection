@@ -2,7 +2,6 @@
 # 单次专家覆盖写在 backends.poster_vio 下。
 
 board_tilt_minimum_gap_s: 1.0  # 每只手的海报内部观测间隔都达到此秒数时优化共享倾角，0 关闭。
-per_tag_huber: false  # true=同帧批量投影时每个标签独立计算 Huber 权重；false=按共享权重。
 minimum_training_observation_times: 8  # 每手最少的独立训练标签时刻数，留出后仍需满足；至少 3。
 maximum_observation_gap_s: 3.5  # 初始化标签时刻之间的最大间隔，单位 s。
 minimum_time_span_s: 1.0  # 每手标签观测的最小时间跨度，单位 s。
@@ -14,7 +13,6 @@ base_tag:
   maximum_translation_correction_m: 0.05  # 相对种子允许的最大平移修正，单位 m；超出拒绝任务。
   minimum_self_frames: 3  # 跨手安装变量所需的不同自身观测时刻数；至少 3，单手不使用。
 initialization:
-  robust_inertial_seed: true  # 重力或零偏超限时尝试鲁棒惯性初始化；批次可在 collection.yaml 覆盖。
   maximum_hypotheses: 32  # 每帧整板/标签子集 PnP 假设的确定性上限；至少 3。
 keyframes:
   maximum_dt_s: 0.1  # 关键帧最大时间间隔，单位 s；0 保留逐帧全图作对照。

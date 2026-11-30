@@ -1,11 +1,19 @@
-"""独立图的单板角点约束；复用 KB4 几何，保留分段地图尺度变量。"""
+"""独立图的单板角点约束；复用 KB4 几何，保留分段地图尺度变量。
+
+算法主线：
+1. `PosterContext.augment_nodes()`：将未精确落盘的环境镜头海报曝光插入时间网格（仅纳秒舍入合并）。
+2. `PosterContext.add_factors()`：插入共用海报位姿 `BOARD_KEY`（`h0`）、可选环境镜头旋转修正 `REAR_SEAT_KEY`（`s0`）、
+   KB4 角点重投影因子（`add_tag_factors()`）及训练帧平滑深度屏障（`add_tag_depth_barrier_factors()`）。
+3. `PosterContext.measure()` & 有限轮热启动：保留图节点重新编号时的温启动键值映射（`PosterWarmStart`），
+   检查重投影、正深度、旋转修正门限及观测覆盖预算；异常时通过 `PosterCullRequest` 仅重建海报子图重解。
+"""
 from dataclasses import dataclass, replace
 
 import gtsam
 import numpy as np
 from gtsam.symbol_shorthand import B, V, X
 
-from umi.core.geometry import imu_from_camera, resample_pose_series, select_pose_keyframes
+from umi.core.geometry import imu_from_camera, resample_pose_series
 from umi.perception.poster.geometry import (
     PosterGeometryError,
     camera_model,
@@ -69,7 +77,9 @@ class PosterCullRequest(PosterGeometryError):
 
 
 @dataclass(frozen=True)
-class PosterInputs:
+class FusionPosterInputs:
+    """独立录像融合使用的环境海报布局、角点观测与 rear 镜头标定组合。"""
+
     board: object
     observations: object
     measured: dict
@@ -136,13 +146,14 @@ class PosterContext:
                              max_m=float(np.max(depths)),
                              minimum_valid_m=_MIN_VALID_DEPTH_M,
                              positive_fraction=float(np.mean(depths >= _MIN_VALID_DEPTH_M)))
+        acceptance = self.parameters.acceptance
         checks = dict(finite=bool(np.isfinite(pixels).all() and np.isfinite(points).all()),
                       optimized_error_decreased=bool(np.isfinite(final_error)
                                                      and final_error <= initial_error + 1e-5),
                       reprojection_rms_px=float(rms),
-                      reprojection_limit_px=float(self.parameters.tag_maximum_reprojection_rms_px),
+                      reprojection_limit_px=float(acceptance.maximum_reprojection_rms_px),
                       reprojection_passed=bool(np.isfinite(rms)
-                                               and rms <= self.parameters.tag_maximum_reprojection_rms_px),
+                                               and rms <= acceptance.maximum_reprojection_rms_px),
                       positive_depth=bool(np.all(depths >= _MIN_VALID_DEPTH_M)))
         invalid_depth_details = [
             dict(observation=int(row), frame=int(self.frame_ids[row]),
@@ -159,8 +170,9 @@ class PosterContext:
         reprojection_mask = sighting_rms_px(pixels, self.pixels) > cull_threshold(self.parameters)
         depth_mask = np.any(depths < _MIN_VALID_DEPTH_M, axis=1)
         mask = reprojection_mask | depth_mask
+        minimum_frames = self.parameters.detection.minimum_pose_observation_times
         if np.any(mask):
-            if isolated_cull(mask, self.frame_ids, self.parameters.tag_minimum_frames,
+            if isolated_cull(mask, self.frame_ids, minimum_frames,
                              times=self.times, parameters=self.parameters):
                 audit = dict(**culling_record(mask, self.selected, self.frame_ids, self.tag_ids,
                     self.times, self.parameters, stage='optimization'),
@@ -188,7 +200,7 @@ def eligible_sightings(inputs, video_times_s, parameters, *, exposure_times=None
     observations = tags.observations
     # 独立图的 IMU 已减去 front offset；rear 原片 PTS 需加两镜头 offset 之差。
     times = observations.imu_times_s(tags.measured['cam_time_offset_ns']) - inputs.camera['cam_time_offset_ns']/1e9
-    valid = observations.usable & (observations.side_px >= parameters.tag_minimum_side_px)
+    valid = observations.usable & (observations.side_px >= parameters.detection.minimum_side_px)
     valid &= (times >= video_times_s[0]) & (times <= video_times_s[-1])
     if exposure_times is not None:
         valid &= np.isin(times, exposure_times)
@@ -196,32 +208,20 @@ def eligible_sightings(inputs, video_times_s, parameters, *, exposure_times=None
     return selected, times[selected]
 
 
-def sample_exposures(inputs, seed: TrajectorySeed, parameters, maximum_dt_s):
-    """Select exact rear exposure times, keeping the ends of each visible span."""
-    _, observations = eligible_sightings(inputs, seed.video_times_s, parameters)
-    times = np.unique(observations)
-    if len(times) <= parameters.tag_minimum_frames:
-        return times, len(times)
-    rear_poses = resample_pose_series(seed.video_times_s, seed.T_world_imu, times) @ imu_from_camera(inputs.poster.measured)
-    spans = np.split(np.arange(len(times)), np.flatnonzero(np.diff(times) > maximum_dt_s + 1e-9) + 1)
-    indices = np.concatenate([span[select_pose_keyframes(
-        times[span], rear_poses[span], maximum_dt_s=maximum_dt_s,
-        minimum_translation_m=.03, minimum_rotation_deg=3.)] for span in spans])
-    return (times[indices] if len(indices) >= parameters.tag_minimum_frames else times), len(times)
-
-
-def prepare(inputs, seed: TrajectorySeed, parameters, *, exposure_times=None, _allow_cull=True):
+def prepare(inputs, seed: TrajectorySeed, parameters, *, tag_fusion_enabled: bool = False,
+            exposure_times=None, _allow_cull=True):
     tags = inputs.poster
     observations = tags.observations
     observations.validate()
-    p = parameters.environment_tags
+    p = parameters.shared.poster
+    minimum_frames = p.detection.minimum_pose_observation_times
     selected, times = eligible_sightings(inputs, seed.video_times_s, p, exposure_times=exposure_times)
     unique_times, sighting_exposures = np.unique(times, return_inverse=True)
-    evidence = dict(status='insufficient_observations',enabled=p.tag_fusion_enabled,layout=tags.board.record(),
+    evidence = dict(status='insufficient_observations',enabled=tag_fusion_enabled,layout=tags.board.record(),
                     frames=len(unique_times),observations=len(times),actual_error='not_measured',
                     pose_scope='this_recording',timestamp_policy='exact_rear_imu_nodes',timestamp_tolerance_s=1e-9,
                     map_scale='joint_segment_variables')
-    if evidence['frames'] < p.tag_minimum_frames: return None,evidence
+    if evidence['frames'] < minimum_frames: return None,evidence
     if times[0] < inputs.imu_video_clock[0,0] or times[-1] > inputs.imu_video_clock[-1,0]:
         raise ValueError('IMU 未覆盖环境海报观测时刻')
     model = camera_model(tags.measured)
@@ -238,23 +238,24 @@ def prepare(inputs, seed: TrajectorySeed, parameters, *, exposure_times=None, _a
             float('inf'), frame_ids=frame_ids, tag_ids=tag_ids,
             return_metrics=True)
     except (ValueError,RuntimeError) as error:
-        if p.tag_fusion_enabled:
+        if tag_fusion_enabled:
             raise PosterGeometryError(f'独立海报初始化失败：{error}',
                                       metrics=getattr(error, 'metrics', None)) from error
         rejected = dict(evidence, status='rejected_diagnostics', reason=str(error))
         if getattr(error, 'metrics', None) is not None:
             rejected['reprojection_metrics'] = error.metrics
         return None, rejected
-    if _allow_cull and p.tag_fusion_enabled:
+    if _allow_cull and tag_fusion_enabled:
         prediction, camera_points = project_observations(pose, cameras, points, model)
         with np.errstate(over='ignore', invalid='ignore'):
             sighting_rms = sighting_rms_px(prediction, pixels)
         invalid_corners = ~np.isfinite(camera_points).all(axis=2) | (camera_points[:, :, 2] <= 0)
         cull_mask = ~np.isfinite(sighting_rms) | (sighting_rms > cull_threshold(p)) | invalid_corners.any(axis=1)
-        if isolated_cull(cull_mask, frame_ids, p.tag_minimum_frames, times=times, parameters=p):
+        if isolated_cull(cull_mask, frame_ids, minimum_frames, times=times, parameters=p):
             filtered = replace(tags, observations=without_sightings(observations, selected, cull_mask))
             refined, refined_evidence = prepare(
-                replace(inputs, poster=filtered), seed, parameters, exposure_times=exposure_times, _allow_cull=False)
+                replace(inputs, poster=filtered), seed, parameters, tag_fusion_enabled=tag_fusion_enabled,
+                exposure_times=exposure_times, _allow_cull=False)
             refined_evidence.update(culling_record(cull_mask, selected, frame_ids, tag_ids, times,
                                                    p, stage='initialization'),
                                     pre_cull_reprojection_rms_px=float(rms),
@@ -265,8 +266,8 @@ def prepare(inputs, seed: TrajectorySeed, parameters, *, exposure_times=None, _a
                     T_world_board_initial=pose.tolist(),
                     first_video_clock_time_s=float(times[0]),last_video_clock_time_s=float(times[-1]),
                     observation_video_times_s=unique_times.tolist())
-    if not p.tag_fusion_enabled:
-        if rms > p.tag_maximum_reprojection_rms_px:
+    if not tag_fusion_enabled:
+        if rms > p.acceptance.maximum_reprojection_rms_px:
             evidence.update(status='rejected_diagnostics', reason='独立海报与基线重投影不一致',
                             reprojection_metrics=metrics)
         return None,evidence

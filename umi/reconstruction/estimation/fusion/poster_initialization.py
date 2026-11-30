@@ -36,7 +36,7 @@ class PosterSeed:
 
 
 def _poster_poses(inputs, video, parameters, audit):
-    tag_parameters = parameters.environment_tags
+    tag_parameters = parameters.shared.poster
     tags = inputs.poster
     observations = tags.observations
     observations.validate()
@@ -58,7 +58,7 @@ def _poster_poses(inputs, video, parameters, audit):
         corners = pixels[indices]
         try:
             camera_from_board, rms = solve_frame(points.reshape(-1, 3), corners.reshape(-1, 2), model,
-                                                 tag_parameters.tag_maximum_reprojection_rms_px)
+                                                 tag_parameters.acceptance.maximum_reprojection_rms_px)
         except ValueError:
             continue
         body = np.linalg.inv(camera_from_board) @ camera_from_imu
@@ -72,12 +72,13 @@ def _poster_poses(inputs, video, parameters, audit):
     maximum_gap = float(np.diff(np.r_[video[0], times, video[-1]]).max())
     audit.update(eligible_exposures=len(unique_times), supported_exposures=len(times), maximum_pnp_gap_s=maximum_gap,
                  median_pnp_rms_px=float(np.median(accepted_rms)) if accepted_rms else None)
-    if len(times) < max(3, tag_parameters.tag_minimum_frames):
+    if len(times) < max(3, tag_parameters.detection.minimum_pose_observation_times):
         raise ValueError('多标签海报位置观测不足')
     return times, np.asarray(accepted_poses)
 
 
-def estimate_poster_seed(inputs, parameters, audit, *, video_times_s=None, require_full_coverage=True) -> PosterSeed:
+def estimate_poster_seed(inputs, parameters, audit, *, video_times_s=None, require_full_coverage=True,
+                         maximum_position_support_gap_s: float | None = None) -> PosterSeed:
     """Initialize gravity and metric states using exact rear timestamps and the measured lever arm."""
     video = inputs.video_times_s if video_times_s is None else video_times_s
     imu = inputs.imu_video_clock
@@ -89,7 +90,9 @@ def estimate_poster_seed(inputs, parameters, audit, *, video_times_s=None, requi
     if np.any(np.diff(imu[:, 0])[gap] >= INERTIAL_KEYFRAME_S):
         raise ValueError('海报初始化区间出现整关键帧长度的 IMU 缺口')
     times, body = _poster_poses(inputs, video, parameters, audit)
-    covers_recording = audit['maximum_pnp_gap_s'] <= parameters.retry.maximum_position_support_gap_s
+    max_gap_s = (parameters.shared.poster.acceptance.maximum_position_support_gap_s
+                 if maximum_position_support_gap_s is None else maximum_position_support_gap_s)
+    covers_recording = audit['maximum_pnp_gap_s'] <= max_gap_s
     if require_full_coverage and not covers_recording:
         raise ValueError('多标签海报位置观测缺口过长')
     body, gravity, acc_bias, velocities, inertial = fit_training_seed(times, body, imu, parameters.fusion)

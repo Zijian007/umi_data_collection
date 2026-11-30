@@ -1,11 +1,13 @@
 # 任务海报视觉惯性联合图
 
-`poster_vio` 是任务后端，直接使用本任务的海报角点、自然特征像素和 IMU，不读取预建场景地图，也不调用 ORB 初始化。当前已实现数值求解和任务发布。
+任务入口是 `task.execute_task()`。定位主线是 `initialize.py` → `track.py` → `solve.py`。`inputs/` 负责调度准备、读取原片和资产、冻结输入。因子图和可选约束位于 `constraints/`。
+
+`poster_vio` 直接使用本任务的海报角点、自然特征像素和 IMU。默认用海报与 IMU 做初始化。启用前图增强时，可在本任务内构建工作镜头子图并加入约束。
 
 可选的夹爪 base tag 在 kit.yaml 的 `gripper.base_tag` 声明 ID、黑框边长和
 `DICT_4X4_100` 字典。工作镜头 `front`（specialist 中叫 rear）检测自身和
 对方基座标签，缓存与环境镜头海报分开。单手跳过 base tag 检测和安装估计。
-在 collection.yaml 设置 `backend.poster_vio.base_tag: true|false`。省略时默认启用，`tasks.<take>.backend` 可覆盖批次设置。关闭时跳过基座标签的检测、初始化和优化。
+在 collection.yaml 设置 `processing.backend.poster_vio.base_tag: true|false`。省略时读取 `config/collection_defaults.yaml` 的默认值（当前为 `false`），`processing.tasks.<take>.backend` 可覆盖批次设置。关闭时跳过基座标签的检测、初始化和优化。
 双手仅在共同时间范围内出现跨手观测时，为被观察标签启用安装变量；只有自身
 观测或跨手观测全部在共同范围外时，不估计或优化安装关系。自身观测只约束
 相机到标签的安装关系，不提供世界定位。
@@ -48,23 +50,23 @@ backends:
 
 ## 调用链
 
-`task.execute_task()` → `preparation.prepare_task_inputs()` → `solver.solve_joint_poster_imu()` → 公共 TCP、测量和原子发布。
+`task.execute_task()` → `inputs.prepare.prepare_task_inputs()` → `solve.solve_joint_poster_imu()` → 公共 TCP、测量和原子发布。
 
-- `models.py` 定义输入输出、任务坐标及观测质量校验。
-- `preparation.py` 先准备每手初值，再组装视觉观测、统一重力、对齐基座标签时刻并接入可选的工作镜头地图，最后冻结求解输入。`task.py` 负责执行、冻结输入回放、地图增强解回退和发布。
-- `initialization.py`：逐帧整板/多标签子集的 KB4 PnP 假设、完整标签多数一致性、平面多解、跨帧/IMU 旋转连续性和累计剔除预算；单个标签不能作为位姿种子。先按保留标签旋转与陀螺仪积分拟合零偏，再估计速度、加速度零偏、海报坐标重力。种子只作初值。
+- `models.py` 定义数值输入输出并校验时间轴、数组和索引。`observations/` 里的 `selection.py` 管训练与留出选择，以及每轮剔除预算。`triangulation.py` 从多帧像素估计自然特征的三维点。`quality.py` 计算训练残差、深度和最终留出验收。
+- `inputs/prepare.py` 准备每手初值，再组装视觉观测、统一重力、对齐基座标签时刻并接入可选的工作镜头地图，最后冻结求解输入。`task.py` 负责执行、冻结输入回放、地图增强解回退和结果交付。
+- `initialize.py` 从整板或多标签子集生成 KB4 PnP 候选，检查整标签一致性、平面多解、跨帧 IMU 旋转连续性和累计剔除预算。先按保留标签旋转与陀螺仪积分拟合零偏，再估计速度、加速度零偏和海报坐标重力。
 - 被初始化拒绝的弱标签观测不会伪造相机姿态；相邻有效种子之间的输出节点仍由 IMU 链连接，明确作为无直接海报支持的桥接状态。
-- `frontend.py`：顺序解码一次原始 INSV，同时处理 front/rear 各自的 1440 标定裁切；前后向光流检查、补点、长度/数量上限、视差和正深度三角化。front 使用冻结遮手图，rear 排除已检测的标签区域。不把缓存帧号或像素吸附到另一个镜头。KB4 视线极几何、确定性本质矩阵 RANSAC、分批三角化和基于 ORB 描述子的重关联也由前端负责。
-- `base_tags.py`：刚性安装变量、自身与跨相机观测、精确异步时间节点和质量证据。
-- `solver.py` 为每手建立位姿、速度和零偏变量，自然点按手、镜头和特征 ID 索引。两镜头像素连接该手同一条 IMU 链，两手共用海报坐标约束和初始化后的重力。各轮保留相同的图节点和物理时间，以原始训练观测为基准检查累计剔除预算。剔除结束后，固定图节点状态恢复全帧轨迹，再检查留出观测和可选地图的位置支持。
+- `inputs/assets.py` 读取冻结遮手图，顺序解码一次原始 INSV，把选中的灰度曝光交给 `track.py`。跟踪使用每个镜头的 1440 标定裁切、前后向光流、KB4 视线极几何、确定性本质矩阵 RANSAC、分批三角化和 ORB 描述子重关联。
+- `constraints/graph.py` 建立每手的位姿、速度和零偏变量，自然点按手、镜头和特征 ID 索引。`front_map.py` 提供可选工作镜头地图约束，`base_tag.py` 提供基座标签的刚性安装变量、自身与跨相机观测和精确异步时间节点。
+- `solve.py` 联合两手优化，各轮保留相同图节点和物理时间，以原始训练观测为基准检查累计剔除预算。优化后固定图节点状态恢复全帧轨迹，再检查留出观测和可选地图的位置支持。
 
-`umi/reconstruction/estimation/poster_factors.py` 为每条自然轨迹按最多四个观测建立一个 Huber 因子。Linux x86_64 上的 `install.sh` 会为项目锁定的 GTSAM 4.3.0 wheel 编译 `setup/trajectory/gtsam/natural_factor.cpp`，直接在 C++ 中计算 KB4 残差和解析雅可比。其他环境以及自定义相机模型使用 Python 实现。两种实现使用相同的分组、噪声和 GTSAM 右扰动约定。海报角点和深度因子也可用同一原生扩展。角点沿用当前配置的 Huber 分组，开启 `per_tag_huber` 时，每个标签的四个角点单独加权。标签噪声、因子和条件几何支持诊断复用 `umi/perception/poster/`。只靠 IMU 安静不能确认零速度，因此当前不添加 ZUPT。
+`umi/reconstruction/estimation/poster_factors.py` 为每条自然轨迹按最多四个观测建立一个 Huber 因子。Linux x86_64 上的 `install.sh` 会为项目锁定的 GTSAM 4.3.0 wheel 编译 `setup/trajectory/gtsam/natural_factor.cpp`，直接在 C++ 中计算 KB4 残差和解析雅可比。其他环境以及自定义相机模型使用 Python 实现。两种实现使用相同的分组、噪声和 GTSAM 右扰动约定。海报角点和深度因子也可用同一原生扩展。角点沿用当前配置的 Huber 分组。标签噪声、因子和条件几何支持诊断复用 `umi/perception/poster/`。只靠 IMU 安静不能确认零速度，因此当前不添加 ZUPT。
 
 specialist 参考实现的来源、局部改编和 MIT 许可见 [NOTICE](NOTICE.md)，运行不依赖 specialist 包、MEI 因子或其 GPU 环境。
 
 ## 惯性初始化
 
-专家配置的 `backends.poster_vio.initialization.robust_inertial_seed` 项目默认开启。开启后，当某只手的常规初始化得到有限但超限的重力或加速度计零偏时，对该手尝试恢复。若此时另一只手的全部可用训练标签和同镜头三点轨迹仍留下超限的位置缺口，对另一只手最多补试一次，并要求候选训练覆盖达到原门槛。恢复只使用训练海报位姿和原始 IMU。按约 0.25 s 选取节点，以相邻两个位移和 IMU 预积分拟合重力及零偏。超过 0.5 s 的区间不参与三帧拟合。位移残差按三维向量使用 0.05 m 的 Huber 转折点。先检查有效窗口数、仅观测的可观测性与零偏、自由重力模长，再按标称重力模长细化。每个训练时刻的位置与速度由鲁棒视觉位置和 IMU 增量共同估计。对至少 0.25 s 的训练位姿空档，以 IMU 传播内部节点，并用两端训练状态约束姿态、位置和速度。`poster_vio/inputs.json` 的逐手诊断记录触发恢复的原始估计、自由与最终零偏、重力和降权时刻。若任一手使用恢复初值，联合图首轮采用完整的迭代上限，再按原预算判断剔除。求解使用原始训练像素并验收留出像素。
+当某只手的常规初始化得到有限但超限的重力或加速度计零偏时，会对该手尝试鲁棒惯性恢复。若此时另一只手的全部可用训练标签和同镜头三点轨迹仍留下超限的位置缺口，对另一只手最多补试一次，并要求候选训练覆盖达到原门槛。恢复只使用训练海报位姿和原始 IMU。按约 0.25 s 选取节点，以相邻两个位移和 IMU 预积分拟合重力及零偏。超过 0.5 s 的区间不参与三帧拟合。位移残差按三维向量使用 0.05 m 的 Huber 转折点。先检查有效窗口数、仅观测的可观测性与零偏、自由重力模长，再按标称重力模长细化。每个训练时刻的位置与速度由鲁棒视觉位置和 IMU 增量共同估计。对至少 0.25 s 的训练位姿空档，以 IMU 传播内部节点，并用两端训练状态约束姿态、位置和速度。`poster_vio/inputs.json` 的逐手诊断记录触发恢复的原始估计、自由与最终零偏、重力和降权时刻。若任一手使用恢复初值，联合图首轮采用完整的迭代上限，再按原预算判断剔除。求解使用原始训练像素并验收留出像素。
 
 ## 海报缺口与倾角优化
 
@@ -140,8 +142,8 @@ LM 在接受一步后按相对目标函数下降提前停止，当前阈值为 `
 
 ## 配置和边界
 
-在 collection.yaml 设置 `backend.mode: poster_vio`。可在批次或任务的 `backend.poster_vio.maximum_observation_gap_s` 设置海报观测间隔上限。算法默认值位于 `config/algorithms/reconstruction/poster_vio.yaml`，可通过 `backends.poster_vio` 专家覆盖。`culling.maximum_rounds: 0` 关闭重求解，`holdout.stride: 0` 和 `natural_stride: 0` 分别关闭标签和自然点留出。海报像素和条件几何质量使用公共环境标签参数。[场景处理](../../../../docs/03-场景处理.md#选择轨迹估计后端)
+在 collection.yaml 设置 `backend.mode: poster_vio`。可在批次或任务的 `backend.poster_vio.maximum_observation_gap_s` 设置海报观测间隔上限。算法默认值位于 `config/algorithms/reconstruction/poster_vio.yaml`，可通过 `backends.poster_vio` 专家覆盖。`culling.maximum_rounds: 0` 关闭重求解，`holdout.stride: 0` 和 `natural_stride: 0` 分别关闭标签和自然点留出；`backends.poster_vio.front_map.enabled: true` 可开启工作镜头子图增强与单进程 `inprocess_localization`（验收未通过时复用冻结观测自动回退基础解，细节见[算法实现约定](../../../../docs/dev/算法实现约定.md#工作镜头前图增强与单进程重定位)）。海报像素和条件几何质量使用公共环境标签参数。[场景配置与运行](../../../../docs/03-场景配置与运行.md#选择轨迹估计后端)
 
-当前已接入整板鲁棒初始化、双镜头自然点、几何异常筛选、描述子重关联、有限轮热启动剔除、标签/自然点留出，以及关键帧和条件惯性恢复。语义动态分割、滑窗边缘化和 GPU 加速未接入；真实录像精度和规模基准仍待验收。当前遇到几何冲突或质量不足会拒绝；不声称具备长期标签失联恢复能力。`auto` 按 `backend.auto_order` 尝试后端，轮到 `scene_map` 时才准备地图。[后端顺序配置](../../../../docs/03-场景处理.md#选择轨迹估计后端)
+当前已接入整板鲁棒初始化、双镜头自然点、几何异常筛选、描述子重关联、有限轮热启动剔除、标签/自然点留出，以及关键帧、条件惯性恢复与可选工作镜头前图融合。语义动态分割、滑窗边缘化和 GPU 加速未接入；真实录像精度和规模基准仍待验收。当前遇到几何冲突或质量不足会拒绝；不声称具备长期标签失联恢复能力。`auto` 按 `backend.auto_order` 尝试后端，轮到 `scene_map` 时才准备地图。[后端顺序配置](../../../../docs/03-场景配置与运行.md#选择轨迹估计后端)
 
 合成测试覆盖双手异步时钟、前后镜头不同内外参和时差、倾斜海报、重力初始化、跨手/镜头重名自然点、解析 Jacobian、一次解码与原片半幅、遮手图语义和跟踪终止、光流时间一致性、质量拒绝、完整发布中的镜头支持标记、复用和失败保持旧结果；这些测试不能替代真实录像与 TCP 精度验收。

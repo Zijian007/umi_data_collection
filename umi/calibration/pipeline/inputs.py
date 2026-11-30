@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 from argparse import Namespace
-from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,7 +21,7 @@ from umi.config import operational_settings as settings
 from umi.devices import registry
 
 if TYPE_CHECKING:
-    from umi.store.models import SceneParameters
+    from umi.config.parameter_models import ReconstructionParameters
 
 
 def discover_recordings(folder: Path) -> dict[str, Path]:
@@ -86,12 +85,10 @@ def parse_run_args(args: Namespace) -> CalibrationRequest:
     """从目录约定生成请求；此处不读取录像，供执行和配置预览共用。"""
     folder = Path(args.folder).expanduser()
     lens = recording_lens(folder)
-    if lens == 'rear' and args.compare_sample:
-        raise ValueError('--compare-sample 仅适用于 front 工作镜头')
     return CalibrationRequest(
         folder=folder, recordings=None, output=Path(args.out).expanduser() if args.out else None,
         tag_size_mm=args.tag_size_mm, cores=args.cores, keep_work=args.keep_work,
-        force=args.force, install=args.install, compare_sample=args.compare_sample,
+        force=args.force, install=args.install,
         config=args.config, dry_run=args.dry_run,
         workers=getattr(args, 'workers', None),
         lens=lens,
@@ -172,11 +169,14 @@ def board_layout_problems() -> list[str]:
     return problems
 
 
-def rear_validation_parameters() -> SceneParameters:
+def rear_validation_parameters() -> ReconstructionParameters:
     """环境镜头 C 独立验证，不采用任务海报或建图尺度修正。"""
-    from umi.scene.collection.configuration import load_scene_parameters
-    return replace(load_scene_parameters(), tag_fusion_enabled=False,
-                   tag_mapping_enabled=False, tag_mapping_scale_enabled=False)
+    from umi.config.reconstruction import load_reconstruction
+    return load_reconstruction().with_overrides({
+        'backends.scene_map.poster.tag_fusion_enabled': False,
+        'backends.scene_map.poster.tag_mapping_enabled': False,
+        'backends.scene_map.poster.tag_mapping_scale_enabled': False,
+    })
 
 
 def effective_report(arguments: Namespace, request: CalibrationRequest | None = None) -> dict:
@@ -185,7 +185,7 @@ def effective_report(arguments: Namespace, request: CalibrationRequest | None = 
     effective = dict(calibration=calibration.snapshot(), trajectory_validation=trajectory.snapshot(),
                      tag_size_mm=arguments.tag_size_mm)
     if request is not None and request.lens == 'rear':
-        effective['scene_parameters'] = asdict(rear_validation_parameters())
+        effective['reconstruction_parameters'] = rear_validation_parameters().record()
     if request is not None:
         effective['output'] = str(request.output_directory)
     return dict(program='umi-calib', operation=arguments.cmd, scope='configuration_only',
@@ -193,7 +193,7 @@ def effective_report(arguments: Namespace, request: CalibrationRequest | None = 
         inputs={key: str(value) if isinstance(value, Path) else value
                 for key, value in vars(arguments).items() if key in ('folder', 'video', 'out')},
         execution={key: value for key, value in vars(arguments).items()
-                   if key in ('cores', 'workers', 'force', 'resume', 'keep_work', 'install', 'compare_sample')},
+                   if key in ('cores', 'workers', 'force', 'keep_work', 'install')},
         selection=dict(lens=request.lens if request is not None else 'front',
                        intrinsics_source=getattr(arguments, 'intrinsics_source', None) or 'installed_version'),
         effective=effective, operational=settings.execution_report(cores=arguments.cores or '', workers=arguments.workers, calibration=True))

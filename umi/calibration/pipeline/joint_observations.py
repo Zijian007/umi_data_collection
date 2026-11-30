@@ -18,9 +18,9 @@ from umi.calibration.pipeline.recordings import LUMA_FORMATS
 from umi.calibration.solve.board_pnp import grid_points_3d, pnp_from_detections, read_kb4
 from umi.core.frame import CROP, LENS_HALF, SRC_H, SRC_W, crop_xywh
 from umi.devices.x3.factory_geometry import Kb4Model
-from umi.infra.file_store import read_npz_cache, write_npz_cache
+from umi.infra.cache import read_npz_cache, write_npz_cache
 from umi.infra.provenance import canonical_hash
-from umi.perception.decoding import configure_decoder
+from umi.perception.video.decode import configure_decoder
 from umi.perception.poster.detection import DetectionSettings, PosterDetector
 from umi.perception.poster.pnp import solve_frame
 

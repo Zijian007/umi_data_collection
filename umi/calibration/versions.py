@@ -7,7 +7,7 @@ from umi.calibration import result_io
 from umi.calibration.models import Decision, RunPaths, Step
 from umi.calibration.pipeline import runtime
 from umi.infra import provenance
-from umi.infra.file_store import locked
+from umi.infra.files import locked
 
 
 def _directories(base: Path) -> tuple[Path | None, Path]:

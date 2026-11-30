@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from umi.config.collection_schema import collection_declaration
+
 import json
 import os
 import re
@@ -11,24 +13,24 @@ from datetime import datetime
 from pathlib import Path
 
 from umi.core.arms import read_arms, resolve_arms
-from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import read_yaml, write_json, write_yaml
+from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.scene.collection.batch import (
     batch_task_directories,
     batch_video_sources,
-    episode_from_recordings,
-    read_episode_document,
     task_video_sources,
-    write_episode,
 )
-from umi.scene.inputs import recordings
-from umi.scene.inputs.recordings import insv_files
+from umi.scene.collection.task import episode_from_recordings, read_episode_document, write_episode
+from umi.scene.collection import recordings as raw_recordings
+from umi.devices.x3 import metadata as x3_metadata
+from umi.scene.collection.recordings import insv_files
 from umi.scene.maps import epochs as map_epoch_selection
 from umi.scene.maps.epochs import EpochPlan
 from umi.store import layout
 from umi.store.layout import locked
-from umi.store.models import ARMS, SceneParameters, Session
+from umi.core.arms import ARMS
+from umi.config.parameter_models import ReconstructionParameters
+from umi.scene.models import Session
 
 
 @dataclass(frozen=True)
@@ -58,8 +60,8 @@ def parse_recording_start_unix_s(filename: str) -> float | None:
 
 
 def inspect_recording(path: Path) -> RecordingMetadata:
-    metadata = recordings.inspect(path)
-    duration = recordings.video_duration_s(path)
+    metadata = x3_metadata.inspect(path)
+    duration = x3_metadata.video_duration_s(path)
     return RecordingMetadata(path.resolve(), metadata['serial'], metadata['sha256'], parse_recording_start_unix_s(path.name), duration)
 
 
@@ -70,7 +72,7 @@ def scan_raw_videos(paths: list[Path]) -> tuple[list[RecordingMetadata], list[di
         if source.is_file() and source.suffix.lower() == '.insv':
             clip_paths.add(source)
         elif source.is_dir():
-            clip_paths.update(recordings.insv_files(source))
+            clip_paths.update(raw_recordings.insv_files(source))
         else:
             scan_errors.append(dict(path=str(source), reason='输入不存在或不是原始 INSV'))
     recordings_by_hash = {}
@@ -83,7 +85,7 @@ def scan_raw_videos(paths: list[Path]) -> tuple[list[RecordingMetadata], list[di
     return sorted(recordings_by_hash.values(), key=lambda recording: (recording.started_at_unix_s is None, recording.started_at_unix_s or 0, str(recording.path))), scan_errors
 
 
-def plan_episodes(recording_infos: list[RecordingMetadata], arms: dict[str, str], parameters: SceneParameters) -> tuple[list[dict], list[dict]]:
+def plan_episodes(recording_infos: list[RecordingMetadata], arms: dict[str, str], parameters: ReconstructionParameters) -> tuple[list[dict], list[dict]]:
     """时间只用于产生唯一配对；左右身份完全来自套件，不跨套件猜测。"""
     expected = read_arms(list(arms))
     selected = [item for item in recording_infos if item.serial in arms.values()]
@@ -94,8 +96,8 @@ def plan_episodes(recording_infos: list[RecordingMetadata], arms: dict[str, str]
     for left in by_arm['left']:
         for right in by_arm['right']:
             if (left.started_at_unix_s is not None and right.started_at_unix_s is not None
-                    and abs(left.started_at_unix_s - right.started_at_unix_s) <= parameters.pairing_start_tolerance_s
-                    and abs(left.duration_s - right.duration_s) <= parameters.pairing_duration_tolerance_s):
+                    and abs(left.started_at_unix_s - right.started_at_unix_s) <= parameters.recording.pairing.start_tolerance_s
+                    and abs(left.duration_s - right.duration_s) <= parameters.recording.pairing.duration_tolerance_s):
                 candidates.setdefault(left.sha256, []).append(right)
                 candidates.setdefault(right.sha256, []).append(left)
     paired, used = [], set()
@@ -110,7 +112,7 @@ def plan_episodes(recording_infos: list[RecordingMetadata], arms: dict[str, str]
     return paired, pending
 
 
-def plan_tasks(recording_infos: list[RecordingMetadata], arms: dict[str, str], parameters: SceneParameters,
+def plan_tasks(recording_infos: list[RecordingMetadata], arms: dict[str, str], parameters: ReconstructionParameters,
                batch: Path, existing: dict | None = None) -> tuple[list[tuple[Path, dict]], list[dict]]:
     """尊重用户已分好的 take；只有未分组原片参与自动时间配对。"""
     existing = existing or {}
@@ -235,7 +237,7 @@ def register_recordings(session: Session, *, dry_run: bool = False,
             if not dry_run:
                 task_root = layout.owner(path)
                 for arm, recording in plan.items():
-                    target = recordings.import_video(recording.path, task_root / arm,
+                    target = raw_recordings.import_video(recording.path, task_root / arm,
                         metadata=dict(serial=recording.serial, sha256=recording.sha256), owned_root=task_root)
                     imported_recordings[recording.sha256] = RecordingMetadata(
                         target, recording.serial, recording.sha256, recording.started_at_unix_s, recording.duration_s)
@@ -252,7 +254,7 @@ def register_recordings(session: Session, *, dry_run: bool = False,
             elif not dry_run and recording['sha256'] not in recording_owners:
                 source = Path(recording['path'])
                 if not any(source.is_relative_to(root) for root in task_sources):
-                    recording['path'] = str(recordings.import_video(source, pending_root / serial_arms[recording['serial']],
+                    recording['path'] = str(raw_recordings.import_video(source, pending_root / serial_arms[recording['serial']],
                         metadata=recording, owned_root=pending_root))
         registration_report = dict(status='planned' if dry_run else ('pending' if pending or scan_errors else 'ok'),
             session=str(session.path), expected_arms=list(expected_arms), total_scanned=len(recordings_metadata),
@@ -264,34 +266,21 @@ def register_recordings(session: Session, *, dry_run: bool = False,
         return registration_report
 
 
-_SHA256 = re.compile(r'^[0-9a-f]{64}$')
-
-
-def _relative_file(batch: Path, value: object, label: str, *, verify: bool) -> Path:
+def _relative_file(batch: Path, value: object, label: str) -> Path:
     if (not isinstance(value, str) or not value.strip() or Path(value).is_absolute()
             or '..' in Path(value).parts):
         raise ValueError(f'{label}.path 必须是非空相对路径')
     path = (batch / value).resolve()
     if not path.is_relative_to(batch.resolve()) or path.suffix.lower() != '.insv':
         raise ValueError(f'{label}.path 必须指向批次内的 .insv：{value}')
-    if verify and not path.is_file():
-        raise ValueError(f'{label}.path 不存在：{path}')
     return path
-
-
-def _check_hash(path: Path, value: object, label: str, *, verify: bool) -> str:
-    if not isinstance(value, str) or not _SHA256.fullmatch(value):
-        raise ValueError(f'{label}.sha256 必须是 64 位小写 SHA256')
-    if verify and provenance.file_hash(path) != value:
-        raise ValueError(f'{label} 的 SHA256 与原片不一致：{path}')
-    return value
 
 
 def _validate_recording(batch: Path, item: object, label: str, *, verify: bool) -> str:
     if not isinstance(item, dict):
         raise ValueError(f'{label} 必须是录像引用')
-    path = _relative_file(batch, item.get('path'), label, verify=verify)
-    _check_hash(path, item.get('sha256'), label, verify=verify)
+    path = _relative_file(batch, item.get('path'), label)
+    raw_recordings.validate_original(path, item.get('sha256'), label=label, verify=verify)
     return str(path.relative_to(batch))
 
 
@@ -364,8 +353,10 @@ def read_capture_order(batch: Path, *, document: dict | None = None, verify: boo
     batch = batch.expanduser().resolve()
     if document is None and (batch / 'collection.yaml').is_file():
         document = read_yaml(batch / 'collection.yaml')
-    if document is not None and 'mapping' in document:
-        return _collection_order(batch, document, verify=verify)
+    if document is not None:
+        declaration = collection_declaration(document)
+        if 'mapping' in declaration:
+            return _collection_order(batch, declaration, verify=verify)
     if (batch / 'import_manifest.json').is_file():
         raise ValueError('请将采集顺序和原片引用写入 collection.yaml 的 mapping 和 tasks')
     return None

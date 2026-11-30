@@ -17,7 +17,6 @@ from gtsam.symbol_shorthand import B, V, X
 from scipy.spatial.transform import Rotation as Rot
 
 from umi.config import parameter_models
-from umi.core.frame import output_frame_rate
 from umi.perception.poster.geometry import PosterGeometryError
 from umi.reconstruction.estimation.conditional_inertial import (
     ConditionalInertialError,
@@ -28,8 +27,8 @@ from umi.reconstruction.estimation.constraint_quality import (
     assess_required_poster_support,
     frame_constraints,
     scale_consistency,
-    scale_failure,
 )
+from umi.reconstruction.estimation.fixed_map.geometry import gravity_rotation
 from umi.reconstruction.estimation.fusion.alignment import (
     AlignmentError,
     AlignmentResult,
@@ -38,6 +37,7 @@ from umi.reconstruction.estimation.fusion.alignment import (
 from umi.reconstruction.estimation.fusion.data import (
     FusionInputs,
     FusionSolution,
+    LensView,
     MapAnchor,
     MapPlacements,
     PoseAnchor,
@@ -45,22 +45,22 @@ from umi.reconstruction.estimation.fusion.data import (
     retime_rear,
 )
 from umi.reconstruction.estimation.fusion.graph import (
-    FRONT_LEVER_KEY,
-    REAR_LEVER_KEY,
+    FusionSymbolSpace,
     TrajectoryOptimizationResult,
     optimize_fused_trajectory,
-    segment_variable_keys,
 )
 from umi.reconstruction.estimation.fusion.poster_solve import solve_poster_graph
 from umi.reconstruction.estimation.so3 import rotation_log
 
 
-def solve(inputs: FusionInputs, parameters: parameter_models.TrajectoryParameters, *, log=print,
-          refine_initialization=False, poster_keyframe_maximum_dt_s=0., confirm_zupt_visually=False,
-          early_poster_seed=None, progress: Callable[[str], None] | None = None) -> FusionSolution:
+def solve(inputs: FusionInputs, parameters: parameter_models.ReconstructionParameters, *, log=print,
+          use_rear: bool = False, tag_fusion_enabled: bool = False,
+          maximum_position_support_gap_s: float | None = None,
+          refine_initialization=False, confirm_zupt_visually=False,
+          progress: Callable[[str], None] | None = None) -> FusionSolution:
     if progress is None:
         progress = lambda message: None
-    if parameters.environment_tags.tag_fusion_enabled and inputs.poster is None:
+    if tag_fusion_enabled and inputs.poster is None:
         raise ValueError('启用独立海报融合需要布局、原始角点和完整 rear 标定')
     rear = inputs.rear_camera or (inputs.poster.measured if inputs.poster is not None else None)
     if inputs.rear_camera is not None and inputs.poster is not None:
@@ -70,30 +70,15 @@ def solve(inputs: FusionInputs, parameters: parameter_models.TrajectoryParameter
             raise ValueError('海报与地图定位的 rear 标定不一致')
     if rear is not None:
         inputs = retime_rear(inputs, rear)
-    allow_poster_seed = (parameters.environment_tags.tag_fusion_enabled and parameters.input.mode == 'handheld'
-                         and inputs.video_times_s is not None)
+    allow_poster_seed = tag_fusion_enabled and not use_rear and inputs.video_times_s is not None
     progress('融合阶段 · 尺度、重力与初值')
-    aligned = align_recording(inputs, parameters, log=log, refine_initialization=refine_initialization,
+    aligned = align_recording(inputs, parameters, log=log, use_rear=use_rear,
+                              refine_initialization=refine_initialization,
                               require_usable=not allow_poster_seed)
-    options = dict(log=log, progress=progress, poster_keyframe_maximum_dt_s=poster_keyframe_maximum_dt_s,
-                   confirm_zupt_visually=confirm_zupt_visually)
-    if (allow_poster_seed and early_poster_seed is not None and early_poster_seed.covers_recording
-            and np.array_equal(early_poster_seed.trajectory.video_times_s, aligned.video_times_s)):
-        try:
-            guided = _solve_aligned(inputs, aligned, parameters, poster_seed=early_poster_seed, **options)
-        except (ValueError, RuntimeError) as error:
-            if aligned.initial_lens is None:
-                raise
-            reason = str(error)
-        else:
-            if aligned.initial_lens is None:
-                return guided
-            reason = scale_failure(guided.evidence['scale_consistency'], parameters.retry.maximum_scale_change_ratio)
-            if reason is None:
-                return guided
-        log('poster_initialization_fallback', reason, flush=True)
-        progress('融合初值 · 海报引导回退到 ORB + IMU')
-    return _solve_aligned(inputs, aligned, parameters, **options)
+    return _solve_aligned(inputs, aligned, parameters, log=log, progress=progress,
+                          tag_fusion_enabled=tag_fusion_enabled,
+                          maximum_position_support_gap_s=maximum_position_support_gap_s,
+                          confirm_zupt_visually=confirm_zupt_visually)
 
 
 @dataclass(frozen=True)
@@ -104,42 +89,42 @@ class _FusionInitialization:
     baseline: FusionSolution | None = None
 
 
-def _solve_aligned(inputs, aligned, parameters, *, log, progress, poster_keyframe_maximum_dt_s,
-                   confirm_zupt_visually, poster_seed=None):
-    initial = _initialize_fusion(inputs, aligned, parameters, poster_seed, log=log, progress=progress,
+def _solve_aligned(inputs, aligned, parameters, *, log, progress, tag_fusion_enabled,
+                   maximum_position_support_gap_s, confirm_zupt_visually):
+    initial = _initialize_fusion(inputs, aligned, parameters, log=log, progress=progress,
+                                 maximum_position_support_gap_s=maximum_position_support_gap_s,
                                  confirm_zupt_visually=confirm_zupt_visually)
     if inputs.poster is None and initial.baseline is not None:
         return initial.baseline
 
     progress('融合阶段 · 海报联合求解')
     poster = solve_poster_graph(inputs, initial.aligned, initial.placements, initial.seed, parameters, log=log,
-                                poster_keyframe_maximum_dt_s=poster_keyframe_maximum_dt_s,
-                                confirm_zupt_visually=confirm_zupt_visually)
+                                tag_fusion_enabled=tag_fusion_enabled, confirm_zupt_visually=confirm_zupt_visually)
     if poster.optimized is None:
         if initial.baseline is None:
             raise PosterGeometryError('海报初始化后，联合图可用观测不足', metrics=poster.evidence)
         progress('融合阶段 · 恢复与验收（使用 ORB + IMU 基线）')
-        return replace(initial.baseline, evidence=dict(
-            initial.baseline.evidence, environment_poster=dict(poster.evidence, **poster.sampling)))
+        return replace(initial.baseline, evidence=dict(initial.baseline.evidence, environment_poster=poster.evidence))
 
     progress('融合阶段 · 恢复与验收')
-    return _recover_poster_solution(initial, poster.optimized, poster.sampling, parameters)
+    return _recover_poster_solution(initial, poster.optimized, parameters,
+                                    maximum_position_support_gap_s=maximum_position_support_gap_s)
 
 
-def _initialize_fusion(inputs, aligned, parameters, poster_seed, *, log, progress,
-                        confirm_zupt_visually) -> _FusionInitialization:
-    if poster_seed is not None or aligned.initial_lens is None:
+def _initialize_fusion(inputs, aligned, parameters, *, log, progress,
+                        maximum_position_support_gap_s, confirm_zupt_visually) -> _FusionInitialization:
+    if aligned.initial_lens is None:
         from umi.reconstruction.estimation.fusion.poster_initialization import estimate_poster_seed, use_poster_seed
 
         progress('融合初值 · 海报 + IMU')
-        if poster_seed is None:
-            audit = {}
-            try:
-                poster_seed = estimate_poster_seed(inputs, parameters, audit, video_times_s=aligned.video_times_s)
-            except ValueError as error:
-                audit.update(status='rejected', reason=str(error))
-                log('poster_initialization', audit, flush=True)
-                raise AlignmentError(dict(aligned.diagnostics, poster_initialization=audit)) from error
+        audit = {}
+        try:
+            poster_seed = estimate_poster_seed(inputs, parameters, audit, video_times_s=aligned.video_times_s,
+                                               maximum_position_support_gap_s=maximum_position_support_gap_s)
+        except ValueError as error:
+            audit.update(status='rejected', reason=str(error))
+            log('poster_initialization', audit, flush=True)
+            raise AlignmentError(dict(aligned.diagnostics, poster_initialization=audit)) from error
         aligned = use_poster_seed(aligned, poster_seed)
         log('poster_initialization', poster_seed.diagnostics, flush=True)
         placements = _place_maps_from_poster(aligned, poster_seed, parameters, log=log)
@@ -156,18 +141,19 @@ def _initialize_fusion(inputs, aligned, parameters, poster_seed, *, log, progres
     return _FusionInitialization(aligned, placements, seed, baseline)
 
 
-def _recover_poster_solution(initial, optimized, sampling, parameters) -> FusionSolution:
+def _recover_poster_solution(initial, optimized, parameters, *, maximum_position_support_gap_s=None) -> FusionSolution:
     result = recover_trajectory(initial.aligned, initial.placements, optimized, parameters)
     if not np.isfinite(result.T_world_imu).all():
         raise ValueError('独立海报融合输出非有限位姿')
-    if sampling:
-        result.evidence['environment_poster'].update(sampling)
     if initial.aligned.initial_lens == 'poster':
         natural_visual = frame_constraints(result.evidence, len(result.video_times_s)) == 'full'
+        poster = parameters.shared.poster
+        max_gap_s = (poster.acceptance.maximum_position_support_gap_s
+                     if maximum_position_support_gap_s is None else maximum_position_support_gap_s)
         support, failure = assess_required_poster_support(
             result.video_times_s, natural_visual, result.evidence['environment_poster'],
-            minimum_frames=parameters.environment_tags.tag_minimum_frames,
-            maximum_gap_s=parameters.retry.maximum_position_support_gap_s)
+            minimum_frames=poster.detection.minimum_pose_observation_times,
+            maximum_gap_s=max_gap_s)
         if failure:
             raise PosterGeometryError(f'海报初始化后的联合图位置支持不足：{failure}', metrics=support)
     return result
@@ -179,8 +165,7 @@ def _place_maps_from_poster(aligned, poster_seed, parameters, *, log) -> MapPlac
     front, groups, gates = front_map_placements(aligned, poster_seed, parameters.fusion)
     chain_placements = {'front': front, 'rear': {}}
     chain_groups = {'front': groups, 'rear': {}}
-    segments = _map_segments(aligned.lenses, chain_placements, chain_groups, parameters.fusion.segment_s,
-                             float(output_frame_rate(parameters.video.frame_step)))
+    segments = _map_segments(aligned.lenses, chain_placements, chain_groups)
     trajectory = poster_seed.trajectory
     init_pose = {k: (pose[:3, :3], pose[:3, 3]) for k, pose in enumerate(trajectory.T_world_imu)}
     dropped = [gate for gate in gates if gate['kind'] == 'dropped']
@@ -190,78 +175,141 @@ def _place_maps_from_poster(aligned, poster_seed, parameters, *, log) -> MapPlac
                          dropped, gates, initial_velocities=trajectory.velocities)
 
 
-def place_maps(aligned: AlignmentResult, parameters: parameter_models.TrajectoryParameters, *, log=print) -> MapPlacements:
+def _placed_imu_pose(lens: LensView, frame_index: int, placement: dict) -> tuple[np.ndarray, np.ndarray]:
+    """将单目相机观测通过段放置与物理杆臂换算为世界系 IMU 旋转与位置（杆臂不乘尺度）。"""
+    position, camera_rotation = lens.observations[frame_index]
+    return (
+        placement["R"] @ camera_rotation @ lens.R_cam_imu,
+        placement["s"] * (placement["R"] @ position) + placement["t"] + placement["R"] @ camera_rotation @ lens.lever_m,
+    )
+
+
+def _place_secondary_lens_chains(lens_name: str, lens: LensView, chain_estimates: list[dict],
+                                 cover: dict[int, tuple[np.ndarray, np.ndarray]],
+                                 fusion_parameters: parameter_models.FusionParameters):
+    """对齐非初始镜头运动段到初始镜头覆盖帧集合，按旋转与最小二乘残差门限决定 full / rot / dropped。"""
+    placements, dropped, gates = {}, [], []
+    other_lens_rms_m = fusion_parameters.other_lens_rms_m
+    other_lens_rotation_deg = fusion_parameters.other_lens_rotation_deg
+    for chain_index, (chain_start, chain_end) in enumerate(lens.chains):
+        common = [frame for frame in range(chain_start, chain_end + 1) if frame in cover]
+        if len(common) < fusion_parameters.minimum_common_frames:
+            dropped.append({"lens": lens_name, "chain": [chain_start, chain_end],
+                            "why": "fewer than 10 frames shared with the init lens"})
+            continue
+        relative_rotations = [cover[frame][0] @ (lens.observations[frame][1] @ lens.R_cam_imu).T for frame in common]
+        R_world_map = Rot.from_matrix(np.array(relative_rotations)).mean().as_matrix()
+        chain_estimate = chain_estimates[chain_index]
+        position_span_m = np.linalg.norm(np.ptp(np.array([cover[frame][1] for frame in common]), axis=0))
+        median_rotation_deg = float(np.median([
+            np.degrees(np.linalg.norm(Rot.from_matrix(R_world_map.T @ rot).as_rotvec()))
+            for rot in relative_rotations
+        ]))
+        gate = {"lens": lens_name, "chain": [chain_start, chain_end], "n_common": len(common),
+                "good_stage1": chain_estimate["good"], "ext_mm": round(1e3 * position_span_m, 1),
+                "rot_med_deg": round(median_rotation_deg, 3)}
+        if median_rotation_deg > other_lens_rotation_deg:
+            dropped.append(dict(gate, why="rotation median %.2f deg > %.2f" % (
+                median_rotation_deg, other_lens_rotation_deg)))
+            gates.append(dict(gate, kind="dropped"))
+            continue
+        if chain_estimate["good"]:
+            design = np.zeros((3 * len(common), 4))
+            target = np.zeros(3 * len(common))
+            for row, frame in enumerate(common):
+                map_pos, R_map_cam = lens.observations[frame]
+                design[3 * row:3 * row + 3, 0] = R_world_map @ map_pos
+                design[3 * row:3 * row + 3, 1:4] = np.eye(3)
+                target[3 * row:3 * row + 3] = cover[frame][1] - R_world_map @ R_map_cam @ lens.lever_m
+            solution = np.linalg.lstsq(design, target, rcond=None)[0]
+            rms_m = float(np.sqrt(((design @ solution - target) ** 2).reshape(-1, 3).sum(1).mean()))
+            gate["ls_scale"] = round(float(solution[0]), 5)
+            gate["ls_rms_mm"] = round(1e3 * rms_m, 2)
+            if solution[0] > 0 and rms_m <= other_lens_rms_m:
+                placements[chain_index] = {"s": float(solution[0]), "R": R_world_map, "t": solution[1:4], "kind": "full"}
+                gates.append(dict(gate, kind="full"))
+                continue
+        placements[chain_index] = {"R": R_world_map, "kind": "rot"}
+        gates.append(dict(gate, kind="rot"))
+    return placements, dropped, gates
+
+
+def place_maps(aligned: AlignmentResult, parameters: parameter_models.ReconstructionParameters, *, log=print) -> MapPlacements:
     """冻结初始化镜头的参考段，再放置其它跟踪段和镜头。"""
     fusion_parameters = parameters.fusion
-    gravity_m_s2, frame_rate_hz = fusion_parameters.gravity_m_s2, float(output_frame_rate(parameters.video.frame_step))
-    segment_duration_s = fusion_parameters.segment_s
-    other_lens_rms_m, other_lens_rotation_deg = fusion_parameters.other_lens_rms_m, fusion_parameters.other_lens_rotation_deg
     lenses, alignment_estimates, initial_lens = aligned.lenses, aligned.estimates, aligned.initial_lens
+    lens_views = {lens_name: LensView.from_dict(lens) for lens_name, lens in lenses.items()}
+    init_view = lens_views[initial_lens]
     frame_count = len(aligned.video_times_s)
-    def rotation_from_gravity(gmap):
-        zg = -gmap / gravity_m_s2
-        ax = np.cross(zg, [0, 0, 1.0])
-        sa = np.linalg.norm(ax)
-        ca = float(np.dot(zg, [0, 0, 1.0]))
-        return np.eye(3) if sa < 1e-9 else Rot.from_rotvec(ax / sa * np.arctan2(sa, ca)).as_matrix()
 
-
-    def placed_imu_pose(m, k, placement):
-        """相机观测 → 世界系 IMU 位姿；物理杆臂不随视觉尺度缩放。"""
-        p, Rm = lenses[m]["obs"][k]
-        return placement["R"] @ Rm @ lenses[m]["R_CI"], placement["s"] * (placement["R"] @ p) + placement["t"] + placement["R"] @ Rm @ lenses[m]["lever"]
-
-
-    # ---------------- chain placements ----------------
-    chain_placements = {m: {} for m in lenses}   # chain index -> {"s","R","t","kind": "full"|"rot"}
+    chain_placements = {lens_name: {} for lens_name in lenses}
     dropped, gates = [], []
-    ch0 = lenses[initial_lens]["chains"]
-    st0 = alignment_estimates[initial_lens]["chains"]
-    good0 = [i for i, c in enumerate(st0) if c["good"]]
-    gauge = max(good0, key=lambda i: ch0[i][1] - ch0[i][0])
-    chain_placements[initial_lens][gauge] = {"s": st0[gauge]["scale"], "R": rotation_from_gravity(st0[gauge]["g_map"]), "t": np.zeros(3), "kind": "full"}
-    todo = sorted([i for i in good0 if i != gauge], key=lambda i: abs(i - gauge))
-    for i in todo:
-        j = min(chain_placements[initial_lens], key=lambda jj: abs(jj - i))
-        placement = {"s": st0[i]["scale"], "R": rotation_from_gravity(st0[i]["g_map"]), "t": np.zeros(3), "kind": "full"}
-        ka, kc = (ch0[j][1], ch0[i][0]) if j < i else (ch0[j][0], ch0[i][1])
-        pa = placed_imu_pose(initial_lens, ka, chain_placements[initial_lens][j])[1]
-        pc = placed_imu_pose(initial_lens, kc, placement)[1]
-        placement["t"] = pa - pc
-        chain_placements[initial_lens][i] = placement
+    init_chains = init_view.chains
+    init_estimates = alignment_estimates[initial_lens]["chains"]
+    valid_init_chains = [idx for idx, est in enumerate(init_estimates) if est["good"]]
+    gauge = max(valid_init_chains, key=lambda idx: init_chains[idx][1] - init_chains[idx][0])
+    chain_placements[initial_lens][gauge] = {
+        "s": init_estimates[gauge]["scale"],
+        "R": gravity_rotation(init_estimates[gauge]["g_map"]),
+        "t": np.zeros(3),
+        "kind": "full",
+    }
+    remaining = sorted([idx for idx in valid_init_chains if idx != gauge], key=lambda idx: abs(idx - gauge))
+    for chain_idx in remaining:
+        neighbor_idx = min(chain_placements[initial_lens], key=lambda placed_idx: abs(placed_idx - chain_idx))
+        placement = {
+            "s": init_estimates[chain_idx]["scale"],
+            "R": gravity_rotation(init_estimates[chain_idx]["g_map"]),
+            "t": np.zeros(3),
+            "kind": "full",
+        }
+        anchor_frame, target_frame = (
+            (init_chains[neighbor_idx][1], init_chains[chain_idx][0]) if neighbor_idx < chain_idx
+            else (init_chains[neighbor_idx][0], init_chains[chain_idx][1])
+        )
+        anchor_position = _placed_imu_pose(init_view, anchor_frame, chain_placements[initial_lens][neighbor_idx])[1]
+        target_position = _placed_imu_pose(init_view, target_frame, placement)[1]
+        placement["t"] = anchor_position - target_position
+        chain_placements[initial_lens][chain_idx] = placement
     group_scale_ratio = fusion_parameters.group_scale_ratio
-    chain_groups = {m: {} for m in lenses}   # member chain -> leader chain
+    chain_groups = {lens_name: {} for lens_name in lenses}
 
+    def chain_map(lens_name, chain_idx):
+        view = lens_views[lens_name]
+        return view.map_ids.get(view.chains[chain_idx][0])
 
-    def chain_map(m, i):
-        return lenses[m]["mapid"].get(lenses[m]["chains"][i][0])
-
-
-    def group_full_chains(m, scale_of):
-        full = sorted([i for i, placement in chain_placements[m].items() if placement["kind"] == "full"], key=lambda i: -(lenses[m]["chains"][i][1] - lenses[m]["chains"][i][0]))
+    def group_full_chains(lens_name, scale_of):
+        view = lens_views[lens_name]
+        full = sorted(
+            [idx for idx, placement in chain_placements[lens_name].items() if placement["kind"] == "full"],
+            key=lambda idx: -(view.chains[idx][1] - view.chains[idx][0]),
+        )
         leaders = []
-        for i in full:
-            for j in leaders:
-                if chain_map(m, i) == chain_map(m, j) and abs(np.log(scale_of(i) / scale_of(j))) < np.log(group_scale_ratio):
-                    chain_groups[m][i] = j
+        for chain_idx in full:
+            for leader_idx in leaders:
+                if (chain_map(lens_name, chain_idx) == chain_map(lens_name, leader_idx)
+                        and abs(np.log(scale_of(chain_idx) / scale_of(leader_idx))) < np.log(group_scale_ratio)):
+                    chain_groups[lens_name][chain_idx] = leader_idx
                     break
             else:
-                leaders.append(i)
-        for i, j in chain_groups[m].items():   # members use the leader's placement (same map frame)
-            chain_placements[m][i] = chain_placements[m][j]
-
+                leaders.append(chain_idx)
+        for member_idx, leader_idx in chain_groups[lens_name].items():
+            chain_placements[lens_name][member_idx] = chain_placements[lens_name][leader_idx]
 
     if group_scale_ratio > 1.0:
-        group_full_chains(initial_lens, lambda i: st0[i]["scale"])
-    for i in range(len(ch0)):
-        if i not in chain_placements[initial_lens]:
-            j = min(good0, key=lambda jj: abs(jj - i))
-            chain_placements[initial_lens][i] = {"R": chain_placements[initial_lens][j]["R"], "kind": "rot"}
+        group_full_chains(initial_lens, lambda idx: init_estimates[idx]["scale"])
+    for chain_idx in range(len(init_chains)):
+        if chain_idx not in chain_placements[initial_lens]:
+            nearest_good = min(valid_init_chains, key=lambda placed_idx: abs(placed_idx - chain_idx))
+            chain_placements[initial_lens][chain_idx] = {
+                "R": chain_placements[initial_lens][nearest_good]["R"],
+                "kind": "rot",
+            }
     cover = {}
-    for i, placement in chain_placements[initial_lens].items():
+    for chain_idx, placement in chain_placements[initial_lens].items():
         if placement["kind"] == "full":
-            for k in range(ch0[i][0], ch0[i][1] + 1):
-                cover[k] = placed_imu_pose(initial_lens, k, placement)
+            for frame in range(init_chains[chain_idx][0], init_chains[chain_idx][1] + 1):
+                cover[frame] = _placed_imu_pose(init_view, frame, placement)
     covered_frames = np.array(sorted(cover))
     frames = np.arange(frame_count)
     right = np.searchsorted(covered_frames, frames)
@@ -269,72 +317,44 @@ def place_maps(aligned: AlignmentResult, parameters: parameter_models.Trajectory
     after = covered_frames[np.minimum(right, len(covered_frames) - 1)]
     # Match argmin's preference for the earlier frame when distances tie.
     nearest = np.where(np.abs(frames - before) <= np.abs(after - frames), before, after)
-    init_pose = {k: cover[source] for k, source in enumerate(nearest)}
-    for m in lenses:
-        if m == initial_lens or alignment_estimates[m] is None:
+    init_pose = {frame: cover[source] for frame, source in enumerate(nearest)}
+    for lens_name in lenses:
+        if lens_name == initial_lens or alignment_estimates[lens_name] is None:
             continue
-        for i, (k0, k1) in enumerate(lenses[m]["chains"]):
-            common = [k for k in range(k0, k1 + 1) if k in cover]
-            if len(common) < fusion_parameters.minimum_common_frames:
-                dropped.append({"lens": m, "chain": [k0, k1], "why": "fewer than 10 frames shared with the init lens"})
-                continue
-            Rs = [cover[k][0] @ (lenses[m]["obs"][k][1] @ lenses[m]["R_CI"]).T for k in common]
-            Rm_W = Rot.from_matrix(np.array(Rs)).mean().as_matrix()
-            st = alignment_estimates[m]["chains"][i]
-            ext = np.linalg.norm(np.ptp(np.array([cover[k][1] for k in common]), axis=0))
-            rot_med = float(np.median([np.degrees(np.linalg.norm(Rot.from_matrix(Rm_W.T @ Rr).as_rotvec())) for Rr in Rs]))
-            gate = {"lens": m, "chain": [k0, k1], "n_common": len(common), "good_stage1": st["good"], "ext_mm": round(1e3 * ext, 1),
-                    "rot_med_deg": round(rot_med, 3)}
-            if rot_med > other_lens_rotation_deg:  # map-quality gate (rotation): this chain disagrees with the init lens -> not used at all
-                dropped.append(dict(gate, why="rotation median %.2f deg > %.2f" % (rot_med, other_lens_rotation_deg)))
-                gates.append(dict(gate, kind="dropped"))
-                continue
-            if st["good"]:
-                A = np.zeros((3 * len(common), 4))
-                y = np.zeros(3 * len(common))
-                for n, k in enumerate(common):
-                    p, Rk = lenses[m]["obs"][k]
-                    A[3 * n:3 * n + 3, 0] = Rm_W @ p
-                    A[3 * n:3 * n + 3, 1:4] = np.eye(3)
-                    y[3 * n:3 * n + 3] = cover[k][1] - Rm_W @ Rk @ lenses[m]["lever"]
-                sol = np.linalg.lstsq(A, y, rcond=None)[0]
-                rms = float(np.sqrt(((A @ sol - y) ** 2).reshape(-1, 3).sum(1).mean()))
-                gate["ls_scale"] = round(float(sol[0]), 5)
-                gate["ls_rms_mm"] = round(1e3 * rms, 2)
-                if sol[0] > 0 and rms <= other_lens_rms_m:
-                    chain_placements[m][i] = {"s": float(sol[0]), "R": Rm_W, "t": sol[1:4], "kind": "full"}
-                    gates.append(dict(gate, kind="full"))
-                    continue
-            chain_placements[m][i] = {"R": Rm_W, "kind": "rot"}
-            gates.append(dict(gate, kind="rot"))
+        sec_placements, sec_dropped, sec_gates = _place_secondary_lens_chains(
+            lens_name, lens_views[lens_name], alignment_estimates[lens_name]["chains"], cover, fusion_parameters)
+        chain_placements[lens_name].update(sec_placements)
+        dropped.extend(sec_dropped)
+        gates.extend(sec_gates)
 
     if group_scale_ratio > 1.0:
-        for m in lenses:
-            if m != initial_lens:
-                group_full_chains(m, lambda i, m=m: chain_placements[m][i]["s"])
-    log("chain_groups", json.dumps({m: {str(lenses[m]["chains"][i]): str(lenses[m]["chains"][j]) for i, j in g.items()} for m, g in chain_groups.items()}), flush=True)
+        for lens_name in lenses:
+            if lens_name != initial_lens:
+                group_full_chains(lens_name, lambda idx, ln=lens_name: chain_placements[ln][idx]["s"])
+    log("chain_groups", json.dumps({
+        lens_name: {str(lens_views[lens_name].chains[member_idx]): str(lens_views[lens_name].chains[leader_idx])
+                    for member_idx, leader_idx in group.items()}
+        for lens_name, group in chain_groups.items()
+    }), flush=True)
 
-    segments = _map_segments(lenses, chain_placements, chain_groups, segment_duration_s, frame_rate_hz)
-    log("chains", json.dumps({m: [[list(lenses[m]["chains"][i]), placement["kind"]] for i, placement in sorted(chain_placements[m].items())] for m in lenses}),
-          "segments", {m: len(segments[m]) for m in lenses}, "gates", json.dumps(gates), flush=True)
+    segments = _map_segments(lenses, chain_placements, chain_groups)
+    log("chains", json.dumps({
+        lens_name: [[list(lens_views[lens_name].chains[idx]), placement["kind"]]
+                    for idx, placement in sorted(chain_placements[lens_name].items())]
+        for lens_name in lenses
+    }), "segments", {lens_name: len(segments[lens_name]) for lens_name in lenses}, "gates", json.dumps(gates), flush=True)
 
     return MapPlacements(chain_placements, chain_groups, segments, init_pose, MapAnchor(initial_lens, gauge), dropped, gates)
 
 
-def _map_segments(lenses, chain_placements, chain_groups, segment_duration_s, frame_rate_hz):
-    segment_frames = int(round(segment_duration_s * frame_rate_hz)) if segment_duration_s > 0 else 10 ** 9
-    segments = {m: [] for m in lenses}  # list of dicts: chain, k0, k1, sid
-    for m in lenses:
-        for i, placement in sorted(chain_placements[m].items()):
-            if placement["kind"] != "full" or i in chain_groups[m]:
+def _map_segments(lenses, chain_placements, chain_groups):
+    segments = {lens_name: [] for lens_name in lenses}  # list of dicts: chain, k0, k1, sid
+    for lens_name in lenses:
+        for chain_idx, placement in sorted(chain_placements[lens_name].items()):
+            if placement["kind"] != "full" or chain_idx in chain_groups[lens_name]:
                 continue
-            k0, k1 = lenses[m]["chains"][i]
-            cuts = list(range(k0, k1 + 1, segment_frames))
-            if len(cuts) > 1 and (k1 + 1 - cuts[-1]) < segment_frames // 2:
-                cuts.pop()
-            for n, c0 in enumerate(cuts):
-                c1 = (cuts[n + 1] - 1) if n + 1 < len(cuts) else k1
-                segments[m].append({"chain": i, "k0": c0, "k1": c1, "sid": len(segments[m])})
+            chain_start, chain_end = lenses[lens_name]["chains"][chain_idx]
+            segments[lens_name].append({"chain": chain_idx, "k0": chain_start, "k1": chain_end, "sid": len(segments[lens_name])})
     return segments
 
 
@@ -412,12 +432,12 @@ def _describe_segments(placements: MapPlacements, values: gtsam.Values, aligned:
     final_scales = {lens_name: [] for lens_name in placements.segments}
     video_times_s = aligned.video_times_s
     for lens_name, segments in placements.segments.items():
-        lens = aligned.lenses[lens_name]
-        lever_key = FRONT_LEVER_KEY if lens_name == 'front' else REAR_LEVER_KEY
-        lever = values.atVector(lever_key) if values.exists(lever_key) else lens['lever']
-        imu_to_camera_in_imu = -lens['R_CI'].T @ lever
+        lens = LensView.from_dict(aligned.lenses[lens_name])
+        lever_key = FusionSymbolSpace.lever_key(lens_name)
+        lever = values.atVector(lever_key) if values.exists(lever_key) else lens.lever_m
+        imu_to_camera_in_imu = -lens.R_cam_imu.T @ lever
         for segment in segments:
-            scale_key, rotation_key, translation_key = segment_variable_keys(lens_name, segment['sid'])
+            scale_key, rotation_key, translation_key = FusionSymbolSpace.segment_keys(lens_name, segment['sid'])
             placement = placements.chains[lens_name][segment['chain']]
             rotation = values.atRot3(rotation_key).matrix()
             rotation_change_deg = np.degrees(np.linalg.norm(rotation_log(placement['R'].T @ rotation)))
@@ -430,7 +450,7 @@ def _describe_segments(placements: MapPlacements, values: gtsam.Values, aligned:
                     R_world_map=rotation.tolist(), translation_world_m=translation.tolist(),
                     k0=segment['k0'], k1=segment['k1'],
                     map_to_fused_optical_center=_map_center_difference(
-                        range(segment['k0'], segment['k1'] + 1), lens['obs'], poses, imu_to_camera_in_imu,
+                        range(segment['k0'], segment['k1'] + 1), lens.observations, poses, imu_to_camera_in_imu,
                         scale, rotation, translation)))
             segment_rows.append((lens_name, segment['chain'], segment['sid'], segment['k0'], segment['k1'],
                 video_times_s[segment['k0']], video_times_s[segment['k1']], placement['s'], scale,
@@ -439,7 +459,7 @@ def _describe_segments(placements: MapPlacements, values: gtsam.Values, aligned:
 
 
 def recover_trajectory(aligned: AlignmentResult, placements: MapPlacements,
-                       optimized: TrajectoryOptimizationResult, parameters: parameter_models.TrajectoryParameters) -> FusionSolution:
+                       optimized: TrajectoryOptimizationResult, parameters: parameter_models.ReconstructionParameters) -> FusionSolution:
     fusion_parameters = parameters.fusion
     frame_count = len(aligned.video_times_s)
     recovered = _recover_states(aligned.video_times_s, optimized, fusion_parameters.lm_iterations)
@@ -454,7 +474,7 @@ def recover_trajectory(aligned: AlignmentResult, placements: MapPlacements,
                       for lens_name, groups in placements.groups.items()},
         split_rot_deg=fusion_parameters.split_rotation_deg, chain_splits=aligned.diagnostics['chain_splits'],
         refine_chains=fusion_parameters.refine_chain_pairs, refined=aligned.diagnostics['refined'],
-        step=fusion_parameters.step, seg_s=fusion_parameters.segment_s, max_rel_std=fusion_parameters.maximum_relative_scale_std,
+        step=fusion_parameters.step, max_rel_std=fusion_parameters.maximum_relative_scale_std,
         accept_rms=fusion_parameters.other_lens_rms_m, accept_rot_deg=fusion_parameters.other_lens_rotation_deg,
         **optimized.evidence['params'])
     chain_diagnostics = dict(optimized.evidence, version='kiwi_fuse3s', init_lens=aligned.initial_lens, frames=frame_count,

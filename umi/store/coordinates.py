@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from umi.infra import provenance
 
-if TYPE_CHECKING:
-    from umi.store.models import Episode
+DEFAULT_AXES = 'z_up'
+POSTER_PLANE_AXES = 'poster_plane'
+LEGACY_POSTER_AXES = 'board_layout'
 
 
 @dataclass(frozen=True)
@@ -25,34 +26,68 @@ class OutputCoordinates:
     backend: str | None
     source_map: MapReference | None
     T_output_map: list[list[float]] | None
+    axes: str = DEFAULT_AXES
+    units: str = 'metres'
+    T_output_board: list[list[float]] | None = None
 
     @classmethod
     def from_record(cls, record: dict, *, source_map: dict | None = None) -> OutputCoordinates:
         scope = record.get('scope')
         if scope not in ('local', 'task_poster'):
             scope = 'shared_scene'
+        output_map = record.get('T_output_map', record.get('T_board_scene'))
         reference = None
-        if scope == 'shared_scene' or (scope == 'task_poster' and 'T_board_scene' in record):
+        if scope == 'shared_scene' or (scope == 'task_poster' and output_map is not None):
             source = source_map if source_map is not None else record
             reference = MapReference(source.get('version'), source.get('frame_id'))
-        return cls(record.get('frame_id'), scope, record.get('reconstruction_backend'),
-                   reference, record.get('T_board_scene'))
+        backend = record.get('reconstruction_backend')
+        if backend is None:
+            backend = {'shared_scene': 'scene_map', 'task_poster': 'poster_independent', 'local': 'independent'}[scope]
+        return cls(
+            record.get('frame_id'),
+            scope,
+            backend,
+            reference,
+            output_map,
+            record.get('axes') or DEFAULT_AXES,
+            record.get('units', 'metres'),
+            record.get('T_output_board'),
+        )
+
+    @staticmethod
+    def evidence_from_record(record: dict) -> dict:
+        coordinate_keys = {
+            'frame_id',
+            'scope',
+            'reconstruction_backend',
+            'version',
+            'axes',
+            'units',
+            'T_board_scene',
+            'T_output_map',
+            'T_output_board',
+        }
+        return {key: value for key, value in record.items() if key not in coordinate_keys}
+
+    def legacy_record(self) -> dict:
+        record = dict(
+            frame_id=self.frame_id,
+            version=self.source_map.version if self.source_map else None,
+            reconstruction_backend=self.backend,
+            axes=self.axes,
+            units=self.units,
+        )
+        if self.scope != 'shared_scene':
+            record['scope'] = self.scope
+        if self.T_output_map is not None:
+            record['T_output_map'] = self.T_output_map
+        if self.T_output_board is not None:
+            record['T_output_board'] = self.T_output_board
+        return record
 
     @property
     def uses_map(self) -> bool:
         return self.source_map is not None
-
-
-def is_local_scene(record: dict) -> bool:
-    return OutputCoordinates.from_record(record).scope == 'local'
-
-
-def is_poster_scene(record: dict) -> bool:
-    return OutputCoordinates.from_record(record).scope == 'task_poster'
-
-
-def uses_scene_map(record: dict) -> bool:
-    return OutputCoordinates.from_record(record).uses_map
 
 
 def validate_poster_placement(matrix) -> None:
@@ -69,7 +104,10 @@ def validate_poster_placement(matrix) -> None:
         raise ValueError('海报坐标旋转必须为右手正交矩阵')
 
 
-def task_poster_frame(episode: Episode, layout_hash: str) -> dict:
-    recordings = {arm: ref['sha256'] for arm, ref in episode.recording_refs.items()}
-    identity = provenance.canonical_hash(dict(recordings=recordings, layout=layout_hash))
-    return dict(frame_id=f'poster:{identity}', scope='task_poster', axes='board_layout', units='metres')
+def task_poster_frame(recording_hashes: dict[str, str], layout_hash: str, *,
+                      T_output_board: list[list[float]] | None = None) -> dict:
+    identity = provenance.canonical_hash(dict(recordings=recording_hashes, layout=layout_hash))
+    frame = dict(frame_id=f'poster:{identity}', scope='task_poster', axes=POSTER_PLANE_AXES, units='metres')
+    if T_output_board is not None:
+        frame['T_output_board'] = T_output_board
+    return frame

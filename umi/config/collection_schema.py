@@ -1,19 +1,56 @@
-"""Normalize the user-facing collection.yaml layout.
-
-The current public layout is intentionally unversioned. The rest of the scene pipeline consumes a compact
-internal declaration; keeping this conversion at the boundary prevents map,
-poster and reconstruction concepts from leaking into unrelated readers.
-"""
+"""Read capture declarations and processing policies from collection.yaml."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
+from types import MappingProxyType
 
 from umi.config.audio_sync import validate_algorithm
+from umi.config.parameter_models import has_reconstruction_path
 from umi.config.reconstruction import DEFAULT_POSTER_FUSION_METHOD
 from umi.core.arms import ARMS, read_arms, resolve_arms
-from umi.infra.paths import ENVIRONMENT_POSTER_LAYOUT
+from umi.infra.files import read_yaml
+from umi.infra.paths import CONFIG_ROOT, ENVIRONMENT_POSTER_LAYOUT
+
+DEFAULT_COLLECTION_PATH = CONFIG_ROOT / 'collection_defaults.yaml'
+
+
+@dataclass(frozen=True)
+class CollectionDefaults:
+    path: Path
+    values: MappingProxyType
+
+    def report(self) -> dict:
+        return dict(path=str(self.path), values=dict(self.values))
+
+
+def load_defaults(path: Path | None = None) -> CollectionDefaults:
+    path = (path or DEFAULT_COLLECTION_PATH).expanduser().resolve()
+    return CollectionDefaults(path, MappingProxyType(validate_collection_defaults(read_yaml(path))))
+
+
+@lru_cache(maxsize=None)
+def current_defaults() -> CollectionDefaults:
+    return load_defaults()
+
+
+def audio_sync_enabled() -> bool:
+    return current_defaults().values['audio_sync']['enabled']
+
+
+def audio_sync_algorithm() -> str:
+    return current_defaults().values['audio_sync']['algorithm']
+
+
+def poster_vio_base_tag_enabled() -> bool:
+    return current_defaults().values['backend']['base_tag_enabled']
+
+
+def auto_order() -> tuple[str, ...]:
+    return current_defaults().values['backend']['auto_order']
 
 
 def _mapping(value, label):
@@ -50,27 +87,6 @@ def _enabled(record, label):
     return {'enabled': record['enabled']}
 
 
-PROCESSING_FIELDS = {
-    'robust_inertial_seed': 'poster_vio_robust_inertial_seed',
-    'verified_gap_recovery': 'tag_distance_verified_gap_recovery',
-}
-
-
-def _processing_switch(section, key, label):
-    if key not in section:
-        return {}
-    if type(section[key]) is not bool:
-        raise ValueError(f'{label}.{key} 必须为 true 或 false')
-    return {PROCESSING_FIELDS[key]: section[key]}
-
-
-def measurement_switches(record, label):
-    record = _fields(record, label, {'gripper_tags'})
-    group = f'{label}.gripper_tags'
-    tags = _fields(record.get('gripper_tags', {}), group, {'verified_gap_recovery'})
-    return _processing_switch(tags, 'verified_gap_recovery', group)
-
-
 POSTER_CONSTRAINTS = ('staged', 'joint', 'off')
 
 
@@ -100,25 +116,21 @@ def _backend(record, label, *, batch=False):
         normalized['scene_map_poster_constraint'] = {}
 
     vio_label = f'{label}.poster_vio'
-    allowed_vio = {'base_tag', 'maximum_observation_gap_s'} | ({'robust_inertial_seed'} if batch else set())
-    vio = _fields(record.get('poster_vio', {}), vio_label, allowed_vio)
+    vio = _fields(record.get('poster_vio', {}), vio_label, {'base_tag', 'maximum_observation_gap_s'})
     if 'base_tag' in vio:
         if type(vio['base_tag']) is not bool:
             raise ValueError(f'{vio_label}.base_tag 必须为 true 或 false')
         normalized['base_tag'] = {'enabled': vio['base_tag']}
-    switches = _processing_switch(vio, 'robust_inertial_seed', vio_label)
-    if switches:
-        normalized['processing_options'] = switches
     independent_label = f'{label}.poster_independent'
     independent = _fields(record.get('poster_independent', {}), independent_label,
                           {'maximum_position_support_gap_s', 'maximum_gravity_difference_deg'})
     parameters = {}
     for section, path, key, parameter, maximum in (
-        (vio, vio_label, 'maximum_observation_gap_s', 'poster_vio_maximum_observation_gap_s', None),
+        (vio, vio_label, 'maximum_observation_gap_s', 'backends.poster_vio.maximum_observation_gap_s', None),
         (independent, independent_label, 'maximum_position_support_gap_s',
-         'poster_maximum_position_support_gap_s', None),
+         'backends.poster_independent.maximum_position_support_gap_s', None),
         (independent, independent_label, 'maximum_gravity_difference_deg',
-         'poster_maximum_gravity_difference_deg', 180),
+         'backends.poster_independent.maximum_gravity_difference_deg', 180),
     ):
         if key in section:
             parameters[parameter] = _positive(section[key], f'{path}.{key}', maximum=maximum)
@@ -170,23 +182,49 @@ SYNC_MODES = ('audio_auto', 'assumed_simultaneous', 'manual')
 BATCH_SYNC_MODES = ('audio_auto', 'assumed_simultaneous')
 POSTER_SCALES = ('off', 'diagnose', 'correct')
 COLLECTION_FIELDS = {'kit', 'arms', 'description', 'instruction', 'sync', 'poster', 'map', 'mapping',
-                     'backend', 'measurements', 'tasks'}
+                     'backend', 'tasks'}
+COLLECTION_SCHEMA_VERSION = 2
+_CAPTURE_FIELDS = {'kit', 'arms', 'description', 'instruction', 'mapping', 'tasks'}
+_CAPTURE_TASK_FIELDS = {'sequence', 'recordings'}
+_PROCESSING_TASK_FIELDS = {'instruction', 'arms', 'sync', 'map', 'backend'}
+_PROCESSING_FIELDS = COLLECTION_FIELDS - _CAPTURE_FIELDS | {'tasks'}
+
+
+def collection_declaration(document: dict) -> dict:
+    """Project both versions to the same capture and policy keys."""
+    document = _mapping(document, 'collection.yaml')
+    if 'schema_version' not in document:
+        return _fields(document, 'collection.yaml', COLLECTION_FIELDS)
+    _fields(document, 'collection.yaml', {'schema_version', 'capture', 'processing'})
+    if type(document['schema_version']) is not int or document['schema_version'] != COLLECTION_SCHEMA_VERSION:
+        raise ValueError(f"collection.yaml 不支持 schema_version={document['schema_version']}")
+    capture = _fields(document.get('capture'), 'capture', _CAPTURE_FIELDS)
+    processing = _fields(document.get('processing'), 'processing', _PROCESSING_FIELDS)
+    captured_tasks = _mapping(capture.get('tasks', {}), 'capture.tasks')
+    task_policies = _mapping(processing.get('tasks', {}), 'processing.tasks')
+    tasks = {}
+    for name, task in captured_tasks.items():
+        fields = _fields(task, f'capture.tasks.{name}', _CAPTURE_TASK_FIELDS)
+        if fields.keys() != _CAPTURE_TASK_FIELDS:
+            raise ValueError(f'capture.tasks.{name} 需要 sequence 和 recordings')
+        tasks[name] = dict(fields)
+    for name, task in task_policies.items():
+        policy = _fields(task, f'processing.tasks.{name}', _PROCESSING_TASK_FIELDS)
+        if 'mapping' in capture and name not in tasks:
+            raise ValueError(f'processing.tasks.{name} 缺少对应的 capture.tasks 条目')
+        tasks.setdefault(name, {}).update(policy)
+    return {**capture, **processing, 'tasks': tasks}
 
 
 def normalize_collection(document: dict) -> dict:
     """Validate the public layout and return the compact declaration consumed internally."""
-    from umi.config import collection_defaults
-
-    document = _fields(document, 'collection.yaml', COLLECTION_FIELDS)
+    document = collection_declaration(document)
     for key in ('kit', 'arms'):
         if key not in document:
             raise ValueError(f'collection.yaml 需要 {key}')
-    defaults = collection_defaults.current().values
+    defaults = current_defaults().values
     backend = _mapping(document.get('backend', {}), 'backend')
     reconstruction = _backend({'mode': defaults['backend']['mode'], **backend}, 'backend', batch=True)
-    measurements = measurement_switches(document.get('measurements', {}), 'measurements')
-    if measurements:
-        reconstruction.setdefault('processing_options', {}).update(measurements)
     reconstruction.setdefault('base_tag', {}).setdefault('enabled', defaults['backend']['base_tag_enabled'])
     arms = _arms(document['arms'], 'arms')
     audio_sync = _sync_section(document.get('sync', {}), 'sync')
@@ -325,8 +363,7 @@ def _poster_section(poster, poster_scale: str):
 
 def _task_section(name: str, task, arms, instruction: str) -> dict:
     """tasks.<name>：指令、使用手子集、同步覆盖、地图选择与后端覆盖。"""
-    allowed_task = {'instruction', 'arms', 'sync', 'map', 'backend', 'sequence', 'recordings'}
-    task = _fields(task, f'tasks.{name}', allowed_task)
+    task = _fields(task, f'tasks.{name}', _CAPTURE_TASK_FIELDS | _PROCESSING_TASK_FIELDS)
     normalized = {}
     if 'instruction' in task:
         if not isinstance(task['instruction'], str):
@@ -366,7 +403,7 @@ MODES = (*BACKENDS, 'auto')
 
 
 def require_poster(scene):
-    if not scene.environment_tag_detection or not scene.parameters.tag_fusion_enabled:
+    if not scene.environment_tag_detection or not scene.parameters.backends.scene_map.poster.tag_fusion_enabled:
         raise ValueError('海报重建需要有效的 poster.layout、环境标签检测和海报融合')
 
 
@@ -376,14 +413,14 @@ def apply_backend_options(scene, record, *, source: str | None = None):
         return scene
     parameters = record.get('parameter_overrides', {})
     if parameters and scene.overrides is not None:
-        expert = scene.overrides.overlays().scene
-        parameters = {key: value for key, value in parameters.items() if key not in expert}
+        expert = scene.overrides.overlay()
+        parameters = {key: value for key, value in parameters.items() if not has_reconstruction_path(expert, key)}
     constraint = record.get('scene_map_poster_constraint', {})
     if 'method' in constraint:
-        parameters = dict(parameters, tag_fusion_method=constraint['method'])
+        parameters = {**parameters, 'backends.scene_map.poster.tag_fusion_method': constraint['method']}
     gap_sources = scene.position_support_gap_sources
-    if source is not None and 'poster_maximum_position_support_gap_s' in parameters:
-        gap_sources = {**gap_sources, 'poster_maximum_position_support_gap_s':
+    if source is not None and 'backends.poster_independent.maximum_position_support_gap_s' in parameters:
+        gap_sources = {**gap_sources, 'backends.poster_independent.maximum_position_support_gap_s':
                        f'{source}.poster_independent.maximum_position_support_gap_s'}
     trim = scene.recording_trim
     has_edge_trim = 'poster_edge_trim' in record
@@ -398,7 +435,7 @@ def apply_backend_options(scene, record, *, source: str | None = None):
                        'enabled', scene.scene_map_poster_constraint_enabled),
                    recording_trim=trim, scene_map_edge_trim=scene.scene_map_edge_trim or has_edge_trim,
                    position_support_gap_sources=gap_sources,
-                   parameters=replace(scene.parameters, **parameters) if parameters else scene.parameters)
+                   parameters=scene.parameters.with_overrides(parameters) if parameters else scene.parameters)
 
 
 def apply_scene_map_poster_policy(scene):
@@ -406,10 +443,10 @@ def apply_scene_map_poster_policy(scene):
     detection = scene.scene_map_tag_detection_enabled
     if detection is None:
         detection = scene.environment_tags_enabled
-    if enabled == scene.parameters.tag_fusion_enabled and detection == scene.environment_tags_enabled:
+    if enabled == scene.parameters.backends.scene_map.poster.tag_fusion_enabled and detection == scene.environment_tags_enabled:
         return scene
     return replace(scene, environment_tags_enabled=detection,
-                   parameters=replace(scene.parameters, tag_fusion_enabled=enabled))
+                   parameters=scene.parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': enabled}))
 
 
 def uses_edge_trim(scene, backend):
@@ -435,7 +472,7 @@ def apply_task_backend(scene, disabled_poster_switches=()):
     return replace(scene, environment_tags_enabled=True,
                    scene_map_tag_detection_enabled=map_detection,
                    mode='shared_front' if mode in ('poster_independent', 'poster_vio') else scene.mode,
-                   parameters=replace(scene.parameters, tag_fusion_enabled=True))
+                   parameters=scene.parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}))
 
 
 def task_modes(collection):

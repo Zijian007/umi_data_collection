@@ -105,7 +105,7 @@ def _rear_timing(inputs, parameters):
     obs = poster.observations
     camera = poster.measured
     times = obs.video_times_s + (camera['cam_time_offset_ns'] - inputs.camera['cam_time_offset_ns']) * 1e-9
-    mask = obs.usable & (obs.side_px >= parameters.tag_minimum_side_px) & np.isin(obs.tag_ids, poster.board.ids)
+    mask = obs.usable & (obs.side_px >= parameters.detection.minimum_side_px) & np.isin(obs.tag_ids, poster.board.ids)
     rows = np.flatnonzero(mask)
     # Sort by exposure once. Archive/holdout inputs can omit observations or whole frames.
     rows = rows[np.argsort(obs.sample_indices[rows], kind='stable')]
@@ -122,7 +122,7 @@ def _rear_timing(inputs, parameters):
         points = np.concatenate([poster.board.corners_m[int(k)] for k in obs.tag_ids[group]])
         try:
             pose, _ = solve_frame(points, pixels[group].reshape(-1, 2), model,
-                                  maximum_rms_px=min(3., parameters.tag_maximum_reprojection_rms_px))
+                                  maximum_rms_px=min(3., parameters.acceptance.maximum_reprojection_rms_px))
         except ValueError:
             continue
         rotations[i] = pose[:3, :3].T

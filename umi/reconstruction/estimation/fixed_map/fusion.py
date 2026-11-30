@@ -1,9 +1,19 @@
 """在固定场景系中融合单只手；视觉观测锚定世界位姿，不再重新摆放地图。
 
+算法主线（`fuse()` 入口）：
+1. 输入校验与初值播种（`validate_inputs()` → `seed_states()` -> `FixedMapSeed`）：
+   在对齐上限内对正向/反向视觉定位采样并检查覆盖率与最大视觉缺口，生成 SLERP/线性插值初值。
+2. 构建固定场景惯性图（`build_inertial_graph()` + `add_map_pose_priors()` + `add_zero_velocity()`）：
+   用米制 `PriorFactorPose3` 直接锚定 `X(t)`，不再引入自由地图缩放或放置变量；可选静止 IMU 先验。
+3. LM 优化与一致性验收（`solve()` -> `FixedMapSolveResult` → `measure_map_consistency()`）：
+   优化 `X/V/B`，校验输出有限性及视觉先验位置 RMS 门限。
+
 参考 KIWI 0.1.0 的按手 GTSAM 图，修改来源与许可见 docs/dev/PROVENANCE.md。
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
@@ -11,9 +21,32 @@ from scipy.spatial.transform import Rotation, Slerp
 from umi.config import parameter_models
 from umi.reconstruction.estimation.constraint_quality import longest_gap
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.reconstruction.estimation.fixed_map.parameters import FixedMapParameters
+from umi.config.parameter_models import ReconstructionParameters
 from umi.reconstruction.estimation.inertial import build_inertial_graph
-from umi.reconstruction.estimation.models import FusedTrajectory
+from umi.reconstruction.backend_result import FusedTrajectory
+
+
+@dataclass(frozen=True)
+class FixedMapSeed:
+    """固定场景系融合的采样视觉观测、支持统计与初始状态序列。"""
+
+    sampled: dict[str, VisualObservations]
+    tracked: np.ndarray
+    front_tracked: np.ndarray
+    localization_fraction: float
+    maximum_visual_gap_s: float
+    rotations: Rotation
+    positions: np.ndarray
+    velocities: np.ndarray
+
+
+@dataclass(frozen=True)
+class FixedMapSolveResult:
+    """固定场景系 GTSAM LM 求解输出的米制轨迹与前后目标函数残差。"""
+
+    poses: np.ndarray
+    initial_error: float
+    final_error: float
 
 
 class SceneFusionQualityError(ValueError):
@@ -57,9 +90,11 @@ def validate_inputs(times, imu, observations) -> None:
         raise ValueError('IMU 没有完整覆盖相机帧时间；不能外推惯性测量')
 
 
-def seed_states(times, observations, T_cam_imu, parameters):
+def seed_states(times, observations, T_cam_imu, parameters: ReconstructionParameters) -> FixedMapSeed:
     """采样定位并产生初值；保留原覆盖门槛和视觉来源的优先顺序。"""
-    sampled = {lens: sample_observations(observations_for_lens, times, parameters.alignment_max_gap_s) for lens, observations_for_lens in observations.items()}
+    scene_map = parameters.backends.scene_map
+    sampled = {lens: sample_observations(observations_for_lens, times, scene_map.mapping.alignment.maximum_gap_s)
+               for lens, observations_for_lens in observations.items()}
     tracked = np.zeros(len(times), bool)
     front_tracked = np.zeros(len(times), bool)
     if 'front' in sampled:
@@ -72,7 +107,8 @@ def seed_states(times, observations, T_cam_imu, parameters):
             tracked[index] = True
     fraction = float(tracked.mean())
     gap = longest_gap(times, tracked)
-    if fraction < parameters.minimum_localization_fraction or gap > parameters.maximum_visual_gap_s:
+    if (fraction < scene_map.localization.minimum_localized_fraction
+            or gap > scene_map.localization.maximum_visual_gap_s):
         raise SceneFusionQualityError(f'场景定位不足：覆盖 {fraction:.1%}，最长无视觉 {gap:.2f} s；不能保证共享坐标轨迹')
     keys = sorted(seeds)
     if len(keys) < 3:
@@ -83,20 +119,31 @@ def seed_states(times, observations, T_cam_imu, parameters):
     positions = np.column_stack([np.interp(query, times[keys], seed_poses[:, frame_index, 3]) for frame_index in range(3)])
     velocities = np.gradient(positions, times, axis=0)
 
-    return sampled, tracked, front_tracked, fraction, gap, rotations, positions, velocities
+    return FixedMapSeed(
+        sampled=sampled,
+        tracked=tracked,
+        front_tracked=front_tracked,
+        localization_fraction=fraction,
+        maximum_visual_gap_s=gap,
+        rotations=rotations,
+        positions=positions,
+        velocities=velocities,
+    )
 
 
-def add_map_pose_priors(graph, sampled, T_cam_imu, parameters, *, pose_key_fn=None) -> None:
+def add_map_pose_priors(graph, sampled, T_cam_imu, parameters: ReconstructionParameters, *, pose_key_fn=None) -> None:
     """固定地图的米制位姿先验；噪声与插入顺序保持不变。"""
     import gtsam
     from gtsam.symbol_shorthand import X
 
     pose_key_fn = pose_key_fn or X
+    front_sigma = parameters.backends.scene_map.fusion.front_position_sigma_m
+    map_pose = parameters.shared.visual.map_pose
 
     for lens, observations_for_lens in sampled.items():
-        position_sigma_m = parameters.front_position_sigma_m if lens == 'front' else parameters.rear_position_sigma_m
-        visual_noise_model = gtsam.noiseModel.Diagonal.Sigmas(np.r_[np.repeat(np.radians(parameters.visual_rotation_sigma_deg), 3), np.repeat(position_sigma_m, 3)])
-        robust_visual_noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(parameters.huber), visual_noise_model)
+        position_sigma_m = front_sigma if lens == 'front' else map_pose.rear_position_sigma_m
+        visual_noise_model = gtsam.noiseModel.Diagonal.Sigmas(np.r_[np.repeat(np.radians(map_pose.rotation_sigma_deg), 3), np.repeat(position_sigma_m, 3)])
+        robust_visual_noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(map_pose.huber), visual_noise_model)
         for index, pose in zip(observations_for_lens.indices, observations_for_lens.T_reference_camera @ T_cam_imu[lens]):
             graph.add(gtsam.PriorFactorPose3(pose_key_fn(int(index)), gtsam.Pose3(gtsam.Rot3(pose[:3, :3]), pose[:3, 3]), robust_visual_noise))
 
@@ -119,7 +166,7 @@ def add_zero_velocity(graph, times, imu, zupt_config, *, velocity_key_fn=None) -
     return zero_velocity_nodes
 
 
-def solve(graph, values, times, fusion_parameters):
+def solve(graph, values, times, fusion_parameters) -> FixedMapSolveResult:
     import gtsam
     from gtsam.symbol_shorthand import X
 
@@ -134,30 +181,35 @@ def solve(graph, values, times, fusion_parameters):
         poses[frame_index, :3, :3], poses[frame_index, :3, 3] = pose.rotation().matrix(), pose.translation()
     if not np.isfinite(poses).all() or not np.isfinite(final_error) or final_error > initial_error + 1e-5:
         raise SceneFusionQualityError('场景融合结果非有限或优化误差增加')
-    return poses, initial_error, final_error
+    return FixedMapSolveResult(poses=poses, initial_error=initial_error, final_error=final_error)
 
 
-def measure_map_consistency(poses, sampled, T_cam_imu, parameters) -> float:
+def measure_map_consistency(poses, sampled, T_cam_imu, parameters: ReconstructionParameters) -> float:
     residuals = [np.linalg.norm((poses[observations_for_lens.indices] @ np.linalg.inv(T_cam_imu[lens]))[:, :3, 3] - observations_for_lens.T_reference_camera[:, :3, 3], axis=1)
                  for lens, observations_for_lens in sampled.items() if len(observations_for_lens.imu_times_s)]
     visual_rms_m = float(np.sqrt(np.mean(np.concatenate(residuals)**2)))
-    if visual_rms_m > parameters.maximum_placement_rms_m:
+    if visual_rms_m > parameters.backends.scene_map.mapping.placement.maximum_rms_m:
         raise SceneFusionQualityError(f'融合与固定场景定位不一致：RMS {visual_rms_m:.4f} m')
     return visual_rms_m
 
 
 def fuse(times: np.ndarray, imu: np.ndarray, observations: dict[str, VisualObservations],
          T_cam_imu: dict[str, np.ndarray], fusion_parameters: parameter_models.FusionParameters,
-         zupt_parameters: parameter_models.ZuptParameters, parameters: FixedMapParameters) -> FusedTrajectory:
+         zupt_parameters: parameter_models.ZuptParameters, parameters: ReconstructionParameters) -> FusedTrajectory:
     """工作镜头节点的本机 IMU 时间；保留固定地图融合的数值与拒绝行为。"""
     validate_inputs(times, imu, observations)
-    sampled, tracked, front_tracked, fraction, gap, rotations, positions, velocities = seed_states(
-        times, observations, T_cam_imu, parameters)
-    graph, values = build_inertial_graph(times, imu, rotations, positions, velocities, fusion_parameters)
-    add_map_pose_priors(graph, sampled, T_cam_imu, parameters)
+    seed = seed_states(times, observations, T_cam_imu, parameters)
+    graph, values = build_inertial_graph(times, imu, seed.rotations, seed.positions, seed.velocities, fusion_parameters)
+    add_map_pose_priors(graph, seed.sampled, T_cam_imu, parameters)
     zero_velocity_nodes = add_zero_velocity(graph, times, imu, zupt_parameters)
-    poses, initial_error, final_error = solve(graph, values, times, fusion_parameters)
-    visual_rms_m = measure_map_consistency(poses, sampled, T_cam_imu, parameters)
-    return FusedTrajectory(poses, tracked, front_tracked, dict(localization_fraction=fraction, maximum_visual_gap_s=gap,
-        visual_consistency_rms_m=visual_rms_m, initial_error=initial_error, final_error=final_error,
-        zero_velocity_nodes=zero_velocity_nodes, actual_error='not_measured'))
+    solved = solve(graph, values, times, fusion_parameters)
+    visual_rms_m = measure_map_consistency(solved.poses, seed.sampled, T_cam_imu, parameters)
+    return FusedTrajectory(
+        solved.poses, seed.tracked, seed.front_tracked,
+        dict(localization_fraction=seed.localization_fraction,
+             maximum_visual_gap_s=seed.maximum_visual_gap_s,
+             visual_consistency_rms_m=visual_rms_m,
+             initial_error=solved.initial_error,
+             final_error=solved.final_error,
+             zero_velocity_nodes=zero_velocity_nodes,
+             actual_error='not_measured'))

@@ -4,16 +4,16 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from umi.config import collection_defaults
-from umi.infra.file_store import read_yaml
-from umi.infra.file_store import write_yaml
+from umi.config import collection_schema
+from umi.infra.files import read_yaml
+from umi.infra.files import write_yaml
 
 
 def defaults_document() -> dict:
-    return deepcopy(read_yaml(collection_defaults.DEFAULT_PATH))
+    return deepcopy(read_yaml(collection_schema.DEFAULT_COLLECTION_PATH))
 
 
 def patched_defaults(directory: Path, document: dict):
     path = Path(directory) / 'collection_defaults.yaml'
     write_yaml(path, document)
-    return patch.object(collection_defaults, 'current', return_value=collection_defaults.load(path))
+    return patch.object(collection_schema, 'current_defaults', return_value=collection_schema.load_defaults(path))

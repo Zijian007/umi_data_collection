@@ -50,6 +50,12 @@ clone_first() {  # <dest> <git clone args...> -- <url...>: try each url in turn
   echo "could not clone from any source: $*"; return 1
 }
 
+copy_if_changed() {
+  if ! cmp -s -- "$1" "$2"; then
+    cp -- "$1" "$2"
+  fi
+}
+
 # Compiler flags: everything (Pangolin, DBoW2, g2o, ORB-SLAM3, x3_mono_slam) is compiled as C++14
 # (system gcc 9, whose default is C++14). GCC >= 11 and conda's activation flags default to C++17; mixing C++17 parts
 # (DBoW2 / g2o / Pangolin) with the C++14 ORB-SLAM3 library breaks Eigen's aligned allocation across the boundary and the
@@ -94,7 +100,6 @@ if [ ! -f "$O/.umi_patched" ]; then
   git -C "$O" apply "$HERE/opencv47_aruco_api.patch"
   git -C "$O" apply "$HERE/orbslam3_map_select.patch"
   mkdir -p "$O/Examples/Monocular"
-  cp "$HERE/x3_mono_slam.cc" "$O/Examples/Monocular/x3_mono_slam.cc"
   # 可执行文件落在 Examples/Monocular-Inertial（fork 的 CMakeLists 末尾的 RUNTIME 目录）
   printf '\nadd_executable(x3_mono_slam\nExamples/Monocular/x3_mono_slam.cc)\ntarget_link_libraries(x3_mono_slam ${PROJECT_NAME})\n' >> "$O/CMakeLists.txt"
   if [ "$MARCH" != native ]; then
@@ -112,9 +117,9 @@ for PATCH_NAME in orbslam3_offline_sync.patch orbslam3_stable_order.patch orbsla
     exit 1
   fi
 done
-cp "$HERE/x3_mono_slam.cc" "$O/Examples/Monocular/x3_mono_slam.cc"
-cp "$HERE/offline_sync_check.cc" "$O/Examples/Monocular/offline_sync_check.cc"
-cp "$HERE/stable_order_check.cc" "$O/Examples/Monocular/stable_order_check.cc"
+copy_if_changed "$HERE/x3_mono_slam.cc" "$O/Examples/Monocular/x3_mono_slam.cc"
+copy_if_changed "$HERE/offline_sync_check.cc" "$O/Examples/Monocular/offline_sync_check.cc"
+copy_if_changed "$HERE/stable_order_check.cc" "$O/Examples/Monocular/stable_order_check.cc"
 if ! grep -q 'add_executable(umi_offline_check' "$O/CMakeLists.txt"; then
   printf '\nadd_executable(umi_offline_check Examples/Monocular/offline_sync_check.cc)\ntarget_link_libraries(umi_offline_check ${PROJECT_NAME})\n' >> "$O/CMakeLists.txt"
 fi
@@ -139,8 +144,8 @@ if [ "$FORWARD" = 1 ]; then
     echo 'KB4 forward patch conflicts with this source; inspect changes before rebuilding.' >&2
     exit 1
   fi
-  cp "$HERE/kb4_bearing.h" "$O/include/CameraModels/kb4_bearing.h"
-  cp "$HERE/kb4_camera_check.cc" "$O/Examples/Monocular/kb4_camera_check.cc"
+  copy_if_changed "$HERE/kb4_bearing.h" "$O/include/CameraModels/kb4_bearing.h"
+  copy_if_changed "$HERE/kb4_camera_check.cc" "$O/Examples/Monocular/kb4_camera_check.cc"
   if ! grep -q 'add_executable(umi_kb4_check' "$O/CMakeLists.txt"; then
     printf '\nadd_executable(umi_kb4_check Examples/Monocular/kb4_camera_check.cc)\ntarget_link_libraries(umi_kb4_check ${PROJECT_NAME})\n' >> "$O/CMakeLists.txt"
   fi
@@ -161,7 +166,7 @@ elif ! git -C "$O" apply --reverse --check "$PERFORMANCE_PATCH"; then
   echo 'Feature extraction patch conflicts with this source; inspect changes before rebuilding.' >&2
   exit 1
 fi
-cp "$HERE/feature_extraction_check.cc" "$O/Examples/Monocular/feature_extraction_check.cc"
+copy_if_changed "$HERE/feature_extraction_check.cc" "$O/Examples/Monocular/feature_extraction_check.cc"
 if ! grep -q 'add_executable(umi_feature_check' "$O/CMakeLists.txt"; then
   printf '\nadd_executable(umi_feature_check Examples/Monocular/feature_extraction_check.cc)\ntarget_link_libraries(umi_feature_check ${PROJECT_NAME} OpenMP::OpenMP_CXX)\n' >> "$O/CMakeLists.txt"
 fi
@@ -202,7 +207,7 @@ if [ ! -f "$O/Thirdparty/g2o/lib/libg2o.so" ]; then
 fi
 echo "[orbslam3] library + x3_mono_slam"
 # 独立的只读图集导出器；同步源文件，已安装环境重跑时也能增加此目标。
-cp "$HERE/export_atlas.cc" "$O/Examples/Monocular/export_atlas.cc"
+copy_if_changed "$HERE/export_atlas.cc" "$O/Examples/Monocular/export_atlas.cc"
 if ! grep -q 'add_executable(umi_export_atlas' "$O/CMakeLists.txt"; then
   printf '\nadd_executable(umi_export_atlas Examples/Monocular/export_atlas.cc)\ntarget_link_libraries(umi_export_atlas ${PROJECT_NAME})\n' >> "$O/CMakeLists.txt"
 fi

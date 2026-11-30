@@ -19,26 +19,26 @@ import numpy as np
 import test_scene as scene_tests
 from scipy.spatial.transform import Rotation
 
-from umi.apps.viewer import maps
-from umi.config import loader as config
-from umi.config.loader import load
+from umi.viewer import maps
 from umi.infra import provenance
-from umi.infra.file_store import read_yaml, write_yaml
-from umi.perception import atlas
-from umi.perception import slam as visual_slam
-from umi.perception.models import LensVideo, MapAtlas, ProcessingError
+from umi.infra.cache import is_current, recompute
+from umi.infra.files import read_yaml, write_json, write_yaml
+from umi.perception.orb import atlas
+from umi.perception.orb import slam as visual_slam
+from umi.infra.execution import ProcessingError
+from umi.perception.orb.slam import MapAtlas, OrbContext, OrbEngine
+from umi.perception.video.lens import LensVideo
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import layout as tag_board
-from umi.reconstruction import mapping
-from umi.reconstruction import mapping as slam
-from umi.reconstruction.estimation.fixed_map import geometry, poster
+from umi.reconstruction import orb_mapping as mapping
+from umi.reconstruction import orb_mapping as slam
+from umi.reconstruction.estimation.fixed_map import geometry, poster_scale
 from umi.reconstruction.estimation.fixed_map import geometry as relocalization
-from umi.reconstruction.estimation.fixed_map.parameters import MapPlacementParameters, PosterScaleParameters
-from umi.reconstruction.mapping import correct_poster_placement
-from umi.reconstruction.segment import map_data
+from umi.reconstruction.orb_mapping import correct_poster_placement
 from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import configuration as scene_inputs
-from umi.scene.collection.configuration import SceneOverrides, load_scene_parameters
+from umi.scene.collection import resolve as scene_inputs
+from umi.config.reconstruction import load_reconstruction, validate_reconstruction
+from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.errors import MapUnavailableError, fallback_record
 from umi.scene.maps import build as map_build
 from umi.scene.maps import versions as map_repository
@@ -53,8 +53,8 @@ from umi.scene.maps.epochs import (
     select_many,
     select_map_epoch,
 )
-from umi.store import result_io as asset_identity
-from umi.store.cache import StageCache, preparation_inputs
+from umi.reconstruction.prepare_recording import preparation_inputs
+from umi.store.cache import StageCache
 
 # 地图导出、相似变换和目录边界；不运行 SLAM。
 
@@ -79,9 +79,7 @@ class SharedMapTests(unittest.TestCase):
         (self.path.parent / 'manifest.json').write_text(json.dumps(self.manifest))
 
     def test_shared_map_loads_without_a_copy_or_exporter(self):
-        with patch.object(maps, '_convert') as convert:
-            self.assertEqual(maps.load(self.directory, self.summary), self.data)
-        convert.assert_not_called()
+        self.assertEqual(maps.load(self.directory, self.summary), self.data)
         self.assertFalse((self.directory / 'details/map.json').exists())
 
     def test_shared_map_hash_change_is_rejected(self):
@@ -108,40 +106,13 @@ class SharedMapTests(unittest.TestCase):
             maps.load(self.directory, self.summary)
 
 
-class SimilarityTests(unittest.TestCase):
-    def test_recovers_metric_transform_despite_outliers(self):
-        source = np.random.default_rng(4).normal(size=(80, 3))
-        rotation = Rotation.from_euler('xyz', [.4, -.3, 1.2]).as_matrix()
-        target = 1.7*source @ rotation.T+[.1, -.2, 1.]
-        target[-4:] += [8., 9., 10.]
-        fit = map_data.fit_similarity(source, target)
-        self.assertEqual(fit['status'], 'aligned')
-        self.assertAlmostEqual(fit['scale'], 1.7, places=9)
-        np.testing.assert_allclose(fit['rotation'], rotation, atol=1e-9)
-        np.testing.assert_allclose(fit['translation'], [.1, -.2, 1.], atol=1e-9)
-        self.assertLess(fit['rmse_m'], 1e-9)
-        self.assertEqual(fit['pairs'], 76)
-
-    def test_degenerate_and_nonfinite_motion_is_not_overlaid(self):
-        for points in (np.zeros((10, 3)), np.tile(np.arange(10)[:, None], (1, 3)),
-                       np.full((10, 3), np.nan), np.zeros((3, 3))):
-            with self.subTest(points=points.shape):
-                self.assertEqual(map_data.fit_similarity(points, points)['status'], 'unaligned')
-
-    def test_large_inconsistent_motion_is_not_overlaid(self):
-        random = np.random.default_rng(9)
-        fit = map_data.fit_similarity(random.normal(size=(100, 3)), random.normal(size=(100, 3)))
-        self.assertEqual(fit['status'], 'unaligned')
-
-
 class MapExportTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.output = self.root/'result'
-        self.attempt = self.output/'debug/reconstruction/try_2'
-        self.archive = self.attempt/'front/map/map.osa'
+        self.attempt = self.root / 'attempt'
+        self.archive = self.attempt / 'front/map/map.osa'
         self.archive.parent.mkdir(parents=True)
         self.archive.write_bytes(b'original atlas')
         self.executable, self.vocabulary = self.root/'exporter', self.root/'vocabulary'
@@ -151,35 +122,20 @@ class MapExportTests(unittest.TestCase):
         self.points = np.c_[np.sin(angles), np.cos(angles), angles*.1]
         self.raw = dict(schema_version=1, maps=[dict(index=0, id=3, points=self.points.tolist(),
             keyframes=[dict(id=7, time=1., position=self.points[10].tolist(), quaternion=[0, 0, 0, 1])])])
-        locations = self.attempt/'front/loc_m0/frames.csv'
-        locations.parent.mkdir()
-        locations.write_text('frame_idx,t,ok,tx,ty,tz\n'+''.join(
-            f'{i},{i*.1:.9f},1,{p[0]},{p[1]},{p[2]}\n' for i,p in enumerate(self.points)))
-        (self.output/'details').mkdir()
-        (self.output/'details/traj_camera.txt').write_text(''.join(
-            f'{i*.1:.9f} {2*p[0]+1} {2*p[1]} {2*p[2]} 0 0 0 1\n' for i,p in enumerate(self.points)))
 
-    def export(self):
-        def run(command, **kwargs):
-            Path(command[-1]).write_text(json.dumps(self.raw))
-            return SimpleNamespace(returncode=0)
-        with patch.object(atlas, 'exporter_paths', return_value=(self.executable, self.vocabulary)), \
-                patch.object(atlas.subprocess, 'run', side_effect=run):
-            return map_data.export_attempt(self.attempt, self.output)
-
-    def test_export_aligns_points_and_keeps_original_archive_unchanged(self):
-        data = maps.validate(self.export())
-        item = data['maps'][0]
-        self.assertEqual(item['coordinates'], 'trajectory')
-        np.testing.assert_allclose(item['points'], self.points*2+[1, 0, 0], atol=1e-7)
-        np.testing.assert_allclose(item['keyframes'][0]['position'], self.points[10]*2+[1, 0, 0], atol=1e-8)
-        self.assertEqual(self.archive.read_bytes(), b'original atlas')
-
-    def test_missing_localization_retains_raw_map_instead_of_inventing_alignment(self):
-        (self.attempt/'front/loc_m0/frames.csv').unlink()
-        item = self.export()['maps'][0]
-        self.assertEqual(item['coordinates'], 'map')
-        np.testing.assert_allclose(item['points'], self.points, atol=1e-7)
+    def valid_map_data(self) -> dict:
+        return dict(
+            kind='umi_map_view',
+            schema_version=1,
+            maps=[dict(
+                index=0,
+                id=3,
+                coordinates='trajectory',
+                points=self.points.tolist(),
+                keyframes=[dict(id=7, time=1., position=self.points[10].tolist(), quaternion=[0, 0, 0, 1])],
+                alignment=dict(status='aligned', scale=2., rotation=np.eye(3).tolist(), translation=[0., 0., 0.]),
+            )],
+        )
 
     def test_scene_export_removes_empty_log_and_preserves_diagnostics(self):
         placement = dict(scale=2., T_scene_metric_map=np.eye(4).tolist(), evidence=dict(rms_m=0.))
@@ -191,7 +147,7 @@ class MapExportTests(unittest.TestCase):
                     Path(command[-1]).write_text(json.dumps(self.raw))
                     log.write_text(message)
                 with patch.object(atlas, 'exporter_paths', return_value=(self.executable, self.vocabulary)), \
-                        patch.object(atlas.runtime, 'run_logged', side_effect=run):
+                        patch.object(atlas, 'run_stage_command', side_effect=run):
                     exported = slam.export_map(self.archive, 0, placement, directory)
                 np.testing.assert_allclose(exported['points'], self.points*2, atol=1e-7)
                 self.assertFalse((directory / 'raw_atlas.json').exists())
@@ -205,48 +161,12 @@ class MapExportTests(unittest.TestCase):
             log.write_text('export failed\n')
             raise RuntimeError('export failed')
         with patch.object(atlas, 'exporter_paths', return_value=(self.executable, self.vocabulary)), \
-                patch.object(atlas.runtime, 'run_logged', side_effect=run), self.assertRaisesRegex(RuntimeError, 'export failed'):
+                patch.object(atlas, 'run_stage_command', side_effect=run), self.assertRaisesRegex(RuntimeError, 'export failed'):
             slam.export_map(self.archive, 0, {}, self.root)
         self.assertEqual((self.root / 'export.log').read_text(), 'export failed\n')
 
-    def test_only_selected_attempt_is_read(self):
-        self.assertEqual(map_data.attempt_directory(self.output, {'chosen_try': 2}), self.attempt)
-        self.assertIsNone(map_data.attempt_directory(self.output, {'chosen_try': 1}))
-
-    def test_symbolic_links_cannot_read_maps_outside_result(self):
-        self.archive.unlink()
-        outside = self.root/'outside.osa'
-        outside.write_bytes(b'outside')
-        self.archive.symlink_to(outside)
-        with patch.object(atlas.subprocess, 'run') as execute, self.assertRaises(map_data.MapDataError):
-            map_data.export_attempt(self.attempt, self.output)
-        execute.assert_not_called()
-
-    def test_prepared_map_loads_without_exporter_and_rejects_outside_symlink(self):
-        data = self.export()
-        prepared = self.output/'details/map.json'
-        prepared.parent.mkdir(exist_ok=True)
-        prepared.write_text(json.dumps(data))
-        with patch.object(maps, '_convert') as convert:
-            self.assertEqual(maps.load(self.output, {}), data)
-        convert.assert_not_called()
-        prepared.unlink()
-        outside = self.root/'outside.json'
-        outside.write_text(json.dumps(data))
-        prepared.symlink_to(outside)
-        with self.assertRaises(map_data.MapDataError):
-            maps.load(self.output, {})
-
-    def test_merged_localizations_are_filtered_by_map_id(self):
-        locations = self.attempt/'front/loc_m0/frames.csv'
-        # 用明确的两张图构造合并表，另一张图的坐标不可参与拟合。
-        locations.write_text('t,ok,tx,ty,tz,map\n0,1,1,2,3,m0\n0.1,1,4,5,6,m1\n')
-        source, target = map_data._correspondences(locations, self.output/'details/traj_camera.txt', 0)
-        self.assertEqual(source, [[1., 2., 3.]])
-        self.assertEqual(len(target), 1)
-
     def test_invalid_geometry_is_rejected_before_serving_browser(self):
-        data = self.export()
+        data = self.valid_map_data()
         data['maps'][0]['points'][0][0] = float('nan')
         with self.assertRaises(ValueError):
             maps.validate(data)
@@ -254,7 +174,7 @@ class MapExportTests(unittest.TestCase):
     def test_invalid_map_transform_is_rejected_before_drawing_axes(self):
         for key, value in [('scale', 0), ('rotation', [[1, 0, 0]]), ('translation', [0, 0])]:
             with self.subTest(key=key):
-                data = self.export()
+                data = self.valid_map_data()
                 data['maps'][0]['alignment'][key] = value
                 with self.assertRaisesRegex(ValueError, '地图坐标变换无效'):
                     maps.validate(data)
@@ -507,7 +427,7 @@ class MapRetryTests(unittest.TestCase):
         self.assertEqual(first['category'], 'map_acceptance')
         self.assertEqual(pointer.read_bytes(), previous)
         directory, manifest = map_repository.load_published(fixture.scene)
-        asset_identity.validate_assets(directory, manifest['assets'])
+        provenance.validate_assets(directory, manifest['assets'])
 
     def test_changed_trajectory_can_recover_on_third_attempt(self):
         fixture = self.fixture
@@ -570,9 +490,9 @@ class MapRetryTests(unittest.TestCase):
 
     def test_maximum_one_attempt_does_not_claim_duplicate_evidence(self):
         fixture = self.fixture
-        parameters = replace(fixture.scene.trajectory.values,
-                             retry=replace(fixture.scene.trajectory.values.retry, max_tries=1))
-        scene = replace(fixture.scene, trajectory=replace(fixture.scene.trajectory, values=parameters))
+        scene = replace(fixture.scene, parameters=fixture.scene.parameters.with_overrides({
+            'segment_engine.retry.maximum_tries': 1,
+        }))
         with patch.object(mapping, 'metric_alignment', side_effect=ValueError('固定尺度不一致')):
             with self.assertRaisesRegex(ValueError, '场景地图未通过验收'):
                 map_build.build_version(scene)
@@ -593,7 +513,7 @@ class MapRetryTests(unittest.TestCase):
                     patch.object(mapping, 'metric_alignment', side_effect=ValueError('固定尺度不一致')):
                 with self.assertRaises(mapping.MapAcceptanceError) as caught:
                     mapping.choose_map(recording, 'front', fixture.root / 'map.osa',
-                                       fixture.root / f'candidates-{len(errors)}', fixture.scene)
+                                       fixture.root / f'candidates-{len(errors)}', fixture.scene.parameters)
             errors.append(caught.exception)
         self.assertEqual(errors[0].rejected_maps[0], errors[1].rejected_maps[0])
         self.assertNotEqual(errors[0].retry_signature, errors[1].retry_signature)
@@ -614,7 +534,7 @@ class MapRetryTests(unittest.TestCase):
         error = mapping.MapAlignmentError('固定尺度不一致', diagnostics)
         with patch.object(mapping, 'metric_alignment', side_effect=error):
             with self.assertRaises(mapping.MapAcceptanceError) as caught:
-                mapping.choose_map(recording, 'front', fixture.root / 'map.osa', fixture.root / 'failure', fixture.scene)
+                mapping.choose_map(recording, 'front', fixture.root / 'map.osa', fixture.root / 'failure', fixture.scene.parameters)
         expected = [float(recording.video_times_s[index]) for index in (3, 10)]
         self.assertEqual(caught.exception.rejected_maps[0]['video_interval_s'], expected)
         self.assertIn(f'录像 {expected[0]:.2f}–{expected[1]:.2f} s', str(caught.exception))
@@ -692,9 +612,21 @@ class CacheStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'interrupted'):
             self.run_stage('failed', fail=True, refresh=True)
         self.assertTrue(self.run_stage('after_failure')[1])
-        forced = StageCache(self.root / 'cache', force=True)
-        self.assertFalse(self.run_stage('forced', cache=forced)[1])
-        self.assertFalse(self.run_stage('retry', refresh=True)[1])
+        marker = next((self.root / 'cache').rglob('ready.json'))
+        os.utime(marker, (1, 1))
+        with recompute():
+            self.assertFalse(self.run_stage('forced')[1])
+            self.assertTrue(self.run_stage('reuse_fresh')[1])
+            self.assertFalse(self.run_stage('retry', refresh=True)[1])
+
+    def test_recompute_skips_a_marker_written_immediately_before_scope(self):
+        marker = self.root / 'ready.json'
+        for _ in range(12):
+            write_json(marker, {})
+            with recompute():
+                self.assertFalse(is_current(marker))
+                write_json(marker, {})
+                self.assertTrue(is_current(marker))
 
     def test_input_change_and_incomplete_manifest_cannot_hit_cache(self):
         self.run_stage('first')
@@ -743,8 +675,10 @@ class MapReuseTests(unittest.TestCase):
         measurement['T_camera_tcp']['t_m'] = [0.01, 0, 0]
         tcp.write_text(json.dumps(measurement))
         self.assertEqual(self.fixture.build_scene()['version'], first['version'])
-        tuned = replace(self.fixture.scene, parameters=replace(self.fixture.scene.parameters,
-            maximum_alignment_condition=self.fixture.scene.parameters.maximum_alignment_condition * 2))
+        tuned = replace(self.fixture.scene, parameters=self.fixture.scene.parameters.with_overrides({
+            'backends.scene_map.mapping.alignment.maximum_condition':
+                self.fixture.scene.parameters.backends.scene_map.mapping.alignment.maximum_condition * 2,
+        }))
         self.assertNotEqual(map_build.build_version(tuned)['version'], first['version'])
         camera = self.fixture.cameras[self.fixture.recording_paths['left']]
         self.fixture.cameras[self.fixture.recording_paths['left']] = replace(camera,
@@ -755,14 +689,14 @@ class MapReuseTests(unittest.TestCase):
         scene = self.fixture.scene
         source = self.fixture.recording_paths['left']
         camera = self.fixture.cameras[source]
-        original = preparation_inputs(source, camera, scene)
-        tuned = replace(scene, parameters=replace(scene.parameters, maximum_scale_relative_std=.4),
-                        trajectory=replace(scene.trajectory, values=replace(scene.trajectory.values,
-                            orb=replace(scene.trajectory.values.orb, features=999))))
-        self.assertEqual(preparation_inputs(source, camera, tuned), original)
-        resized = replace(scene, trajectory=replace(scene.trajectory, values=replace(scene.trajectory.values,
-                          video=replace(scene.trajectory.values.video, size_px=640))))
-        self.assertNotEqual(preparation_inputs(source, camera, resized), original)
+        original = preparation_inputs(source, camera, scene.parameters.recording.video)
+        tuned = replace(scene, parameters=scene.parameters.with_overrides({
+            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .4,
+            'shared.orb.features': 999,
+        }))
+        self.assertEqual(preparation_inputs(source, camera, tuned.parameters.recording.video), original)
+        resized = replace(scene, parameters=scene.parameters.with_overrides({'recording.video.size_px': 640}))
+        self.assertNotEqual(preparation_inputs(source, camera, resized.parameters.recording.video), original)
 
     def test_preparation_ignores_calibration_and_code(self):
         source = self.fixture.recording_paths['left']
@@ -783,7 +717,8 @@ class VisualStageCacheTests(unittest.TestCase):
         self.video = LensVideo('front', self.root / 'video.mp4', self.root / 'front.yaml', self.root / 'mask.png')
         self.recording = SimpleNamespace(
             lens_video=lambda lens: self.video, video_times_s=np.array([0., 1.]),
-            context=SimpleNamespace(frame_count=2, parameters=config.load('trajectory').values),
+            frame_count=2, parameters=load_reconstruction(), cores='',
+            lens_settings=SimpleNamespace(environment={}), orb_engine=None,
             camera=SimpleNamespace(measurements={'front': {'cam_time_offset_ns': 0}}))
         self.cache = StageCache(self.root / 'cache')
         self.build_patch = patch.object(slam.visual_slam, 'build_maps', side_effect=self.build_engine)
@@ -838,7 +773,6 @@ class VisualStageCacheTests(unittest.TestCase):
         self.assertEqual(self.localize.call_count, 6)
 
     def test_recompute_ignores_earlier_caches_but_reuses_ones_made_inside(self):
-        from umi.infra.file_store import recompute
         self.run_visual('first')
         self.run_visual('cached')
         self.assertEqual(self.build.call_count, 1)
@@ -857,8 +791,10 @@ class VisualStageCacheTests(unittest.TestCase):
         self.assertEqual(self.build.call_count, 2)
         # 测试引擎产生完全相同的地图字节，因此定位可以复用；真实地图改变则哈希改变。
         self.assertEqual(self.localize.call_count, 2)
-        forced = StageCache(self.root / 'cache', force=True)
-        self.run_visual('forced', cache=forced)
+        for marker in (self.root / 'cache').rglob('ready.json'):
+            os.utime(marker, (1, 1))
+        with recompute():
+            self.run_visual('forced')
         self.assertEqual(self.build.call_count, 3)
         self.assertEqual(self.localize.call_count, 4)
 
@@ -876,7 +812,7 @@ def observations(indices, *, shift=0., rotation=0.):
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.parameters = load_scene_parameters()
+        self.parameters = load_reconstruction().backends.scene_map.localization.reverse_fill
 
     def merge(self, forward, reverse, scale=1.):
         return relocalization.merge(forward, reverse, metric_scale=scale, parameters=self.parameters)
@@ -936,7 +872,7 @@ class RecoveryTests(unittest.TestCase):
             recording = SimpleNamespace(video_times_s=np.arange(6)/30)
             for parameters, result, status in (
                 (self.parameters, observations(range(6)), 'forward_complete'),
-                (replace(self.parameters, localization_bidirectional=False), observations([3,4,5]), 'disabled')):
+                (replace(self.parameters, enabled=False), observations([3,4,5]), 'disabled')):
                 with patch.object(slam, 'localize', return_value=result) as localize:
                     output = slam.localize_with_recovery(recording, 'front', directory/'map.osa', 0,
                                                          directory, 1., parameters)
@@ -956,11 +892,19 @@ class RecoveryTests(unittest.TestCase):
             np.testing.assert_allclose(result.imu_times_s, [.007, .074])
 
     def test_policy_rejects_insufficient_overlap_and_invalid_boolean(self):
-        for data in ({'localization_minimum_overlap_frames':2}, {'localization_bidirectional':1},
-                     {'localization_max_position_difference_m':0}, {'localization_max_rotation_difference_deg':181},
-                     {'localization_reverse_context_s':0}, {'localization_reverse_context_s':float('nan')}):
+        def reverse_fill(payload):
+            return dict(backends=dict(scene_map=dict(localization=dict(reverse_fill=payload))))
+
+        for data in (
+            reverse_fill(dict(minimum_overlap_frames=2)),
+            reverse_fill(dict(enabled=1)),
+            reverse_fill(dict(maximum_position_difference_m=0)),
+            reverse_fill(dict(maximum_rotation_difference_deg=181)),
+            reverse_fill(dict(context_s=0)),
+            reverse_fill(dict(context_s=float('nan'))),
+        ):
             with self.assertRaises(ValueError):
-                load_scene_parameters(overrides=data)
+                load_reconstruction(overrides=data)
 
     def test_pipeline_runs_reverse_only_after_gap_and_records_accepted_frames(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1057,9 +1001,8 @@ class ReverseRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root/'logs').mkdir()
-            settings = SimpleNamespace(environment={}, orb_directory=root, vocabulary=root/'vocab')
-            context = SimpleNamespace(settings=settings, parameters=config.load('trajectory').values,
-                                      frame_count=10, cores='')
+            context = OrbContext(OrbEngine(root, root/'vocab'), {},
+                                 load_reconstruction().shared.orb, frame_count=10, cores='')
             video = SimpleNamespace(lens='front', settings=root/'settings', path=root/'input.mp4')
             for case, reverse, indices in [('warm', True, [5,4,3]), ('reverse', True, [5,4,3]), ('forward', False, [3,4,5]),
                                            ('renumbered', True, [2,1,0]), ('missing', True, [5,3])]:
@@ -1072,7 +1015,7 @@ class ReverseRuntimeTests(unittest.TestCase):
                     (output/'frames.csv').write_text('frame_idx,t,state,ok,tx,ty,tz,qx,qy,qz,qw\n' +
                         ''.join(f'{i},{i/30},2,1,0,0,0,0,0,0,1\n' for i in indices))
                     return 0
-                with patch.object(visual_slam.runtime, 'run_logged', side_effect=run):
+                with patch.object(visual_slam.execution, 'run_stage_command', side_effect=run):
                     if case in ('warm', 'reverse', 'forward'):
                         visual_slam.run_orb(video, output, context, root, stage=case,
                                            extra=['--localization_only'], reverse=reverse, frame_range=(3,6),
@@ -1081,7 +1024,7 @@ class ReverseRuntimeTests(unittest.TestCase):
                         self.assertEqual(record['rows'], 3)
                         self.assertEqual(record['warmup_frames'], 7 if case == 'warm' else 0)
                     else:
-                        with self.assertRaises(visual_slam.ProcessingError):
+                        with self.assertRaises(ProcessingError):
                             visual_slam.run_orb(video, output, context, root, stage=case,
                                                extra=['--localization_only'], reverse=reverse, frame_range=(3,6))
 
@@ -1089,9 +1032,8 @@ class ReverseRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root/'logs').mkdir()
-            settings = SimpleNamespace(environment={}, orb_directory=root, vocabulary=root/'vocab')
-            context = SimpleNamespace(settings=settings, parameters=config.load('trajectory').values,
-                                      frame_count=3, cores='')
+            context = OrbContext(OrbEngine(root, root/'vocab'), {},
+                                 load_reconstruction().shared.orb, frame_count=3, cores='')
             video = SimpleNamespace(lens='front', settings=root/'settings', path=root/'input.mp4')
             for case, indices in [('valid', [2,1,0]), ('wrong_order', [0,1,2]), ('missing', [2,0])]:
                 output = root/case
@@ -1101,13 +1043,13 @@ class ReverseRuntimeTests(unittest.TestCase):
                     (output/'frames.csv').write_text('frame_idx,t,state,ok,tx,ty,tz,qx,qy,qz,qw\n' +
                         ''.join(f'{i},{i/30},2,1,0,0,0,0,0,0,1\n' for i in indices))
                     return 0
-                with patch.object(visual_slam.runtime, 'run_logged', side_effect=run):
+                with patch.object(visual_slam.execution, 'run_stage_command', side_effect=run):
                     if case == 'valid':
                         visual_slam.run_orb(video, output, context, root, stage='reverse',
                                             extra=['--localization_only'], reverse=True)
                         self.assertTrue(json.loads((output/'execution.json').read_text())['accepted'])
                     else:
-                        with self.assertRaises(visual_slam.ProcessingError):
+                        with self.assertRaises(ProcessingError):
                             visual_slam.run_orb(video, output, context, root, stage='reverse',
                                                 extra=['--localization_only'], reverse=True)
 
@@ -1127,44 +1069,43 @@ def scale_fixture():
     rear_pose = np.linalg.inv(data[4]['rear'])
     rear = dict(data[9], p=rear_pose[:3,3].tolist(), q_xyzw=Rotation.from_matrix(rear_pose[:3,:3]).as_quat().tolist())
     front = dict(rear, p=[0.,0.,0.], q_xyzw=[0.,0.,0.,1.], cam_time_offset_ns=0)
-    parameters = replace(data[6], tag_mapping_enabled=True)
+    parameters = data[6].with_overrides({'backends.scene_map.poster.tag_mapping_enabled': True})
     return obs, front, rear, data[7], data[8], 2.1, parameters
 
 
 class PosterScaleNumericalTests(unittest.TestCase):
     def test_scale_recovery_partial_ids_offset_and_metric_lever(self):
         args = scale_fixture()
-        result = poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))
+        result = poster_scale.estimate_scale(*args)
         self.assertEqual(result['status'], 'estimated')
         self.assertAlmostEqual(result['scale'], 2.3, delta=1e-5)
         self.assertGreater(result['relative_scale_std'], 0.)
         self.assertLess(result['reprojection_rms_px'], 1e-5)
         # Changing arbitrary visual-map origin cannot change scale or uncertainty.
         moved = args[0].T_reference_camera.copy(); moved[:,:3,3] += [300.,-400.,200.]
-        again = poster.estimate_scale(replace(args[0], T_reference_camera=moved), *args[1:-1],
-                                          args[-1].for_algorithm(PosterScaleParameters))
+        again = poster_scale.estimate_scale(replace(args[0], T_reference_camera=moved), *args[1:])
         self.assertAlmostEqual(again['scale'], result['scale'], delta=1e-5)
 
     def test_no_tags_no_motion_and_map_gaps_are_unknown(self):
         args = list(scale_fixture())
         args[3] = replace(args[3], usable=np.zeros(len(args[3].usable), bool))
-        self.assertEqual(poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))['status'], 'insufficient_observations')
+        self.assertEqual(poster_scale.estimate_scale(*args)['status'], 'insufficient_observations')
         args = list(scale_fixture())
         static = args[0].T_reference_camera.copy(); static[:,:3,3] = 0.
         args[0] = replace(args[0], T_reference_camera=static)
-        self.assertEqual(poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))['status'], 'insufficient_geometry')
+        self.assertEqual(poster_scale.estimate_scale(*args)['status'], 'insufficient_geometry')
         args = list(scale_fixture())
         # Every rear timestamp is between map frames; nonadjacent IDs prohibit interpolation.
         args[0] = replace(args[0], indices=args[0].indices*2)
-        self.assertEqual(poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))['status'], 'insufficient_observations')
+        self.assertEqual(poster_scale.estimate_scale(*args)['status'], 'insufficient_observations')
 
     def test_moving_poster_rejects_static_scale_model(self):
         args = list(scale_fixture())
         corners = args[3].corners_half_px.copy()
         corners[len(corners)//2:] += [0., 70.]
         args[3] = replace(args[3], corners_half_px=corners)
-        with self.assertRaises(poster.PosterScaleConflict):
-            poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))
+        with self.assertRaises(poster_scale.PosterScaleConflict):
+            poster_scale.estimate_scale(*args)
 
     def test_scale_estimation_culls_an_isolated_bad_tag_sighting(self):
         args = list(scale_fixture())
@@ -1172,54 +1113,60 @@ class PosterScaleNumericalTests(unittest.TestCase):
         corners = detections.corners_half_px.copy()
         corners[0] += [20., 0.]
         args[3] = replace(detections, corners_half_px=corners)
-        result = poster.estimate_scale(*args[:-1], args[-1].for_algorithm(PosterScaleParameters))
+        result = poster_scale.estimate_scale(*args)
         self.assertEqual(result['status'], 'estimated')
         self.assertGreaterEqual(result['culled_observations'], 1)
         self.assertGreater(result['pre_cull_reprojection_rms_px'],
                            result['reprojection_rms_px'])
 
     def test_log_weighted_combination_floors_and_both_conflict_limits(self):
-        p = scene_inputs.load_scene_parameters()
-        report = poster.combine_scales(2., .01, 2.05, .02, p.for_algorithm(PosterScaleParameters))
+        p = load_reconstruction()
+        report = poster_scale.combine_scales(2., .01, 2.05, .02, p)
         self.assertTrue(report['compatible'])
         variance = np.array([.01**2+.03**2, .02**2+.02**2])
         weights = 1/variance; weights /= weights.sum()
         self.assertAlmostEqual(report['scale'], np.exp(weights@np.log([2.,2.05])))
         self.assertGreater(report['relative_scale_std'], 0.)
-        self.assertFalse(poster.combine_scales(2., 1., 3., 1., p.for_algorithm(PosterScaleParameters))['compatible'])
-        strict = replace(p, tag_mapping_imu_std_floor=.001, tag_mapping_tag_std_floor=.001)
-        self.assertFalse(poster.combine_scales(2., 0., 2.05, 0., strict.for_algorithm(PosterScaleParameters))['compatible'])
+        self.assertFalse(poster_scale.combine_scales(2., 1., 3., 1., p)['compatible'])
+        strict = p.with_overrides({
+            'backends.scene_map.mapping.poster_scale.imu_std_floor': .001,
+            'backends.scene_map.mapping.poster_scale.poster_std_floor': .001,
+        })
+        self.assertFalse(poster_scale.combine_scales(2., 0., 2.05, 0., strict)['compatible'])
 
     def test_fixed_scale_refits_gravity_and_bias_and_rejects_inertial_conflict(self):
         from test_scene import scene_motion as motion
         times, poses, imu = motion()
         raw = poses.copy(); raw[:,:3,3] /= 2.3
         obs = geometry.VisualObservations(times, raw, np.arange(len(times)), 'visual_map')
-        p = scene_inputs.load_scene_parameters()
-        baseline = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion)
-        refit = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion, fixed_scale=2.3)
+        p = load_reconstruction()
+        baseline = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p, fusion_parameters=p.fusion)
+        refit = geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p, fusion_parameters=p.fusion, fixed_scale=2.3)
         self.assertEqual(refit['scale'], 2.3)
         self.assertLess(refit['evidence']['rms_m'], .001)
         np.testing.assert_allclose(refit['T_scene_metric_map'], baseline['T_scene_metric_map'], atol=.002)
         with self.assertRaises(ValueError):
-            geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p.for_algorithm(MapPlacementParameters), fusion_parameters=load('trajectory').values.fusion, fixed_scale=4.6)
+            geometry.metric_alignment(obs, np.eye(4), imu, np.zeros(3), 9.81, p, fusion_parameters=p.fusion, fixed_scale=4.6)
 
     def test_diagnostics_preserve_placement_and_conflicts_block_correction(self):
         args = scale_fixture()
         observations, front, rear, detections, board, _, parameters = args
-        scene = SimpleNamespace(parameters=parameters, trajectory=config.load('trajectory'))
+        scene = SimpleNamespace(parameters=parameters)
         recording = SimpleNamespace(camera=SimpleNamespace(measurements=dict(front=front,rear=rear)))
         placement = dict(scale=2.3, T_scene_metric_map=np.eye(4).tolist(), evidence=dict(relative_scale_std=.02))
-        actual = correct_poster_placement(placement, observations, 'front', recording, scene, (board,detections))
+        actual = correct_poster_placement(placement, observations, 'front', recording, scene.parameters, (board,detections),
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
         self.assertEqual(actual['scale'], placement['scale'])
         self.assertEqual(actual['evidence']['environment_poster']['status'], 'diagnostics_only')
         self.assertNotIn('environment_poster', placement['evidence'])
         conflict = copy.deepcopy(placement); conflict['scale'] = 3.5
-        diagnosed = correct_poster_placement(conflict, observations, 'front', recording, scene, (board,detections))
+        diagnosed = correct_poster_placement(conflict, observations, 'front', recording, scene.parameters, (board,detections),
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
         self.assertEqual(diagnosed['evidence']['environment_poster']['status'], 'conflict')
-        scene.parameters = replace(parameters, tag_mapping_scale_enabled=True)
+        scene.parameters = parameters.with_overrides({'backends.scene_map.poster.tag_mapping_scale_enabled': True})
         with self.assertRaises(geometry.MapAlignmentError):
-            correct_poster_placement(conflict, observations, 'front', recording, scene, (board,detections))
+            correct_poster_placement(conflict, observations, 'front', recording, scene.parameters, (board,detections),
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
 
 
 class PosterScaleIdentityTests(unittest.TestCase):
@@ -1234,23 +1181,27 @@ class PosterScaleIdentityTests(unittest.TestCase):
                                  poster=dict(layout=str(board_path), detection=True),
                                  backend=dict(mode='scene_map')))
             scene = scene_inputs.read_scene(path)
-            before = mapping.definition(scene)
-            scene = replace(scene, parameters=replace(scene.parameters, tag_fusion_enabled=True))
-            self.assertNotEqual(mapping.definition(scene), before)
-            scene = replace(scene, parameters=replace(scene.parameters, tag_mapping_enabled=True))
-            enabled = mapping.definition(scene)
+            before = map_repository.definition(scene)
+            scene = replace(scene, parameters=scene.parameters.with_overrides({
+                'backends.scene_map.poster.tag_fusion_enabled': True}))
+            self.assertNotEqual(map_repository.definition(scene), before)
+            scene = replace(scene, parameters=scene.parameters.with_overrides({
+                'backends.scene_map.poster.tag_mapping_enabled': True}))
+            enabled = map_repository.definition(scene)
             self.assertNotEqual(enabled, before)
-            changed = replace(scene, parameters=replace(scene.parameters, tag_mapping_scale_enabled=True))
-            self.assertNotEqual(mapping.definition(changed), enabled)
+            changed = replace(scene, parameters=scene.parameters.with_overrides({
+                'backends.scene_map.poster.tag_mapping_scale_enabled': True}))
+            self.assertNotEqual(map_repository.definition(changed), enabled)
             doc = json.loads(board_path.read_text())
             for marker in doc['markers']:
                 marker['corners_m'] = (np.array(marker['corners_m'])*.99).tolist()
             board_path.write_text(json.dumps(doc))
-            self.assertNotEqual(mapping.definition(scene), enabled)
+            self.assertNotEqual(map_repository.definition(scene), enabled)
 
     def test_scale_requires_diagnostics_and_layout(self):
         with self.assertRaisesRegex(ValueError, 'tag_mapping_enabled'):
-            scene_inputs.load_scene_parameters(overrides=dict(tag_mapping_scale_enabled=True))
+            validate_reconstruction(
+                load_reconstruction().with_overrides({'backends.scene_map.poster.tag_mapping_scale_enabled': True}))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
             write_yaml(path, dict(kit='rig', arms=['left'],
@@ -1304,7 +1255,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
             np.ones(len(ids),bool), np.full(len(ids),not empty,bool), np.zeros(len(frame_indices),int), np.zeros(len(frame_indices),int))
 
     def fake_cache(self, detections):
-        from umi.infra.file_store import write_json
+        from umi.infra.files import write_json
         def cached(video, output, settings, **kwargs):
             output.mkdir(parents=True,exist_ok=True)
             np.savez_compressed(output/'observations.npz', **{name:getattr(detections,name) for name in detections.__dataclass_fields__})
@@ -1328,7 +1279,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
         self.assertEqual(placement['evidence']['relative_scale_std'],report['combination']['relative_scale_std'])
         self.assertIn('devices/environment_poster.json',metadata['assets'])
         self.assertIn('environment_tags/left/observations.npz',metadata['assets'])
-        asset_identity.validate_assets(root,metadata['assets'])
+        provenance.validate_assets(root,metadata['assets'])
         with patch.object(tags,'cached',side_effect=AssertionError('must reuse unchanged map')):
             self.assertEqual(helper.build_scene()['status'],'skipped')
 
@@ -1349,3 +1300,19 @@ class PosterMappingWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'海报'):
                 helper.build_scene(force=True)
         self.assertEqual(helper.session_path.read_bytes(),pointer)
+
+    def test_forced_build_uses_the_same_recompute_scope_for_poster_detection(self):
+        helper = self.helper()
+        self.configure(helper, correction=True)
+        with patch.object(tags, 'detect', return_value=self.detections(helper)) as detect:
+            helper.build_scene()
+            marker = next((helper.scene.map_root / 'cache/environment_tags').rglob('detection.json'))
+            os.utime(marker, (1, 1))
+            helper.build_scene(force=True)
+            self.assertEqual(detect.call_count, 2)
+
+            os.utime(marker, (1, 1))
+            with recompute():
+                helper.build_scene(force=True)
+                helper.build_scene(force=True)
+            self.assertEqual(detect.call_count, 3)

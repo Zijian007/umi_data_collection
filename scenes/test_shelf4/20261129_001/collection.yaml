@@ -1,0 +1,40 @@
+schema_version: 2
+capture:
+  kit: kit_001
+  arms:
+  - left
+  - right
+  instruction: 把盒子放到货架上
+  mapping: {}
+  tasks:
+    take_001:
+      sequence: 1795954941
+      recordings:
+        left:
+          path: take_001/left/VID_20261129_202224_00_010.insv
+          sha256: 
+            62b5b181b8d54e518bb9d3b4ff08a8609455d318abe6590e54754e793a99d7f4
+          serial: IAQEB2609JPAR3
+          captured_at: '2026-11-29T20:22:24'
+        right:
+          path: take_001/right/VID_20261129_202256_00_008.insv
+          sha256: 
+            874711408dd299051c3ffd45f1b553825aa4391119728a0b6bc09713862bd195
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-29T20:22:56'
+    take_002:
+      sequence: 1795955172
+      recordings:
+        left:
+          path: take_002/left/VID_20261129_202612_00_011.insv
+          sha256: 
+            472b0a44eb9e891ab484cc196c7e6590019732c3b85204063707460e17f8f9f0
+          serial: IAQEB2609JPAR3
+          captured_at: '2026-11-29T20:26:12'
+        right:
+          path: take_002/right/VID_20261129_202650_00_009.insv
+          sha256: 
+            4691fc1c84ed90152e01228646091bfa752174700d62fe3dcc998c8b21dda107
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-29T20:26:50'
+processing: {}

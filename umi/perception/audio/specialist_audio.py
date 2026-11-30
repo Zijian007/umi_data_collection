@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import shutil
-import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -19,10 +18,7 @@ from scipy.signal import butter, sosfiltfilt
 
 from umi.config import audio_sync as sync_config
 from umi.config.audio_sync import AUDIO_SYNC_RECIPES, SpecialistParameters
-
-
-class AudioSyncError(RuntimeError):
-    """The audio pair cannot provide a trustworthy synchronization estimate."""
+from umi.perception.audio.media import AudioSyncError, mono_pcm
 
 
 @dataclass(frozen=True)
@@ -66,16 +62,7 @@ def decode_mono(path: Path, *, sample_rate_hz: int | None = None) -> np.ndarray:
         raise AudioSyncError(f"audio source not found: {path}")
     if sample_rate_hz is None:
         sample_rate_hz = sync_config.load('specialist').sample_rate_hz
-    command = [
-        _ffmpeg(), "-v", "error", "-i", str(path), "-ac", "1",
-        "-ar", str(sample_rate_hz), "-f", "f32le", "-",
-    ]
-    result = subprocess.run(command, capture_output=True, check=False)
-    if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip().splitlines()
-        suffix = f": {detail[-1]}" if detail else ""
-        raise AudioSyncError(f"ffmpeg could not decode audio from {path}{suffix}")
-    samples = np.frombuffer(result.stdout, dtype=np.float32).astype(np.float64)
+    samples = mono_pcm(path, sample_rate_hz, executable=_ffmpeg(), sample_format='f32le', first_audio_stream=False)
     if samples.size < 2:
         raise AudioSyncError(f"recording has no usable audio samples: {path}")
     return samples

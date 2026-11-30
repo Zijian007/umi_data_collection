@@ -1,6 +1,12 @@
 """Canonical arm validation and declared-subset inheritance; no file or device IO."""
 
 ARMS = ('left', 'right')
+ARM_LABELS = {'left': '左手', 'right': '右手'}
+
+
+def arm_label(arm: str) -> str:
+    """Return the user-facing Chinese label for an arm identifier."""
+    return ARM_LABELS.get(arm, arm)
 
 
 def read_arms(value, available=ARMS, *, label='预期使用的手') -> tuple[str, ...]:

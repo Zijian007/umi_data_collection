@@ -15,7 +15,6 @@ from umi.calibration.validation.visual_scale import estimate_scale
 from umi.config import loader
 from umi.core.geometry import transform
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.reconstruction.estimation.fixed_map.parameters import MapPlacementParameters
 
 
 class JointRigTests(unittest.TestCase):
@@ -71,8 +70,10 @@ class JointRigTests(unittest.TestCase):
                 acc_bias_m_s2=[0, 0, 0], alignment=dict(shared=dict(chains=[dict(k=[0, len(t) - 1], good=True)]))
             ),
         )
-        fp = loader.load('trajectory').values.fusion
-        mp = rear_validation_parameters().for_algorithm(MapPlacementParameters)
+        from umi.config.reconstruction import load_reconstruction
+
+        fp = load_reconstruction().fusion
+        mp = rear_validation_parameters()
         args = t, imu, np.eye(4), np.zeros(3), fp, mp, placement
         self.assertAlmostEqual(estimate_scale(raw, *args), 2.4, delta=0.025)
         with self.assertRaisesRegex(ValueError, '缺口'):

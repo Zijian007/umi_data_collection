@@ -67,7 +67,7 @@ solver in `umi/reconstruction/estimation/fusion/alignment.py`; the three-node sy
 scale, gravity vector and accelerometer bias across accepted segments, rather
 than adopting independent per-segment map placements.
 The separate per-recording implementation is in `umi/reconstruction/estimation/fusion/solver.py`;
-it runs in a worker process through `umi/reconstruction/segment/fusion_runner.py`.
+it runs in a worker process through `umi/reconstruction/local_orb/fusion_runner.py`.
 
 The task-local poster-VIO implementation additionally references specialist
 commit `da29719cdbaa366df0599984068ad4553d9cc86d` (MIT, Hybrid Robotics).

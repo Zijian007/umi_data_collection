@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 from ruamel.yaml.error import YAMLError
@@ -15,13 +16,47 @@ from ruamel.yaml.error import YAMLError
 from umi.core.geometry import validate_transform
 from umi.devices import registry
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import is_current, read_yaml
-from umi.reconstruction import mapping
+from umi.infra.cache import is_current
+from umi.infra.files import read_yaml
+from umi.infra.provenance import validate_assets
+from umi.reconstruction.estimation.fixed_map.geometry import alignment_parameters
 from umi.scene.errors import MapCompatibilityError, MapUnavailableError
 from umi.store import layout
-from umi.store.cache import matches_map_inputs
-from umi.store.models import Scene
-from umi.store.result_io import validate_assets
+from umi.devices.camera_selection import CalibratedCamera
+from umi.scene.models import Scene
+
+
+def definition(scene: Scene) -> dict:
+    """只有建图相关配置改变才要求重建；任务融合与录制检查参数可单独调整。"""
+    parameter_values = scene.parameters.record()
+    placement_parameters = scene.parameters.backends.scene_map.mapping
+    fusion_parameters = alignment_parameters(scene.parameters.fusion, scene.parameters)
+    result = dict(name=scene.name, mode=scene.mode, reference_arm=scene.reference_arm,
+        environment_tag_policy=scene.environment_tag_policy,
+        mapping={arm: str(path) for arm, path in scene.recordings.items()},
+        devices={serial: dict(binding, gripper={key: value for key, value in binding.get('gripper', {}).items()
+                                              if key != 'width'})
+                 for serial, binding in scene.devices.items()},
+        rear_calibrations={serial: artifact_identity.file_hash(path) for serial, path in scene.rear_calibrations.items()},
+        parameters=dict(alignment=asdict(placement_parameters.alignment), placement=asdict(placement_parameters.placement),
+                        huber=scene.parameters.shared.visual.map_pose.huber),
+        motion_segmentation={key: getattr(fusion_parameters, key) for key in
+            ('step', 'split_rotation_deg', 'refine_chain_pairs', 'minimum_alignment_pairs',
+             'minimum_chain_pairs', 'linear_tolerance', 'linear_iterations')},
+        video=asdict(scene.parameters.recording.video), orb=asdict(scene.parameters.shared.orb),
+        imu_alignment=dict(gravity=fusion_parameters.gravity_m_s2, initial_static_gyro_rad_s=fusion_parameters.initial_static_gyro_rad_s,
+                           initial_bias_min_samples=fusion_parameters.initial_bias_min_samples, initial_bias_max_samples=fusion_parameters.initial_bias_max_samples))
+    if scene.parameters.backends.scene_map.poster.tag_mapping_enabled:
+        from umi.perception.poster.layout import load
+        poster = asdict(scene.parameters.shared.poster)
+        poster['detection'] = {'minimum_side_px': poster['detection']['minimum_side_px']}
+        poster['acceptance'] = {'maximum_reprojection_rms_px': poster['acceptance']['maximum_reprojection_rms_px']}
+        poster.pop('rear_rotation_refinement', None)
+        result['environment_poster'] = dict(layout=load(scene.tag_layout).record(), frame_step=2,
+            parameters=dict(
+                poster_scale=parameter_values['backends']['scene_map']['mapping']['poster_scale'],
+                poster=poster))
+    return result
 
 
 def load_published(scene: Scene, *, version: str | None = None, manifest_sha256: str | None = None,
@@ -42,7 +77,7 @@ def _load_published(scene, *, version, manifest_sha256, check_definition, allow_
         if not isinstance(bound, dict):
             raise MapUnavailableError('地图绑定必须为配置表')
         if not bound.get('version'):
-            raise MapUnavailableError('本批次尚未绑定地图，请先运行 umi-scene run <采集批次> 或 build <采集批次>')
+            raise MapUnavailableError('本批次尚未绑定地图，请先运行 ./umi-scene.sh run <采集批次> 或 build <采集批次>')
         if not isinstance(bound.get('manifest_sha256'), str):
             raise MapUnavailableError('地图绑定缺少 manifest_sha256')
         version, manifest_sha256 = bound['version'], bound['manifest_sha256']
@@ -74,8 +109,8 @@ def _load_published(scene, *, version, manifest_sha256, check_definition, allow_
         raise MapUnavailableError('场景版本清单哈希不匹配')
     map_manifest = json.loads(manifest_bytes.decode('utf-8'))
     validate_manifest(map_manifest, version=version)
-    if check_definition and map_manifest['inputs']['definition'] != mapping.definition(scene):
-        raise MapCompatibilityError('场景建图配置已变化；请准备建图原片并运行 umi-scene run --force')
+    if check_definition and map_manifest['inputs']['definition'] != definition(scene):
+        raise MapCompatibilityError('场景建图配置已变化；请准备建图原片并运行 ./umi-scene.sh run --force')
     if map_manifest['name'] != scene.name:
         raise MapCompatibilityError('固定地图的场景或镜头模式与当前配置不一致')
     try:
@@ -186,3 +221,31 @@ def find_reusable_version(scene: Scene, input_identity: dict) -> dict | None:
         except (OSError, ValueError, KeyError):
             continue
     return None
+
+
+# 地图只依赖镜头标定和遮手图；TCP、夹爪宽度和标签测距不参与建图，也不冻结进地图版本。
+MAP_CAMERA_ASSETS = ('front', 'front_manifest', 'rear', 'mask')
+
+
+def map_camera_identity(camera: CalibratedCamera) -> dict:
+    return dict(serial=camera.serial, intrinsics_source=camera.selected.intrinsics_source,
+                calibration_version=camera.selected.calibration_id,
+                assets={name: digest for name, digest in camera.asset_hashes.items()
+                        if name in MAP_CAMERA_ASSETS})
+
+
+def map_reuse_key(input_identity: dict) -> str:
+    """路径留在输入记录中供追溯，复用比较使用内容和影响计算的配置。"""
+    definition = {name: value for name, value in input_identity['definition'].items()
+                  if name not in ('mapping', 'devices')}
+    definition['devices'] = {
+        serial: {name: value for name, value in binding.items() if name != 'gripper'}
+        for serial, binding in input_identity['definition']['devices'].items()}
+    return artifact_identity.canonical_hash(dict(
+        schema_version=1, definition=definition,
+        recordings={arm: recording['sha256'] for arm, recording in input_identity['recordings'].items()},
+        cameras=input_identity['cameras']))
+
+
+def matches_map_inputs(previous: dict, current: dict) -> bool:
+    return previous.get('reuse_key') == current['reuse_key']

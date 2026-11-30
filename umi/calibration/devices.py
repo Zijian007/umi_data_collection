@@ -16,7 +16,7 @@ from umi.calibration.models import Decision, Step
 from umi.calibration.pipeline import runtime
 from umi.devices import calibration_assets, registry
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import locked
+from umi.infra.files import locked
 
 
 def activation_status(doc):
@@ -52,7 +52,7 @@ def _installable(output, lens, *, force=False, camera_serial=None):
     if decision == Decision.INCOMPLETE:
         raise ValueError('证据不完整，--allow-rejected 也不能安装')
     if not decision.installable and not force:
-        raise RejectedResult('验收未通过，完整且有效的结果可用 umi-calib install --allow-rejected 登记')
+        raise RejectedResult('验收未通过，完整且有效的结果可用 ./umi-calib.sh install --allow-rejected 登记')
     return doc
 
 

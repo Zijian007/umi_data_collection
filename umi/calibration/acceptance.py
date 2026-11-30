@@ -59,9 +59,9 @@ def c_items(checks: list, c: dict, which: str, parameters: parameter_models.Chec
          f">= {p.minimum_board_extent_m:g}（太小则量不准尺度）", failure="UNAVAILABLE", code='trajectory.extent', required=True)
 
 
-def rot_angle_deg(qa, qb) -> float:
+def rot_angle_deg(quat_a, quat_b) -> float:
     from scipy.spatial.transform import Rotation as Rot
-    return float(np.degrees((Rot.from_quat(qa).inv() * Rot.from_quat(qb)).magnitude()))
+    return float(np.degrees((Rot.from_quat(quat_a).inv() * Rot.from_quat(quat_b)).magnitude()))
 
 def solver_fit_items(checks: list, stage: str, metrics: dict, minimum_corners: float, maximum_reprojection_px: float) -> None:
     """Corner count and reprojection error of one Basalt solve (fields: basalt.last_reprojection)."""
@@ -92,7 +92,7 @@ def assess_intrinsics(result: IntrinsicsResult, reference: dict | None, paramete
     p = parameters
     checks = []
     kb4, sample = result.kb4, reference
-    solver_fit_items(checks, "A", result.solver_metrics, p.intrinsics_minimum_corners, p.intrinsics_reprojection_px)
+    solver_fit_items(checks, "A", result.solver_metrics, p.intrinsics_minimum_corners, p.intrinsics_mean_reprojection_px)
     ab = result.board_metrics
     coverage_items(checks, ab, p.intrinsics_minimum_reach)
     item(checks, "A 段：能认出标定板的帧占比；相机到板的距离 (m)",
@@ -113,7 +113,7 @@ def assess_camera_imu(result: CameraImuResult, imu_metrics: dict, reference: dic
     p = parameters
     checks = []
     new, sample = result.parameters, reference
-    solver_fit_items(checks, "B", result.solver_metrics, p.camera_imu_minimum_corners, p.camera_imu_reprojection_px)
+    solver_fit_items(checks, "B", result.solver_metrics, p.camera_imu_minimum_corners, p.camera_imu_mean_reprojection_px)
     gy = imu_metrics["gyro_norm_p95_rad_s"]
     item(checks, "B 段：转动快慢（角速度的 95 分位，rad/s）", gy, gy >= p.minimum_gyro_p95_rad_s,
          f">= {p.minimum_gyro_p95_rad_s:g}（太小说明动作不够）", code='camera_imu.excitation')

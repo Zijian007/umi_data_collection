@@ -1,4 +1,13 @@
-"""场景与独立图共用的海报因子；从原场景实现提取，保留解析 Jacobian。"""
+"""场景与联合 VIO 图共用的视觉因子；统一采用 GTSAM Pose3 右乘扰动约定。
+
+覆盖四类视觉几何因子：
+1. `add_natural_track_factors()` / `natural_track_error()`：稀疏自然特征点批量重投影因子与解析雅可比。
+2. `add_tag_factors()`：海报角点批量重投影因子，支持可选环境镜头旋转微调。
+3. `add_tag_depth_barrier_factors()` / `depth_barrier_and_jacobians()`：训练帧平滑单侧深度屏障，防穿面且不泄露留出像素。
+4. `add_base_tag_self_factor()` / `add_cross_base_tag_factor()`：基座标签自身安装约束与跨手耦合因子（伴随矩阵搬运）。
+
+注：KB4 模型下优先调用原生 C++ 扩展 `_umi_gtsam_factors`（`setup/trajectory/gtsam/`），缺失时透明回退至本文件 Python `CustomFactor`。
+"""
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -11,7 +20,7 @@ from umi.perception.poster.geometry import (
     skew_batch,
     tag_camera_points,
     tag_pose_jacobians,
-    transform,
+    transform_points,
 )
 from umi.perception.poster.quality import corner_sigma_px
 
@@ -151,33 +160,11 @@ def rear_rotation_error(state, pose_key, board_key, seat_key, base_ext, corners,
 
 def add_rear_seat(graph, values, rear_key, parameters):
     import gtsam
-    if parameters.tag_rear_rotation_refinement_enabled:
+    refinement = parameters.rear_rotation_refinement
+    if refinement.enabled:
         values.insert(rear_key, gtsam.Rot3())
         graph.add(gtsam.PriorFactorRot3(rear_key, gtsam.Rot3(),
-            gtsam.noiseModel.Isotropic.Sigma(3, parameters.tag_rear_rotation_prior_sigma_rad)))
-
-
-def _per_tag_huber_error(project, sigmas, threshold):
-    """Use one Huber weight per whitened 8-vector with batched projection.
-
-    For s = ||r|| and w = min(1, k/s), 2*Huber(s) = w*s² + k*max(s-k, 0).
-    The extra scalar per tag accounts for the cost offset. During a GTSAM
-    linearization the IRLS weights and offsets are frozen, so the normal
-    equations match independent native Robust(Huber) factors.
-    """
-    def error(factor, state, jacobians):
-        blocks = None if jacobians is None else [None] * len(jacobians)
-        whitened = (project(factor, state, blocks) / sigmas).reshape(-1, 8)
-        norms = np.linalg.norm(whitened, axis=1)
-        sqrt_weight = np.sqrt(threshold / np.maximum(norms, threshold))
-        if blocks is not None:
-            scale = np.repeat(sqrt_weight, 8) / sigmas
-            for index, block in enumerate(blocks):
-                jacobians[index] = np.vstack((scale[:, None] * block,
-                                              np.zeros((len(norms), block.shape[1]))))
-        offset = np.sqrt(threshold * np.maximum(norms - threshold, 0.0))
-        return np.concatenate(((sqrt_weight[:, None] * whitened).ravel(), offset))
-    return error
+            gtsam.noiseModel.Isotropic.Sigma(3, refinement.prior_sigma_rad)))
 
 
 def _tag_rows_by_node(tag_indices):
@@ -188,12 +175,11 @@ def _tag_rows_by_node(tag_indices):
 
 
 def add_tag_factors(graph, *, pose_key, board_key, rear_key, base_ext, model, points, pixels,
-                    tag_indices, parameters, per_tag_huber=False, native=None):
+                    tag_indices, parameters, native=None):
     import gtsam
-    enabled = parameters.tag_rear_rotation_refinement_enabled
+    enabled = parameters.rear_rotation_refinement.enabled
     corner_factor = getattr(native, 'PosterCornerFactor', None) if type(model) is Kb4Model else None
     intrinsics = _kb4_intrinsics(model) if corner_factor is not None else None
-    native_per_tag = getattr(corner_factor, 'per_tag_huber', None)
     points, pixels = np.asarray(points), np.asarray(pixels)
     # A frame usually contains several board tags.  They share one pose key,
     # so one small factor per frame batch avoids entering the Python callback
@@ -209,16 +195,12 @@ def add_tag_factors(graph, *, pose_key, board_key, rear_key, base_ext, model, po
             observed = pixels[rows].reshape(-1, 2)
             sigmas = np.repeat(corner_sigma_px(observed, model, parameters), 2)
 
-            if per_tag_huber and native_per_tag is not None:
-                graph.add(native_per_tag(keys, base_ext, intrinsics, corners, observed, sigmas, parameters.tag_huber))
+            noise = gtsam.noiseModel.Robust.Create(
+                gtsam.noiseModel.mEstimator.Huber.Create(parameters.corners.huber),
+                gtsam.noiseModel.Diagonal.Sigmas(sigmas))
+            if corner_factor is not None:
+                graph.add(corner_factor(noise, keys, base_ext, intrinsics, corners, observed))
                 continue
-            if not per_tag_huber:
-                noise = gtsam.noiseModel.Robust.Create(
-                    gtsam.noiseModel.mEstimator.Huber.Create(parameters.tag_huber),
-                    gtsam.noiseModel.Diagonal.Sigmas(sigmas))
-                if corner_factor is not None:
-                    graph.add(corner_factor(noise, keys, base_ext, intrinsics, corners, observed))
-                    continue
 
             def error(factor, state, jacobians, corners=corners, observed=observed, body_key=body_key):
                 if enabled and jacobians is not None:
@@ -240,9 +222,6 @@ def add_tag_factors(graph, *, pose_key, board_key, rear_key, base_ext, model, po
                     body, board, base_ext, corners, observed, model)
                 return residual
 
-            if per_tag_huber:
-                error = _per_tag_huber_error(error, sigmas, parameters.tag_huber)
-                noise = gtsam.noiseModel.Unit.Create(len(sigmas) + len(rows))
             graph.add(gtsam.CustomFactor(noise, keys, error))
 
 
@@ -310,15 +289,15 @@ def _base_tag_noise(pixels, model, parameters):
     import gtsam
     sigma = corner_sigma_px(np.asarray(pixels, dtype=float), model, parameters['scene'])
     return gtsam.noiseModel.Robust.Create(
-        gtsam.noiseModel.mEstimator.Huber.Create(float(parameters['scene'].tag_huber)),
+        gtsam.noiseModel.mEstimator.Huber.Create(float(parameters['scene'].corners.huber)),
         gtsam.noiseModel.Diagonal.Sigmas(np.repeat(sigma, 2)))
 
 
 def base_tag_self_error(tag_pose, T_cam_imu, model, pixels, size_m):
     """Eight corner residuals and the analytic right-Pose3 mount Jacobian."""
     corners = base_tag_corners_m(size_m)
-    in_imu = transform(tag_pose.matrix(), corners)
-    in_camera = transform(T_cam_imu, in_imu)
+    in_imu = transform_points(tag_pose.matrix(), corners)
+    in_camera = transform_points(T_cam_imu, in_imu)
     projection = model.project_jacobian(in_camera)
     twist = np.concatenate((-skew_batch(corners),
                             np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
@@ -331,7 +310,7 @@ def cross_base_tag_error(observer_pose, owner_pose, tag_pose, T_cam_imu,
                          model, pixels, size_m):
     """Residual/Jacobians for observer, owner and rigid tag mount variables."""
     corners = base_tag_corners_m(size_m)
-    in_owner = transform(tag_pose.matrix(), corners)
+    in_owner = transform_points(tag_pose.matrix(), corners)
     residual, observer_jac, owner_jac = residual_and_jacobians(
         observer_pose.matrix(), owner_pose.matrix(), T_cam_imu, in_owner, pixels, model)
     # A right perturbation of the tag mount is the owner's right perturbation
@@ -386,7 +365,7 @@ def add_base_tag_prior(graph, values, tag_key, initial, *, rotation_sigma_rad,
 def solved_rear_extrinsic(optimized, rear_key, base_ext, parameters):
     final_ext = base_ext.copy()
     correction_deg = 0.
-    if parameters.tag_rear_rotation_refinement_enabled:
+    if parameters.rear_rotation_refinement.enabled:
         correction = optimized.atRot3(rear_key).matrix()
         final_ext[:3, :3] = correction @ base_ext[:3, :3]
         correction_deg = float(np.degrees(Rotation.from_matrix(correction).magnitude()))
@@ -394,11 +373,12 @@ def solved_rear_extrinsic(optimized, rear_key, base_ext, parameters):
 
 
 def rear_rotation_evidence(correction_deg, parameters):
-    evidence = dict(enabled=parameters.tag_rear_rotation_refinement_enabled,
-        prior_sigma_rad=parameters.tag_rear_rotation_prior_sigma_rad,
-        maximum_correction_deg=parameters.tag_rear_rotation_maximum_correction_deg,
+    refinement = parameters.rear_rotation_refinement
+    evidence = dict(enabled=refinement.enabled,
+        prior_sigma_rad=refinement.prior_sigma_rad,
+        maximum_correction_deg=refinement.maximum_correction_deg,
         correction_deg=correction_deg)
-    if not np.isfinite(correction_deg) or correction_deg > parameters.tag_rear_rotation_maximum_correction_deg:
+    if not np.isfinite(correction_deg) or correction_deg > refinement.maximum_correction_deg:
         raise PosterGeometryError(f'环境镜头旋转修正超限：{correction_deg:.3f} deg',
                                   metrics=dict(rear_rotation_refinement=evidence))
     return evidence

@@ -9,7 +9,7 @@ from pathlib import Path
 from ruamel.yaml.error import YAMLError
 
 from umi.config.loader import ALGORITHM_DIRECTORY, decode_dataclass
-from umi.infra.file_store import read_yaml
+from umi.infra.files import read_yaml
 
 # 同步记录使用算法配方标识核对缓存身份。
 AUDIO_SYNC_RECIPES = {

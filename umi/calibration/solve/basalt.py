@@ -19,7 +19,7 @@ SOLVER_MARKER = '=== UMI_SOLVER_START '
 def _latest_solver_section(text: str) -> str:
     """Return only the latest Basalt invocation in an append-only log.
 
-    B preparation and repeated ``--resume`` runs share one log file. Parsing
+    B preparation and repeated resumed runs share one log file. Parsing
     the whole file can otherwise pair the newest reprojection value with an
     image count from an older invocation.
     """
@@ -59,7 +59,7 @@ def _solver_progress(log: Path, role: str) -> None:
 
 def write_board(path: Path, grid: dict) -> Path:
     """Write the AprilGrid description the Basalt solvers read; same content on every call."""
-    from umi.infra.file_store import write_json
+    from umi.infra.files import write_json
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, grid)
     return path
@@ -99,7 +99,7 @@ def prepare_bag(dataset, execution, *, name, log_name, cancelled=None):
     label = f'{role} 求解数据准备' + ('（后台，与 A 并行）' if cancelled is not None else '')
     timings = {}
     with runtime.timed(timings, 'bag', label=label):
-        if runtime.run_logged(to_bag, log, cancelled=cancelled, cwd=runtime.REPO) != 0:
+        if runtime.run_calibration_command(to_bag, log, cancelled=cancelled, cwd=runtime.REPO) != 0:
             raise RuntimeError(f'转 bag 失败，见 {log}')
     return bag, dict(timings['bag'], background=cancelled is not None)
 
@@ -125,7 +125,7 @@ def _run_solver(tool, dataset, grid, execution, *, name, cache_name, log_name,
                '--result-path', output, '--cache-name', cache_name, *extra_args, '--no-gui']
     _mark_solver_start(log, name)
     with runtime.timed(execution.timings, name + '.solve', label=f'{role} 参数求解'):
-        code = runtime.run_logged(command, log, append=True,
+        code = runtime.run_calibration_command(command, log, append=True,
                                   progress=lambda: _solver_progress(log, role))
         if code != 0 or not (output / 'calibration.json').is_file():
             raise RuntimeError(f'Basalt 求解失败（退出码 {code}），见 {log}')

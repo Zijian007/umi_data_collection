@@ -17,7 +17,7 @@ from umi.devices import calibration_assets
 from umi.devices.calibration_assets import parse_basalt
 from umi.devices.x3 import factory_geometry as factory
 from umi.devices.x3 import factory_kb4
-from umi.infra.file_store import atomic_file
+from umi.infra.files import atomic_file
 from umi.infra.terminal import Console
 
 KIND = 'umi_rear_factory_fallback'

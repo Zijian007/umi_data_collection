@@ -75,14 +75,14 @@ def pnp_from_detections(dets: dict, kb4: Kb4, pts3d: dict, *, parameters: parame
     if not cands:
         return None
 
-    def _err(rv, tv, o, m):
-        proj, _ = cv2.projectPoints(o, rv, tv, np.eye(3), None)
-        return np.linalg.norm(proj.reshape(-1, 2) - m, axis=1)
+    def _reprojection_errors(rotvec, translation, object_points, observed_pixels):
+        projected, _ = cv2.projectPoints(object_points, rotvec, translation, np.eye(3), None)
+        return np.linalg.norm(projected.reshape(-1, 2) - observed_pixels, axis=1)
 
-    rvec, tvec = min(cands, key=lambda c: float(np.sqrt(np.mean(_err(c[0], c[1], objk, n) ** 2))))
+    rvec, tvec = min(cands, key=lambda c: float(np.sqrt(np.mean(_reprojection_errors(c[0], c[1], objk, n) ** 2))))
     inl = np.ones(len(objk), bool)
     for _ in range(parameters.refinement_iterations):
-        inl = _err(rvec, tvec, objk, n) < inlier_thresh
+        inl = _reprojection_errors(rvec, tvec, objk, n) < inlier_thresh
         if inl.sum() < 4 * min_tags // 2:
             return None
         ok, rvec, tvec = cv2.solvePnP(objk[inl], n[inl], np.eye(3), None, flags=cv2.SOLVEPNP_SQPNP)

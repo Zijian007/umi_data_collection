@@ -148,7 +148,7 @@ def front_tracked(frames_csv: Path, n: int) -> np.ndarray:
     return ok
 
 
-def evaluate_notes(summary: dict, parameters: parameter_models.NoteParameters) -> list[str]:
+def evaluate_notes(summary: dict, parameters: parameter_models.SegmentEngineWarningParameters) -> list[str]:
     """Re-evaluable explanation rules; all required measurements are in summary."""
     notes = []
     evidence = summary['quality_evidence']
@@ -162,9 +162,9 @@ def evaluate_notes(summary: dict, parameters: parameter_models.NoteParameters) -
             notes.append('Position support comes from the environment poster and IMU.')
         else:
             notes.append('No frame got a position from the camera map: the trajectory is IMU-only and not usable.')
-    elif full < parameters.minimum_full_fraction:
+    elif full < parameters.minimum_localized_fraction:
         notes.append('Camera-map position coverage is %.1f%%, below the configured %.1f%%; treat the trajectory with care.'
-                     % (100 * full, 100 * parameters.minimum_full_fraction))
+                     % (100 * full, 100 * parameters.minimum_localized_fraction))
     if has_full and lead > parameters.maximum_leading_imu_s:
         notes.append('The camera map only starts to hold after %.1f s; the part before it is IMU-bridged.' % lead)
     if tracked and tracked[1] and tracked[0] / tracked[1] < parameters.minimum_mapping_fraction:
@@ -212,3 +212,67 @@ def residual_summary(errors):
     return dict(count=len(errors), rms_px=float(np.sqrt(np.mean(errors ** 2))),
                 median_px=float(np.median(errors)), p95_px=float(np.percentile(errors, 95)),
                 maximum_px=float(np.max(errors)))
+
+
+def assess_reconstruction(attempt_diagnostics: dict, video_times_s: np.ndarray,
+                          parameters: parameter_models.SegmentEngineRetryParameters,
+                          poster_parameters: parameter_models.SharedPosterParameters, *,
+                          tag_fusion_enabled: bool = False,
+                          maximum_position_support_gap_s: float | None = None,
+                          require_poster_support: bool = False) -> dict:
+    """Apply the segment retry and acceptance rules to numerical evidence."""
+    lens = attempt_diagnostics.get('init_lens')
+    if lens != 'rear':
+        lens = 'front'
+    chains = (attempt_diagnostics.get('chains') or {}).get(lens, [])
+    full = [c for c in chains if c[1] == 'full']
+    grouped = (attempt_diagnostics.get('params', {}).get('chain_groups') or {}).get(lens, {})
+    placements = max(1, len(full) - len(grouped))
+    n = max(1, int(attempt_diagnostics.get('frames') or 1))
+    full_fraction = sum(int(c[0][1]) - int(c[0][0]) + 1 for c in full) / n
+    support = {}
+    poster_failure = None
+    basis = 'natural_visual'
+    coverage_passed = full_fraction >= parameters.target_localized_fraction
+    max_gap_s = (poster_parameters.acceptance.maximum_position_support_gap_s
+                 if maximum_position_support_gap_s is None else maximum_position_support_gap_s)
+    minimum_frames = poster_parameters.detection.minimum_pose_observation_times
+    poster = attempt_diagnostics.get('environment_poster') or {}
+    use_poster_for_retry = (parameters.use_poster_position_support and tag_fusion_enabled
+                            and poster.get('status') == 'fused'
+                            and 'position_support_video_times_s' in poster and 'observation_video_times_s' in poster)
+    if require_poster_support or use_poster_for_retry:
+        times = video_times_s
+        if len(times) != n or len(times) < 2 or not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
+            raise ValueError('轨迹与位置支持证据的时间轴不一致')
+        if require_poster_support:
+            front_chains = (attempt_diagnostics.get('chains') or {}).get('front', [])
+            visual = frame_constraints({'chains': {'front': front_chains}}, n) == 'full'
+            support, poster_failure = assess_required_poster_support(times, visual, poster,
+                minimum_frames=minimum_frames,
+                maximum_gap_s=max_gap_s)
+        else:
+            visual = frame_constraints(attempt_diagnostics, n) == 'full'
+            support = position_support_summary(times, visual, poster)
+        if use_poster_for_retry and support.get('poster_supported_frames', 0) >= minimum_frames:
+            basis = 'visual_and_poster'
+            coverage_passed = support['maximum_position_support_gap_s'] <= max_gap_s
+    scale = attempt_diagnostics.get('scale_consistency')
+    # With a fixed metric layout and qualified poster support there may be no
+    # ORB map scale to check. Any estimated map scale still uses the same guard.
+    poster_coverage_passed = (poster_failure is None if require_poster_support
+                              else basis == 'visual_and_poster' and coverage_passed)
+    metric_poster_only = (attempt_diagnostics.get('init_lens') == 'poster'
+                          and (attempt_diagnostics.get('poster_initialization') or {}).get('status') == 'accepted'
+                          and poster_coverage_passed and not full
+                          and isinstance(scale, dict) and scale.get('status') == 'unavailable' and scale.get('segments') == [])
+    failure = poster_failure or (None if metric_poster_only else scale_failure(scale, parameters.maximum_scale_change_ratio))
+    quality = dict(placements=placements, full_fraction=round(full_fraction, 4),
+        coverage_basis=basis, position_coverage_passed=coverage_passed, **support,
+        scale_consistency=scale, usable=failure is None,
+        suspicious=bool(failure or placements > parameters.maximum_placements or not coverage_passed))
+    if require_poster_support:
+        quality['poster_acceptance_passed'] = poster_coverage_passed
+    if failure:
+        quality.update(reason=failure, failed_stage='重建质量检查')
+    return quality

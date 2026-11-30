@@ -7,24 +7,27 @@ import shutil
 import time
 import traceback
 import uuid
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import locked as storage_lock
-from umi.infra.file_store import write_json
+from umi.infra.cache import recompute_when_forced
+from umi.infra.execution import ProcessingError
+from umi.infra.files import locked as storage_lock
+from umi.infra.files import write_json
 from umi.infra.terminal import Console
-from umi.perception import runtime
-from umi.perception.models import ProcessingError
-from umi.reconstruction import mapping
-from umi.scene import cleanup
+from umi.perception.orb.slam import validate_engines
+from umi.reconstruction import orb_mapping as mapping
+from umi.store import retention
 from umi.scene.errors import MapBuildQualityError
-from umi.scene.inputs import recordings
+from umi.devices import camera_selection
+from umi.scene.task.inputs import prepare as recordings
 from umi.scene.maps import versions as repository
-from umi.store.cache import MAP_CAMERA_ASSETS, CacheAudit, StageCache, map_camera_identity, map_reuse_key
-from umi.store.models import BuildSceneResult, Scene
-from umi.store.result_io import artifact_hashes, recording_identity
+from umi.store.cache import CacheAudit, StageCache
+from umi.scene.models import BuildSceneResult
+from umi.scene.models import Scene
+from umi.store.task_results import recording_identity
 
 console = Console('场景')
 
@@ -44,14 +47,14 @@ def cleanup_work(path: Path, keep: bool) -> None:
 
 
 def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: Path,
-                                         input_identity: dict, *, force: bool) -> tuple[Scene, dict]:
+                                         input_identity: dict) -> tuple[Scene, dict]:
     """Freeze environment-poster detections used by the map solve.
 
     Gripper-tag measurements are task-time data and stay in the episode
     pipeline. This stage only handles the fixed environment poster observed by
     cameras that have a calibrated rear lens.
     """
-    if not scene.parameters.tag_mapping_enabled:
+    if not scene.parameters.backends.scene_map.poster.tag_mapping_enabled:
         return scene, {}
 
     from umi.perception.poster import detection as environment_tags
@@ -69,7 +72,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
     poster_data = {}
     for arm, camera in cameras.items():
         if 'rear' not in camera.measurements:
-            if scene.parameters.tag_mapping_scale_enabled:
+            if scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled:
                 raise ValueError('海报尺度修正需要环境镜头完整标定')
             continue
         recording_hash = input_identity['recordings'][arm]['sha256']
@@ -80,10 +83,9 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
                 border_bits=board.border_bits,
                 ids=board.ids,
                 dictionary=board.dictionary,
-                minimum_side_px=scene.parameters.tag_minimum_side_px,
+                minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px,
             ),
             layout=board,
-            force=force,
             progress=console.write,
         )
         snapshot = map_dir / 'environment_tags' / arm
@@ -98,11 +100,11 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
 def mapping_inputs(scene: Scene, cameras: dict) -> dict:
     """建图复用的完整输入身份；批次记录中的 map 不是跳过此检查的依据。"""
     identity = dict(
-        definition=mapping.definition(scene),
+        definition=repository.definition(scene),
         recordings=_recording_hashes(scene),
-        cameras={arm: map_camera_identity(camera) for arm, camera in cameras.items()},
+        cameras={arm: repository.map_camera_identity(camera) for arm, camera in cameras.items()},
     )
-    identity['reuse_key'] = map_reuse_key(identity)
+    identity['reuse_key'] = repository.map_reuse_key(identity)
     return identity
 
 
@@ -112,12 +114,18 @@ def _build_maps_with_retries(scene: Scene, prepared_recordings: dict, work_dir: 
     """Build candidate maps and stop only when retry evidence is exhausted."""
     errors = []
     quality_only = True
-    for attempt in range(1, scene.trajectory.values.retry.max_tries + 1):
+    max_tries = scene.parameters.segment_engine.retry.maximum_tries
+    poster_policy = scene.parameters.backends.scene_map.poster
+    for attempt in range(1, max_tries + 1):
         try:
             maps = mapping.build_maps(
-                scene,
                 prepared_recordings,
                 work_dir / f'try_{attempt}',
+                mode=scene.mode,
+                reference=scene.reference_arm,
+                placement=scene.parameters,
+                poster_scale=(scene.parameters if poster_policy.tag_mapping_enabled else None),
+                apply_poster_scale=poster_policy.tag_mapping_scale_enabled,
                 cache=cache,
                 refresh=attempt > 1,
                 poster_data=poster_data,
@@ -157,7 +165,7 @@ def _build_maps_with_retries(scene: Scene, prepared_recordings: dict, work_dir: 
             console.write(
                 str(error),
                 attempt=attempt,
-                state='重试' if attempt < scene.trajectory.values.retry.max_tries else '失败',
+                state='重试' if attempt < max_tries else '失败',
             )
     retry_report['stop_reason'] = 'attempt_limit'
     error_type = MapBuildQualityError if quality_only else ValueError
@@ -172,7 +180,7 @@ def _freeze_and_publish_map(scene: Scene, maps, map_dir: Path, version: str,
     with cache.measure('freeze', '冻结地图并生成展示数据'):
         frozen, display = mapping.freeze_maps(maps, map_dir)
         write_json(map_dir / 'map.json', display)
-        assets = artifact_hashes(map_dir, ('maps', 'devices', 'environment_tags'))
+        assets = artifact_identity.artifact_hashes(map_dir, ('maps', 'devices', 'environment_tags'))
         assets['map.json'] = artifact_identity.file_hash(map_dir / 'map.json')
 
     manifest = dict(
@@ -200,8 +208,8 @@ def _freeze_and_publish_map(scene: Scene, maps, map_dir: Path, version: str,
         timings=cache.timings,
         cache_audit=map_cache_audit.snapshot(),
         retry=retry_report,
-        parameters=asdict(scene.parameters),
-        trajectory_parameters=scene.trajectory.snapshot(),
+        reconstruction_parameters=scene.parameters.public_dict(for_scene=True),
+        parameter_sources=list(scene.parameter_sources),
         actual_error='not_measured',
     )
     if map_epoch is not None:
@@ -239,14 +247,15 @@ def _freeze_and_publish_map(scene: Scene, maps, map_dir: Path, version: str,
     return manifest
 
 
+@recompute_when_forced
 def build_version(scene: Scene, *, force=False, keep_work=False, cores='', dry_run=False,
                  map_epoch: str | None = None) -> BuildSceneResult:
     if not scene.recordings:
         raise ValueError('尚未登记建图录像，请将原片放入批次 mapping/；dual 使用 mapping/left/、right/')
     cameras = recordings.select_cameras(scene.recordings, scene, scene.recording_serials)
-    if scene.parameters.tag_mapping_scale_enabled and any('rear' not in camera.measurements for camera in cameras.values()):
+    if scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled and any('rear' not in camera.measurements for camera in cameras.values()):
         raise ValueError('海报尺度修正需要建图设备的环境镜头完整标定')
-    runtime.validate_engines(dict(os.environ))
+    validate_engines(dict(os.environ))
 
     # 计算全局输入指纹（录像 + 标定 + 代码 + 算法引擎），用于幂等复用与安全防篡改
     input_identity = mapping_inputs(scene, cameras)
@@ -268,21 +277,22 @@ def build_version(scene: Scene, *, force=False, keep_work=False, cores='', dry_r
         work_dir = map_dir / 'work'
         started, started_at = time.monotonic(), time.time()
         map_cache_audit = CacheAudit()
-        cache = StageCache(scene.map_root / 'cache', force=force,
-                              audit=map_cache_audit)
-        retry_report = dict(maximum_attempts=scene.trajectory.values.retry.max_tries,
+        cache = StageCache(scene.map_root / 'cache', audit=map_cache_audit)
+        retry_report = dict(maximum_attempts=scene.parameters.segment_engine.retry.maximum_tries,
                             stop_reason='not_started', attempts=[])
 
         try:
-            cameras = recordings.snapshot_cameras(cameras, map_dir, only=MAP_CAMERA_ASSETS)
-            if {arm: map_camera_identity(camera) for arm, camera in cameras.items()} != input_identity['cameras']:
+            cameras = camera_selection.snapshot_cameras(cameras, map_dir, only=repository.MAP_CAMERA_ASSETS)
+            if {arm: repository.map_camera_identity(camera) for arm, camera in cameras.items()} != input_identity['cameras']:
                 raise ValueError('建图相机资产在读取与冻结之间发生变化，请重新运行')
             scene, poster_data = _freeze_environment_tag_observations(
-                scene, cameras, map_dir, input_identity, force=force)
+                scene, cameras, map_dir, input_identity)
             # --- Step 1: 准备建图录像与相机参数 ---
             console.write('准备建图录像与实测相机参数', step=(1, 3))
             prepared_recordings = {
-                arm: recordings.prepare_recording(video, cameras[arm], scene, work_dir / arm, cores=cores, cache=cache)
+                arm: recordings.prepare_recording(video, cameras[arm], scene.parameters, work_dir / arm,
+                                             cores=cores, cache=cache,
+                                             require_slam=scene.reconstruction_mode not in ('auto', 'poster_vio'))
                 for arm, video in scene.recordings.items()
             }
 
@@ -318,7 +328,7 @@ def build_version(scene: Scene, *, force=False, keep_work=False, cores='', dry_r
             raise
 
         cleanup_work(work_dir, keep_work)
-        removal = cleanup.Removal()
-        cleanup.prune_cache(scene.map_root / 'cache', removal, used_since=started_at)
-        cleanup.report(removal)
+        removal = retention.Removal()
+        retention.prune_cache(scene.map_root / 'cache', removal, used_since=started_at)
+        retention.report(removal)
         return dict(status='ok', version=version, frame_id=manifest['frame_id'], output=str(map_dir))

@@ -1,5 +1,5 @@
-# 录像准备、共享算法、逐段引擎和夹爪测量的默认值。
-# 各场景后端的默认值放在同目录的同名文件，独立录像入口选项在 ../segment.yaml。
+# 录像准备、共享算法、逐段引擎、独立录像入口与夹爪测量的默认值。
+# 各场景后端的默认值放在同目录的同名文件。
 # sigma 表示标准差，协方差另有注明。
 schema_version: 4  # 公开配置文件版本。
 
@@ -34,7 +34,7 @@ recording:
     keep_audio: false  # true=保留原片已有音轨（AAC）；无音轨不会伪造。
     audio_bitrate_kbps: 128  # 保留音轨时的 AAC 目标码率，单位 kbps；正整数。
 
-# 多个后端或内部逐段引擎复用的观测模型与数值设置。
+# 多个后端及本地 ORB 重建复用的观测模型与数值设置。
 shared:
   # ORB 提取和标签辅助初始化；VIO 开启 front_map 时也会运行 ORB。
   orb:
@@ -125,27 +125,17 @@ shared:
       prior_sigma_rad: 0.2  # 零均值旋转先验强度，单位 rad；实验默认值，不代替标定精度测量。
       maximum_correction_deg: 5.0  # 修正角超限则拒绝融合，不裁剪后发布，单位 deg。
 
-# 逐段引擎的地图尺度与放置模型、重建选轮和诊断。供独立录像、回退和标定 C 等路径复用。
+# 本地 ORB 重建的地图尺度与放置模型、重建选轮和诊断。供独立录像、回退和标定 C 等路径复用。
 segment_engine:
-  orb:
-    gyro_aided_mapping: true  # 首遍建图启用曝光间陀螺仪旋转预测、验收与恢复。
   chains:
     group_scale_ratio: 1.25  # 尺度分组倍率；0 或 1 不分组，否则必须 >1。
-  segments:
-    duration_s: 0.0  # 分段时长，单位 s；0 表示整条链一个分段。
-    continuity_log_scale_sigma: 0.03  # 相邻分段 log(scale) 差的标准差，无量纲；0.03 约 3%。
-    continuity_rotation_sigma_deg: 0.3  # 相邻分段旋转连续性标准差，单位 deg。
-    continuity_position_sigma_m: 0.002  # 相邻分段边界位置连续性标准差，单位 m。
   dual_lens:
     minimum_common_frames: 10  # 两镜头共同位置帧数下限；单镜头不使用。
     maximum_rms_m: 0.05  # 另一镜头对齐后的位置 RMS 上限，单位 m；超过只保留旋转约束。
     maximum_rotation_deg: 1.0  # 另一镜头旋转差中位数上限，单位 deg；超过整条链不参与融合。
   visual:
-    adaptive_sigma: true  # true=按各镜头对齐 RMS 放大较差镜头的位置 sigma（按镜头整体调权）。
-    map_residual: true  # true=在地图坐标计算位置残差；false=在米制世界坐标计算。
     huber: 1.345  # 视觉残差 Huber 阈值，作用于归一化残差，无量纲。
   lever:
-    optimize_front: false  # true=围绕标定初值优化工作镜头杆臂，不回写标定资产；环境镜头参与位置融合时总会优化。
     sigma_m: 0.01  # 可优化杆臂的初值先验标准差，单位 m。
   placement_priors:
     scale_sigma: 0.5  # 每条位置链首段 log(scale) 初值标准差，无量纲；不是 50% 误差上限。
@@ -169,8 +159,12 @@ segment_engine:
 # 独立验收夹爪标签中心距和开口宽度。
 measurements:
   gripper_tags:
-    # 可选 roi_px: [left, top, right, bottom]。省略时读取 operations/gripper_tag_detection.yaml。
-    verified_gap_recovery: true  # 用原片增强及双向模板补检超限长缺口，并有界补检短缺口；批次可在 collection.yaml 覆盖。
+    roi_px: [600, 980, 1350, 1250]  # 原始工作镜头半幅 LEFT TOP RIGHT BOTTOM，单位 px；可用 --expert-config 覆盖。
+    full_search_interval: 30  # 每隔多少个输出帧执行一次全 ROI 搜索，正整数。
+    candidate_limit: 96  # 单帧完整检测最多保留的候选区域数，正整数。
+    recovery_candidate_limit: 16  # 补检阶段单帧最多放大的候选区域数，正整数。
+    recovery_batch_size: 32  # 常规补检窗口大小，也是每手额外复查的短缺口帧数上限，正整数。
+    verified_gap_recovery: true  # 用原片增强及双向模板补检超限长缺口，并有界补检短缺口；可用 --expert-config 覆盖。
     maximum_reprojection_error_px: 2.0  # 标签角点重投影 RMS 上限，单位 px。
     maximum_center_ambiguity_mm: 2.0  # 平面两解重投影误差相近时，中心距离超过此值则拒绝该测量，单位 mm。
     minimum_valid_fraction: 0.5  # 有效中心距帧的最低比例，(0, 1]。

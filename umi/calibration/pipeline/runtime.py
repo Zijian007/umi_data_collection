@@ -12,6 +12,7 @@ from pathlib import Path
 
 from umi.config import operational_settings as settings
 from umi.infra.paths import PROJECT_ROOT, SETUP_ROOT, deps_root
+from umi.infra.execution import run_to_log
 from umi.infra.terminal import Console
 
 REPO = PROJECT_ROOT
@@ -66,7 +67,7 @@ def timed(timings: dict, name: str, *, label: str | None = None):
             console.write(f'{label}；耗时 {elapsed:.1f} 秒', state=state)
 
 
-def run_logged(command: list, log: Path, environment: dict | None = None, cwd: Path | None = None, *,
+def run_calibration_command(command: list, log: Path, environment: dict | None = None, cwd: Path | None = None, *,
                append: bool = False, cancelled=None, progress=None,
                progress_interval_s: float = 30.0) -> int:
     """Run a child while retaining its complete log.
@@ -77,38 +78,29 @@ def run_logged(command: list, log: Path, environment: dict | None = None, cwd: P
     """
     environment = settings.child_environment(environment)
     log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a" if append else "w", encoding="utf-8") as output:
-        output.write("$ " + " ".join(map(str, command)) + "\n")
-        output.flush()
-        if cancelled is None and progress is None:
-            return subprocess.run(list(map(str, command)), stdout=output, stderr=subprocess.STDOUT, env=environment, cwd=cwd).returncode
+    command = list(map(str, command))
+    interval_s = max(0.1, float(progress_interval_s)) if progress is not None else None
+    next_progress = None
+
+    def monitor():
+        nonlocal next_progress
         if cancelled is not None and cancelled.is_set():
             raise CancelledError('后台命令已取消')
-        with subprocess.Popen(list(map(str, command)), stdout=output, stderr=subprocess.STDOUT,
-                              env=environment, cwd=cwd) as process:
+        if interval_s is None:
+            return
+        if next_progress is None:
+            next_progress = time.monotonic() + interval_s
+        elif time.monotonic() >= next_progress:
             try:
-                next_progress = time.monotonic() + max(0.1, float(progress_interval_s))
-                while True:
-                    if cancelled is not None and cancelled.is_set():
-                        raise CancelledError('后台命令已取消')
-                    if progress is not None and time.monotonic() >= next_progress:
-                        try:
-                            progress()
-                        except Exception:
-                            # A diagnostic callback must never change the solver result.
-                            pass
-                        next_progress = time.monotonic() + max(0.1, float(progress_interval_s))
-                    code = process.poll()
-                    if code is not None:
-                        return code
-                    try:
-                        process.wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        continue
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait()
+                progress()
+            except Exception:
+                # A diagnostic callback must never change the solver result.
+                pass
+            next_progress = time.monotonic() + interval_s
+
+    return run_to_log(command, log, environment=environment, cwd=cwd, append=append,
+                      header='$ ' + ' '.join(command) + '\n',
+                      monitor=monitor if cancelled is not None or progress is not None else None)
 
 
 def pin_cores(cores: str | None) -> bool:

@@ -39,18 +39,14 @@ FIELD_FIRST_FRAME_TS_MS = 36    # same value in milliseconds (cross-check only)
 FIELD_GYRO_CFG_INFO = 65        # nested {1: acc_range_g, 2: gyro_range_dps}
 
 
-def parse_trailer(path: Path, max_records: int = 64, gyro_parser=None) -> dict:
-    """Parse the private trailer.
+def parse_trailer(path: Path, max_records: int = 64) -> dict:
+    """Locate the private trailer's records without reading their payloads.
 
     Returns ``{"present": False}`` when the magic is absent, otherwise
-    ``{"present": True, "trailer_size", "version", "records": [...], "gyro": ...}`` where each
+    ``{"present": True, "trailer_size", "version", "records": [...]}`` where each
     record carries ``id``, ``name``, ``format``, ``size`` and ``offset`` (the absolute offset of the
     record payload in the file).
 
-    ``gyro_parser`` decodes the gyro record payload; it defaults to
-    :func:`umi.devices.x3.imu_reader.parse_gyro` (imported lazily so the container reader has no
-    module-level dependency on the IMU decoder).  Pass ``gyro_parser=False`` to skip gyro decoding
-    entirely and only map the record layout.
     """
     path = Path(path)
     size_total = path.stat().st_size
@@ -63,10 +59,7 @@ def parse_trailer(path: Path, max_records: int = 64, gyro_parser=None) -> dict:
         trailer_size = struct.unpack("<I", header[32:36])[0]
         version = struct.unpack("<I", header[36:40])[0]
         out: dict = {"present": True, "trailer_size": trailer_size, "version": version,
-                     "records": [], "gyro": None}
-
-        if gyro_parser is None:
-            from umi.devices.x3.imu_reader import parse_gyro as gyro_parser
+                     "records": []}
 
         # records run from just before the trailer header towards the start of the file
         cursor = size_total - 72
@@ -83,9 +76,6 @@ def parse_trailer(path: Path, max_records: int = 64, gyro_parser=None) -> dict:
             data_off = cursor - 6 - rec_size
             rec = {"id": id_b, "name": RECORD_NAMES.get(id_b, f"unknown_{id_b}"),
                    "format": fmt_b, "size": rec_size, "offset": data_off}
-            if id_b == RECORD_GYRO and out["gyro"] is None and gyro_parser is not False:
-                f.seek(data_off)
-                out["gyro"] = gyro_parser(f.read(rec_size))
             out["records"].append(rec)
             cursor = data_off
         return out
@@ -174,7 +164,7 @@ def parse_metadata_record(metadata_record_bytes: bytes) -> dict:
 
 def read_metadata(path: Path, trailer: dict | None = None) -> dict:
     """Read and decode the metadata record of ``path``.  Returns ``{}`` when there is none."""
-    trailer = trailer if trailer is not None else parse_trailer(path, gyro_parser=False)
+    trailer = trailer if trailer is not None else parse_trailer(path)
     recs = records_by_id(trailer)
     if RECORD_METADATA not in recs:
         return {}

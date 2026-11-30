@@ -52,12 +52,13 @@ from umi.devices.x3 import factory_geometry as optical
 from umi.devices.x3 import factory_kb4 as fit
 from umi.devices.x3.factory_geometry import Kb4Model, Mei
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import locked, read_yaml, write_json, write_yaml
+from umi.infra.files import locked, read_yaml, write_json, write_yaml
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batches
 from umi.scene.collection import kit as batches_kit
 from umi.scene.collection import kit as kit_inputs
-from umi.scene.inputs import recordings as camera_assets
+from umi.devices import camera_selection
+from umi.scene.task.inputs import prepare as camera_assets
 from umi.scene.maps import versions as map_repository
 
 """Peripheral workflow regressions; no camera recordings or solver execution required."""
@@ -71,8 +72,11 @@ class DeviceCommandTests(unittest.TestCase):
 
     def test_install_flags_map_to_explicit_device_parameters(self):
         with patch.object(devices, 'install', return_value=0) as install:
-            self.assertEqual(calib_cli.main(['install', '/result', '--serial', 'camera', '--force']), 0)
+            self.assertEqual(calib_cli.main(['install', '/result', '--serial', 'camera', '--allow-rejected']), 0)
             install.assert_called_once_with(Path('/result'), force=True, camera_serial='camera')
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            calib_cli.main(['install', '/result', '--force'])
+        self.assertEqual(error.exception.code, 2)
 
     def test_install_dispatches_front_or_rear_from_one_public_entrypoint(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +210,7 @@ class FullWorkflowTests(unittest.TestCase):
         args = Namespace(config=None, dry_run=False, folder=folder, a=folder / "A.insv", b=folder / "B.insv",
                          c=folder / "C.insv", d=folder / "D.insv", out=str(root / "out"),
                          force=False, cores=None, tag_size_mm=24.0,
-                         keep_work=False, install=False, compare_sample=False, workers=1)
+                         keep_work=False, install=False, workers=1)
         for stage in "ABCD":
             (folder / f"{stage}.insv").write_bytes(b"recording")
         commands = []
@@ -218,7 +222,7 @@ class FullWorkflowTests(unittest.TestCase):
             if video.stem == fail_recording:
                 raise RuntimeError("unreadable recording")
 
-        def run_logged(command, log, **kwargs):
+        def run_calibration_command(command, log, **kwargs):
             command = list(map(str, command))
             commands.append(command)
             log.parent.mkdir(parents=True, exist_ok=True)
@@ -259,7 +263,7 @@ class FullWorkflowTests(unittest.TestCase):
                 (board_detection, "detect_all", dict(n_frames=0, shape=None, dets={}, video_time_s=[])),
             ]:
                 stack.enter_context(patch.object(module, name, return_value=value))
-            stack.enter_context(patch.object(calibration_runtime, "run_logged", side_effect=run_logged))
+            stack.enter_context(patch.object(calibration_runtime, "run_calibration_command", side_effect=run_calibration_command))
             stack.enter_context(patch.object(calibration_recordings, "build", side_effect=build))
             install = stack.enter_context(patch("umi.calibration.devices.install", return_value=0)) if mock_install else None
             yield args, commands, install
@@ -267,17 +271,17 @@ class FullWorkflowTests(unittest.TestCase):
     def read_result(self, args):
         return result_io.load_result(Path(args.out))
 
-    def test_measured_a3_size_reaches_candidate_sample_verify_and_recheck(self):
+    def test_measured_a3_size_reaches_candidate_verify_and_recheck(self):
         with tempfile.TemporaryDirectory() as tmp, self.simulation(Path(tmp)) as (args, commands, _):
-            args.tag_size_mm, args.compare_sample = 35.7, True
+            args.tag_size_mm = 35.7
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
             calls = trajectory_validation.trajectory_check.call_args_list
-            self.assertEqual([call.kwargs['tag'] for call in calls], ['candidate', 'sample'])
+            self.assertEqual([call.kwargs['tag'] for call in calls], ['candidate'])
             for call in calls:
                 self.assertAlmostEqual(call.kwargs['grid']['tagSize'], .0357)
-                self.assertAlmostEqual(call.kwargs['trajectory_configuration'].values.orb.initial_tag_size_m, .0357)
+                self.assertAlmostEqual(call.kwargs['trajectory_configuration'].values.shared.orb.initial_tag.size_m, .0357)
             doc = self.read_result(args)
-            self.assertAlmostEqual(doc['computation']['trajectory_validation']['values']['orb']['initial_tag_size_m'], .0357)
+            self.assertAlmostEqual(doc['computation']['trajectory_validation']['values']['shared']['orb']['initial_tag']['size_m'], .0357)
             commands.clear()
             self.assertEqual(calibration_workflow.recheck(Path(args.out), None), 0)
             self.assertEqual(commands, [])
@@ -287,7 +291,7 @@ class FullWorkflowTests(unittest.TestCase):
                 self.assertEqual(calibration_workflow.verify(VerificationRequest(
                     args.c, Path(tmp) / 'verification', args.tag_size_mm)), 0)
             self.assertAlmostEqual(trajectory_validation.trajectory_check.call_args.kwargs[
-                'trajectory_configuration'].values.orb.initial_tag_size_m, .0357)
+                'trajectory_configuration'].values.shared.orb.initial_tag.size_m, .0357)
             self.assertEqual(calibration_workflow.recheck(Path(tmp) / 'verification', None), 0)
 
     def test_completed_run_is_reused_without_rewriting_its_evidence(self):
@@ -395,7 +399,7 @@ class FullWorkflowTests(unittest.TestCase):
             solving.set()
             return solve(*args)
         with tempfile.TemporaryDirectory() as tmp, self.simulation(Path(tmp)) as (args, _, _):
-            args.workers, args.compare_sample = 4, True
+            args.workers = 4
             with patch.object(calibration_workflow.os, 'sched_getaffinity', return_value=set(range(8))), \
                     patch.object(calibration_workflow, '_detect_board', side_effect=detect_board), \
                     patch.object(basalt, 'estimate_intrinsics', side_effect=solve_a):
@@ -564,7 +568,7 @@ class FullWorkflowTests(unittest.TestCase):
                 with patch.object(calibration_recordings, 'build', side_effect=AssertionError('must reuse')):
                     self.assertEqual(calib_cli.main(command), 0)
                 self.assertEqual(trajectory_validation.trajectory_check.call_count, 1)
-                self.assertEqual(calib_cli.main([*command, '--force']), 0)
+                self.assertEqual(calib_cli.main([*command, '--recompute']), 0)
                 self.assertEqual(record.read_bytes(), original)
                 self.assertTrue((output.with_name('out_v002') / 'report.txt').is_file())
 
@@ -581,7 +585,7 @@ class FullWorkflowTests(unittest.TestCase):
             self.assertEqual({call.args[0].name for call in board_detection.detect_all.call_args_list}, {'A', 'C'})
             self.assertNotIn('coverage', result_io.measurement(report, Step.CAMERA_IMU))
             self.assertNotIn('camera_imu.observations', {row['id'] for row in report['evaluation']['checks']})
-            self.assertIn('样例轨迹对照：未运行', (out / 'report.txt').read_text())
+            self.assertNotIn('样例轨迹对照', (out / 'report.txt').read_text())
             tcal.describe(out, "registry")
             self.assertEqual(len(commands), 5)  # A bag, A solve, B bag, B solve, D check
             for command in (commands[0], commands[2]):
@@ -626,35 +630,6 @@ class FullWorkflowTests(unittest.TestCase):
             result_io.load_result(Path(args.out), complete=True)
             with self.assertRaisesRegex(ValueError, '尚未完成'):
                 result_io.load_result(Path(tmp) / 'out_v002', complete=True)
-
-    def test_requested_sample_comparison_does_not_change_verdict(self):
-        for sample in (AcceptanceTests().trajectory(ate=300, scale=1.5),
-                       dict(status='trajectory_failed', reason='sample cannot build map'),
-                       RuntimeError('sample comparison crashed')):
-            with self.subTest(sample=sample), tempfile.TemporaryDirectory() as tmp:
-                with self.simulation(Path(tmp)) as (args, _, _):
-                    args.compare_sample = True
-
-                    def trajectory_check(*values, **options):
-                        if options['tag'] == 'candidate':
-                            return AcceptanceTests().trajectory()
-                        if isinstance(sample, Exception):
-                            raise sample
-                        return sample
-
-                    trajectory_validation.trajectory_check.side_effect = trajectory_check
-                    self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
-                    self.assertEqual(trajectory_validation.trajectory_check.call_count, 2)
-                    calls = trajectory_validation.trajectory_check.call_args_list
-                    self.assertEqual(calls[0].args[1]['dets'], calls[1].args[1]['dets'])  # Share one board-detection result.
-                    report = self.read_result(args)
-                    self.assertEqual(report['evaluation']['decision'], Decision.ACCEPTED)
-                    self.assertIn(Step.SAMPLE, report['measurements'])
-                    text = (Path(args.out) / 'report.txt').read_text()
-                    self.assertIn('已运行，仅供比较' if isinstance(sample, dict) and sample['status'] == 'ok' else '未成功，不影响候选验收', text)
-                    if isinstance(sample, Exception):
-                        self.assertEqual(result_io.measurement(report, Step.SAMPLE)['status'], 'comparison_failed')
-                        self.assertTrue((Path(args.out) / 'run/logs/sample_error.log').is_file())
 
     def test_solver_failure_preserves_completed_evidence_and_stops(self):
         for failed_log, stage, command_count in [
@@ -854,7 +829,7 @@ class FullWorkflowTests(unittest.TestCase):
 class ReportAndCliTests(unittest.TestCase):
     def test_run_arguments_still_dispatch(self):
         with patch.object(calibration_workflow, "run", return_value=0) as run:
-            rc = calib_cli.main(["run", "front", "--tag-size-mm", "36", "--install", "--compare-sample", '--workers', '3', '--resume'])
+            rc = calib_cli.main(["run", "front", "--tag-size-mm", "36", "--install", '--workers', '3'])
             self.assertEqual(rc, 0)
             request = run.call_args.args[0]
             self.assertEqual(request.folder, Path('front'))
@@ -862,15 +837,18 @@ class ReportAndCliTests(unittest.TestCase):
             self.assertIsNone(request.recordings)
             self.assertEqual(request.tag_size_mm, 36)
             self.assertTrue(request.install)
-            self.assertTrue(request.compare_sample)
             self.assertEqual(request.workers, 3)
 
     def test_invalid_execution_options_are_rejected_even_for_dry_run(self):
-        for options in (['--workers', '0'], ['--workers', '-1'], ['--force', '--resume']):
+        for options in (['--workers', '0'], ['--workers', '-1']):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 self.assertEqual(calib_cli.main(['run', str(root), '--dry-run', *options]), 2)
                 self.assertEqual(list(root.iterdir()), [])
+        for removed in ('--resume', '--force'):
+            with self.subTest(removed=removed), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                calib_cli.main(['run', 'front', '--dry-run', removed])
+            self.assertEqual(error.exception.code, 2)
 
     def test_verify_arguments_dispatch_to_workflow(self):
         with patch.object(calibration_workflow, 'verify', return_value=1) as verify:
@@ -1344,7 +1322,7 @@ class FactoryWorkflowTests(unittest.TestCase):
                 found=dict(n_frames=10,video_time_s=np.arange(10,dtype=float),dets={i:{} for i in range(10)})
                 validation=dict(common_frames=10,heldout_pixels=dict(count=100,rms=.4),sufficient=True)
                 with patch.object(diagnostic,'sources',return_value=dict(recordings={r:native() for r in 'ABCD'},consistent=True)), \
-                     patch('umi.infra.orb_install.require_forward_kb4',return_value={}), \
+                     patch('umi.perception.orb.install.require_forward_kb4',return_value={}), \
                      patch.object(calibration_workflow,'_detect_board',return_value=(found,dict(elapsed_s=0))), \
                      patch.object(solver,'validate_images',return_value=validation), \
                      patch.object(calibration_workflow,'_compare_factory',return_value={}), \
@@ -1384,7 +1362,7 @@ class BatchSourceTests(unittest.TestCase):
                 factory=kit_inputs.read_kit('rig',intrinsics_source='factory')
                 video=batch/'mapping/video.insv';video.parent.mkdir();video.write_bytes(b'video')
                 metadata=dict(serial='camera',sha256=artifact_identity.file_hash(video))
-                with patch.object(batches.recordings,'inspect',return_value=metadata):
+                with patch.object(batches.x3_metadata,'inspect',return_value=metadata):
                     current=batches.read_inputs(batch,intrinsics_source='measured')
                     path=batches.save_record(current)
                     previous=read_yaml(path);previous['map']=dict(version='deadbeef',manifest_sha256='0'*64);write_yaml(path,previous)
@@ -1533,7 +1511,7 @@ class CurrentLensSelectionTests(unittest.TestCase):
     def test_corrupt_current_rear_never_falls_back_to_factory_derivation(self):
         rear = self.rear('factory')
         registry.rear_path('camera', rear).write_text('{}')
-        with patch.object(camera_assets.rear_fallback, 'derive') as derive:
+        with patch.object(camera_selection.rear_fallback, 'derive') as derive:
             with self.assertRaisesRegex(registry.RegistryError, '哈希'):
                 kit_inputs.read_kit('rig')
         derive.assert_not_called()
@@ -1552,11 +1530,11 @@ class CurrentLensSelectionTests(unittest.TestCase):
         binding = kit_inputs.read_kit('rig')['arms']['right']
         binding = {key: value for key, value in binding.items() if key not in ('serial', 'gripper')}
         scene = SimpleNamespace(devices={'camera': binding}, mode='dual',
-            rear_calibrations=camera_assets.rear_files({'camera': binding}), tag_layout=None,
-            parameters=SimpleNamespace(tag_fusion_enabled=False))
+            rear_calibrations=camera_selection.rear_files({'camera': binding}), tag_layout=None,
+            parameters=SimpleNamespace(backends=SimpleNamespace(scene_map=SimpleNamespace(poster=SimpleNamespace(tag_fusion_enabled=False)))))
         with patch.object(registry, 'read_insv_serial', return_value='camera'), \
              patch.object(calibration_source, 'check_recording'), \
-             patch('umi.infra.orb_install.require_forward_kb4'):
+             patch('umi.perception.orb.install.require_forward_kb4'):
             camera = camera_assets.select_camera(Path('video.insv'), scene)
         self.assertEqual(camera.measurements['front']['intrinsics_source'], 'measured')
         self.assertEqual(camera.measurements['rear']['intrinsics_source'], 'factory')

@@ -23,7 +23,7 @@ from umi.config import operational_settings as settings
 from umi.core.frame import SRC_H, SRC_W, STEP, T0_S, crop_xywh
 from umi.devices.x3 import extraction
 from umi.infra import provenance as artifact_identity
-from umi.infra.file_store import write_json
+from umi.infra.files import write_json
 
 LUMA_FORMATS = ("yuvj420p", "yuv420p")       # 8-bit planar, plane 0 = luma
 
