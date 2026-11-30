@@ -1,119 +1,144 @@
-# 算法参数
+# 命令行、配置与测量资产
 
-标定和轨迹抽取共用 [software/config.py](../software/config.py) 加载配置。默认数值只写在两份 YAML 中；日常命令不用加参数，保持现有默认行为。
+本页按设备、批次、运行默认值和算法参数说明配置位置与覆盖优先级；首次上手流程见[快速开始与日常采集](../docs/01-快速开始与日常采集.md#从设备到结果)。
 
-| 内容 | 管理位置 | 生效范围 |
-|---|---|---|
-| [calibration.yaml](calibration.yaml) | 标定算法、板检测、D 静止窗口、验收规则 | `umi-calib run / verify / recheck` |
-| [trajectory.yaml](trajectory.yaml) | 视频尺寸与编码、ORB、重建重试、IMU 融合、ZUPT、质量提醒 | `umi-traj`，以及标定的 C 段轨迹验证 |
-| 相机实测参数、时间差、TCP、遮手图 | `registry/` 中的相机与夹爪资产 | 按录像内部序列号选择，继续手动 `install` |
-| 输入/输出路径、CPU、并行数、保留中间文件 | 命令行请求 | 只影响执行方式，不写入算法配置 |
-| 原片尺寸、标定裁切、帧对应及像素缩放约定 | `software/camera/x3/frame.py` | 相机图像规格；在结果中记录 |
+---
 
-## 怎么使用
+## 配置心智模型与生效顺序
 
-先只读检查本次输入、设备选择和完整生效参数，不启动求解器、不创建输出、不安装组件。已有结果即使同时指定 `--force` 也保留。
+配置按“谁决定、决定什么”分成三层（均随 Git 提交，所有机器一致；没有按机器区分的覆盖文件）：
+
+| 层级 | 权威入口 | 负责内容 | 典型修改者 |
+|---|---|---|---|
+| 采集声明 | 批次 `collection.yaml`（v2）、套件 `hardware/kits/<kit>/kit.yaml` | 使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
+| 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
+| 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml` | CPU/线程预算、超时与查看器预览预算（不影响结果哈希） | 工程维护者 |
+
+- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: false`），具体值以该 YAML 为准。
+- **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
+- 已发布结果（`episode.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
+
+---
+
+## 先查看生效配置
+
+正式运行前可用 `--show-config` 打印合并后的配置及其每一项来源（不读取视频、不启动引擎或监听端口）：
 
 ```bash
-./umi-calib run recordings/M4CP/calib_20261022 --dry-run
-./umi-traj recordings/M4CP/tasks/VID_20261022_225713_00_005.insv --dry-run
+./umi-scene.sh run scenes/<场景>/<批次> --show-config
+./umi-scene.sh run scenes/<场景>/<批次> --show-config --json
+./umi-calib.sh run /path/to/front --show-config
+./umi-view.sh scenes/<场景> --port 9092 --show-config
 ```
 
-调整默认配置会影响以后使用默认配置的运行。做实验时，另写一份只包含变更项的覆盖文件：
+`umi-scene` 的 `--show-config` 摘要输出后端、任务覆盖、地图、同步、基座标签、与默认不同的参数及执行资源；`--show-config`、`--status` 与 `--dry-run` 互斥。
+
+---
+
+## 运行与查看器默认值
+
+`umi/config/operational_settings.py` 读取 `config/operations/` 下的纯运行与查看器预算（均不参与结果哈希）；单次运行通过命令行选项或环境变量调整，无需修改 YAML：
+
+| 文件 | 核心参数与当前初始值 | 对缓存的影响 |
+|---|---|---|
+| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定/宽度 1 线程；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
+| [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 1；内存帧缓存 64、地图缓存 4；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
+
+解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、标定裁切 `1440×1440`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
+
+---
+
+## 算法参数与专家覆盖
+
+各流程算法 YAML 的分工与覆盖方式：
+
+| 配置文件 | 覆盖路径 / 消费入口 | 主要管理内容 |
+|---|---|---|
+| [calibration.yaml](algorithms/calibration.yaml) | `umi-calib.sh run / verify / recheck`（支持 `--expert-config`） | AprilGrid 采样、PnP、factory MEI→KB4 检查、D 静止窗口与 A/B/C/D 验收阈值；`trajectory_validation.config` 可指向 C 段重建覆盖 |
+| [common.yaml](algorithms/reconstruction/common.yaml) | `recording` / `shared` / `measurements` / `segment_engine` / `standalone`（`umi-scene`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`shared.imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`shared.poster` 几何门限、夹爪检测/测距/宽度参数、配对容差及独立录像选项 |
+| [scene_map.yaml](algorithms/reconstruction/scene_map.yaml) | `backends.scene_map.*` | 建图与尺度校验（`mapping.alignment` / `poster_scale`）、正向定位与双向补全（`localization.reverse_fill`）、固定地图融合权重与局部回退门槛 |
+| [poster_vio.yaml](algorithms/reconstruction/poster_vio.yaml) | `backends.poster_vio.*` | 多标签鲁棒初始化、`base_tag` 先验/修正上限、关键帧选帧、自然特征跟踪/重关联、有限轮剔除、留出集验收与可选 `front_map` |
+| [poster_independent.yaml](algorithms/reconstruction/poster_independent.yaml) | `backends.poster_independent.*` | 双手在海报坐标中的重力差门限与共同位置支持缺口 |
+| [kiwi.yaml](algorithms/audio_sync/kiwi.yaml) / [specialist.yaml](algorithms/audio_sync/specialist.yaml) | `collection.yaml.processing.sync.algorithm` 选择；全团队统一修改 YAML | 音频指纹投票/GCC-PHAT 与音量包络互相关参数，参数快照参与 `sync.json` 复用 |
+
+### `--expert-config` 示例
+
+场景 `--expert-config` 支持覆盖 `recording`、`shared`、`backends`、`segment_engine` 与 `measurements`（YAML 1.2，拒绝未知字段、重复键与 NaN/Inf）。修改注释或覆盖文件路径不触发重算；修改算法代码或重编 ORB/GTSAM 后需加 `umi-scene.sh run --force`。
+
+<!-- check: scene-expert -->
+```yaml
+# experiment.yaml
+recording:
+  video:
+    size_px: 960
+shared:
+  solver:
+    node_stride: 3
+backends:
+  scene_map:
+    localization:
+      minimum_localized_fraction: 0.6
+```
 
 ```bash
-cat > /tmp/umi-traj-tuning.yaml <<'YAML'
-retry:
-  max_tries: 2
-
-fusion:
-  node_stride: 3
-
-notes:
-  minimum_full_fraction: 0.8
-YAML
-
-./umi-traj recordings/M4CP/tasks/VID_20261022_225713_00_005.insv --config /tmp/umi-traj-tuning.yaml --dry-run
+./umi-scene.sh run scenes/<场景>/<批次> --expert-config experiment.yaml --show-config
+./umi-scene.sh run scenes/<场景>/<批次> --backend poster_vio --expert-config experiment.yaml --show-config
 ```
 
-去掉 `--dry-run` 执行处理。优先级为 **项目默认 YAML → 显式 `--config` → 显式 CLI 选项**。例如 `--max-tries 1` 会覆盖文件中的 `retry.max_tries`；不传时保留文件的值。不会隐式搜索当前目录或用户主目录中的配置。默认文件和覆盖文件统一使用 YAML；此前自定义的 TOML 覆盖需改为 YAML，历史结果中的 JSON 快照仍可读取。
+---
 
-`--mode`、`--max-tries`、`--allow-irregular` 继续作为常用 CLI 入口。文件开启了丢帧处理时，可用 `--no-allow-irregular` 显式关闭。其他算法参数通过配置管理；`--jobs`、`--cores`、`--out`、`--force`、`--keep-work` 继续是执行选项。
+## 视频处理参数
 
-## 参数按流程组织
-
-| 阶段 | 配置表 | 主要内容 |
-|---|---|---|
-| A/B：检测板及评估覆盖 | `calibration.board` | 检测采样步长、放大倍率、PnP 标签数、归一化重投影阈值、角点视线限制、精化次数、比较帧数、覆盖指标 |
-| B：相机–IMU 求解 | `calibration.imu` | 加速度/角速度噪声及 bias 随机游走先验 |
-| D：多朝向静止检查 | `calibration.gravity` | 窗口时长、样本数、时间跨度、静止阈值、重力值、朝向聚类 |
-| C：轨迹验证 | `calibration.trajectory_validation` | 轨迹覆盖配置文件；留空使用默认 `trajectory.yaml` |
-| 标定验收 | `calibration.checks` | A/B/C/D 的 OK / WARN / FAIL 门限，含和样例相机比较的提醒 |
-| 镜头视频 | `trajectory.video` | 正方形视频边长 `size_px`、x264 CRF 与 preset；每两帧取一帧固定 |
-| 建图、逐图定位 | `trajectory.orb` | ORB 特征数量、金字塔、FAST、远点阈值、初始化标签参数 |
-| 重建与选轮 | `trajectory.retry` | 尝试总次数、地图位置覆盖要求、独立放置数上限 |
-| IMU 融合 | `trajectory.fusion` | 对齐步长、图节点间隔、链拆分/分组/细分、噪声、连续性、图先验、Huber、求解迭代、静态初始 bias |
-| 零速度约束 | `trajectory.zupt` | 开关、窗口、静止阈值与速度先验 |
-| 轨迹质量解释 | `trajectory.notes` | 覆盖率、起始 IMU 桥接时长和建图跟踪率提醒 |
-
-表中的 `calibration.*`、`trajectory.*` 表示所属文件；文件内直接写 `board:`、`fusion:` 等映射，参数使用两个空格缩进。字段名尽量带单位：`_m`、`_mm`、`_px`、`_s`、`_deg`、`_rad_s`。IMU 噪声使用现有 Basalt/GTSAM 连续时间模型的单位，四个 noise/RW 值不能为零。
-
-C 段可以独立指定轨迹实验配置。在标定覆盖文件中写：
+[`common.yaml`](algorithms/reconstruction/common.yaml) 的 `recording.video` 统一控制从 **3840×1920 原始 INSV** 抽取镜头视频的规格（默认裁切 1440×1440 标定区域、每 2 帧取 1 帧、输出 720×720 `libx264` `yuv420p` MP4）：
 
 ```yaml
-trajectory_validation:
-  config: "trajectory-tuning.yaml"
+recording:
+  video:
+    crop:
+      size_px: 1440       # 已标定区域内的方形裁切边长，2–1440 的偶数
+      offset_x_px: 0      # 相对居中的偏移（正数向右/下），不得越出标定区域
+      offset_y_px: 0
+    frame_step: 2         # 每 N 个原片帧取 1 帧，派生帧率为 (60000/1001)/N
+    size_px: 720          # 输出正方形边长（偶数，不超过 crop.size_px）
+    resize_filter: area   # area / bilinear / bicubic / lanczos / neighbor
+    codec: libx264        # libx264 (H.264) 或 libx265 (HEVC)
+    pixel_format: yuv420p # yuv420p 或 yuv444p
+    crf: 10
+    preset: medium
+    keep_audio: false
+    audio_bitrate_kbps: 128
 ```
 
-相对路径以这份标定覆盖文件所在目录为基准。标定开始前会同时校验两份配置；C 子进程读取完整解析结果，最终标定报告记录两套配置。
+裁切与缩放会同步换算工作/环境镜头的 SLAM 内参与遮手图（KB4 畸变系数与相机–IMU/TCP 外参保持不变），完整参数写入 `episode.json` 的 `inputs.trajectory_parameters.video` 与各手 `frame_geometry`。
 
-YAML 使用 1.2 规则，开关写 `true` / `false`，空覆盖写 `{}`；重复字段会报错。未知字段、类型错误、NaN/Inf、无效枚举、非正噪声/计数、越界比例、倒置的 WARN/FAIL 阈值都会在清理旧输出和执行算法之前报错。配置结构版本为 `schema_version: 1`。
+---
 
-## 图像规格与轨迹分辨率
+## 环境海报与资产边界
 
-当前 X3 图像处理顺序是：**3840×1920 原片 → 单镜头 1440×1440 中心裁切 → 默认 720×720 轨迹视频**。标定使用 1440×1440 裁切图，轨迹建图、定位和查看器播放使用同一份缩放后的视频；画面保留鱼眼畸变。
+### 环境海报参与任务融合
 
-原片模式、左右镜头位置、1440 裁切和取帧步长统一定义在 [frame.py](../software/camera/x3/frame.py)，属于现有标定的图像规格。每两帧取一帧，约 59.94 fps 变为约 29.97 fps；改变输出分辨率不改变帧时间或裁切视野。
+在批次 `collection.yaml`（v2）的 `processing.poster.layout` 声明布局文件（省略且需要海报时默认使用项目海报，显式 `null` 表示禁用）：
 
-调整轨迹分辨率只需覆盖一个参数，例如：
-
+<!-- check: collection -->
 ```yaml
-video:
-  size_px: 960
+schema_version: 2
+capture:
+  kit: kit_001
+  arms: [left, right]
+  description: 海报采集
+processing:
+  poster:
+    layout: ../../hardware/environment_poster/environment_poster.json
+  backend:
+    mode: scene_map
+    scene_map:
+      poster_constraint: staged
 ```
 
-`size_px` 是正方形边长，必须是 2–1440 之间的偶数；偶数是 H.264/yuv420p 的编码要求，最大值避免放大超过标定裁切图。这个范围表示格式允许，过小的画面仍可能无法稳定提取特征。较大尺寸通常增加细节和计算量；默认以外的尺寸需用实际录像验证质量。
+- `shared.poster.detection` / `corners` / `acceptance` / `culling` / `rear_rotation_refinement` 集中管理环境海报的几何筛选、像素权重、局部标准差门槛（默认 0.05m / 5°）、有限轮异常剔除（默认上限 15%）与后镜头安装微调先验。
+- 建图阶段的海报尺度检查与修正由 `processing.map.poster_scale`（`off` / `diagnose` / `correct`）配合 `backends.scene_map.mapping.poster_scale` 控制。
+- 夹爪测距与宽度默认策略均在 `common.yaml` 的 `measurements` 下（[同步与夹爪测量指南](../docs/05-任务同步与夹爪测量.md)）；实测夹爪资产位于套件目录；相机参数按前后镜头来源从 `hardware/.registry/` 解析并在每次运行冻结（[套件配置说明](../hardware/kits/README.md#前后镜头独立选择来源)）。
 
-视频、前后镜头 SLAM 图像尺寸及内参、前镜头遮手图会同步调整。内参采用像素中心公式 `f' = s·f`、`c' = s·(c+0.5)-0.5`，KB4 畸变系数与相机–IMU 外参保持原值。遮手图用最近邻缩放，结果写入本次运行的 `debug/settings/`，设备档案中的原图只读。后镜头仍使用样例标定，调整尺寸不会改变其来源。
+## 配置维护与实现位置
 
-尺寸变化会使旧轨迹失去复用资格；完整生效参数、实际 SLAM 标量、遮手图来源/哈希和 `frame_geometry` 写入 `details/run_settings.json`，TXT 报告展示本次视频尺寸。已有标定和轨迹文件不会因编辑配置而自动改写。
-
-## 结果里记录什么
-
-- 标定：`diagnostics/report.json` 的 `parameters`。
-- 轨迹：`details/run_settings.json` 的 `parameters`，以及摘要中的运行指纹。
-- TXT 报告：算法配置 ID、验收/提醒 ID、相对默认值的覆盖项和完整记录路径。
-
-记录包含完整有效值、默认/覆盖文件来源、显式 CLI 覆盖、配置版本、实际相机和夹爪资产、算法源文件内容哈希、引擎/依赖身份。未提交的代码修改也会进入代码哈希。轨迹使用的 ORB YAML 和融合 JSON 在运行时生成；完整中间输入用 `--keep-work` 保留。
-
-`configuration.computation_hash` 仅表示算法配置；外层 `computation_hash` 还包括输入、测量资产、代码及引擎。`evaluation_hash` 仅表示验收或提醒规则。配置注释、键顺序、覆盖文件的位置不改变配置数值指纹。
-
-## 改参数后如何处理旧结果
-
-**轨迹**：改变重建数值、重试条件、输入、设备资产、算法代码或引擎会重新计算；改变 `notes` 只重新评估已有指标、更新配置记录和报告，轨迹文件保持原样。证据缺失会重算。旧版本摘要仍可供查看器读取，但缺少新运行指纹时首次抽取会重新计算。
-
-**标定**：`run` 仍按原规则保护已有输出，需要重算时显式 `--force`。只有验收规则变化时，可以单独重新验收：
-
-```bash
-./umi-calib recheck recordings/M4CP/calib_20261022/umi_calib_out --config /tmp/umi-calib-checks.yaml
-```
-
-这里的覆盖文件需自行准备。`recheck` 校验算法设置与原运行一致，仅修改验收项、结论和报告，记录旧结论/规则 ID。若原运行用了算法覆盖，重验时需包含相同的算法覆盖。缺少完整原始指标、旧报告没有配置记录，或执行曾中断/失败时，会保留原报告并要求重跑；不会以舍入后的展示值替代原始指标。`recheck` 不启用设备标定。
-
-## 标定包与引擎边界
-
-新标定包（v2）只有 `calibration_r1440.json` 和 `bundle.json`。相机 JSON 是测量结果，元数据记录哈希与来源。SLAM 参数和融合脚本不再复制到每台设备中。旧 v1 包可以只读加载：核对原始 JSON、元数据、外参和注册表哈希，忽略其中的算法实现，运行项目中的共享算法；不会改写已有设备档案。
-
-`dual` 目前仍使用后镜头样例几何，尚无每台设备独立的后镜头标定流程。样例身份记录在后镜头资产中；不能把前镜头标定验收解释为双镜头都已标定。
-
-Basalt/ORB/OpenCV/GTSAM 内部尚未暴露的参数，通过当前引擎内容/依赖身份管理。浮点稳定性保护、矩阵维度、Jacobian 自检容差、格式/数学约定、PNG 无损压缩和执行超时策略保留在代码中。录像契约还包含 0.05 fps 的模式识别容差、1 ms 规则帧网格判据、1.5 倍中位帧间隔的丢帧判据，以及 50 ms 的 IMU 覆盖容差；这些集中在 `camera/x3/frame.py`，写入提取清单和轨迹设置，修改会改变代码指纹。当前 ORB 包装器使用纯单目模式，IMU 噪声由融合配置控制；已移除容易造成误解的 ORB YAML IMU 噪声默认项。
+新增参数须放在实际消费它的流程节点并附完整单位/取值/调参注释。算法参数模型与校验分别定义于 [`umi/config/parameter_models.py`](../umi/config/parameter_models.py) 与 [`umi/config/reconstruction.py`](../umi/config/reconstruction.py)，统一加载与指纹快照由 [`umi/config/loader.py`](../umi/config/loader.py) 与 [`umi/scene/collection/resolve.py`](../umi/scene/collection/resolve.py) 负责。运行解释器优先读取 `UMI_PY` / `UMI_PY_TOOLS`。

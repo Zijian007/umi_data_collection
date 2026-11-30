@@ -1,8 +1,34 @@
-.deps/
-calibration_user/
+.deps
 __pycache__/
 *.pyc
 .DS_Store
 *.insv
 *.lrv
 umi_traj_out/
+/exports/
+# 本地标定工作区，可为目录或软链接。已发布的标定包保存在 hardware/.registry/。
+/hardware/calibration_runs
+# 标定运行结果与重复验证实验
+umi_calib_out/
+calibration_result/
+*_calibration_verification/
+umi_calib_rear_out/
+.*.calibration.lock
+.pytest_cache/
+scenes/**/maps/
+scenes/**/runs/
+scenes/**/results
+scenes/**/local_results
+scenes/**/run.log
+.scene.lock
+.registry.lock
+scenes/**/archive/
+scenes/**/cache/
+scenes/**/imports/
+scenes/**/.pipeline/
+# umi-calib preview-width / detect-width 默认写在原片旁的叠加视频
+*_width_detect.mp4
+*_width_preview.mp4
+
+# 重构黄金回归：tests/golden/golden.py prepare 生成的后端变体
+scenes/golden_*/

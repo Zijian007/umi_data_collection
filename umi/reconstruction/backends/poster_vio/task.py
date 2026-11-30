@@ -1,0 +1,356 @@
+"""Poster VIO 任务执行、回放与发布。"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import asdict, replace
+
+import numpy as np
+
+from umi.core.arms import arm_label
+from umi.core.geometry import imu_from_camera, poster_plane_frame_transform
+from umi.core.timing import video_to_imu_seconds
+from umi.infra.execution import daemon_map
+from umi.infra.files import write_json
+from umi.perception.poster.geometry import camera_model
+from umi.perception.poster.layout import load as load_board
+from umi.reconstruction.backends import PosterVioQualityError
+from umi.reconstruction.backends.poster_vio.constraints import base_tag
+from umi.reconstruction.backends.poster_vio.initialize import PosterInitializationQualityError
+from umi.reconstruction.backends.poster_vio.models import (
+    ArmSolveInput,
+    PosterSolveQualityError,
+    PosterVioPolicy,
+    PosterVioProblem,
+    assess_observations,
+    natural_camera,
+    validate_problem,
+)
+from umi.reconstruction.backends.poster_vio.solve import solve_joint_poster_imu
+from umi.reconstruction.backends.poster_vio.inputs import assets
+from umi.reconstruction.backends.poster_vio.inputs.prepare import PosterVioRequest, VioTaskInput, prepare_task_inputs
+from umi.reconstruction.estimation.constraint_quality import longest_gap, maximum_support_gap
+from umi.reconstruction.backend_result import BackendResult
+from umi.reconstruction.backend_result import FusedTrajectory
+from umi.store.task_results import task_poster_frame
+
+
+def execute_task(inputs: VioTaskInput, *, fallback=None, jobs=None) -> BackendResult:
+    """Prepare numerical inputs from the task recordings and solve."""
+    try:
+        request, arms, board_seed = prepare_task_inputs(inputs, jobs=jobs)
+    except PosterInitializationQualityError as error:
+        raise PosterVioQualityError(f'poster_vio 前端准备质量不足：{error}') from error
+    try:
+        return _solve_task(inputs, request, arms, board_seed, fallback=fallback)
+    except PosterVioQualityError as error:
+        error.retry_preparation = bool((request.front_map_selection or {}).get('retry_preparation'))
+        raise
+
+
+def replay_task(inputs: VioTaskInput, *, request: PosterVioRequest, arms: tuple[ArmSolveInput, ...],
+                board_seed: np.ndarray) -> BackendResult:
+    """Replay against the already prepared recordings and their frozen time grids."""
+    if request is None or arms is None or board_seed is None:
+        raise ValueError('poster_vio 冻结请求、数值输入和海报初值必须一起提供')
+    return _solve_task(inputs, request, _replay_arms(request.problem(), arms), board_seed, fallback=None)
+
+
+def _replay_arms(problem: PosterVioProblem, arms: tuple[ArmSolveInput, ...]) -> tuple[ArmSolveInput, ...]:
+    """Join separately supplied frozen observations and numeric states at the replay boundary."""
+    validate_problem(problem)
+    if tuple(item.arm for item in arms) != problem.arms:
+        raise ValueError('poster_vio 数值输入顺序必须与 request.arms 一致')
+    observations = {observation.arm: observation for observation in problem.observations}
+    aligned = []
+    for item in arms:
+        observation = observations[item.arm]
+        if item.observation is not observation:
+            if not np.array_equal(item.pixels, observation.tag_corners_px):
+                raise ValueError('poster_vio 冻结请求与数值标签观测不一致')
+            observation = replace(observation, natural_tracks=item.natural_tracks or observation.natural_tracks)
+            item = replace(item, observation=observation)
+        aligned.append(item)
+    return base_tag.expand_nodes(problem, aligned)
+
+
+def _solve_task(inputs: VioTaskInput, request, arms, board_seed, *, fallback) -> BackendResult:
+    """校验冻结请求，求解并交付已验收的轨迹。"""
+    request.validate_assets()
+    if (set(request.arms) != set(inputs.arms) or set(inputs.recordings) != set(request.arms)
+            or tuple(item.arm for item in arms) != request.arms):
+        raise ValueError('poster_vio 数值输入必须覆盖任务的全部预期使用手')
+    board = _validate_frozen_request(inputs, request, arms)
+
+    policy = PosterVioPolicy(inputs.options.minimum_training_observation_times,
+                             inputs.options.maximum_observation_gap_s,
+                             inputs.options.minimum_time_span_s)
+    problem = PosterVioProblem.from_arms(arms, base_tag_specs=request.base_tag_specs,
+                                         clock_offsets_s=request.clock_offsets_s)
+    quality = assess_observations(problem, policy)
+    if quality.status != 'ready':
+        raise PosterVioQualityError(f'poster_vio 海报观测质量不足：{quality.status}')
+    directory = inputs.directory / 'poster_vio'
+    has_maps = any(item.front_maps for item in arms)
+    selection = (request.front_map_selection or {'selected': 'with_front_maps'}) if has_maps else request.front_map_selection
+    try:
+        solved, results, T_output_board = _validated_solution(
+            inputs, request, problem, arms, board_seed, directory / 'quality.json',
+            sheet_size_m=board.sheet_size_m)
+    except PosterVioQualityError as error:
+        if not has_maps:
+            raise
+        rejected = directory / 'front_map_attempt.json'
+        quality_path = directory / 'quality.json'
+        if quality_path.is_file():
+            quality_path.replace(rejected)
+        selection = dict(selected=None, rejected_reason=str(error))
+        if rejected.exists():
+            selection['rejected_evidence'] = rejected.name
+        write_json(directory / 'front_map_selection.json', selection)
+        inputs.console.write(f'工作镜头地图增强解未通过验收，复用冻结输入重算基础 VIO：{error}',
+                             recording=inputs.name, step=(2, 3))
+        base_arms = tuple(replace(item, front_maps=()) for item in arms)
+        solved, results, T_output_board = _validated_solution(
+            inputs, request, problem, base_arms, board_seed, quality_path,
+            sheet_size_m=board.sheet_size_m)
+        selection['selected'] = 'without_front_maps'
+    coordinate = dict(
+        request.coordinate_record,
+        **task_poster_frame(inputs.recording_hashes, request.board_asset_hash, T_output_board=T_output_board.tolist()),
+        reconstruction_backend='poster_vio',
+        quality=asdict(solved.quality),
+    )
+    if fallback:
+        coordinate['fallback'] = dict(fallback)
+    if selection is not None:
+        coordinate['front_map_selection'] = selection
+        write_json(directory / 'front_map_selection.json', selection)
+    # Validate both arms before writing either arm into the isolated run directory.
+    write_json(inputs.directory / 'reconstruction.json', dict(
+        requested_mode=inputs.requested_mode, selected_backend='poster_vio',
+        scene_map_priors_used=False, coordinate=coordinate, observation_policy=asdict(policy)))
+    return BackendResult.from_recordings(results, inputs.recordings, coordinate)
+
+
+def _validated_solution(inputs, request, problem, arms, board_seed, quality_path, *, sheet_size_m):
+    solved = _run_solver(inputs, problem, arms, board_seed)
+    write_json(quality_path, dict(
+        quality=asdict(solved.quality), arms=solved.arm_evidence,
+        scene_map_priors_used=False, actual_error='not_measured'))
+    if solved.quality.status != 'solved':
+        detail = _quality_rejection_detail(solved)
+        raise PosterVioQualityError(f'poster_vio 联合图质量拒绝：{solved.quality.status}；{detail}')
+    gravity_board = np.mean(
+        [np.asarray(solved.arm_evidence[item.arm]['gravity_output_m_s2'], dtype=float) for item in arms],
+        axis=0,
+    )
+    T_output_board = poster_plane_frame_transform(sheet_size_m, gravity_in_board=gravity_board)
+    results = {item.arm: _arm_trajectory(inputs, item, solved, request, T_output_board) for item in arms}
+    write_json(quality_path, dict(
+        quality=asdict(solved.quality),
+        arms={item.arm: results[item.arm].evidence['poster_vio'] for item in arms},
+        scene_map_priors_used=False, actual_error='not_measured'))
+    return solved, results, T_output_board
+
+
+def _validate_frozen_request(inputs: VioTaskInput, request, arms):
+    """冻结请求必须与本任务的布局、相机、IMU、基座标签和时钟完全一致（重放时尤其重要）。"""
+    board = load_board(inputs.tag_layout)
+    if request.board_asset_hash != board.asset_hash:
+        raise ValueError('poster_vio 冻结请求的海报布局身份不匹配')
+    expected_specs = assets.specifications(inputs, request.arms)
+    expected_offsets = assets.clock_offsets(inputs, request.arms) if request.base_tag_specs else {}
+    for item in arms:
+        observation = item.observation
+        recording = inputs.recordings[item.arm]
+        if (request.camera_assets[item.arm].get('asset_hashes') != recording.camera.asset_hashes
+                or not np.array_equal(item.imu, recording.imu)):
+            raise ValueError('poster_vio 冻结请求的相机或 IMU 与任务输入不一致')
+        try:
+            points = np.array([board.corners_m[int(tag)] for tag in observation.tag_ids])
+        except KeyError as error:
+            raise ValueError('poster_vio 标签 ID 不在冻结布局中') from error
+        if not np.array_equal(item.board_points_m, points):
+            raise ValueError('poster_vio 数值角点与冻结布局或 ID 不一致')
+        used_cameras = {track.get('camera', 'rear') for track in observation.natural_tracks}
+        if len(observation.base_tag_times_s) or item.front_maps:
+            used_cameras.add('front')
+        if request.base_tag_specs.get(item.arm) != expected_specs.get(item.arm):
+            raise ValueError('poster_vio base tag 配置与冻结任务资产不一致')
+        if expected_offsets and not np.isclose(request.clock_offsets_s.get(item.arm, np.nan),
+                                               expected_offsets[item.arm], rtol=0, atol=1e-9):
+            raise ValueError('poster_vio base tag 时钟与冻结任务同步不一致')
+        for lens in used_cameras:
+            calibration = natural_camera(item, lens)
+            measured = recording.camera.measurements[lens]
+            expected_model = camera_model(measured)
+            if (not np.allclose(calibration.T_cam_imu, np.linalg.inv(imu_from_camera(measured)), rtol=0, atol=1e-10)
+                    or any(getattr(calibration.model, name, None) != getattr(expected_model, name)
+                           for name in ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4'))):
+                raise ValueError(f'poster_vio {lens} 自然特征标定与冻结任务资产不一致')
+    return board
+
+
+def _run_solver(inputs: VioTaskInput, problem: PosterVioProblem, arms, board_seed):
+    try:
+        started = time.monotonic()
+        inputs.console.write('联合优化', recording=inputs.name, step=(2, 3))
+
+        def solve(_):
+            return solve_joint_poster_imu(
+                problem, arms, np.asarray(board_seed, dtype=float),
+                progress=lambda event, **details: inputs.console.write(
+                    _solver_message(event, details), recording=inputs.name, step=(2, 3),
+                    visible=event not in ('iteration', 'solve', 'recover', 'validate', 'graph_size', 'round_started')))
+
+        # GTSAM may stay in native code for a long LM iteration and cannot
+        # observe Python's SIGINT handler.  Keep the worker daemonized so the
+        # outer run boundary can record an interrupted attempt immediately.
+        solved = daemon_map(solve, (None,))[0]
+        inputs.console.write(f'联合优化完成 · {time.monotonic() - started:.1f}s',
+                             recording=inputs.name, step=(2, 3))
+    except PosterSolveQualityError as error:
+        raise PosterVioQualityError(f'poster_vio 联合求解质量不足：{error}') from error
+    return solved
+
+
+_SOLVER_MESSAGES = {
+    'solve': 'VIO 阶段 · 联合求解',
+    'recover': 'VIO 阶段 · 恢复全帧轨迹',
+    'validate': 'VIO 阶段 · 最终验收',
+    'iteration': 'LM 迭代 {iteration} · 误差 {error_before:.3e} → {error_after:.3e} · {elapsed_s:.1f}s',
+    'round_started': '联合优化第 {round_number}/{total} 轮 · {stage}（最大迭代 {maximum_iterations}）',
+    'round_finished': '联合优化第 {round_number} 轮 · 迭代 {iterations} 次 · 残差 {rms_px:.3f}px · {elapsed_s:.1f}s',
+    'round_extended': '仅剩一条自然特征轨迹需剔除，追加一轮联合优化',
+    'natural_pruned': '{arm}/{camera} 自然点：剔除 {count} 个无效训练投影后重求解',
+}
+
+
+def _solver_message(event, details):
+    if event == 'graph_size':
+        return '联合图规模 · ' + '；'.join(
+            f'{arm_label(arm)} 节点={nodes}，标签观测={tags}，自然轨迹={tracks}'
+            for arm, (nodes, tags, tracks) in details['arms'].items())
+    if event == 'round_started':
+        details = dict(details, stage={'precull': '首轮预优化', 'full': '完整优化'}[details['stage']])
+    return _SOLVER_MESSAGES[event].format(**details)
+
+
+def _fmt_float(value, *, digits: int = 2, suffix: str = '') -> str:
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return f'{float(value):.{digits}f}{suffix}'
+    return '—'
+
+
+def _quality_rejection_detail(solved) -> str:
+    """把各手留出验证的拒绝原因汇总成一行，便于终端直接定位。"""
+    diagnostics = []
+    for arm, evidence in solved.arm_evidence.items():
+        hand = arm_label(arm)
+        for step in evidence.get('refinement', {}).get('rounds', []):
+            if step.get('status') == 'rejected' and 'round_limit' in step.get('reasons', []):
+                diagnostics.append(f"{hand} 第 {step['round'] + 1} 轮达到剔除上限，仍有 {len(step['removed'])} 个待剔除观测")
+        holdout = evidence.get('holdout', {})
+        if holdout.get('status') == 'rejected':
+            depth_summary = holdout.get('depth_summary') or {}
+            invalid_depth_details = holdout.get('invalid_depth_details') or []
+            affected_times = {
+                detail.get('imu_time_s')
+                for detail in invalid_depth_details
+                if detail.get('imu_time_s') is not None
+            }
+            depth_detail = ''
+            if depth_summary.get('min_m') is not None:
+                depth_detail = (
+                    f', 最小深度 {_fmt_float(depth_summary["min_m"], digits=3, suffix="m")}'
+                    f', P01 {_fmt_float(depth_summary.get("p01_m"), digits=3, suffix="m")}'
+                    f', 受影响时刻 {len(affected_times)}')
+            rms_text = _fmt_float((holdout.get('metrics') or {}).get('rms_px'), digits=2, suffix='px')
+            diagnostics.append(
+                f'{hand} 标签留出拒绝'
+                f'（非正深度 {holdout.get("invalid_depth_observations", 0)}'
+                f', RMS {rms_text}'
+                f'{depth_detail}）')
+        natural = evidence.get('natural_holdout', {})
+        if natural.get('status') == 'rejected':
+            rms_text = _fmt_float((natural.get('metrics') or {}).get('rms_px'), digits=2, suffix='px')
+            diagnostics.append(
+                f'{hand} 自然点留出拒绝'
+                f'（非正深度 {natural.get("invalid_depth_observations", 0)}'
+                f', RMS {rms_text}）')
+        for segment in evidence.get('front_maps', ()):
+            quality = segment.get('quality') or {}
+            if quality.get('status') == 'rejected':
+                diagnostics.append(
+                    f'{hand} 工作镜头地图 {segment.get("map")} 质量拒绝'
+                    f'（支持率 {quality["supported_fraction"]:.1%}'
+                    f'，尺度比 {_fmt_float(quality.get("scale_ratio"), digits=3)}）')
+    return '；'.join(diagnostics) if diagnostics else '详见 poster_vio/quality.json'
+
+
+def _arm_trajectory(inputs: VioTaskInput, item, solved, request, T_output_board: np.ndarray) -> FusedTrajectory:
+    """一只手：取工作镜头曝光时刻的优化状态，验收位置支持并整理证据。"""
+    arm = item.arm
+    recording = inputs.recordings[arm]
+    output_imu_times = video_to_imu_seconds(recording.video_times_s,
+        recording.camera.measurements['front']['cam_time_offset_ns'])
+    # Output rows are actual optimized states, never a linear fill across keyframes.
+    indices = np.searchsorted(item.times_s, np.round(output_imu_times, 9))
+    if (np.any(indices >= len(item.times_s))
+            or not np.allclose(item.times_s[indices], output_imu_times, rtol=0, atol=1e-9)):
+        raise PosterVioQualityError(f'{arm} poster_vio 缺少工作镜头曝光时刻的优化状态')
+    arm_evidence = solved.arm_evidence[arm]
+    front_offset = float(recording.camera.measurements['front']['cam_time_offset_ns']) * 1e-9
+    observation_times = np.asarray(arm_evidence['observation_imu_times_s']) - front_offset
+    support = arm_evidence['position_support']
+    frames = [dict(frame, video_time_s=float(frame['video_time_s'] - front_offset))
+              for frame in support['frames']]
+    supported_times = np.array([frame['video_time_s'] for frame in frames if frame['position_supported']])
+    by_camera = arm_evidence['natural_by_camera']
+    boundaries = (recording.video_times_s[:-1] + recording.video_times_s[1:]) / 2
+    camera_masks = {}
+    for lens, camera_evidence in by_camera.items():
+        times = np.asarray(camera_evidence['support_imu_times_s']) - front_offset
+        mask = np.zeros(len(output_imu_times), dtype=bool)
+        mask[np.searchsorted(boundaries, times, side='right')] = True
+        camera_masks[lens] = mask
+    map_times = np.asarray([t for segment in arm_evidence.get('front_maps', [])
+                            for t in segment.get('position_support', {}).get('supported_imu_times_s', [])]) - front_offset
+    map_mask = np.zeros(len(output_imu_times), dtype=bool)
+    map_mask[np.searchsorted(boundaries, map_times, side='right')] = True
+    camera_masks['front'] |= map_mask
+    tracked = camera_masks['front'] | camera_masks['rear']
+    natural_times = np.asarray(arm_evidence['natural_support_imu_times_s']) - front_offset
+    # Reporting uses nearest output cells; acceptance keeps exact exposure times.
+    gap = maximum_support_gap(recording.video_times_s, np.zeros(len(tracked), dtype=bool),
+                               np.unique(np.r_[natural_times, supported_times, map_times]))
+    if (support['supported_frames'] < inputs.parameters.shared.poster.detection.minimum_pose_observation_times
+            or gap > inputs.options.maximum_position_support_gap_s):
+        raise PosterVioQualityError(f'{arm} poster_vio 海报几何支持不足或共同位置支持缺口过长：{gap:.3f} s')
+    gravity_board = np.asarray(arm_evidence['gravity_output_m_s2'], dtype=float)
+    poster_vio_evidence = dict(
+        arm_evidence,
+        gravity_board_m_s2=gravity_board.tolist(),
+        gravity_output_m_s2=(T_output_board[:3, :3] @ gravity_board).tolist(),
+    )
+    poster = dict(status='fused', layout=dict(asset_hash=request.board_asset_hash),
+                   T_output_board=T_output_board.tolist(),
+                   final_reprojection_rms_px=arm_evidence['tag_metrics']['rms_px'],
+                   final_reprojection_metrics=arm_evidence['tag_metrics'],
+                   observation_video_times_s=observation_times.tolist(),
+                   position_support_video_times_s=supported_times.tolist(),
+                   position_support=dict(support, frames=frames), actual_error='not_measured')
+    return FusedTrajectory(T_output_board @ solved.trajectories[arm][indices], tracked,
+        camera_masks['front'], dict(
+            mode='poster_vio', reconstruction_backend='poster_vio', scene_map_priors_used=False,
+            actual_error='not_measured', poster_vio_quality=asdict(solved.quality),
+            poster_vio=poster_vio_evidence, environment_poster=poster,
+            maximum_position_support_gap_s=gap,
+            maximum_visual_gap_s=longest_gap(recording.video_times_s, tracked),
+            frame_provenance=[dict(constraint='full' if observed else 'imu',
+                visual_lens='front' if camera_masks['front'][index] else 'rear' if observed else None,
+                visual_lenses=[lens for lens in ('front', 'rear') if camera_masks[lens][index]],
+                **({'map_role': 'task_front_map'} if map_mask[index] else {}))
+                for index, observed in enumerate(tracked)]))

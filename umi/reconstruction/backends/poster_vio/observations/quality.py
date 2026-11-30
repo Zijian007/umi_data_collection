@@ -1,0 +1,267 @@
+"""Measure pixel errors, depths and held-out support on solved poses."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from umi.perception.poster.geometry import project_observations, residual_metrics
+from umi.perception.poster.quality import position_support_metrics
+from umi.reconstruction.backends.poster_vio.models import (
+    PosterSolveQualityError,
+    natural_camera,
+    natural_training,
+    track_key,
+)
+from umi.reconstruction.estimation.constraint_quality import residual_summary
+
+_MIN_NATURAL_DEPTH_M = 1e-3
+_INVALID_NATURAL_RESIDUAL_PX = 1e6
+
+
+def natural_support_nodes(nodes):
+    """A single exposure needs three landmarks from the same camera."""
+    unique, counts = np.unique(nodes, return_counts=True)
+    return unique[counts >= 3].astype(int)
+
+
+@dataclass(frozen=True)
+class _TagEvidence:
+    metrics: dict
+    depth: dict
+    position_support: dict
+    observation_rms_px: list[float]
+    rejected: bool
+
+
+def evaluate_tag_training(item, poses, world_from_board) -> _TagEvidence:
+    """Evaluate retained tag pixels and pose support from the same projection."""
+    tag_poses = poses[item.tag_indices]
+    prediction, camera_points = project_observations(
+        world_from_board, tag_poses @ np.linalg.inv(item.T_cam_imu),
+        item.board_points_m, item.camera_model)
+    metrics = residual_metrics(prediction, item.pixels)
+    depth = _tag_depth_diagnostics(item, camera_points[:, :, 2])
+    position_support = position_support_metrics(
+        tag_poses, world_from_board, item.T_cam_imu, item.board_points_m,
+        item.pixels, item.camera_model, item.times_s[item.tag_indices], item.parameters.shared.poster,
+        projected=(prediction, camera_points))
+    observation_rms = np.sqrt(np.mean(np.sum((prediction - item.pixels) ** 2, axis=-1), axis=-1))
+    rejected = (depth['invalid_depth_observations'] > 0
+                or metrics['rms_px'] > item.parameters.shared.poster.acceptance.maximum_reprojection_rms_px)
+    return _TagEvidence(metrics, depth, position_support, observation_rms.tolist(), rejected)
+
+
+def _tag_depth_diagnostics(item, tag_depths: np.ndarray) -> dict:
+    """标签角点在相机前方的深度分布；任何非正深度都使结果被拒绝。"""
+    invalid_tag_depths = tag_depths <= 0
+    return dict(
+        threshold_m=0.0,
+        invalid_depth_observations=int(np.count_nonzero(invalid_tag_depths)),
+        min_m=float(np.min(tag_depths)), p01_m=float(np.percentile(tag_depths, 1)),
+        median_m=float(np.median(tag_depths)), max_m=float(np.max(tag_depths)),
+        positive_fraction=float(np.mean(tag_depths > 0)),
+        invalid_details=[dict(observation=int(row), node=int(item.tag_indices[row]),
+            imu_time_s=float(item.times_s[item.tag_indices[row]]),
+            invalid_corner_indices=np.flatnonzero(invalid_tag_depths[row]).astype(int).tolist(),
+            depths_m=np.asarray(tag_depths[row], dtype=float).tolist())
+            for row in np.flatnonzero(np.any(invalid_tag_depths, axis=1))])
+
+
+@dataclass
+class _NaturalEvidence:
+    observations: int
+    rms_px: float | None
+    residuals: list
+    by_camera: dict
+    supported_nodes: np.ndarray
+    camera_rms_values: list
+    rejected: bool
+
+
+def _natural_pixel_error(pose, point, camera, observed):
+    """Return the pixel error and whether projection was invalid."""
+    in_body = pose[:3, :3].T @ (point - pose[:3, 3])
+    in_camera = camera.T_cam_imu[:3, :3] @ in_body + camera.T_cam_imu[:3, 3]
+    if np.isfinite(in_camera).all() and in_camera[2] > _MIN_NATURAL_DEPTH_M:
+        error = float(np.linalg.norm(camera.model.project(in_camera[None])[0] - observed))
+        if np.isfinite(error):
+            return error, False
+    return _INVALID_NATURAL_RESIDUAL_PX, True
+
+
+def evaluate_natural_training(item, poses, landmark) -> _NaturalEvidence:
+    """自然点重投影：按镜头批量投影，保持逐观测残差、各镜头 RMS 与位置支持节点等价。"""
+    per_camera = {name: dict(errors=[], nodes=[], tracks=0, invalid_depth_observations=0)
+                  for name in ('front', 'rear')}
+    n_tracks = len(item.natural_tracks)
+    natural_residuals = [None] * n_tracks
+    grouped = {'front': [], 'rear': []}
+    for track_index, track in enumerate(item.natural_tracks):
+        camera_name = track.get('camera', 'rear')
+        per_camera[camera_name]['tracks'] += 1
+        nodes = np.asarray(track['node_indices'], dtype=int)
+        pixels = np.asarray(track['pixels'], dtype=float)
+        point = np.asarray(landmark(camera_name, track['track_id']), dtype=float)
+        grouped[camera_name].append((track_index, track, nodes, pixels, point))
+
+    max_rms = item.parameters.shared.poster.acceptance.maximum_reprojection_rms_px
+    for camera_name in ('front', 'rear'):
+        entries = grouped[camera_name]
+        if not entries:
+            continue
+        camera = natural_camera(item, camera_name)
+        camera_evidence = per_camera[camera_name]
+        all_nodes = np.concatenate([entry[2] for entry in entries])
+        all_pixels = np.concatenate([entry[3] for entry in entries])
+        repeats = np.fromiter((len(entry[2]) for entry in entries), dtype=int, count=len(entries))
+        all_points = np.repeat(np.stack([entry[4] for entry in entries], axis=0), repeats, axis=0)
+        obs_poses = poses[all_nodes]
+        in_body = np.einsum('nji,nj->ni', obs_poses[:, :3, :3], all_points - obs_poses[:, :3, 3])
+        in_camera = in_body @ camera.T_cam_imu[:3, :3].T + camera.T_cam_imu[:3, 3]
+        valid_depth = np.isfinite(in_camera).all(axis=1) & (in_camera[:, 2] > _MIN_NATURAL_DEPTH_M)
+        all_errors = np.full(len(all_nodes), _INVALID_NATURAL_RESIDUAL_PX, dtype=float)
+        all_invalid = np.ones(len(all_nodes), dtype=bool)
+        valid_indices = np.flatnonzero(valid_depth)
+        if len(valid_indices):
+            projected = camera.model.project(in_camera[valid_indices])
+            norm_errors = np.linalg.norm(projected - all_pixels[valid_indices], axis=1)
+            finite_mask = np.isfinite(norm_errors)
+            good_indices = valid_indices[finite_mask]
+            all_errors[good_indices] = norm_errors[finite_mask]
+            all_invalid[good_indices] = False
+
+        camera_evidence['invalid_depth_observations'] = int(np.count_nonzero(all_invalid))
+        camera_evidence['errors'] = all_errors.tolist()
+        camera_evidence['nodes'] = all_nodes[all_errors <= max_rms].tolist()
+        offset = 0
+        for track_index, track, nodes, _, _ in entries:
+            length = len(nodes)
+            end = offset + length
+            natural_residuals[track_index] = dict(
+                key=list(track_key(track)),
+                errors_px=all_errors[offset:end].tolist(),
+                invalid_projections=all_invalid[offset:end].tolist())
+            offset = end
+
+    natural_errors = [error for entry in natural_residuals for error in entry['errors_px']]
+    finite_natural_errors = [error for error in natural_errors
+                             if np.isfinite(error) and error < _INVALID_NATURAL_RESIDUAL_PX]
+    natural_rms = (float(np.sqrt(np.mean(np.square(finite_natural_errors))))
+                   if finite_natural_errors else None)
+    by_camera, supported_nodes, camera_rms_values, rejected = {}, [], [], False
+    for camera_name, camera_evidence in per_camera.items():
+        errors = camera_evidence['errors']
+        finite_errors = [error for error in errors
+                         if np.isfinite(error) and error < _INVALID_NATURAL_RESIDUAL_PX]
+        rms = (float(np.sqrt(np.mean(np.square(finite_errors))))
+               if finite_errors else None)
+        if rms is not None:
+            camera_rms_values.append(rms)
+            rejected |= rms > max_rms
+        rejected |= camera_evidence['invalid_depth_observations'] > 0
+        # Require three landmarks in one camera, without mixing lens pixels.
+        nodes = natural_support_nodes(camera_evidence['nodes'])
+        supported_nodes.extend(nodes.tolist())
+        by_camera[camera_name] = dict(tracks=camera_evidence['tracks'], observations=len(errors),
+            invalid_depth_observations=camera_evidence['invalid_depth_observations'],
+            reprojection_rms_px=rms, support_imu_times_s=item.times_s[nodes].tolist())
+    return _NaturalEvidence(len(natural_errors), natural_rms, natural_residuals, by_camera,
+                            np.unique(supported_nodes).astype(int), camera_rms_values, bool(rejected))
+
+
+def evaluate_tag_holdout(item, solved):
+    """留出的标签帧（未参与初始化和求解）的重投影与深度验收；返回 (证据, 是否拒绝, RMS 或 None)。"""
+    failed, rms = False, None
+    held = (np.zeros(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None else item.tag_holdout_mask)
+    frames = len(np.unique(item.tag_indices[held]))
+    holdout_cfg = item.parameters.backends.poster_vio.holdout
+    holdout = dict(status=('not_prepared' if item.tag_holdout_mask is None else
+                          'disabled' if not holdout_cfg.stride else 'insufficient_evidence'),
+        independent_frames=frames, observations=int(np.count_nonzero(held)),
+        invalid_depth_observations=0,
+        invalid_depth_details=[],
+        depth_summary=None,
+        depth_barrier=dict(z_min_m=1e-3, transition_m=2e-4, sigma_m=1e-4,
+                           uses_pixels=False),
+        initialization_and_graph_excluded=item.tag_holdout_mask is not None,
+        independent_physical_accuracy=False,
+        maximum_rms_px=holdout_cfg.maximum_rms_px)
+    if np.any(held):
+        prediction, points = project_observations(np.eye(4),
+            solved.trajectories[item.arm][item.tag_indices[held]] @ np.linalg.inv(item.T_cam_imu),
+            item.board_points_m[held], item.camera_model)
+        if not np.isfinite(prediction).all() or not np.isfinite(points).all():
+            raise PosterSolveQualityError(f'{item.arm} poster_vio 留出投影出现非有限值')
+        metrics = residual_metrics(prediction, item.pixels[held])
+        depths = points[:, :, 2]
+        invalid_mask = depths <= 0
+        invalid_depth_observations = int(np.count_nonzero(invalid_mask))
+        holdout['depth_summary'] = dict(min_m=float(np.min(depths)),
+            p01_m=float(np.percentile(depths, 1)), median_m=float(np.median(depths)),
+            max_m=float(np.max(depths)), positive_fraction=float(np.mean(depths > 0)))
+        held_rows = np.flatnonzero(held)
+        tag_ids = np.asarray(item.observation.tag_ids)
+        holdout['invalid_depth_details'] = [dict(
+            observation=int(row), node=int(item.tag_indices[row]),
+            imu_time_s=float(item.times_s[item.tag_indices[row]]),
+            tag_id=int(tag_ids[row]),
+            invalid_corner_indices=np.flatnonzero(invalid_mask[index]).astype(int).tolist(),
+            depths_m=np.asarray(depths[index], dtype=float).tolist())
+            for index, row in enumerate(held_rows) if np.any(invalid_mask[index])]
+        holdout['invalid_depth_observations'] = invalid_depth_observations
+        failed = bool(invalid_depth_observations
+                      or metrics['rms_px'] > holdout_cfg.maximum_rms_px)
+        holdout.update(metrics=metrics, imu_times_s=np.unique(item.times_s[item.tag_indices[held]]).tolist(),
+                       status='rejected' if failed else 'passed' if frames >= 2 else 'insufficient_evidence')
+        if np.isfinite(metrics['rms_px']):
+            rms = metrics['rms_px']
+    return holdout, failed, rms
+
+
+def evaluate_natural_holdout(item, solved, landmark, world_from_board):
+    """留出的自然点像素按冻结地标重投影验收；返回 (证据, 是否拒绝, RMS 或 None)。"""
+    failed, rms = False, None
+    natural_holdout, skipped = [], []
+    invalid_natural_holdout = 0
+    board_from_world = np.linalg.inv(world_from_board)
+    for track in item.natural_tracks:
+        held = ~natural_training(track)
+        if not np.any(held):
+            continue
+        camera_name = track.get('camera', 'rear')
+        world_point = landmark(camera_name, track['track_id'])
+        if world_point is None:
+            skipped.append(list(track_key(track)))
+            continue
+        point = (board_from_world @ np.r_[world_point, 1.])[:3]
+        calibration = natural_camera(item, camera_name)
+        for node, pixel in zip(np.asarray(track['node_indices'])[held], np.asarray(track['pixels'])[held]):
+            pose = solved.trajectories[item.arm][node]
+            error, invalid = _natural_pixel_error(pose, point, calibration, pixel)
+            if invalid:
+                invalid_natural_holdout += 1
+            natural_holdout.append(dict(camera=camera_name, track_id=track['track_id'], node=int(node), error_px=error))
+    metrics = residual_summary([row['error_px'] for row in natural_holdout])
+    by_camera = {camera: residual_summary([row['error_px'] for row in natural_holdout
+                                                    if row['camera'] == camera]) for camera in ('front', 'rear')}
+    natural_frames = len({row['node'] for row in natural_holdout})
+    prepared = any('holdout_mask' in track for track in item.natural_tracks)
+    holdout_cfg = item.parameters.backends.poster_vio.holdout
+    status = ('disabled' if not holdout_cfg.natural_stride else
+              'not_prepared' if item.natural_tracks and not prepared else 'insufficient_evidence')
+    if len(natural_holdout) >= 3 and natural_frames >= 2:
+        status = 'passed'
+    if metrics['rms_px'] is not None:
+        failed = bool(invalid_natural_holdout or any(
+            record['rms_px'] is not None and record['rms_px'] > holdout_cfg.maximum_rms_px
+            for record in by_camera.values()))
+        status = 'rejected' if failed else status
+        if invalid_natural_holdout == 0 and np.isfinite(metrics['rms_px']):
+            rms = metrics['rms_px']
+    natural_holdout_evidence = dict(status=status, metrics=metrics, observations=natural_holdout,
+        independent_frames=natural_frames, by_camera=by_camera,
+        invalid_depth_observations=invalid_natural_holdout, removed_tracks=skipped,
+        triangulation_and_graph_excluded=True, independent_physical_accuracy=False)
+    return natural_holdout_evidence, failed, rms

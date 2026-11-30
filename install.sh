@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh -- 一次性安装 X3 轨迹工具（umi-traj）的全部依赖。
+# install.sh -- 一次性安装 X3 场景轨迹工具（umi-scene.sh）的全部依赖。
 #
 #   bash install.sh                        # 装到 ./.deps（约 5 GB，首次 15-40 分钟，取决于网速和 CPU）
 #   UMI_DEPS=/some/dir bash install.sh     # 装到别处
@@ -8,10 +8,10 @@
 # 不需要 sudo，不改系统：conda 包管理器（micromamba）、Python 3.11 + numpy/scipy/gtsam、FFmpeg、OpenCV、编译器，
 # 以及从源码编译的 Pangolin + ORB-SLAM3，全部放在 <deps> 一个目录里。删掉这个目录就是卸载。
 # 需要：Linux x86_64（aarch64 能装但未实测）、bash、curl、tar、能访问 github.com / conda.anaconda.org / pypi.org。
-# 中途失败可以直接重跑，已完成的步骤会跳过。每一步的完整日志在 <deps>/logs/。
+# 中途失败可以直接重跑，已完成的步骤会跳过；ORB-SLAM3 每次都会增量构建，以应用仓库更新的补丁。每一步的完整日志在 <deps>/logs/。
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-T=$ROOT/software/trajectory
+T=$ROOT/setup/trajectory
 DEPS=${UMI_DEPS:-$ROOT/.deps}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 MAMBA_VERSION=2.9.0-0
@@ -41,7 +41,7 @@ run_logged() {  # <log> <cmd...>  日志照写，同时打到屏幕。用 script
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)  PLAT=linux-64;      MAMBA_SHA=366cd9cd8be14df1ab8ed50352a82111082a36686b2d389fdb79a92c3fafb3e3;;
   Linux-aarch64) PLAT=linux-aarch64; MAMBA_SHA=9f93b974adcb4d166996af969b6cd371287d1a3e52733704727884d9b74cb7a7;;
-  *) fail "只支持 Linux（x86_64 / aarch64）。Windows / macOS 请用 Docker（见 README）。";;
+  *) fail "只支持 Linux（x86_64 / aarch64）；Windows 用户推荐在 WSL2（Ubuntu 22.04）中运行。";;
 esac
 for c in curl tar; do command -v $c > /dev/null || fail "缺少系统命令 $c（Ubuntu: sudo apt install $c）"; done
 
@@ -57,44 +57,46 @@ fi
 "$MM" --version
 
 step "2/5 conda 环境（Python、FFmpeg、OpenCV、编译器等）"
-# Skip only when Python is actually there. micromamba can exit 0 after Ctrl+C, which used to
-# leave .umi_env_ok and make the next run skip this step (python missing).
+# Skip only when Python is actually there: micromamba can exit 0 after Ctrl+C, so a marker
+# file alone would make the next run skip this step with python missing.
 if [ ! -x "$ENV/bin/python" ]; then
   rm -rf "$ENV"
   if [ "$PLAT" = linux-64 ]; then
-    run_logged "$DEPS/logs/2_conda.log" "$MM" create -y -p "$ENV" --file "$T/setup/env/linux-64.lock"
+    run_logged "$DEPS/logs/2_conda.log" "$MM" create -y -p "$ENV" --file "$T/env/linux-64.lock"
   else
-    run_logged "$DEPS/logs/2_conda.log" "$MM" create -y -p "$ENV" -f "$T/setup/env/environment.yml"
+    run_logged "$DEPS/logs/2_conda.log" "$MM" create -y -p "$ENV" -f "$T/env/environment.yml"
   fi
   [ -x "$ENV/bin/python" ] || fail "conda 环境没装完（多半是安装被 Ctrl+C 中断了）。直接再跑一次 bash install.sh" "$DEPS/logs/2_conda.log"
-  touch "$ENV/.umi_env_ok"
 fi
 "$ENV/bin/python" --version
 
 step "3/5 pip：GTSAM、YAML 配置"
 if ! "$ENV/bin/python" -c "import gtsam" 2>/dev/null; then
-  run_logged "$DEPS/logs/3_pip.log" "$ENV/bin/python" -m pip install --no-cache-dir -r "$T/setup/env/requirements.txt"
+  run_logged "$DEPS/logs/3_pip.log" "$ENV/bin/python" -m pip install --no-cache-dir -r "$T/env/requirements.txt"
 elif ! "$ENV/bin/python" -c "import ruamel.yaml" 2>/dev/null; then
   # 已有轨迹环境只补 YAML 解析器，保留当前已验证的 GTSAM。
-  YAML_REQUIREMENT=$(sed -n '/^ruamel\.yaml==/p' "$T/setup/env/requirements.txt")
+  YAML_REQUIREMENT=$(sed -n '/^ruamel\.yaml==/p' "$T/env/requirements.txt")
   run_logged "$DEPS/logs/3_pip.log" "$ENV/bin/python" -m pip install --no-cache-dir "$YAML_REQUIREMENT"
 fi
 "$ENV/bin/python" -c "import gtsam, numpy, scipy, av, matplotlib, ruamel.yaml; print('gtsam ok, numpy', numpy.__version__, 'yaml', ruamel.yaml.__version__)"
 
-step "4/5 编译 Pangolin + ORB-SLAM3（10-30 分钟）"
+run_logged "$DEPS/logs/3_gtsam_factors.log" bash "$T/gtsam/build.sh" "$DEPS"
+
+step "4/5 编译 Pangolin + ORB-SLAM3（首次 10-30 分钟；已装好时只做增量构建和自检）"
 O=$DEPS/src/ORB_SLAM3
-if [ ! -x "$O/Examples/Monocular-Inertial/x3_mono_slam" ] || [ ! -f "$O/Vocabulary/ORBvoc.txt" ]; then
-  echo "日志：$DEPS/logs/4_build.log"
-  JOBS=$JOBS run_logged "$DEPS/logs/4_build.log" "$MM" run -p "$ENV" bash "$T/setup/orbslam3/build_orbslam3.sh" "$DEPS"
-fi
+# 构建脚本自身可重入：已打的补丁和已编译的目标会跳过。每次都调用，
+# 仓库更新的补丁和驱动才能进入已有安装。
+JOBS=$JOBS run_logged "$DEPS/logs/4_build.log" "$MM" run -p "$ENV" bash "$T/orbslam3/build_orbslam3.sh" "$DEPS"
 tail -4 "$DEPS/logs/4_build.log" 2>/dev/null || true
 
-step "5/5 写环境文件并自检"
-cat > "$DEPS/env.sh" <<EOF
-# 由 install.sh 生成；umi-traj 会自动 source。
+step "5/5 自检并发布环境文件"
+staging=$(mktemp -d "$DEPS/.install-XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+cat > "$staging/env.sh" <<EOF
+# 由 install.sh 生成；umi-scene.sh 会自动 source。
 export UMI_DEPS="$DEPS"
 export PATH="$ENV/bin:\$PATH"
-export KIWI_PY="$ENV/bin/python"
+export UMI_PY="\${UMI_PY:-$ENV/bin/python}"
 export ORB3_DIR="$O"
 export ORB3_VOCAB="$O/Vocabulary/ORBvoc.txt"
 export ORB3_EXTRA_LD="$ENV/lib:$DEPS/pangolin/lib"
@@ -102,13 +104,18 @@ export OMP_NUM_THREADS="\${OMP_NUM_THREADS:-4}"
 export OPENBLAS_NUM_THREADS="\${OPENBLAS_NUM_THREADS:-4}"
 export MPLCONFIGDIR="\${MPLCONFIGDIR:-\${TMPDIR:-/tmp}/umi-traj-mpl}"
 EOF
+(
+  source "$staging/env.sh" &&
+    PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$ENV/bin/python" -m umi.apps.check
+) || fail "自检没通过（见上方检查结果）"
 {
   echo "installed $(date -u +%FT%TZ)"
   echo "commit $(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "${UMI_COMMIT:-unknown}")"
   echo "platform $PLAT micromamba $MAMBA_VERSION"
   sha256sum "$O/lib/libORB_SLAM3.so" "$O/Examples/Monocular-Inertial/x3_mono_slam" | sed 's|  .*/|  |'
-} > "$DEPS/BUILD_INFO.txt"
-bash "$ROOT/umi-traj" check || fail "自检没通过（见上面 FAIL 的那一行）"
+} > "$staging/BUILD_INFO.txt"
+mv -fT -- "$staging/BUILD_INFO.txt" "$DEPS/BUILD_INFO.txt"
+mv -fT -- "$staging/env.sh" "$DEPS/env.sh"
 echo
 echo "安装完成。用法："
-echo "  $ROOT/umi-traj <录像.insv 或 放录像的文件夹>"
+echo "  $ROOT/umi-scene.sh scenes/<场景>/<批次>"

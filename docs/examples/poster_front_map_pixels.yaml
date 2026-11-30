@@ -1,0 +1,4 @@
+backends:
+  poster_vio:
+    front_map:
+      enabled: true  # 在 VIO 联合图加入工作镜头地图观测。

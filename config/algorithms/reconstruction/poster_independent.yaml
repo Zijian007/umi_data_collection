@@ -1,0 +1,4 @@
+# 用本条录像建 ORB 地图并重建轨迹，再用海报统一坐标。
+# 单次专家覆盖写在 backends.poster_independent 下。
+
+maximum_gravity_difference_deg: 5.0  # 两手在海报坐标中的重力夹角上限，单位 deg。

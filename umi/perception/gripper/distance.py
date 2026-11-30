@@ -1,0 +1,309 @@
+"""双标签三维测距流程：检测、几何缓存、任务时间对齐与报告。"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TypedDict
+
+import numpy as np
+from numpy.typing import NDArray
+
+from umi.core.frame import CROP, SRC_H, validate_roi
+from umi.infra import provenance as artifact_identity
+from umi.infra.cache import is_current, mark_used, read_npz_cache, write_npz_cache
+from umi.perception.video.decode import ScanProgress, VideoDecode
+from umi.perception.gripper import default_tag_roi, detection, recovery
+from umi.perception.gripper.sampling import ProgressCallback, SampledDetectionCache
+
+RECOVERY_RECIPE = recovery.RECIPE
+
+
+@dataclass(frozen=True)
+class TagPoseQuality:
+    max_reprojection_error_px: float
+    max_center_ambiguity_mm: float
+
+    def __post_init__(self) -> None:
+        for threshold in (self.max_reprojection_error_px, self.max_center_ambiguity_mm):
+            if not np.isfinite(threshold) or threshold <= 0:
+                raise ValueError('夹爪标签测距质量门限必须为正')
+
+
+class TagMeasurement(TypedDict):
+    tag_sizes_mm: dict[str, float]
+
+
+@dataclass(frozen=True)
+class TagDistanceRequest:
+    video: Path
+    recording_sha256: str
+    measurement: TagMeasurement
+    measurement_sha256: str
+    camera: dict
+    camera_sha256: str
+    video_times_s: NDArray[np.float64]
+    episode_offset_s: float
+    quality: TagPoseQuality
+    min_valid_fraction: float = .5
+    max_missing_frames: int = 15
+    roi_px: tuple[int, int, int, int] = field(default_factory=default_tag_roi)
+    detection_times_s: NDArray[np.float64] | None = None
+    verified_gap_recovery: bool = False
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.min_valid_fraction) or not 0 < self.min_valid_fraction <= 1:
+            raise ValueError('夹爪标签中心距最低有效比例必须在 (0, 1] 内')
+        if type(self.max_missing_frames) is not int or self.max_missing_frames < 0:
+            raise ValueError('夹爪标签中心距最大连续缺失帧数必须为非负整数')
+        validate_roi(self.roi_px)
+
+
+@dataclass(frozen=True)
+class TagDistanceSeries:
+    times_s: NDArray[np.float64]
+    distance_mm: NDArray[np.float64]
+    source: NDArray[np.str_]
+
+    @property
+    def valid(self) -> NDArray[np.bool_]:
+        return _valid_distances(self.distance_mm, self.source)
+
+
+@dataclass(frozen=True)
+class TagDistanceResult:
+    samples: TagDistanceSeries
+    report: dict
+
+
+def identity() -> dict:
+    """测距缓存的检测设置；不含代码或依赖版本。"""
+    return dict(detector=detection.identity(), border_mode='inner_black_v1')
+
+
+def prepare_scan(video: Path, cache: Path, recording_sha256: str, query_times_s: np.ndarray, *,
+                 decoder: VideoDecode, roi_px: tuple[int, int, int, int],
+                 progress: ProgressCallback | None = None,
+                 on_progress: Callable[[ScanProgress], None] | None = None) -> None:
+    """为共用解码注册轨迹时刻上的原始角点检测。"""
+    SampledDetectionCache(video, cache, recording_sha256, query_times_s, progress,
+                          roi_px=roi_px, on_progress=on_progress).load(decoder=decoder)
+
+
+def process(request: TagDistanceRequest, cache: Path, *,
+            progress: ProgressCallback | None = None, strict: bool = True) -> TagDistanceResult:
+    """按输出曝光求三维间距，补检并验收最终序列。"""
+    started = time.monotonic()
+    detections = _load_samples(request, cache, progress)
+    estimator = TagPoseEstimator(request.camera, request.measurement, quality=request.quality)
+    inputs = _measurement_inputs(request, detections)
+    distances, sources = _load_distances(cache, inputs, detections, estimator)
+    valid = _valid_distances(distances, sources)
+
+    stop_reason = recovery.recover_conventional(
+        detections, estimator.distance, distances, sources, valid,
+        min_valid_fraction=request.min_valid_fraction, max_missing_frames=request.max_missing_frames,
+        progress=progress)
+    # 几何缓存跟随常规角点的内容；复核角点有自己的缓存和记录。
+    inputs['detections'] = dict(detections.hashes)
+    _save_distances(cache, inputs, distances, sources)
+
+    verified = None
+    if request.verified_gap_recovery:
+        verified = recovery.recover_verified(
+            detections, estimator.distance, distances, sources, valid,
+            stop_reason=stop_reason, max_missing_frames=request.max_missing_frames,
+            fingerprint=inputs, progress=progress)
+
+    return _result(request, detections, inputs, distances, sources, valid, stop_reason, verified,
+                   started=started, progress=progress, strict=strict)
+
+
+def _load_samples(request: TagDistanceRequest, cache: Path, progress: ProgressCallback | None) -> SampledDetectionCache:
+    samples = SampledDetectionCache(request.video, cache, request.recording_sha256,
+                                    request.video_times_s, progress, roi_px=request.roi_px)
+    full = None
+    if request.detection_times_s is not None:
+        full = SampledDetectionCache(request.video, cache, request.recording_sha256,
+                                     request.detection_times_s, None, roi_px=request.roi_px)
+    samples.load(quick_source=full)
+    return samples
+
+
+def _valid_distances(distances, sources):
+    return (sources == 'two_tags') & np.isfinite(distances)
+
+
+def _measurement_inputs(request: TagDistanceRequest, detections: SampledDetectionCache) -> dict:
+    return dict(
+        recording_sha256=request.recording_sha256,
+        measurement_sha256=request.measurement_sha256,
+        camera_sha256=request.camera_sha256,
+        measurement=request.measurement,
+        camera={name: request.camera[name] for name in ('camera_type', 'resolution', 'fx', 'fy', 'cx', 'cy', 'k')},
+        policy=asdict(request.quality), roi_px=list(request.roi_px), code=identity(), detections=dict(detections.hashes))
+
+
+def _cache_paths(cache: Path, inputs: dict) -> tuple[Path, Path]:
+    directory = cache / 'tag_distance' / artifact_identity.canonical_hash(inputs)[:20]
+    return directory / 'distances.npz', directory / 'ready.json'
+
+
+def _load_distances(cache, inputs, detections, estimator):
+    path, marker = _cache_paths(cache, inputs)
+    saved = read_npz_cache(path, marker, inputs, mismatch='标签三维间距缓存身份或哈希变化')
+    if saved is not None:
+        arrays, _ = saved
+        mark_used(marker.parent)
+        return arrays['distance_mm'], arrays['source']
+
+    frame_measurements = [estimator.distance(corners) for corners in detections.corners]
+    distances = np.array([value for value, _ in frame_measurements])
+    sources = np.array([source for _, source in frame_measurements], dtype='<U32')
+    sources[detections.blocked] = 'ambiguous_detection'
+    sources[~np.isfinite(detections.native_times_s)] = 'unmatched_time'
+    return distances, sources
+
+
+def _save_distances(cache, inputs, distances, sources):
+    path, marker = _cache_paths(cache, inputs)
+    if not is_current(marker):
+        write_npz_cache(path, marker, inputs, distance_mm=distances, source=sources)
+
+
+def _result(request, detections, inputs, distances, sources, valid, stop_reason, verified, *,
+            started, progress, strict):
+    acceptance = acceptance_report(valid, request)
+    aligned = TagDistanceSeries(np.asarray(request.video_times_s) + request.episode_offset_s,
+                                distances, sources)
+    source_names, source_counts = np.unique(sources, return_counts=True)
+    if verified is not None:
+        stop_reason = 'accepted' if acceptance['passed'] else verified.stop_reason
+    report = dict(
+        measurement='tag_center_distance_3d', units='mm', tag_ids=[0, 1],
+        tag_sizes_mm=request.measurement['tag_sizes_mm'], inputs=inputs,
+        rows=len(aligned.times_s), valid_fraction=float(valid.mean()),
+        sources=dict(zip(source_names.tolist(), source_counts.tolist())), actual_error='not_measured',
+        acceptance=acceptance,
+        detection=dict(output_frames=len(distances), recovery_attempted=int(detections.attempted.sum()),
+                       stop_reason=stop_reason, elapsed_s=time.monotonic() - started))
+    if verified is not None:
+        report['detection']['verified_gap_recovery'] = verified.gaps
+        if verified.short is not None:
+            report['detection']['short_gap_recovery'] = verified.short
+    if progress:
+        progress(f'夹爪标签中心距验收：{acceptance["valid_rows"]}/{len(distances)} 帧'
+                 f'（{report["valid_fraction"]:.1%}），最长连续缺失 '
+                 f'{acceptance["longest_missing_frames"]} 帧，'
+                 f'耗时 {report["detection"]["elapsed_s"]:.1f} 秒')
+    if strict and not acceptance['passed']:
+        raise TagDistanceAcceptanceError(report)
+    return TagDistanceResult(aligned, report)
+
+
+class TagDistanceAcceptanceError(ValueError):
+    def __init__(self, report: dict):
+        self.report = report
+        acceptance = report['acceptance']
+        reasons = []
+        if report['valid_fraction'] < acceptance['minimum_valid_fraction']:
+            reasons.append(f'有效比例 {report["valid_fraction"]:.1%}'
+                           f'（{acceptance["valid_rows"]}/{report["rows"]} 帧）'
+                           f'低于要求 {acceptance["minimum_valid_fraction"]:.1%}')
+        if acceptance['longest_missing_frames'] > acceptance['maximum_missing_frames']:
+            start, end = acceptance['longest_missing_interval_s']
+            reasons.append(f'连续缺失 {acceptance["longest_missing_frames"]} 帧'
+                           f'（录像 {start:.2f}–{end:.2f} 秒）'
+                           f'超过上限 {acceptance["maximum_missing_frames"]} 帧')
+        super().__init__('夹爪标签中心距验收失败：' + '；'.join(reasons))
+
+
+def acceptance_report(valid: np.ndarray, request: TagDistanceRequest) -> dict:
+    gaps = recovery.missing_runs(valid)
+    longest = max(gaps, key=lambda interval: interval[1] - interval[0], default=None)
+    longest_frames = int(longest[1] - longest[0]) if longest is not None else 0
+    valid_rows = int(valid.sum())
+    fraction = valid_rows / len(valid)
+    return dict(minimum_valid_fraction=request.min_valid_fraction, valid_rows=valid_rows,
+                maximum_missing_frames=request.max_missing_frames, longest_missing_frames=longest_frames,
+                longest_missing_interval_s=[float(request.video_times_s[longest[0]]),
+                                           float(request.video_times_s[longest[1] - 1])] if longest is not None else None,
+                overlong_gaps=[dict(start_row=int(begin), end_row=int(end - 1), frames=int(end - begin),
+                                    video_interval_s=[float(request.video_times_s[begin]), float(request.video_times_s[end - 1])])
+                               for begin, end in gaps if end - begin > request.max_missing_frames],
+                passed=fraction >= request.min_valid_fraction and longest_frames <= request.max_missing_frames)
+
+
+class TagPoseEstimator:
+    def __init__(self, camera: dict, measurement: dict, *, quality: TagPoseQuality) -> None:
+        if camera.get('camera_type') != 'kb4' or camera.get('resolution') != [CROP, CROP]:
+            raise ValueError('标签三维间距需要已标定的 1440×1440 KB4 工作镜头参数')
+        self.camera_matrix = np.array([[camera['fx'], 0., camera['cx']],
+                           [0., camera['fy'], camera['cy']], [0., 0., 1.]])
+        self.distortion_coefficients = np.asarray(camera['k'], dtype=float)
+        if (self.distortion_coefficients.shape != (4,) or not np.isfinite(self.distortion_coefficients).all() or not np.isfinite(self.camera_matrix).all()
+                or self.camera_matrix[0, 0] <= 0 or self.camera_matrix[1, 1] <= 0):
+            raise ValueError('标签测距内参无效')
+        self.object_corners_m_by_tag = []
+        for tag in ('0', '1'):
+            side = measurement['tag_sizes_mm'][tag]
+            if not np.isfinite(side) or side <= 0:
+                raise ValueError('标签边长必须为正')
+            # IPPE_SQUARE 约定的角点顺序，对应 ArUco 的左上、右上、右下、左下。
+            self.object_corners_m_by_tag.append(np.array([[-1., 1., 0.], [1., 1., 0.],
+                                          [1., -1., 0.], [-1., -1., 0.]]) * side / 2000.)
+        self.quality = quality
+
+    def centre(self, native: np.ndarray, tag: int) -> tuple[np.ndarray | None, str]:
+        import cv2
+
+        if native.shape != (4, 2) or not np.isfinite(native).all():
+            return None, 'missing'
+        pixels = np.asarray(native, dtype=float) - (SRC_H - CROP) / 2
+        if np.any(pixels < 0) or np.any(pixels >= CROP):
+            return None, 'outside_calibration'
+        contour = pixels.astype(np.float32)
+        if (not cv2.isContourConvex(contour) or abs(cv2.contourArea(contour)) < 16
+                or np.linalg.norm(np.roll(pixels, 1, axis=0) - pixels, axis=1).min() < 4):
+            return None, 'invalid_geometry'
+        try:
+            normalized = cv2.fisheye.undistortPoints(pixels.reshape(4, 1, 2), self.camera_matrix, self.distortion_coefficients)
+            if (not np.isfinite(normalized).all()
+                    or np.any(np.arctan(np.linalg.norm(normalized[:, 0], axis=1)) >= np.deg2rad(85))):
+                return None, 'outside_calibration'
+            objects = self.object_corners_m_by_tag[tag]
+            _, rotations, translations, _ = cv2.solvePnPGeneric(
+                objects, normalized, np.eye(3), None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            candidates = []
+            for rotation, translation in zip(rotations, translations):
+                points = objects @ cv2.Rodrigues(rotation)[0].T + translation.ravel()
+                if not np.isfinite(points).all() or np.any(points[:, 2] <= 0):
+                    continue
+                projected, _ = cv2.fisheye.projectPoints(objects.reshape(4, 1, 3), rotation, translation, self.camera_matrix, self.distortion_coefficients)
+                error = float(np.sqrt(np.mean(np.sum((projected[:, 0] - pixels) ** 2, axis=1))))
+                if np.isfinite(error):
+                    candidates.append((error, translation.ravel()))
+        except cv2.error:
+            return None, 'pose_failed'
+        if not candidates:
+            return None, 'pose_failed'
+        candidates.sort(key=lambda candidate: candidate[0])
+        error, centre = candidates[0]
+        if error > self.quality.max_reprojection_error_px:
+            return None, 'high_reprojection_error'
+        # 平面标签有两个候选位姿。重投影相近但中心差异明显时，不猜测距离。
+        if any(other_error <= error + .25 and np.linalg.norm(other - centre) * 1000 > self.quality.max_center_ambiguity_mm
+               for other_error, other in candidates[1:]):
+            return None, 'ambiguous_pose'
+        return centre, 'two_tags'
+
+    def distance(self, corners: np.ndarray) -> tuple[float, str]:
+        centres = []
+        for tag in (0, 1):
+            centre, status = self.centre(corners[tag], tag)
+            if centre is None:
+                return float('nan'), status
+            centres.append(centre)
+        return float(np.linalg.norm(centres[0] - centres[1]) * 1000), 'two_tags'
