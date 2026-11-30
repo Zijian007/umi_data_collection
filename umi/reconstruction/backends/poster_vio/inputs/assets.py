@@ -113,9 +113,11 @@ def detect_base_tags(inputs: VioTaskInput, arms: tuple[str, ...], board, base_ta
             cache_dir = inputs.base_tag_cache / arm
             detection.cached(
                 inputs.videos[arm], cache_dir,
-                detection.DetectionSettings(border_bits=1, ids=tuple(sorted(owners_by_tag_id)),
-                    lens='front', minimum_side_px=inputs.parameters.shared.poster.detection.minimum_side_px),
-                progress=inputs.console.write, cache_audit=inputs.cache_audit)
+                detection.DetectionSettings(border_bits=1, frame_step=inputs.frame_step, full_frame_every=1,
+                    ids=tuple(sorted(owners_by_tag_id)), lens='front',
+                    minimum_side_px=inputs.parameters.shared.poster.detection.minimum_side_px),
+                progress=inputs.console.write, cache_audit=inputs.cache_audit,
+                stage='base_tags', label='基座标签')
             return arm, cache_dir
 
         base_tag_started = monotonic()

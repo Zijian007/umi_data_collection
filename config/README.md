@@ -12,7 +12,7 @@
 |---|---|---|---|
 | 采集声明 | 批次 `collection.yaml`（v2）、套件 `hardware/kits/<kit>/kit.yaml` | 使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
 | 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
-| 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml` | CPU/线程预算、超时与查看器预览预算（不影响结果哈希） | 工程维护者 |
+| 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
 
 - **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: false`），具体值以该 YAML 为准。
 - **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
@@ -29,6 +29,7 @@
 ./umi-scene.sh run scenes/<场景>/<批次> --show-config --json
 ./umi-calib.sh run /path/to/front --show-config
 ./umi-view.sh scenes/<场景> --port 9092 --show-config
+./umi-export.sh --show-config
 ```
 
 `umi-scene` 的 `--show-config` 摘要输出后端、任务覆盖、地图、同步、基座标签、与默认不同的参数及执行资源；`--show-config`、`--status` 与 `--dry-run` 互斥。
@@ -41,10 +42,11 @@
 
 | 文件 | 核心参数与当前初始值 | 对缓存的影响 |
 |---|---|---|
-| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定/宽度 1 线程；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
+| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定 1 线程；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
 | [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 1；内存帧缓存 64、地图缓存 4；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
+| [export.yaml](operations/export.yaml) | `python: ../openpi/.venv/bin/python`；`output_root: exports`（默认导到 `exports/<场景>_<批次>`）；`repo_id_namespace: local`；`fps: 30`；`lerobot_version: v2.1`；`pose_target: g2_flange` | 不影响重建结果哈希 |
 
-解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、标定裁切 `1440×1440`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
+解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、标定裁切 `1440×1440`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
 
 ---
 
@@ -55,7 +57,7 @@
 | 配置文件 | 覆盖路径 / 消费入口 | 主要管理内容 |
 |---|---|---|
 | [calibration.yaml](algorithms/calibration.yaml) | `umi-calib.sh run / verify / recheck`（支持 `--expert-config`） | AprilGrid 采样、PnP、factory MEI→KB4 检查、D 静止窗口与 A/B/C/D 验收阈值；`trajectory_validation.config` 可指向 C 段重建覆盖 |
-| [common.yaml](algorithms/reconstruction/common.yaml) | `recording` / `shared` / `measurements` / `segment_engine` / `standalone`（`umi-scene`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`shared.imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`shared.poster` 几何门限、夹爪检测/测距/宽度参数、配对容差及独立录像选项 |
+| [common.yaml](algorithms/reconstruction/common.yaml) | `recording` / `shared` / `measurements` / `segment_engine` / `standalone`（`umi-scene`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`shared.imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`shared.poster` 几何门限、夹爪标签检测与测距参数、配对容差及独立录像选项 |
 | [scene_map.yaml](algorithms/reconstruction/scene_map.yaml) | `backends.scene_map.*` | 建图与尺度校验（`mapping.alignment` / `poster_scale`）、正向定位与双向补全（`localization.reverse_fill`）、固定地图融合权重与局部回退门槛 |
 | [poster_vio.yaml](algorithms/reconstruction/poster_vio.yaml) | `backends.poster_vio.*` | 多标签鲁棒初始化、`base_tag` 先验/修正上限、关键帧选帧、自然特征跟踪/重关联、有限轮剔除、留出集验收与可选 `front_map` |
 | [poster_independent.yaml](algorithms/reconstruction/poster_independent.yaml) | `backends.poster_independent.*` | 双手在海报坐标中的重力差门限与共同位置支持缺口 |
@@ -137,7 +139,7 @@ processing:
 
 - `shared.poster.detection` / `corners` / `acceptance` / `culling` / `rear_rotation_refinement` 集中管理环境海报的几何筛选、像素权重、局部标准差门槛（默认 0.05m / 5°）、有限轮异常剔除（默认上限 15%）与后镜头安装微调先验。
 - 建图阶段的海报尺度检查与修正由 `processing.map.poster_scale`（`off` / `diagnose` / `correct`）配合 `backends.scene_map.mapping.poster_scale` 控制。
-- 夹爪测距与宽度默认策略均在 `common.yaml` 的 `measurements` 下（[同步与夹爪测量指南](../docs/05-任务同步与夹爪测量.md)）；实测夹爪资产位于套件目录；相机参数按前后镜头来源从 `hardware/.registry/` 解析并在每次运行冻结（[套件配置说明](../hardware/kits/README.md#前后镜头独立选择来源)）。
+- 夹爪测距默认策略在 `common.yaml` 的 `measurements` 下（[同步与夹爪测量指南](../docs/05-任务同步与夹爪测量.md)）；实测夹爪资产位于套件目录；相机参数按前后镜头来源从 `hardware/.registry/` 解析并在每次运行冻结（[套件配置说明](../hardware/kits/README.md#前后镜头独立选择来源)）。
 
 ## 配置维护与实现位置
 

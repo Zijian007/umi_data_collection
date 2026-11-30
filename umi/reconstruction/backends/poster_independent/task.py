@@ -27,6 +27,7 @@ from umi.reconstruction.local_orb import reconstruct as local_orb
 from umi.store.task_results import task_poster_frame
 
 if TYPE_CHECKING:
+    from umi.infra.terminal import Console
     from umi.perception.poster.detection import DetectionSnapshot
     from umi.reconstruction.prepare_recording import PreparedRecording
 
@@ -47,6 +48,7 @@ class IndependentTaskInput:
     detection_cache: Path
     detections: dict[str, DetectionSnapshot | None]
     parallel: bool
+    console: Console | None = None
 
 
 def solve_task(inputs: IndependentTaskInput):
@@ -143,7 +145,8 @@ def reconstruct_with_poster(inputs: IndependentTaskInput, arm: str, directory: P
         result, quality = local_orb.reconstruct_prepared(inputs.videos[arm], inputs.recordings[arm], directory, parameters,
             poster_layout=inputs.tag_layout, poster_detection=poster_detection, detection_cache=inputs.detection_cache / arm,
             require_poster_support=True, correct_poster_clock=True, confirm_zupt_visually=True,
-            tag_fusion_enabled=True, maximum_position_support_gap_s=options.maximum_position_support_gap_s)
+            tag_fusion_enabled=True, maximum_position_support_gap_s=options.maximum_position_support_gap_s,
+            progress_console=inputs.console)
     except local_orb.LocalReconstructionFailed as error:
         if error.quality_rejected:
             raise PosterIndependentQualityError(str(error)) from error

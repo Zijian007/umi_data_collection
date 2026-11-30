@@ -53,6 +53,10 @@ def auto_order() -> tuple[str, ...]:
     return current_defaults().values['backend']['auto_order']
 
 
+def edge_trim_defaults() -> dict:
+    return dict(current_defaults().values['backend']['edge_trim'])
+
+
 def _mapping(value, label):
     if not isinstance(value, dict):
         raise ValueError(f'{label} 必须是配置表')
@@ -226,6 +230,8 @@ def normalize_collection(document: dict) -> dict:
     backend = _mapping(document.get('backend', {}), 'backend')
     reconstruction = _backend({'mode': defaults['backend']['mode'], **backend}, 'backend', batch=True)
     reconstruction.setdefault('base_tag', {}).setdefault('enabled', defaults['backend']['base_tag_enabled'])
+    if 'poster_edge_trim' not in reconstruction and defaults['backend']['edge_trim']['enabled']:
+        reconstruction['poster_edge_trim'] = dict(defaults['backend']['edge_trim'])
     arms = _arms(document['arms'], 'arms')
     audio_sync = _sync_section(document.get('sync', {}), 'sync')
     description, instruction = (_text(document, key) for key in ('description', 'instruction'))
@@ -305,7 +311,7 @@ def validate_collection_defaults(document) -> dict:
     map_record = _fields(document.get('map'), map_label, {'layout', 'reference_arm'})
     layout, reference_arm, _, _, _ = _map_section(map_record, label=map_label)
     backend_label = f'{label} backend'
-    backend = _fields(document.get('backend'), backend_label, {'mode', 'auto_order', 'poster_vio'})
+    backend = _fields(document.get('backend'), backend_label, {'mode', 'auto_order', 'poster_vio', 'edge_trim'})
     if 'auto_order' not in backend:
         raise ValueError(f'{backend_label}.auto_order 必须填写')
     policy = _backend(backend, backend_label, batch=True)
@@ -313,10 +319,20 @@ def validate_collection_defaults(document) -> dict:
     vio = _fields(backend.get('poster_vio'), vio_label, {'base_tag'})
     if type(vio.get('base_tag')) is not bool:
         raise ValueError(f'{vio_label}.base_tag 必须为 true 或 false')
+    trim_label = f'{backend_label}.edge_trim'
+    trim = _fields(backend.get('edge_trim'), trim_label, {'enabled', 'minimum_missing_duration_s'})
+    for key in ('enabled', 'minimum_missing_duration_s'):
+        if key not in trim:
+            raise ValueError(f'{trim_label}.{key} 必须填写')
     return {
         'audio_sync': audio,
         'map': {'layout': layout, 'reference_arm': reference_arm},
-        'backend': {'mode': policy['backend'], 'auto_order': policy['auto_order'], 'base_tag_enabled': vio['base_tag']},
+        'backend': {
+            'mode': policy['backend'],
+            'auto_order': policy['auto_order'],
+            'base_tag_enabled': vio['base_tag'],
+            'edge_trim': policy['poster_edge_trim'],
+        },
     }
 
 
@@ -425,7 +441,7 @@ def apply_backend_options(scene, record, *, source: str | None = None):
     trim = scene.recording_trim
     has_edge_trim = 'poster_edge_trim' in record
     if has_edge_trim:
-        trim = {'enabled': False, 'minimum_missing_duration_s': 1.0, **trim, **record['poster_edge_trim']}
+        trim = {**edge_trim_defaults(), **trim, **record['poster_edge_trim']}
     return replace(scene,
                    reconstruction_mode=record.get('backend', scene.reconstruction_mode),
                    auto_order=record.get('auto_order', scene.auto_order),

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from umi.scene.task.inputs.prepare import ResolvedInputs
     from umi.scene.task.routing import SelectedCandidate
 
-RESULT_IDENTITY_VERSION = 10
+RESULT_IDENTITY_VERSION = 11
 
 # Shared fusion inputs used by VIO's metric seed, inertial graph and full-frame recovery.
 _VIO_FUSION_FIELDS = frozenset({
@@ -77,8 +77,6 @@ def map_input_fields(episode, map_manifest, *, auto_map_attempted=False, request
 def episode_inputs(episode, cameras, map_manifest) -> dict:
     from umi.perception.poster.layout import load as load_tag_board
 
-    width_assets = {arm: dict(sha256=camera.asset_hashes['width'])
-              for arm, camera in cameras.items() if 'width' in camera.files}
     tag_distance_assets = {arm: dict(sha256=camera.asset_hashes['tag_distance'])
                  for arm, camera in cameras.items() if 'tag_distance' in camera.files}
     document = read_yaml(episode.scene.path)
@@ -104,7 +102,7 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
         recordings={arm: recording_identity(video) for arm, video in episode.recordings.items()},
         cameras={arm: camera.trajectory_identity() for arm, camera in cameras.items()},
         synchronization_sha256=artifact_identity.canonical_hash(episode.synchronization),
-        gripper_width=width_assets, tag_distance=tag_distance_assets,
+        tag_distance=tag_distance_assets,
         environment_tags=load_tag_board(episode.scene.tag_layout).record() if episode.scene.tag_layout else None,
         reconstruction_parameters=parameters,
         **policies)
@@ -173,7 +171,7 @@ def _backend_inputs(backend, scene, identity):
 def result_reuse_identity(episode, identity, backends, *, retry_preparation=False) -> dict:
     scene = episode.scene
     common = {name: identity[name] for name in (
-        'recordings', 'synchronization_sha256', 'gripper_width', 'tag_distance', 'environment_tags',
+        'recordings', 'synchronization_sha256', 'tag_distance', 'environment_tags',
         'scene_manifest_sha256', 'episode_manifest_sha256')}
     common.update(cameras=identity.get('base_cameras', identity['cameras']), instruction=episode.instruction,
                   kit=dict(id=episode.session.kit['id'], arms={arm: episode.session.kit['arms'][arm]

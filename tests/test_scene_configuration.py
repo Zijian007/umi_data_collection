@@ -64,13 +64,12 @@ class SceneConfigurationTests(unittest.TestCase):
             kits = root / 'hardware/kits'
             frozen = dict(tcp=str(root / 'kits/tcp_camera.json'),
                           tag_distance=str(root / 'kits/kit_001/tag_distance.json'),
-                          mask=str(root / 'kits/rig/hand.png'),
-                          width=str(root / 'custom/width.json'))
+                          mask=str(root / 'kits/rig/hand.png'))
             with patch.object(scene_inputs_kit, 'PROJECT_ROOT', root), patch.object(scene_inputs_kit, 'KITS', kits):
                 current = scene_inputs_kit.gripper_paths(frozen)
             self.assertEqual(current, dict(tcp=str(kits / 'shared/tcp_camera.json'),
                                            tag_distance=str(kits / 'shared/tag_distance.json'),
-                                           mask=str(kits / 'rig/hand.png'), width=frozen['width']))
+                                           mask=str(kits / 'rig/hand.png')))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -146,24 +145,11 @@ class SceneConfigurationTests(unittest.TestCase):
             with self.subTest(values=public_values), self.assertRaises(ValueError):
                 load_reconstruction(overrides=dict(shared=dict(poster=public_values)))
 
-    def test_width_policy_defaults_overrides_and_validation(self):
+    def test_removed_gripper_width_policy_is_rejected(self):
         from umi.config.reconstruction import load_reconstruction
 
-        defaults = load_reconstruction()
-        self.assertEqual(defaults.measurements.gripper_width.maximum_interpolation_gap_s, .2)
-        self.assertEqual(defaults.measurements.gripper_width.closed_threshold_mm, 3.)
-        policy = dict(measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=0., closed_threshold_mm=0.)))
-        self.assertEqual(
-            load_reconstruction(overrides=policy).measurements.gripper_width.maximum_interpolation_gap_s,
-            0.,
-        )
-        for invalid in (
-            dict(measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=-1))),
-            dict(measurements=dict(gripper_width=dict(closed_threshold_mm=True))),
-            dict(measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=float('nan')))),
-        ):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                load_reconstruction(overrides=invalid)
+        with self.assertRaises(ValueError):
+            load_reconstruction(overrides=dict(measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.2))))
 
     def test_poster_backend_quality_parameters_are_independent_and_round_trip(self):
         from umi.config import reconstruction
@@ -849,13 +835,13 @@ class EffectiveConfigurationTests(unittest.TestCase):
                                     backend=dict(mode='scene_map')))
         override_path = self.root/'override.yaml'
         write_yaml(override_path, dict(recording=dict(video=dict(frame_step=4, crf=15)),
-                                      measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.8))))
+                                      measurements=dict(gripper_tags=dict(maximum_missing_frames=20))))
         overrides = SceneOverrides.load(override_path)
         override_path.write_text('{}')
         scene = scene_inputs.read_scene(scene_path, overrides=overrides)
         self.assertEqual(scene.parameters.recording.video.frame_step, 4)
         self.assertEqual(scene.parameters.recording.video.crf, 15)
-        self.assertEqual(scene.parameters.measurements.gripper_width.maximum_interpolation_gap_s, .8)
+        self.assertEqual(scene.parameters.measurements.gripper_tags.maximum_missing_frames, 20)
         self.assertEqual(scene.parameter_sources[-1], str(override_path))
         self.assertNotEqual(scene_inputs.read_scene(scene_path).parameters.recording.video.frame_step, 4)
 
@@ -962,6 +948,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         for expected in ('  后端      scene_map\n', '  任务覆盖  take_002 → poster_vio\n',
                          '布局 auto（项目默认）', '参考手 left（项目默认）',
                          '  音频同步  开启（项目默认） · kiwi\n', '  基座标签  开启（项目默认）\n',
+                         '  首尾裁剪  关闭（项目默认）\n',
                          f'  单次覆盖  {expert}\n',
                          '    shared.solver.node_stride = 3\n',
                          '    backends.scene_map.localization.minimum_localized_fraction = 0.6\n', '加 --json'):
@@ -973,7 +960,8 @@ class EffectiveConfigurationTests(unittest.TestCase):
             shared=dict(solver=dict(node_stride=3)),
             backends=dict(scene_map=dict(localization=dict(minimum_localized_fraction=0.6)))))
         self.assertEqual(set(effective['project_defaults_used']),
-                         {'map.layout', 'map.reference_arm', 'sync.mode', 'backend.poster_vio.base_tag'})
+                         {'map.layout', 'map.reference_arm', 'sync.mode', 'backend.poster_vio.base_tag',
+                          'backend.edge_trim.enabled'})
 
     def test_task_show_config_preserves_overrides_and_never_reads_recordings(self):
         from umi.scene.collection import config_report as effective_config
@@ -1103,15 +1091,30 @@ class CurrentConfigurationTests(unittest.TestCase):
         write_yaml(path, document)
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
 
-    def test_width_only_change_reuses_map(self):
+    def test_tag_distance_only_change_reuses_map(self):
+        import numpy as np
+        from umi.perception.gripper import distance as tag_distance
+
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         version = batch_inputs.read_batch(self.batch).map_version
         data = read_yaml(self.kit)
-        data['arms']['left']['gripper']['width'] = 'left_width.json'
-        write_json(self.kit.parent / 'left_width.json', dict(anchors=[dict(x=100., mm=0.), dict(x=200., mm=50.)]))
+        data['arms']['left']['gripper']['tag_distance'] = 'tag_distance.json'
+        write_json(self.kit.parent / 'tag_distance.json', dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.))
         write_yaml(self.kit, data)
+
+        def measure(request, cache, **kwargs):
+            times = request.video_times_s + request.episode_offset_s
+            values = np.full(len(times), 50.)
+            sources = np.full(len(times), 'two_tags', dtype='<U32')
+            return tag_distance.TagDistanceResult(
+                tag_distance.TagDistanceSeries(times, values, sources),
+                dict(valid_fraction=1., tag_sizes_mm=request.measurement['tag_sizes_mm']),
+            )
+
         with patch.object(mapping, 'build_maps',
-                side_effect=AssertionError('width-only change must not rebuild map')):
+                side_effect=AssertionError('tag_distance-only change must not rebuild map')), \
+                patch.object(tag_distance, 'process', side_effect=measure), \
+                patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, version)
 
@@ -1140,12 +1143,12 @@ class CurrentConfigurationTests(unittest.TestCase):
         self.assertEqual((current / 'left/trajectory.csv').read_bytes(), original_trajectory)
         self.assertFalse(previous.exists())  # 被取代的运行由自动清理删除
 
-    def test_width_policy_changes_do_not_rebuild_the_map(self):
+    def test_measurement_policy_changes_do_not_rebuild_the_map(self):
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         version = batch_inputs.read_batch(self.batch).map_version
-        expert = self.f.f.root / 'width-expert.yaml'
-        write_yaml(expert, dict(measurements=dict(gripper_width=dict(
-            maximum_interpolation_gap_s=0., closed_threshold_mm=5.))))
-        with patch.object(mapping, 'build_maps', side_effect=AssertionError('width policy rebuilt map')):
+        expert = self.f.f.root / 'measurement-expert.yaml'
+        write_yaml(expert, dict(measurements=dict(gripper_tags=dict(
+            maximum_missing_frames=20, minimum_valid_fraction=.6))))
+        with patch.object(mapping, 'build_maps', side_effect=AssertionError('measurement policy rebuilt map')):
             self.assertEqual(processing.run([self.batch], overrides=SceneOverrides.load(expert))[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, version)

@@ -1,4 +1,4 @@
-"""夹爪宽度、标签距离、稀疏采样和补检。"""
+"""夹爪标签三维中心间距、稀疏采样和补检。"""
 
 from __future__ import annotations
 
@@ -21,16 +21,13 @@ import numpy as np
 import test_scene as scene_tests
 from registry_fakes import write_batch, write_kit
 
-from umi.devices.gripper_assets import read_width_calibration
-from umi.apps import calib as calib_cli
 from umi.viewer import ViewerDataError
 from umi.viewer.trajectory import read_tcp_trajectory
 from umi.devices import registry
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import recompute
 from umi.infra.files import read_yaml, write_json, write_yaml
-from umi.perception.gripper import video as width_video
-from umi.perception.gripper import detection, recovery, sampling, width
+from umi.perception.gripper import detection, recovery, sampling
 from umi.perception.gripper import distance as tag_distance
 from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector, crop_gray
 from umi.perception.gripper.distance import TagDistanceRequest, TagDistanceResult, TagDistanceSeries, TagPoseEstimator, TagPoseQuality
@@ -46,7 +43,7 @@ from umi.scene.task.inputs import prepare as camera_assets
 
 CAMERA = dict(camera_type='kb4', resolution=[1440, 1440], fx=532., fy=531., cx=724., cy=725.,
               k=[.099, -.066, .032, -.0068])
-SIZES = dict(tag_sizes_mm={'0': 6., '1': 6.})
+SIZES = dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.)
 
 
 def estimator(camera=CAMERA, sizes=SIZES, **kwargs):
@@ -124,35 +121,61 @@ class DistanceGeometryTests(unittest.TestCase):
 class DistanceConfigurationTests(unittest.TestCase):
     def test_kit_selects_and_snapshots_sizes_independently_of_camera_identity(self):
         from registry_fakes import write_batch, write_kit
-        f=WidthKitTests();f.setUp();self.addCleanup(f.doCleanups)
-        path=f.width.parent/'tags.json';write_json(path,SIZES)
-        f.arms['left']['gripper']['tag_distance']='tags.json'
-        write_kit('rig',f.arms)
-        batch=batch_inputs.read_batch(write_batch(f.scene,'tags',kit='rig'))
-        scene=replace(batch.scene,devices=batch.devices)
-        with patch.object(registry,'read_insv_serial',return_value='CAMERA_A'):
-            camera=camera_assets.select_camera(f.f.root/'raw.insv',scene)
-            frozen=snapshot_cameras({'left':camera},f.f.root/'snapshot')['left']
-            before=camera.trajectory_identity()
-            write_json(path,dict(tag_sizes_mm={'0':8.,'1':9.}))
-            changed=camera_assets.select_camera(f.f.root/'raw.insv',scene)
-        self.assertEqual(before,changed.trajectory_identity())
-        self.assertEqual(frozen.tag_distance_measurement,SIZES)
-        self.assertEqual(read_tag_sizes(frozen.files['tag_distance']),SIZES)
-        self.assertEqual(changed.tag_distance_measurement['tag_sizes_mm'],{'0':8.,'1':9.})
-        with self.assertRaisesRegex(ValueError,'尺寸.*变化'):
-            snapshot_cameras({'left':camera},f.f.root/'changed_snapshot')
+        fixture = scene_tests.RegistryVersionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        registry.register('CAMERA_B', fixture.bundle)
+        scene_root = fixture.root / 'scene'
+        scene_root.mkdir()
+        path = kit_inputs.KITS / 'rig/tags.json'
+        write_json(path, SIZES)
+        arms = {
+            'left': dict(serial='CAMERA_A', calibration=registry.pin('CAMERA_A')['calibration'],
+                         gripper=dict(tcp='tcp_camera.json', tag_distance='tags.json')),
+            'right': dict(serial='CAMERA_B', calibration=registry.pin('CAMERA_B')['calibration'],
+                          gripper=dict(tcp='tcp_camera.json')),
+        }
+        write_kit('rig', arms)
+        batch = batch_inputs.read_batch(write_batch(scene_root, 'tags', kit='rig'))
+        scene = replace(batch.scene, devices=batch.devices)
+        with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
+            camera = camera_assets.select_camera(fixture.root / 'raw.insv', scene)
+            frozen = snapshot_cameras({'left': camera}, fixture.root / 'snapshot')['left']
+            before = camera.trajectory_identity()
+            write_json(path, dict(tag_sizes_mm={'0': 8., '1': 9.}, close_threshold_mm=20.))
+            changed = camera_assets.select_camera(fixture.root / 'raw.insv', scene)
+        self.assertEqual(before, changed.trajectory_identity())
+        self.assertEqual(frozen.tag_distance_measurement, SIZES)
+        self.assertEqual(read_tag_sizes(frozen.files['tag_distance']), SIZES)
+        self.assertEqual(changed.tag_distance_measurement['tag_sizes_mm'], {'0': 8., '1': 9.})
+        with self.assertRaisesRegex(ValueError, '尺寸.*变化'):
+            snapshot_cameras({'left': camera}, fixture.root / 'changed_snapshot')
+        with self.assertRaises(ValueError):
+            kit_inputs.gripper_paths(dict(tcp='tcp.json', width='left_width.json'))
 
-    def test_both_tag_sizes_are_explicit_positive_and_configurable(self):
+    def test_both_tag_sizes_and_close_threshold_are_explicit_positive_and_configurable(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'tags.json'
-            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}))
-            self.assertEqual(read_tag_sizes(path)['tag_sizes_mm'], {'0': 6., '1': 8.})
-            for invalid in ({}, dict(tag_sizes_mm={'0': 6}), dict(tag_sizes_mm={'0': True,'1':6}),
-                            dict(tag_sizes_mm={'0':0,'1':6}), dict(tag_sizes_mm={'0':float('nan'),'1':6}),
-                            dict(tag_sizes_mm={'0':6,'1':6}, anchors=[])):
+            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}, close_threshold_mm=20))
+            parsed = read_tag_sizes(path)
+            self.assertEqual(parsed['tag_sizes_mm'], {'0': 6., '1': 8.})
+            self.assertEqual(parsed['close_threshold_mm'], 20.)
+            for invalid in (
+                {},
+                dict(tag_sizes_mm={'0': 6, '1': 8}),
+                dict(tag_sizes_mm={'0': 6}, close_threshold_mm=20),
+                dict(tag_sizes_mm={'0': True, '1': 6}, close_threshold_mm=20),
+                dict(tag_sizes_mm={'0': 0, '1': 6}, close_threshold_mm=20),
+                dict(tag_sizes_mm={'0': float('nan'), '1': 6}, close_threshold_mm=20),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=0),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=-5),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=True),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=float('nan')),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, anchors=[]),
+            ):
                 path.write_text(json.dumps(invalid))
-                with self.assertRaises(ValueError): read_tag_sizes(path)
+                with self.assertRaises(ValueError):
+                    read_tag_sizes(path)
 
     def test_kit_paths_allow_shared_root_and_reject_escape(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -236,8 +259,8 @@ class DistancePipelineTests(unittest.TestCase):
     def test_viewer_uses_separate_distance_field_and_null_for_missing(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'trajectory.csv'
-            path.write_text('t_episode_s,x,y,z,qx,qy,qz,qw,width_mm,tag_distance_mm,tag_distance_valid,tag_distance_source\n'
-                            '0,0,0,0,0,0,0,1,,50.25,1,two_tags\n0.1,0,0,0,0,0,0,1,,,0,missing\n')
+            path.write_text('t_episode_s,x,y,z,qx,qy,qz,qw,tag_distance_mm,tag_distance_valid,tag_distance_source\n'
+                            '0,0,0,0,0,0,0,1,50.25,1,two_tags\n0.1,0,0,0,0,0,0,1,,0,missing\n')
             original_open = Path.open
             opened = []
 
@@ -257,7 +280,7 @@ class DistancePipelineTests(unittest.TestCase):
 
 
 class DistanceWorkflowTests(unittest.TestCase):
-    def test_scene_publishes_distances_without_width(self):
+    def test_scene_publishes_distances(self):
         import test_scene as fixtures
 
         from umi.scene import schedule as workflow
@@ -281,13 +304,16 @@ class DistanceWorkflowTests(unittest.TestCase):
         output=f.task_root/'results'
         data=json.loads((output / 'episode.json').read_text())
         self.assertEqual(set(data['tag_distance']),{'left','right'})
-        self.assertNotIn('gripper_width',data)
         for arm in ('left','right'):
             path=output / arm/'trajectory.csv'
             with path.open() as stream:
-                rows=list(csv.DictReader(stream))
+                reader=csv.DictReader(stream)
+                self.assertEqual(reader.fieldnames, [
+                    'row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw',
+                    'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source',
+                ])
+                rows=list(reader)
             self.assertEqual(rows[0]['tag_distance_mm'],'50.000000')
-            self.assertFalse({'width_mm','close_01','closed','valid','source'} & rows[0].keys())
             self.assertNotIn('tag_distance',data['arm_results'][arm])
             self.assertEqual(rows[2]['tag_distance_valid'],'0')
             self.assertEqual(rows[2]['tag_distance_mm'],'')
@@ -620,220 +646,13 @@ class GapRecoveryTests(unittest.TestCase):
         dup_detector = MarkerDetector((0, 0, size[0] * 2, size[1]), fast=True, inner_black_border=True)
         self.assertTrue(dup_detector.detect(duplicated).has_duplicate_targets)
 
-    def test_distance_and_width_identities_are_isolated(self):
+    def test_distance_identity_includes_border_mode(self):
         dist_id = tag_distance.identity()
-        width_id = width.identity()
         det_id = detection.identity()
         self.assertEqual(dist_id['border_mode'], 'inner_black_v1')
         self.assertEqual(dist_id['detector'], det_id)
+        self.assertEqual(detection.distance_detector_identity(), dict(det_id, border_mode='inner_black_v1'))
         self.assertNotIn('border_mode', det_id)
-        self.assertEqual(width_id['detector'], det_id)
-
-
-"""main 宽度算法的场景集成：标定冻结、原片检测、时钟和缺失值。"""
-
-
-def measurement():
-    return dict(mapping=dict(status='test_fixture', anchors=[dict(x=200., mm=0.), dict(x=400., mm=100.)]))
-
-
-class WidthNumericalTests(unittest.TestCase):
-    def test_mapping_clamps_closed_and_flags_extrapolated_openings(self):
-        anchors = [dict(x=277.35, mm=0.), dict(x=543.02, mm=112.)]
-        widths_mm, exceeds_range = width.pixel_distances_to_widths(
-            np.array([200., 277.35, 410.185, 600.]), anchors)
-        np.testing.assert_allclose(widths_mm[:3], [0., 0., 56.])
-        self.assertGreater(widths_mm[3], 112.)
-        np.testing.assert_array_equal(exceeds_range, [False, False, False, True])
-
-    def test_calibration_accepts_both_main_formats_and_checks_monotonicity(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'calibration.json'
-            data = measurement()
-            write_json(path, data)
-            self.assertNotIn('verified', read_width_calibration(path))
-            write_json(path, data['mapping'])
-            self.assertEqual(read_width_calibration(path)['open_width_mm'], 100.)
-            data['mapping']['anchors'][1]['x'] = 100.
-            write_json(path, data)
-            with self.assertRaisesRegex(ValueError, '递增'):
-                read_width_calibration(path)
-
-    def test_short_gaps_fill_but_long_gaps_and_out_of_range_stay_invalid(self):
-        times = np.arange(100)/100.
-        widths = np.full(100, 30.)
-        widths[12:17] = np.nan
-        widths[30:70] = np.nan
-        above = np.zeros(100, bool)
-        above[80] = True
-        aligned = width.align(times, widths, above, times[::2], .2)
-        self.assertEqual(aligned.source[7], width.INTERPOLATED)
-        self.assertTrue(aligned.valid[7])
-        self.assertFalse(aligned.valid[25])
-        self.assertTrue(np.isnan(aligned.width_mm[25]))
-        self.assertEqual(aligned.source[40], width.OUT_OF_RANGE)
-        self.assertFalse(aligned.valid[40])
-
-    def test_detection_cache_survives_measurement_policy_and_clock_changes(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            path = root / 'width.json'
-            write_json(path, measurement())
-            times = np.arange(10)/60.
-            detected = width.DetectionSeries(times, np.full(10, 240.), np.full((10, 2, 4, 2), np.nan))
-            def process(offset=-.12, *, gap=.2, threshold=3., recording='a'*64):
-                return width.process(root/'raw.insv', read_width_calibration(path), times[::2], offset, root/'cache', recording,
-                                        calibration_sha256=artifact_identity.file_hash(path), max_gap_s=gap, closed_threshold_mm=threshold)
-            with patch.object(width, 'scan_width', return_value=detected) as detect:
-                process()
-                result = process(-.24)
-                measured = result.samples
-                np.testing.assert_allclose(measured.times_s, times[::2]-.24, atol=1e-9)
-                np.testing.assert_allclose(measured.width_mm, 20.)
-                updated = measurement()
-                updated['mapping']['anchors'][-1]['mm'] = 120.
-                write_json(path, updated)
-                result = process(gap=0., threshold=30.)
-                measured = result.samples
-                np.testing.assert_allclose(measured.width_mm, 24.)
-                self.assertEqual(result.report['closed_fraction'], 1.)
-                self.assertNotIn('calibration_source', result.report)
-                self.assertEqual(detect.call_count, 1)
-                process(recording='b'*64)
-                self.assertEqual(detect.call_count, 2)
-                with patch.object(detection, 'identity', return_value=dict(detector='changed')):
-                    process()
-                self.assertEqual(detect.call_count, 3)
-
-    def test_detection_cache_rejects_tampering(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            measured = width.DetectionSeries(np.array([0., .1]), np.array([240., np.nan]), np.full((2, 2, 4, 2), np.nan))
-            with patch.object(width, 'scan_width', return_value=measured) as detect:
-                width.prepare_scan(root / 'raw.insv', root, 'a'*64)
-                next(root.rglob('detections.npz')).write_bytes(b'tampered')
-                with self.assertRaisesRegex(ValueError, '缓存身份或哈希'):
-                    width.prepare_scan(root / 'raw.insv', root, 'a'*64)
-                self.assertEqual(detect.call_count, 1)
-
-    def test_measurement_rejects_processing_options(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'width.json'
-            for field in ('max_gap_s', 'closed_threshold_mm'):
-                write_json(path, dict(measurement(), **{field: .2}))
-                with self.subTest(field=field), self.assertRaisesRegex(ValueError, '--expert-config'):
-                    read_width_calibration(path)
-
-    def test_detector_reads_native_front_half_and_preserves_pts(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'markers.mp4'
-            dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-            image = np.full((1920, 3840, 3), 255, np.uint8)
-            for tag, u in ((0, 200), (1, 500)):
-                marker = cv2.aruco.generateImageMarker(dictionary, tag, 80)
-                # 显式选择整幅原始镜头范围时，仍按原始坐标检测，不能套用轨迹裁切坐标。
-                image[1750:1830, 1920+u:2000+u] = marker[:, :, None]
-            with av.open(str(path), 'w') as container:
-                stream = container.add_stream('mpeg4', rate=30)
-                stream.width, stream.height, stream.pix_fmt = 3840, 1920, 'yuv420p'
-                for k in range(3):
-                    frame = av.VideoFrame.from_ndarray(image, format='rgb24')
-                    frame.pts, frame.time_base = k, Fraction(1, 30)
-                    for packet in stream.encode(frame):
-                        container.mux(packet)
-                for packet in stream.encode():
-                    container.mux(packet)
-            detected = width.scan_width(path, roi=(0, 0, 1920, 1920))
-            np.testing.assert_allclose(detected.times_s, np.arange(3)/30., atol=1e-8)
-            np.testing.assert_allclose(detected.distance_px, 300., atol=1.)
-            self.assertEqual(detected.corners_px.shape, (3, 2, 4, 2))
-            np.testing.assert_allclose(detected.corners_px[0].mean(axis=1), [[239.5,1789.5],[539.5,1789.5]], atol=1.)
-
-
-class WidthKitTests(unittest.TestCase):
-    def setUp(self):
-        self.f = scene_tests.RegistryVersionTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        registry.register('CAMERA_B', self.f.bundle)
-        self.scene = self.f.root / 'scene'
-        self.scene.mkdir()
-        self.width = kit_inputs.KITS / 'rig/left_width.json'
-        write_json(self.width, measurement())
-        self.arms = {
-            'left': dict(serial='CAMERA_A', calibration=registry.pin('CAMERA_A')['calibration'],
-                         gripper=dict(tcp='tcp_camera.json', width='left_width.json')),
-            'right': dict(serial='CAMERA_B', calibration=registry.pin('CAMERA_B')['calibration'],
-                          gripper=dict(tcp='tcp_camera.json')),
-        }
-
-    def test_kit_reads_relative_width_without_registry_registration(self):
-        kit = write_kit('rig', self.arms)
-        self.assertEqual(kit['arms']['left']['gripper']['width'], str(self.width))
-        self.assertEqual(read_yaml(self.width.parent / 'kit.yaml')['arms']['left']['gripper']['width'],
-                         'left_width.json')
-        manifest = write_batch(self.scene, 'morning', kit='rig')
-        batch = batch_inputs.read_batch(manifest)
-        scene = replace(batch.scene, devices=batch.devices)
-        with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
-            selected = camera_assets.select_camera(self.f.root / 'recording.insv', scene)
-        self.assertEqual(selected.files['width'], self.width)
-        self.assertNotIn('width', selected.trajectory_identity()['assets'])
-        self.assertFalse((registry.CAMERAS / 'CAMERA_A/gripper_width').exists())
-
-    def test_missing_and_invalid_width_sources_are_rejected(self):
-        write_kit('rig', self.arms)
-        manifest = write_batch(self.scene, 'missing', kit='rig')
-        batch = batch_inputs.read_batch(manifest)
-        scene = replace(batch.scene, devices=batch.devices)
-        with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
-            self.width.unlink()
-            with self.assertRaises(OSError):
-                camera_assets.select_camera(self.f.root / 'recording.insv', scene)
-            write_json(self.width, dict(anchors=[]))
-            with self.assertRaisesRegex(ValueError, 'anchors'):
-                camera_assets.select_camera(self.f.root / 'recording.insv', scene)
-
-    def test_user_width_paths_must_stay_inside_the_kit_or_shared_root(self):
-        for filename in ('../../escape.json', str(self.f.root / 'width.json'), '', 'left_width.yaml', None):
-            with self.subTest(filename=filename):
-                self.arms['left']['gripper']['width'] = filename
-                write_yaml(self.width.parent / 'kit.yaml', dict(arms={
-                    arm: dict(serial=binding['serial'], intrinsics=dict(front='measured', rear='factory'),
-                              gripper=binding['gripper']) for arm, binding in self.arms.items()}))
-                with self.assertRaisesRegex(ValueError, 'gripper.width'):
-                    kit_inputs.read_kit('rig')
-        outside = self.f.root / 'outside.json'
-        write_json(outside, measurement())
-        (self.width.parent / 'linked.json').symlink_to(outside)
-        self.arms['left']['gripper']['width'] = 'linked.json'
-        write_yaml(self.width.parent / 'kit.yaml', dict(arms={
-                    arm: dict(serial=binding['serial'], intrinsics=dict(front='measured', rear='factory'),
-                              gripper=binding['gripper']) for arm, binding in self.arms.items()}))
-        with self.assertRaisesRegex(ValueError, '套件目录或共享 kits 目录内'):
-            kit_inputs.read_kit('rig')
-
-    def test_changed_width_file_is_read_without_editing_kit_yaml(self):
-        first = write_kit('rig', self.arms)
-        before = (self.width.parent / 'kit.yaml').read_bytes()
-        write_batch(self.scene, 'morning', kit='rig')
-        updated = measurement()
-        updated['mapping']['anchors'][-1]['mm'] = 120.
-        write_json(self.width, updated)
-        batch_inputs = batches.read_inputs(self.scene / 'morning', require_mapping=False)
-        self.assertEqual(batch_inputs.kit, first)
-        self.assertEqual(read_width_calibration(Path(first['arms']['left']['gripper']['width']))['open_width_mm'], 120.)
-        self.assertEqual((self.width.parent / 'kit.yaml').read_bytes(), before)
-
-    def test_install_width_cli_is_removed(self):
-        import io
-        from contextlib import redirect_stderr
-
-        from umi.apps import calib as cli
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-            cli.build_parser().parse_args(['install-width', 'CAMERA_A', str(self.width),
-                                          '--gripper', 'test', '--gripper-version', '001'])
-        self.assertEqual(error.exception.code, 2)
 
 
 """全段快速扫描、按需补检、真实 PTS 与每手有效比例验收。"""
@@ -884,6 +703,7 @@ class SampledTagTests(unittest.TestCase):
         self.assertEqual(self.quick_calls, [0, 1, 2, 3])
         self.assertEqual(self.recovery_calls, [])
         self.assertEqual(result.report['valid_fraction'], .5)
+        self.assertEqual(result.report['close_threshold_mm'], 20.)
         self.assertTrue(result.report['acceptance']['passed'])
         np.testing.assert_array_equal(result.samples.valid, [True, False, False, True])
         np.testing.assert_allclose(result.samples.times_s, self.request.video_times_s - .12)
@@ -1131,14 +951,15 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
             with self.subTest(roi=roi), self.assertRaises(ValueError):
                 load_reconstruction(overrides=tag_override({'roi_px': roi}))
 
-    def test_cli_parser_defers_an_unspecified_roi_to_the_shared_default(self):
+    def test_shared_default_roi_matches_reconstruction_config_and_width_commands_removed(self):
         from umi.apps.calib import build_parser
         from umi.config.reconstruction import load_reconstruction
         from umi.perception.gripper import default_tag_roi
-        for command in ('preview-width', 'detect-width'):
-            parsed = build_parser().parse_args([command, 'raw.insv'])
-            self.assertIsNone(parsed.roi)
         self.assertEqual(tuple(load_reconstruction().measurements.gripper_tags.roi_px), default_tag_roi())
+        for command in ('preview-width', 'detect-width'):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                build_parser().parse_args([command, 'raw.insv'])
+            self.assertEqual(error.exception.code, 2)
 
     def test_actual_quick_and_recovery_search_do_not_escape_configured_roi(self):
         from test_perception import bright_markers
@@ -1223,291 +1044,3 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
         episode = json.loads((output / 'episode.json').read_text())
         self.assertTrue(episode['tag_distance']['left']['acceptance']['passed'])
         self.assertFalse(episode['tag_distance']['right']['acceptance']['passed'])
-
-
-# 真实编码/解码验证宽度预览：标记叠加、原始像素单位、缺失与时间轴。
-
-
-def write_preview_recording(path: Path, *, size=(3840, 1920)) -> None:
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-    with av.open(str(path), 'w', format='mp4') as container:
-        stream = container.add_stream('mpeg4', rate=30)
-        stream.width, stream.height, stream.pix_fmt = *size, 'yuv420p'
-        for index, pts in enumerate((0, 1, 3)):
-            pixels = np.full((size[1], size[0], 3), 255, np.uint8)
-            if size == (3840, 1920):
-                tags = [(0, 200)] if index == 1 else [(0, 200), (1, 500)]
-                if index == 2:
-                    tags.append((0, 700))
-                for tag, x in tags:
-                    marker = cv2.aruco.generateImageMarker(dictionary, tag, 80)
-                    pixels[800:880, 1920+x:2000+x] = marker[:, :, None]
-            frame = av.VideoFrame.from_ndarray(pixels, format='rgb24')
-            frame.pts, frame.time_base = pts, Fraction(1, 30)
-            for packet in stream.encode(frame):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-
-
-class WidthPreviewTests(unittest.TestCase):
-    def test_contrast_only_changes_display_roi_and_keeps_source_image(self):
-        front = np.full((1920, 1920, 3), 20, np.uint8)
-        original = front.copy()
-        missing = FrameDetection((), None, {})
-        with patch.object(cv2, 'putText', wraps=cv2.putText) as labels:
-            rendered = width_video.annotate(front, missing, timestamp_s=0., frame_index=0,
-                                        roi=(400, 800, 1000, 1200), contrast=2)
-        np.testing.assert_array_equal(rendered[450, 300], [40, 40, 40])
-        np.testing.assert_array_equal(rendered[750, 750], [20, 20, 20])
-        np.testing.assert_array_equal(front, original)
-        self.assertTrue(any('contrast x2' in call.args[1] for call in labels.call_args_list))
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.source = self.root / 'width.insv'
-
-    def test_cli_creates_annotated_video_without_measurement_or_registry(self):
-        write_preview_recording(self.source)
-        original = self.source.read_bytes()
-        with patch.object(cv2, 'putText', wraps=cv2.putText) as labels, redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(calib_cli.main(['preview-width', str(self.source), '--roi', '0', '0', '1920', '1920']), 0)
-        summary = json.loads(output.getvalue())
-        path = self.source.with_name('width_width_preview.mp4')
-        self.assertEqual(summary['output'], str(path))
-        self.assertEqual(summary['frames'], 3)
-        self.assertEqual(summary['paired_frames'], 1)
-        texts = [call.args[1] for call in labels.call_args_list]
-        self.assertIn('ID 0', texts)
-        self.assertIn('ID 1', texts)
-        self.assertTrue(any('300.' in label and 'native 1920x1920' in label for label in texts))
-        self.assertEqual(sum('Distance: N/A' in label for label in texts), 2)
-        with av.open(str(path)) as container:
-            stream = container.streams.video[0]
-            self.assertEqual((stream.width, stream.height), (960, 960))
-            self.assertEqual(stream.codec_context.name, 'h264')
-            frames = list(container.decode(stream))
-            self.assertEqual(len(frames), 3)
-            times = [float(frame.pts * frame.time_base) for frame in frames]
-            np.testing.assert_allclose(times, [0., 1/30., .1], atol=1e-5)
-            pixels = frames[0].to_ndarray(format='bgr24')
-            self.assertTrue(((pixels[390:445, 95:290, 1] > 160)
-                             & (pixels[390:445, 95:290, 0] < 100)).any())
-        self.assertEqual(self.source.read_bytes(), original)
-        self.assertEqual({path.name for path in self.root.iterdir()}, {'width.insv', 'width_width_preview.mp4'})
-
-    def test_preview_and_extraction_agree_on_bright_unambiguous_tags(self):
-        write_preview_recording(self.source)
-        measured = width.scan_width(self.source, roi=(0, 0, 1920, 1920))
-        with patch.object(width_video, 'annotate', wraps=width_video.annotate) as annotation:
-            width_video.preview(self.source, roi=(0, 0, 1920, 1920))
-        displayed = [call.args[1].distance_px for call in annotation.call_args_list]
-        np.testing.assert_allclose(displayed, measured.distance_px, equal_nan=True)
-
-    def test_cli_fixed_roi_crops_before_detection_and_reports_native_units(self):
-        write_preview_recording(self.source)
-        with redirect_stdout(io.StringIO()) as output:
-            status = calib_cli.main(['preview-width', str(self.source), '--roi', '100', '700', '650', '1000'])
-        self.assertEqual(status, 0)
-        summary = json.loads(output.getvalue())
-        self.assertEqual(summary['roi'], [100, 700, 650, 1000])
-        self.assertEqual(summary['paired_frames'], 2)
-        self.assertEqual(summary['distance_units'], 'native_pixels')
-
-    def test_cli_rejects_invalid_roi_without_output(self):
-        write_preview_recording(self.source)
-        self.assertEqual(calib_cli.main(['preview-width', str(self.source), '--roi', '600', '100', '500', '1000']), 2)
-        self.assertFalse(self.source.with_name('width_width_preview.mp4').exists())
-
-    def test_custom_output_and_existing_file_protection(self):
-        write_preview_recording(self.source)
-        target = self.root / 'nested/preview.mp4'
-        width_video.preview(self.source, target)
-        before = target.read_bytes()
-        with self.assertRaisesRegex(FileExistsError, '已存在'):
-            width_video.preview(self.source, target)
-        self.assertEqual(target.read_bytes(), before)
-        with self.assertRaisesRegex(ValueError, 'MP4'):
-            width_video.preview(self.source, self.root / 'preview.json')
-
-    def test_failed_detection_does_not_publish_partial_video(self):
-        write_preview_recording(self.source)
-        target = self.root / 'preview.mp4'
-        with patch.object(MarkerDetector, 'detect', side_effect=RuntimeError('detector failed')):
-            with self.assertRaisesRegex(RuntimeError, 'detector failed'):
-                width_video.preview(self.source, target)
-        self.assertFalse(target.exists())
-        self.assertEqual(list(self.root.iterdir()), [self.source])
-
-    def test_invalid_recording_geometry_is_rejected(self):
-        write_preview_recording(self.source, size=(320, 240))
-        with self.assertRaisesRegex(ValueError, '3840'):
-            width_video.preview(self.source)
-        self.assertFalse(self.source.with_name('width_width_preview.mp4').exists())
-
-    def test_cli_reports_decoder_errors_without_publishing_output(self):
-        self.source.write_bytes(b'not a video')
-        self.assertEqual(calib_cli.main(['preview-width', str(self.source)]), 2)
-        self.assertFalse(self.source.with_name('width_width_preview.mp4').exists())
-
-
-# 无界面采样、固定范围、原始坐标、原速节拍与 CSV 原子输出。
-
-
-ROI = (100, 700, 900, 1000)
-
-
-class WidthMonitorTests(unittest.TestCase):
-    def test_cli_contrast_reaches_detection_and_saved_video(self):
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as diagnostics, \
-             patch.object(cv2, 'putText', wraps=cv2.putText) as labels:
-            status = calib_cli.main(['detect-width', str(self.video), '--roi', *map(str, ROI),
-                               '--contrast', '2', '--benchmark'])
-        self.assertEqual(status, 0)
-        summary = json.loads(diagnostics.getvalue())
-        self.assertEqual(summary['contrast'], 2.)
-        self.assertEqual(summary['paired_samples'], 1)
-        self.assertTrue(Path(summary['video_output']).is_file())
-        self.assertTrue(any('contrast x2' in call.args[1] for call in labels.call_args_list))
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.video = self.root / 'width.insv'
-        write_preview_recording(self.video)
-
-    def test_sampling_native_centres_and_missing_values_without_video_output(self):
-        original = self.video.read_bytes()
-        original_threads = cv2.getNumThreads()
-        output = self.root / 'measurements.csv'
-        summary = width_video.monitor(self.video, ROI, output=output, benchmark=True)
-        with output.open() as stream:
-            rows = list(csv.DictReader(stream))
-        self.assertEqual((summary['source_frames'], summary['samples'], summary['paired_samples']), (3, 3, 1))
-        self.assertEqual(len(rows), 3)
-        self.assertAlmostEqual(float(rows[0]['distance_px']), 300., delta=.3)
-        self.assertAlmostEqual(float(rows[0]['id0_x_px']), 239.5, delta=.3)
-        self.assertAlmostEqual(float(rows[0]['id0_y_px']), 839.5, delta=.3)
-        self.assertEqual(rows[1]['id1_x_px'], '')
-        self.assertEqual(rows[1]['distance_px'], '')
-        self.assertEqual(rows[2]['id0_x_px'], '')
-        self.assertEqual(rows[2]['distance_px'], '')
-        self.assertEqual(self.video.read_bytes(), original)
-        self.assertEqual(cv2.getNumThreads(), original_threads)
-        self.assertEqual({path.name for path in self.root.iterdir()}, {'width.insv', 'measurements.csv'})
-
-    def test_lower_sampling_frequency_uses_video_timestamps(self):
-        with redirect_stdout(io.StringIO()) as output:
-            summary = width_video.monitor(self.video, ROI, hz=15, benchmark=True)
-        rows = list(csv.DictReader(io.StringIO(output.getvalue())))
-        self.assertEqual(summary['samples'], 2)
-        np.testing.assert_allclose([float(row['t_video_s']) for row in rows], [0., .1], atol=1e-6)
-
-    def test_realtime_waits_for_video_clock_without_sleeping_in_test(self):
-        now = [0.]
-        def advance(seconds):
-            self.assertGreater(seconds, 0.)
-            now[0] += seconds
-        with patch.object(width_video.time, 'perf_counter', side_effect=lambda: now[0]), \
-             patch.object(width_video.time, 'sleep', side_effect=advance) as sleep, redirect_stdout(io.StringIO()):
-            summary = width_video.monitor(self.video, ROI)
-        self.assertEqual((summary['samples'], summary['late_dropped']), (3, 0))
-        self.assertEqual(summary['mode'], 'realtime')
-        self.assertGreaterEqual(sleep.call_count, 1)
-        self.assertAlmostEqual(now[0], .1, delta=1e-6)
-
-    def test_late_samples_are_dropped_instead_of_accumulating(self):
-        now = [0.]
-        detect = MarkerDetector.detect
-        def slow_detect(detector, gray):
-            now[0] += .1
-            return detect(detector, gray)
-        with patch.object(width_video.time, 'perf_counter', side_effect=lambda: now[0]), \
-             patch.object(MarkerDetector, 'detect', slow_detect), redirect_stdout(io.StringIO()):
-            summary = width_video.monitor(self.video, ROI, video_output=self.root / 'late.mp4')
-        self.assertEqual(summary['late_dropped'], 1)
-        self.assertEqual(summary['samples'], 2)
-        with av.open(str(self.root / 'late.mp4')) as video:
-            timestamps = [float(frame.pts * frame.time_base) for frame in video.decode(video=0)]
-        np.testing.assert_allclose(timestamps, [0., .1], atol=1e-5)
-
-    def test_yuv_and_rgb_crops_match_full_gray_for_odd_bounds(self):
-        converter = av.video.reformatter.VideoReformatter()
-        with av.open(str(self.video)) as source:
-            frame = next(source.decode(video=0))
-            rgb = av.VideoFrame.from_ndarray(frame.to_ndarray(format='rgb24'), format='rgb24')
-            for current in (frame, rgb):
-                roi = (101, 701, 649, 999)
-                expected = current.to_ndarray(format='gray')[701:999, 2021:2569]
-                actual = crop_gray(current, roi, converter)
-                np.testing.assert_array_equal(actual, expected)
-
-    def test_invalid_requests_existing_output_and_failed_detection_are_safe(self):
-        existing = self.root / 'existing.csv'
-        existing.write_text('keep')
-        with self.assertRaises(FileExistsError):
-            width_video.monitor(self.video, ROI, output=existing)
-        self.assertEqual(existing.read_text(), 'keep')
-        for hz in (0., -1., float('nan'), float('inf')):
-            with self.subTest(hz=hz), self.assertRaises(ValueError):
-                width_video.monitor(self.video, ROI, hz=hz)
-        with self.assertRaises(ValueError):
-            width_video.monitor(self.video, (-1, 0, 600, 1000))
-        target = self.root / 'failed.csv'
-        original_threads = cv2.getNumThreads()
-        with patch.object(MarkerDetector, 'detect', side_effect=RuntimeError('failed')):
-            with self.assertRaisesRegex(RuntimeError, 'failed'):
-                width_video.monitor(self.video, ROI, output=target, benchmark=True)
-        self.assertFalse(target.exists())
-        self.assertEqual(cv2.getNumThreads(), original_threads)
-        self.assertEqual({path.name for path in self.root.iterdir()}, {'width.insv', 'existing.csv'})
-
-    def test_cli_streams_csv_and_sends_summary_to_stderr(self):
-        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as diagnostics, \
-             patch.object(cv2, 'putText', wraps=cv2.putText) as labels:
-            status = calib_cli.main(['detect-width', str(self.video), '--roi', *map(str, ROI), '--benchmark'])
-        self.assertEqual(status, 0)
-        self.assertEqual(len(list(csv.DictReader(io.StringIO(output.getvalue())))), 3)
-        summary = json.loads(diagnostics.getvalue())
-        self.assertEqual(summary['samples'], 3)
-        self.assertEqual(summary['output'], 'stdout')
-        path = self.root / 'width_width_detect.mp4'
-        self.assertEqual(summary['video_output'], str(path))
-        self.assertEqual(summary['video_frames'], 3)
-        texts = [call.args[1] for call in labels.call_args_list]
-        self.assertEqual(texts.count('ROI'), 3)
-        self.assertTrue(any('300.' in label and 'native 1920x1920' in label for label in texts))
-        self.assertEqual(sum('Distance: N/A' in label for label in texts), 2)
-        with av.open(str(path)) as video:
-            stream = video.streams.video[0]
-            self.assertEqual(stream.codec_context.name, 'h264')
-            self.assertEqual((stream.width, stream.height), (960, 960))
-            frames = list(video.decode(stream))
-            np.testing.assert_allclose([float(frame.pts * frame.time_base) for frame in frames], [0., 1/30, .1], atol=1e-5)
-            pixels = frames[0].to_ndarray(format='bgr24')
-            roi_border = pixels[348:353, 100:200]
-            self.assertTrue(((roi_border[:, :, 0] > 150) & (roi_border[:, :, 2] < 70)).any())
-
-    def test_no_video_keeps_csv_only_behavior(self):
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as diagnostics:
-            status = calib_cli.main(['detect-width', str(self.video), '--roi', *map(str, ROI), '--benchmark', '--no-video'])
-        self.assertEqual(status, 0)
-        self.assertIsNone(json.loads(diagnostics.getvalue())['video_output'])
-        self.assertEqual(list(self.root.iterdir()), [self.video])
-
-    def test_encoding_failure_cleans_csv_and_video_and_preserves_existing_video(self):
-        csv_output, video_output = self.root / 'result.csv', self.root / 'result.mp4'
-        original_threads = cv2.getNumThreads()
-        with patch.object(width_video.PreviewWriter, 'write', side_effect=RuntimeError('encode failed')):
-            with self.assertRaisesRegex(RuntimeError, 'encode failed'):
-                width_video.monitor(self.video, ROI, output=csv_output, video_output=video_output, benchmark=True)
-        self.assertEqual(list(self.root.iterdir()), [self.video])
-        self.assertEqual(cv2.getNumThreads(), original_threads)
-        video_output.write_bytes(b'keep')
-        with self.assertRaises(FileExistsError):
-            width_video.monitor(self.video, ROI, output=csv_output, video_output=video_output, benchmark=True)
-        self.assertEqual(video_output.read_bytes(), b'keep')
-        self.assertFalse(csv_output.exists())

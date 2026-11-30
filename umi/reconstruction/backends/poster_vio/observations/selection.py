@@ -58,21 +58,25 @@ def select_keyframes(times, poses, parameters):
 
 
 def select_holdout_frames(times, parameters):
-    """Reserve whole interior tag frames before any pose/inertial initialization."""
+    """Reserve whole interior multi-tag frames before any pose/inertial initialization."""
     times = np.asarray(times)
-    unique, inverse = np.unique(times, return_inverse=True)
+    unique, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
     held = np.zeros(len(unique), dtype=bool)
     vio = parameters.backends.poster_vio
     stride = vio.holdout.stride
-    capacity = len(unique) - vio.minimum_training_observation_times
-    if (not stride or capacity <= 0 or np.ptp(unique) < vio.minimum_time_span_s
-            or np.max(np.diff(unique)) > vio.maximum_observation_gap_s):
+    # Single-tag frames cannot be validated by board consensus and must stay in
+    # training so geometric single-tag filtering can vet them safely.
+    multi = np.flatnonzero(counts >= 2)
+    multi_times = unique[multi]
+    capacity = len(multi) - vio.minimum_training_observation_times
+    if (not stride or capacity <= 0 or len(multi_times) < 2 or np.ptp(multi_times) < vio.minimum_time_span_s
+            or np.max(np.diff(multi_times)) > vio.maximum_observation_gap_s):
         return held[inverse]
     # Candidates are never adjacent (stride >= 2); their neighbours remain in
     # training. Endpoints stay fixed, so span and local gap tests are independent.
-    candidates = np.arange(stride - 1, len(unique) - 1, stride)
-    safe = unique[candidates + 1] - unique[candidates - 1] <= vio.maximum_observation_gap_s
-    held[candidates[safe][:capacity]] = True
+    candidates = np.arange(stride - 1, len(multi) - 1, stride)
+    safe = multi_times[candidates + 1] - multi_times[candidates - 1] <= vio.maximum_observation_gap_s
+    held[multi[candidates[safe][:capacity]]] = True
     return held[inverse]
 
 
@@ -172,20 +176,26 @@ def _cull_base_tags(item, selection, evidence):
     limit = cull_threshold(item.parameters.shared.poster)
     base_keep = selection['base_tags'].copy()
     active_base = np.flatnonzero(base_keep)
+    base_eligible = (selection['base_tag_eligible'].copy() if 'base_tag_eligible' in selection
+                     else np.ones(len(observation.base_tag_times_s), dtype=bool))
     removed = []
     for record in evidence.get('base_tag', {}).get('observations', []):
+        original = int(active_base[record['observation']])
+        if record['status'] == 'skipped':
+            if 'base_tag_eligible' not in selection:
+                base_eligible[original] = False
+            continue
         if record['status'] != 'used' or record['rms_px'] is None:
             continue
-        original = int(active_base[record['observation']])
         if record['rms_px'] > limit:
             base_keep[original] = False
             removed.append(dict(kind='base_tag', observation=original,
                 target=observation.base_tag_target_arms[original],
                 time_s=float(observation.base_tag_times_s[original]), error_px=record['rms_px']))
-    return base_keep, removed
+    return base_keep, base_eligible, removed
 
 
-def _evaluate_cull_budgets(item, tags, tracks, base_keep, invalid_projections):
+def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid_projections):
     observation = item.observation
     poster_tags = item.parameters.shared.poster
     vio = item.parameters.backends.poster_vio
@@ -205,15 +215,17 @@ def _evaluate_cull_budgets(item, tags, tracks, base_keep, invalid_projections):
     base_budgets = {}
     for target in set(observation.base_tag_target_arms):
         original = np.array([owner == target for owner in observation.base_tag_target_arms])
-        total = int(np.count_nonzero(original))
-        count = int(np.count_nonzero(original & ~base_keep))
+        eligible = original & base_eligible
+        total = int(np.count_nonzero(eligible))
+        count = int(np.count_nonzero(eligible & ~base_keep))
+        skipped_count = int(np.count_nonzero(original & ~base_eligible))
         maximum = int(np.floor(total * poster_tags.culling.maximum_fraction + 1e-12))
-        base_budgets[target] = dict(original_observations=total, cumulative_removed=count,
-                                    maximum_removed=maximum)
+        base_budgets[target] = dict(original_observations=total, skipped_observations=skipped_count,
+                                    cumulative_removed=count, maximum_removed=maximum)
         if count > maximum:
             reasons.append(target + '_base_tag_count_budget')
         if target == item.arm and count:
-            if len(np.unique(observation.base_tag_times_s[original & base_keep])) < vio.base_tag.minimum_self_frames:
+            if len(np.unique(observation.base_tag_times_s[eligible & base_keep])) < vio.base_tag.minimum_self_frames:
                 reasons.append('base_tag_self_coverage')
     budgets, recovered_cameras = {}, []
     for camera in ('front', 'rear'):
@@ -249,14 +261,15 @@ def propose_cull(item, selection, evidence, *, poses=None):
                for index, error in zip(tag_indices, tag_errors) if not tags[index]]
     tracks, invalid_projections, natural_removed = _cull_natural_tracks(
         item, selection, evidence, triangulation_poses)
-    base_keep, base_removed = _cull_base_tags(item, selection, evidence)
+    base_keep, base_eligible, base_removed = _cull_base_tags(item, selection, evidence)
     removed.extend(natural_removed)
     removed.extend(base_removed)
     if not removed:
         return selection, dict(status='clean', removed=[])
 
     reasons, tag_decision, base_budgets, budgets, recovered_cameras = _evaluate_cull_budgets(
-        item, tags, tracks, base_keep, invalid_projections)
-    return dict(tags=tags, tracks=tracks, base_tags=base_keep, invalid_projections=invalid_projections), dict(
+        item, tags, tracks, base_keep, base_eligible, invalid_projections)
+    return dict(tags=tags, tracks=tracks, base_tags=base_keep, base_tag_eligible=base_eligible,
+                invalid_projections=invalid_projections), dict(
         status='refine' if not reasons else 'rejected', reasons=reasons, tag_budget=tag_decision,
         natural_budgets=budgets, natural_recovery_cameras=recovered_cameras, base_tag_budgets=base_budgets, removed=removed)

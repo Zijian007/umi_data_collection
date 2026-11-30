@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import math
+import time
 from collections import Counter
+from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
+from statistics import median
 from threading import Lock
 
 from umi.core.arms import arm_label
 from umi.infra.cache import recompute_when_forced
 from umi.infra.execution import daemon_map
-from umi.infra.terminal import Console, display_path, format_duration, style
+from umi.infra.terminal import Console, display_path, format_duration, style, use_color
+from umi.scene import summary as batch_summary
 from umi.scene.collection import batch as batches
 from umi.scene.collection.batch import batch_task_directories, read_batch
 from umi.scene.collection.task import read_episode
@@ -22,6 +28,9 @@ from umi.store import layout, retention, runs
 from umi.scene.models import Episode, EpisodeRunResult, SceneExecutionOptions
 
 console = Console('场景')
+_STATUS_LABELS = {'ok': '成功', 'skipped': '复用', 'local_ok': '局部成功', 'local_skipped': '局部复用', 'planned': '预览'}
+_STATUS_COLORS = {'ok': '32', 'skipped': '36', 'local_ok': '33', 'local_skipped': '33', 'planned': '36'}
+_SUCCESS_STATUSES = _STATUS_LABELS.keys() - {'planned'}
 
 
 def _resolve_options(
@@ -31,6 +40,7 @@ def _resolve_options(
     force: bool = False,
     cores: str = '',
     dry_run: bool = False,
+    verbose: bool = False,
     check_recordings: bool = True,
     map_version: str | None = None,
     map_epoch: str | None = None,
@@ -44,6 +54,7 @@ def _resolve_options(
         force=force,
         cores=cores,
         dry_run=dry_run,
+        verbose=verbose,
         check_recordings=check_recordings,
         map_version=map_version,
         map_epoch=map_epoch,
@@ -54,12 +65,12 @@ def _resolve_options(
 
 @recompute_when_forced
 def run_episode(path: Path, *, options: SceneExecutionOptions | None = None,
-                force=False, cores='', dry_run=False, check_recordings=True,
+                force=False, cores='', dry_run=False, check_recordings=True, verbose: bool = False,
                 map_version: str | None = None, overrides: SceneOverrides | None = None,
                 parallel_arms: bool = True, batch_map: binding.BatchMap | None = None,
                 map_epoch: str | None = None) -> EpisodeRunResult:
     """Resolve a task, reuse its published result or execute a new run."""
-    opts = _resolve_options(options, force=force, cores=cores, dry_run=dry_run,
+    opts = _resolve_options(options, force=force, cores=cores, dry_run=dry_run, verbose=verbose,
                             check_recordings=check_recordings, map_version=map_version,
                             map_epoch=map_epoch, overrides=overrides)
     episode = read_episode(path, overrides=opts.overrides, map_epoch_override=opts.map_epoch, allow_pending_map=True)
@@ -70,11 +81,11 @@ def run_episode(path: Path, *, options: SceneExecutionOptions | None = None,
 
 @recompute_when_forced
 def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = None,
-                 jobs: int = 1, force=False, cores='', dry_run=False, check_recordings=True,
+                 jobs: int = 1, force=False, cores='', dry_run=False, check_recordings=True, verbose: bool = False,
                  map_version: str | None = None, map_epoch: str | None = None,
                  overrides: SceneOverrides | None = None) -> list[dict]:
     """批量处理任务；支持多任务并发调度与幂等断点续跑 (resume)。"""
-    opts = _resolve_options(options, jobs=jobs, force=force, cores=cores, dry_run=dry_run,
+    opts = _resolve_options(options, jobs=jobs, force=force, cores=cores, dry_run=dry_run, verbose=verbose,
                             check_recordings=check_recordings, map_version=map_version,
                             map_epoch=map_epoch, overrides=overrides)
     if opts.jobs < 1:
@@ -84,17 +95,18 @@ def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = N
         return []
 
     total = len(resolved)
+    compact_mode = total > 1 and not opts.verbose and not opts.dry_run
     console.write(f'{total} 个任务 · 并发上限 {opts.jobs} · 原片预检{"开启" if opts.check_recordings else "跳过"}',
                   state='计划')
     completion_lock = Lock()
     completed = 0
 
-    def report_completion(name: str) -> None:
+    def report_completion(label: str, result: dict) -> None:
         nonlocal completed
         if total > 1:
             with completion_lock:
                 completed += 1
-                console.write(f'已结束 {completed}/{total} 个任务 · {name}', state='总进度')
+                console.write(_format_completion_line(completed, total, label, result, color=use_color()), state='总进度')
 
     batch_maps = {}
     valid = []
@@ -114,22 +126,28 @@ def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = N
             valid.append((path, task_episode, requested, batch_binding))
         except ITEM_FAILURES as error:
             name = path.parent.name
-            console.write(str(error), recording=name, state='失败')
-            rejected.append(dict(path=str(path), name=name, status='failed', error=str(error)))
-            report_completion(name)
+            label = name
+            if path.match('*/.pipeline/tasks/*/episode.yaml'):
+                label = f'{layout.owner(path).parent.name}/{name}'
+            if not compact_mode:
+                console.write(str(error), recording=name, state='失败')
+            result = dict(path=str(path), name=name, status='failed', error=str(error))
+            rejected.append(result)
+            report_completion(label, result)
 
     def _execute(path: Path, task_episode: Episode, requested: str | None,
                  batch_map: binding.BatchMap | None, *, task_index: tuple[int, int] | None = None) -> dict:
         root = layout.owner(path)
         name = root.name
         label = f'{root.parent.name}/{name}'
-        if task_index is not None:
+        if task_index is not None and not compact_mode:
             hands = '双手' if len(task_episode.expected_arms) > 1 else arm_label(task_episode.expected_arms[0])
             idx, batch_total = task_index
             console.section(f'[{idx}/{batch_total}] {label} · {hands} · {task_episode.scene.reconstruction_mode}')
         try:
-            episode_result = run_take(task_episode, requested, batch_map, console=console, options=opts,
-                                      parallel_arms=opts.jobs == 1, show_header=task_index is None)
+            task_console = console.child(quiet=True) if compact_mode else console
+            episode_result = run_take(task_episode, requested, batch_map, console=task_console, options=opts,
+                                      parallel_arms=opts.jobs == 1, show_header=not compact_mode and task_index is None)
             result = dict(path=str(path), name=name, **episode_result)
         except ITEM_FAILURES as error:
             if not opts.dry_run and path.is_file():
@@ -137,9 +155,10 @@ def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = N
                     runs.record_unstarted_failure(task_episode, str(error))
                 except ITEM_FAILURES:
                     pass
-            console.write(str(error), recording=label, state='失败')
+            if not compact_mode:
+                console.write(str(error), recording=label, state='失败')
             result = dict(path=str(path), name=name, status='failed', error=str(error))
-        report_completion(label)
+        report_completion(label, result)
         return result
 
     if opts.jobs == 1 or len(valid) == 1:
@@ -151,16 +170,112 @@ def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = N
 
 
 
-def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = None, color: bool = False) -> str:
+def _arm_quality(item: dict):
+    return ((item.get('quality') or {}).get('arms') or {}).values()
+
+
+def _metric_values(arms: Sequence[dict], key: str) -> list[float]:
+    return [value for arm in arms if (value := arm.get(key)) is not None and math.isfinite(value)]
+
+
+def _distance_failed(arm: dict) -> bool:
+    return (arm.get('tag_distance') or {}).get('passed') is False
+
+
+def _backend_label(item: dict) -> str:
+    backend = item.get('backend') or (item.get('quality') or {}).get('backend')
+    if not backend:
+        return ''
+    label = '独立局部' if backend == 'independent' else backend
+    return f'{label}（回退）' if item.get('fallback') else label
+
+
+def _task_log_path(item: dict) -> str | None:
+    if not item.get('path'):
+        return None
+    path = Path(item['path'])
+    try:
+        root = layout.owner(path) if path.name == 'episode.yaml' else path
+        log = root / 'run.log'
+        if log.is_file() and not layout.is_batch(root):
+            return display_path(log, follow_symlinks=False)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _format_completion_line(completed: int, total: int, label: str, result: dict, *, color: bool = False) -> str:
+    status = result.get('status')
+    tone = '33' if result.get('fallback') else _STATUS_COLORS.get(status, '31;1')
+    parts = [f'{completed}/{total}', label, style(_STATUS_LABELS.get(status, '失败'), tone, enabled=color)]
+    if status not in _STATUS_LABELS:
+        reason = str(result.get('error') or result.get('reason') or '未知错误').splitlines()[0]
+        parts.append(reason if len(reason) <= 120 else reason[:119] + '…')
+        if log := _task_log_path(result):
+            parts.append(f'日志 {log}')
+        return ' · '.join(parts)
+
+    if backend := _backend_label(result):
+        parts.append(backend)
+    arms = list(_arm_quality(result))
+    if rms := _metric_values(arms, 'environment_poster_rms_px'):
+        parts.append(f'海报最大 RMS {max(rms):.2f}px')
+    elif visual := _metric_values(arms, 'visual_constraint_fraction'):
+        parts.append(f'视觉最低 {min(visual):.1%}')
+    if gaps := _metric_values(arms, 'longest_position_support_gap_s'):
+        parts.append(f'最长缺口 {max(gaps):.2f}s')
+    if any(map(_distance_failed, arms)):
+        parts.append('夹爪测距未通过')
+    if (elapsed := result.get('elapsed_s')) is not None and math.isfinite(elapsed):
+        parts.append(format_duration(elapsed))
+    return ' · '.join(parts)
+
+
+def _needs_attention(item: dict) -> bool:
+    return item.get('status') not in ('ok', 'skipped') or bool(item.get('fallback')) or any(
+        map(_distance_failed, _arm_quality(item)))
+
+
+def _quality_overview(items: list[dict]) -> list[str]:
+    arms = [arm for item in items if item.get('status') in _SUCCESS_STATUSES for arm in _arm_quality(item)]
+    fields = []
+    if rms := _metric_values(arms, 'environment_poster_rms_px'):
+        fields.append(f'海报 RMS 中位 {median(rms):.2f}px / 最大 {max(rms):.2f}px')
+    if gaps := _metric_values(arms, 'longest_position_support_gap_s'):
+        fields.append(f'最长无约束 中位 {median(gaps):.2f}s / 最大 {max(gaps):.2f}s')
+    distances = [distance for arm in arms if (distance := arm.get('tag_distance'))]
+    if distances:
+        passed = sum(distance.get('passed') is True for distance in distances)
+        fields.append(f'夹爪测距通过 {passed}/{len(distances)}')
+    return fields
+
+
+def discover_batch_summary_paths(summaries: list[dict]) -> list[Path]:
+    """查找本次涉及批次已有的文本报告入口。"""
+    found = {}
+    for item in summaries:
+        if not (item_path := item.get('path')):
+            continue
+        try:
+            path = Path(item_path).resolve()
+            if path.name == 'episode.yaml':
+                path = layout.owner(path).parent
+            elif path.name in ('collection.yaml', 'manifest.yaml'):
+                path = layout.owner(path)
+            if layout.is_batch(path) and (report := path / batch_summary.SUMMARY_TEXT_NAME).is_file():
+                found[report] = None
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return list(found)
+
+
+def format_batch_summary(
+    summaries: list[dict], *, elapsed_s: float | None = None, color: bool = False, verbose: bool = False,
+    compact_threshold: int = 15, summary_paths: Sequence[Path | str] = (),
+) -> str:
     """按任务分行展示状态、质量和路径，长路径可以自然换行。"""
-    status_labels = {
-        'ok': '成功', 'skipped': '复用', 'local_ok': '局部成功', 'local_skipped': '局部复用', 'planned': '预览',
-    }
-    status_colors = {
-        'ok': '32', 'skipped': '36', 'local_ok': '33', 'local_skipped': '33', 'planned': '36',
-    }
     counts = Counter(item.get('status') for item in summaries)
-    failed = len(summaries) - sum(counts[status] for status in status_labels)
+    failed = len(summaries) - sum(counts[status] for status in _STATUS_LABELS)
     totals = [
         f'共 {len(summaries)} 项',
         f'成功 {counts["ok"]}',
@@ -177,7 +292,17 @@ def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = Non
 
     names = [item.get('name') or Path(item.get('path') or '.').parent.name or '任务' for item in summaries]
     name_counts = Counter(names)
-    for name, item in zip(names, summaries):
+    compact = len(summaries) > compact_threshold and not verbose and counts['planned'] != len(summaries)
+    displayed = list(zip(names, summaries))
+    if compact:
+        if overview := _quality_overview(summaries):
+            lines.append('  质量概览  ' + ' · '.join(overview))
+        displayed = [(name, item) for name, item in displayed if _needs_attention(item)]
+        if displayed:
+            lines.extend(('', f'  需关注任务（{len(displayed)} 项）'))
+        else:
+            lines.append('  全部任务正常，无失败、回退或测距异常。')
+    for name, item in displayed:
         if name_counts[name] > 1 and item.get('path'):
             path = Path(item['path'])
             root = layout.owner(path) if path.match('*/.pipeline/tasks/*/episode.yaml') else path
@@ -185,11 +310,10 @@ def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = Non
         status = item.get('status')
         quality = item.get('quality') or {}
         interval = item.get('common_interval_s') or quality.get('common_interval_s')
-        status_text = style(status_labels.get(status, '失败'), status_colors.get(status, '31;1'), enabled=color)
+        status_text = style(_STATUS_LABELS.get(status, '失败'), _STATUS_COLORS.get(status, '31;1'), enabled=color)
         title = [style(name, '1', enabled=color), status_text]
-        if backend := (item.get('backend') or quality.get('backend')):
-            backend_label = {'independent': '独立局部'}.get(backend, backend)
-            title.append(f'{backend_label}（回退）' if item.get('fallback') else backend_label)
+        if backend := _backend_label(item):
+            title.append(backend)
         if interval:
             title.append(f'有效 {interval[1] - interval[0]:.2f}s')
         if (task_elapsed := item.get('elapsed_s')) is not None:
@@ -201,7 +325,7 @@ def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = Non
                 lines.append('    重算本次执行的阶段')
             if order := item.get('auto_order'):
                 lines.append('    后端顺序  ' + ' → '.join(order))
-        elif status not in status_labels:
+        elif status not in _STATUS_LABELS:
             if details := item.get('details'):
                 source_states = {'missing_peer': '缺少配对原片', 'ambiguous': '配对不唯一',
                                  'ambiguous_task': '同一手有多段候选',
@@ -213,6 +337,8 @@ def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = Non
             else:
                 reason = item.get('error') or item.get('reason') or '未知错误'
                 lines.extend(f'    {line}' for line in reason.splitlines())
+            if compact and (log := _task_log_path(item)):
+                lines.append(f'    日志  {log}')
 
         for arm, metrics in quality.get('arms', {}).items():
             fields = []
@@ -245,8 +371,12 @@ def format_batch_summary(summaries: list[dict], *, elapsed_s: float | None = Non
                 lines.append(f'    {arm_label(arm)}  ' + ' · '.join(fields))
         if status in ('local_ok', 'local_skipped'):
             lines.append('    坐标  本任务的独立局部坐标')
-        if status in ('ok', 'skipped', 'local_ok', 'local_skipped') and item.get('output'):
+        if status in _SUCCESS_STATUSES and item.get('output'):
             lines.append(f'    结果  {display_path(item["output"])}')
+    if compact and (folded := len(summaries) - len(displayed)):
+        lines.extend(('', f'  已折叠 {folded} 项正常任务；传 -v/--verbose 可在终端展开全部明细'))
+    for path in summary_paths:
+        lines.append(f'  批次明细  {display_path(path, follow_symlinks=False)}')
     return '\n'.join(lines)
 
 
@@ -324,7 +454,8 @@ def _prepare_targets(paths, options: SceneExecutionOptions):
             for path in targets:
                 if selected is None or path in new or path.is_file():
                     summaries.append(_preview_item(path, previews, item=new.get(path),
-                                                   check_recordings=options.check_recordings, force=options.force))
+                                                   check_recordings=options.check_recordings, force=options.force,
+                                                   verbose=options.verbose))
                 else:
                     summaries.append(_failed_item(path, ValueError('未找到可预览的任务原片'),
                                                   name=layout.owner(path).name))
@@ -351,28 +482,63 @@ def _prepare_targets(paths, options: SceneExecutionOptions):
     if options.intrinsics_source:
         direct, failures = _check_manifest_sources(direct, options.intrinsics_source, options.overrides)
         summaries.extend(failures)
-    return summaries, ready + direct
+    return summaries, ready + direct, batch_roots
+
+
+def _write_batch_summaries(full_batches: list[Path], ready: list[Path], items: list[dict], elapsed_s: float) -> None:
+    grouped = {batch: [] for batch in full_batches}
+    for path in ready:
+        grouped.setdefault(layout.owner(path).parent, [])
+    for item in items:
+        if not (item_path := item.get('path')):
+            continue
+        path = Path(item_path)
+        if path in grouped:
+            batch = path
+        else:
+            try:
+                batch = layout.owner(path).parent
+            except ValueError:
+                continue
+        grouped.setdefault(batch, []).append(item)
+
+    for batch, batch_items in sorted(grouped.items()):
+        batch_error = next((item.get('error') for item in batch_items if Path(item['path']) == batch), None)
+        try:
+            written = batch_summary.write_batch_summary(
+                batch, run_items=batch_items, full_batch_requested=batch in full_batches,
+                elapsed_s=elapsed_s, batch_error=batch_error)
+        except ITEM_FAILURES as error:
+            console.write(f'写入批次总结失败：{error}', recording=batch.name, state='提醒')
+        else:
+            if written is not None:
+                console.write(display_path(written, follow_symlinks=False), recording=batch.name, state='总结')
 
 
 @recompute_when_forced
 def run(paths: list[Path], *, options: SceneExecutionOptions | None = None,
-        jobs: int = 1, force: bool = False, cores: str = '', dry_run: bool = False,
+        jobs: int = 1, force: bool = False, cores: str = '', dry_run: bool = False, verbose: bool = False,
         check_recordings: bool = True, map_version: str | None = None,
         map_epoch: str | None = None,
         intrinsics_source: str | None = None, overrides: SceneOverrides | None = None) -> list[dict]:
-    opts = _resolve_options(options, jobs=jobs, force=force, cores=cores, dry_run=dry_run,
+    started = time.monotonic()
+    opts = _resolve_options(options, jobs=jobs, force=force, cores=cores, dry_run=dry_run, verbose=verbose,
                             check_recordings=check_recordings, map_version=map_version,
                             map_epoch=map_epoch, intrinsics_source=intrinsics_source, overrides=overrides)
     if opts.jobs < 1:
         raise ValueError('jobs 必须至少为 1')
-    summaries, ready = _prepare_targets(paths, opts)
+    summaries, ready, full_batches = _prepare_targets(paths, opts)
     ready = list(dict.fromkeys(ready))
     if ready:
-        summaries.extend(run_episodes(ready, options=opts))
-        if not opts.dry_run:
-            # 任务运行已各自清理；全部结束后再删除不再被引用的地图版本。
-            for batch in sorted({layout.owner(path).parent for path in ready}):
-                retention.after_batch(batch, protected_versions=epochs.referenced_versions)
+        compact = len(ready) > 1 and not opts.verbose and not opts.dry_run
+        with retention.batch_reporting() if compact else nullcontext():
+            summaries.extend(run_episodes(ready, options=opts))
+            if not opts.dry_run:
+                # 任务运行已各自清理；全部结束后再删除不再被引用的地图版本。
+                for batch in sorted({layout.owner(path).parent for path in ready}):
+                    retention.after_batch(batch, protected_versions=epochs.referenced_versions)
+    if not opts.dry_run:
+        _write_batch_summaries(full_batches, ready, summaries, time.monotonic() - started)
     if not summaries:
         raise ValueError('没有找到批次配置或任务清单；请准备 collection.yaml 和 take_001/left/、right/ 原片')
     return summaries
@@ -380,7 +546,7 @@ def run(paths: list[Path], *, options: SceneExecutionOptions | None = None,
 
 
 def _preview_item(path: Path, previews: dict[Path, Episode | Exception] | None, *, item: dict | None = None,
-                  check_recordings=True, force=False) -> dict:
+                  check_recordings=True, force=False, verbose: bool = False) -> dict:
     root = layout.owner(path)
     planned = dict(item) if item is not None else dict(path=str(path), name=root.name)
     planned['status'] = 'planned'
@@ -396,7 +562,7 @@ def _preview_item(path: Path, previews: dict[Path, Episode | Exception] | None, 
             planned.update(backend_preview(episode, force=force))
             if check_recordings:
                 preflight_recordings(episode, console.child(recording=f'{root.parent.name}/{root.name}'),
-                                              enabled=True, dry_run=True)
+                                              enabled=True, dry_run=True, verbose=verbose)
         except ITEM_FAILURES as error:
             return _failed_item(path, error, name=root.name)
     return planned

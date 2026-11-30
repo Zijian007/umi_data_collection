@@ -14,13 +14,32 @@ from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpac
 from umi.reconstruction.backends.poster_vio.initialize import estimate_static_tag_extrinsic
 from umi.reconstruction.backends.poster_vio.models import ArmSolveInput
 from umi.reconstruction.backends.poster_vio.models import PosterVioProblem
+from umi.reconstruction.backends.poster_vio.observations.selection import sample_tag_frames
 from umi.reconstruction.estimation import poster_factors as factors
 from umi.reconstruction.estimation.constraint_quality import residual_summary
 
 
-def matching_node(times, time):
-    index = int(np.searchsorted(times, np.round(time, 9)))
-    if index == len(times) or abs(times[index] - time) > 1e-9:
+_NODE_SNAP_TOLERANCE_S = 5e-4
+
+
+def _nearest_node_index(times: np.ndarray, time_s: float, tolerance_s: float) -> int | None:
+    if not len(times):
+        return None
+    pos = int(np.searchsorted(times, time_s))
+    best_index = None
+    best_dist = float('inf')
+    for candidate in (pos - 1, pos):
+        if 0 <= candidate < len(times):
+            dist = abs(float(times[candidate]) - time_s)
+            if dist <= tolerance_s + 1e-12 and dist < best_dist:
+                best_dist = dist
+                best_index = candidate
+    return best_index
+
+
+def matching_node(times, time, *, tolerance_s: float = _NODE_SNAP_TOLERANCE_S):
+    index = _nearest_node_index(np.asarray(times, dtype=float), float(np.round(time, 9)), tolerance_s)
+    if index is None:
         raise ValueError('base tag 观测缺少精确同步 IMU 节点')
     return index
 
@@ -74,8 +93,18 @@ def expand_nodes(request, arms):
         source_times = np.round(item.times_s, 9)
         if np.any(np.diff(source_times) <= 0):
             raise ValueError('base tag 原始状态时刻在纳秒舍入后不唯一')
-        times = np.unique(np.round(np.r_[source_times, extra[item.arm]], 9))
-        base_indices = np.searchsorted(times, np.unique(np.round(extra[item.arm], 9)))
+        candidates = np.unique(np.round(extra[item.arm], 9))
+        added = []
+        for candidate in candidates:
+            t = float(candidate)
+            if _nearest_node_index(source_times, t, _NODE_SNAP_TOLERANCE_S) is not None:
+                continue
+            if added and abs(t - added[-1]) <= _NODE_SNAP_TOLERANCE_S + 1e-12:
+                continue
+            added.append(t)
+        times = np.unique(np.r_[source_times, added]) if added else source_times
+        base_indices = (np.unique([matching_node(times, t) for t in candidates]).astype(int)
+                        if len(candidates) else np.empty(0, dtype=int))
         if np.array_equal(times, item.times_s) and np.array_equal(base_indices, item.base_tag_indices):
             result.append(item)
             continue
@@ -107,6 +136,11 @@ def add_graph(request, arms, graph, values, keys, camera_for):
         factors.add_base_tag_prior(graph, values, key, item.T_imu_base_tag,
             rotation_sigma_rad=base_tag_cfg.prior_rotation_sigma_rad,
             translation_sigma_m=base_tag_cfg.prior_translation_sigma_m)
+        owner_camera = camera_for(item, 'front')
+        factors.add_base_tag_self_depth_barrier(
+            graph, tag_key=key, T_cam_imu=owner_camera.T_cam_imu,
+            size_m=request.base_tag_specs[item.arm]['size_m'])
+    self_batches = {}
     for observer in arms:
         obs = observer.observation
         for row, (target, time, pixels) in enumerate(zip(
@@ -128,8 +162,7 @@ def add_graph(request, arms, graph, values, keys, camera_for):
                           camera=camera, owner_imu_time_s=float(owner_time))
             params = dict(size_m=spec['size_m'], scene=observer.parameters.shared.poster)
             if target == obs.arm:
-                factors.add_base_tag_self_factor(graph, tag_key=tag_keys[target],
-                    T_cam_imu=camera.T_cam_imu, model=camera.model, pixels=pixels, parameters=params)
+                self_batches.setdefault((obs.arm, target), (tag_keys[target], camera, params, []))[3].append(pixels)
             else:
                 observer_node = matching_node(observer.times_s, time)
                 owner_node = matching_node(owner.times_s, owner_time)
@@ -139,6 +172,14 @@ def add_graph(request, arms, graph, values, keys, camera_for):
                     observer_key=record['observer_key'], owner_key=record['owner_key'],
                     tag_key=tag_keys[target], T_cam_imu=camera.T_cam_imu,
                     model=camera.model, pixels=pixels, parameters=params)
+                factors.add_cross_base_tag_depth_barrier(graph,
+                    observer_key=record['observer_key'], owner_key=record['owner_key'],
+                    tag_key=tag_keys[target], T_cam_imu=camera.T_cam_imu, size_m=spec['size_m'])
+    for tag_key, camera, params, pixels_list in self_batches.values():
+        for start in range(0, len(pixels_list), 8):
+            factors.add_base_tag_self_batch_factor(
+                graph, tag_key=tag_key, T_cam_imu=camera.T_cam_imu, model=camera.model,
+                pixels_batch=pixels_list[start:start + 8], parameters=params)
     return tag_keys, records
 
 
@@ -198,15 +239,22 @@ def evaluate(arms, tag_keys, records, optimized):
         result['observations'].append(public)
         result[record['kind'] + '_errors'].extend(errors.tolist())
     for arm, result in evidence.items():
+        threshold = params_by_arm[arm].shared.poster.acceptance.maximum_reprojection_rms_px
         for kind in ('self', 'cross'):
             errors = result.pop(kind + '_errors')
             metrics = residual_summary(errors)
             # Avoid NaN/Inf JSON even when the geometry gate rejected the run.
             if errors and not np.isfinite(errors).all():
                 metrics = dict(count=len(errors), rms_px=None, geometry_valid=False)
+            if not errors:
+                metrics['status'] = 'unused'
+            elif metrics.get('geometry_valid') is False or (
+                    metrics['rms_px'] is not None and metrics['rms_px'] > threshold):
+                metrics['status'] = 'rejected'
+                rejected = True
+            else:
+                metrics['status'] = 'passed'
             result[kind] = metrics
-            if metrics['rms_px'] is not None:
-                rejected |= metrics['rms_px'] > params_by_arm[arm].shared.poster.acceptance.maximum_reprojection_rms_px
     return evidence, bool(rejected)
 
 
@@ -221,8 +269,21 @@ class BaseTagRows:
     frame_polygons: dict = field(default_factory=dict)
 
 
-def observation_rows(detections, offset_ns, output_times, owners_by_tag_id) -> BaseTagRows:
-    """Select in-window base tags and collect their feature-exclusion polygons."""
+def _expand_polygon(corners: np.ndarray, *, scale_margin: float = 0.35, min_margin_px: float = 6.0) -> np.ndarray:
+    """将标签四角点向外扩展以覆盖白边 quiet zone 与贴纸边缘，避免干扰光流特征跟踪。"""
+    corners = np.asarray(corners, dtype=float)
+    center = corners.mean(axis=0)
+    offsets = corners - center
+    norms = np.linalg.norm(offsets, axis=1, keepdims=True)
+    safe_norms = np.where(norms > 1e-6, norms, 1.0)
+    extra = np.maximum(norms * scale_margin, min_margin_px)
+    return center + offsets + (offsets / safe_norms) * extra
+
+
+def observation_rows(detections, offset_ns, output_times, owners_by_tag_id, *,
+                     maximum_dt_s: float = 0.0, minimum_self_frames: int = 0,
+                     self_arm: str | None = None) -> BaseTagRows:
+    """Select in-window base tags, decimate per target to keyframes, and keep expanded exclusion polygons."""
     if detections is None:
         return BaseTagRows()
     base_imu_times = detections.imu_times_s(offset_ns)
@@ -233,10 +294,27 @@ def observation_rows(detections, offset_ns, output_times, owners_by_tag_id) -> B
     frame_polygons = {}
     for row in base_rows:
         source_frame = int(detections.source_frame_indices[detections.sample_indices[row]])
-        frame_polygons.setdefault(source_frame, []).append(base_corners[row])
+        frame_polygons.setdefault(source_frame, []).append(_expand_polygon(base_corners[row]))
+    target_arms = np.array([owners_by_tag_id[int(detections.tag_ids[row])] for row in base_rows], dtype=object)
+    times = np.round(base_imu_times[base_rows], 9)
+    if maximum_dt_s > 0 and len(base_rows):
+        keep = np.zeros(len(base_rows), dtype=bool)
+        for target in set(target_arms):
+            group_indices = np.flatnonzero(target_arms == target)
+            group_times = times[group_indices]
+            selected = sample_tag_frames(group_times, maximum_dt_s)
+            if target == self_arm and minimum_self_frames > 0:
+                unique_times = np.unique(group_times)
+                if len(unique_times) >= minimum_self_frames and len(np.unique(group_times[selected])) < minimum_self_frames:
+                    picked = unique_times[np.unique(np.linspace(0, len(unique_times) - 1, minimum_self_frames).astype(int))]
+                    selected = selected | np.isin(group_times, picked)
+            keep[group_indices[selected]] = True
+        base_rows = base_rows[keep]
+        target_arms = target_arms[keep]
+        times = times[keep]
     return BaseTagRows(
-        target_arms=tuple(owners_by_tag_id[int(detections.tag_ids[row])] for row in base_rows),
-        times=np.round(base_imu_times[base_rows], 9), ids=detections.tag_ids[base_rows],
+        target_arms=tuple(target_arms),
+        times=times, ids=detections.tag_ids[base_rows],
         pixels=base_corners[base_rows], frame_polygons=frame_polygons)
 
 
@@ -246,6 +324,41 @@ class BaseTagMountError(PosterVioQualityError):
         self.reason = reason
         self.evidence = evidence
         super().__init__(f'{arm} base tag 安装拟合失败：{reason}')
+
+
+def _cross_observations_for_owner(problem: PosterVioProblem, solve_inputs, owner_item: ArmSolveInput,
+                                  *, maximum_samples: int = 16) -> tuple:
+    """收集共同时间范围内的跨手观测初值，用于打破自身单视角平面多解歧义。"""
+    entries = []
+    for obs_index, observer in enumerate(solve_inputs):
+        if observer.arm == owner_item.arm or 'front' not in observer.natural_cameras:
+            continue
+        obs = problem.observations[obs_index]
+        for target, time, pixels in zip(obs.base_tag_target_arms, obs.base_tag_times_s, obs.base_tag_corners_px):
+            if target != owner_item.arm:
+                continue
+            owner_time = observation_times(problem, obs.arm, owner_item.arm, time)
+            if (observer.times_s[0] <= time <= observer.times_s[-1]
+                    and owner_item.times_s[0] <= owner_time <= owner_item.times_s[-1]):
+                entries.append((observer, float(time), float(owner_time), pixels))
+    if not entries:
+        return ()
+    if len(entries) > maximum_samples:
+        chosen = np.unique(np.linspace(0, len(entries) - 1, maximum_samples).astype(int))
+        entries = [entries[i] for i in chosen]
+    by_observer = {}
+    for observer, time, owner_time, pixels in entries:
+        by_observer.setdefault(observer.arm, (observer, [], [], []))[1].append(time)
+        by_observer[observer.arm][2].append(owner_time)
+        by_observer[observer.arm][3].append(pixels)
+    result = []
+    for observer, obs_times, owner_times, obs_pixels in by_observer.values():
+        front = observer.natural_cameras['front']
+        obs_poses = resample_pose_series(observer.times_s, observer.seed_poses, np.asarray(obs_times))
+        owner_poses = resample_pose_series(owner_item.times_s, owner_item.seed_poses, np.asarray(owner_times))
+        for obs_pose, owner_pose, pixels in zip(obs_poses, owner_poses, obs_pixels):
+            result.append((obs_pose, owner_pose, front.T_cam_imu, front.model, pixels))
+    return tuple(result)
 
 
 def fit_mounts(problem: PosterVioProblem, solve_inputs, *,
@@ -264,21 +377,26 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs, *,
             continue
         observation = problem.observations[index]
         own_rows = np.array([target == item.arm for target in observation.base_tag_target_arms], dtype=bool)
-        if len(np.unique(observation.base_tag_times_s[own_rows])) < minimum_frames:
-            raise PosterVioQualityError(f'{item.arm} base tag 跨手约束需要足够的自身观测时刻')
+        unique_self = int(len(np.unique(observation.base_tag_times_s[own_rows])))
+        if unique_self < minimum_frames:
+            reason = f'跨手约束需要足够的自身观测时刻（仅有 {unique_self} 个，要求 {minimum_frames} 个）'
+            evidence_by_arm[item.arm] = dict(
+                status='rejected', observations=int(np.count_nonzero(own_rows)),
+                unique_frames=unique_self, reason=reason)
+            raise BaseTagMountError(item.arm, reason, evidence_by_arm)
         front = item.natural_cameras['front']
+        cross_obs = _cross_observations_for_owner(problem, solve_inputs, item)
         try:
             mount, evidence = estimate_static_tag_extrinsic(
                 observation.base_tag_corners_px[own_rows], front.T_cam_imu, front.model,
                 problem.base_tag_specs[item.arm]['size_m'],
                 maximum_rms_px=item.parameters.shared.poster.acceptance.maximum_reprojection_rms_px,
                 maximum_cull_fraction=item.parameters.shared.poster.culling.maximum_fraction,
-                minimum_frames=minimum_frames)
+                minimum_frames=minimum_frames, cross_observations=cross_obs)
         except ValueError as error:
             evidence_by_arm[item.arm] = dict(
                 status='rejected', observations=int(np.count_nonzero(own_rows)),
-                unique_frames=int(len(np.unique(observation.base_tag_times_s[own_rows]))),
-                reason=str(error))
+                unique_frames=unique_self, reason=str(error))
             raise BaseTagMountError(item.arm, str(error), evidence_by_arm) from error
         solve_inputs[index] = replace(item, T_imu_base_tag=mount)
         evidence_by_arm[item.arm] = evidence

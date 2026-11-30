@@ -73,6 +73,7 @@ from umi.scene.collection import kit
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.collection import recordings as raw_recordings
+from umi.devices.x3 import insv_reader
 from umi.devices.x3 import metadata as x3_metadata
 from umi.scene.task.inputs import sync as synchronization
 from umi.scene.task.inputs import preflight as recording_checks
@@ -295,11 +296,10 @@ class SceneWorkflowTests(unittest.TestCase):
             item.start(); self.addCleanup(item.stop)
 
     def select_camera(self, video, scene):
-        from umi.devices.gripper_assets import read_tcp_geometry, read_width_calibration
+        from umi.devices.gripper_assets import read_tcp_geometry
         camera = self.cameras[video]
         return replace(camera,
-            selected=replace(camera.selected, geometry=read_tcp_geometry(camera.files['tcp'])),
-            width_measurement=read_width_calibration(camera.files['width']) if 'width' in camera.files else None)
+            selected=replace(camera.selected, geometry=read_tcp_geometry(camera.files['tcp'])))
 
     def ref(self, arm):
         video = self.recording_paths[arm]
@@ -345,12 +345,16 @@ class SceneWorkflowTests(unittest.TestCase):
     def test_compact_result_has_one_report_and_one_metadata_file(self):
         self.build_scene()
         check = recording_checks.CheckResult('initial_static', 'WARN', '开头静止质量不足')
+        exposure = recording_checks.CheckResult('exposure', 'WARN', '快门变化提醒')
         report = recording_checks.EpisodeCheckReport(passed=True, videos=dict(
-            left=recording_checks.RecordingCheckReport('left.insv', True, checks=[check])))
+            left=recording_checks.RecordingCheckReport('left.insv', True, checks=[check, exposure])))
         with patch.object(recording_checks, 'check_episode', return_value=report), redirect_stderr(io.StringIO()) as terminal:
             result = workflow.run_episode(self.episode_path)
         self.assertIn('原片检查通过', terminal.getvalue())
-        self.assertIn('左手 · 开头静止不足', terminal.getvalue())
+        self.assertNotIn('左手 · 开头静止不足', terminal.getvalue())
+        self.assertIn('左手 · 快门变化提醒', terminal.getvalue())
+        self.assertNotIn('[日志]', terminal.getvalue())
+        self.assertIn('左手 · 开头静止不足', (self.task_root / 'run.log').read_text())
         output = self.task_root / 'results'
         paths = result_paths(output)
         self.assertEqual({path.name for path in output.iterdir()}, {'report.txt', 'episode.json', 'left', 'right', 'bimanual.csv'})
@@ -394,6 +398,17 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(reused['status'], 'skipped')
         self.assertEqual(reused['quality'], result['quality'])
         self.assertEqual({path: path.read_bytes() for path in output.rglob('*') if path.is_file()}, before)
+
+    def test_preflight_verbose_displays_initial_static_warning(self):
+        self.build_scene()
+        check = recording_checks.CheckResult('initial_static', 'WARN', '开头静止质量不足')
+        report = recording_checks.EpisodeCheckReport(passed=True, videos=dict(
+            left=recording_checks.RecordingCheckReport('left.insv', True, checks=[check])))
+        with patch.object(recording_checks, 'check_episode', return_value=report), redirect_stderr(io.StringIO()) as terminal:
+            workflow.run_episode(self.episode_path, verbose=True)
+        self.assertIn('左手 · 开头静止不足（仅记录，不影响 poster_vio 求解）', terminal.getvalue())
+        self.assertIn(str(self.task_root / 'run.log'), terminal.getvalue())
+        self.assertNotIn('/audit/run.log', terminal.getvalue())
 
     def single_arm_episode(self):
         document = read_yaml(self.episode_path)
@@ -475,7 +490,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         video = self.recording_paths['right']
         camera = self.cameras[video]
-        sizes = dict(tag_sizes_mm={'0': 6., '1': 6.})
+        sizes = dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.)
         path = camera.files['front'].parent / 'tags.json'
         write_json(path, sizes)
         self.cameras[video] = replace(camera, files=dict(camera.files, tag_distance=path),
@@ -998,6 +1013,41 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(by_name['take_bad']['status'], 'failed')
         self.assertIn('录像不完整', by_name['take_bad']['error'])
 
+    def test_compact_batch_progress_keeps_complete_task_logs(self):
+        self.build_scene()
+        self._register_second_task()
+        second = self.batch_root / 'take_002'
+        paths = [self.episode_path, layout.metadata(second, 'episode.yaml')]
+        with redirect_stderr(io.StringIO()) as terminal:
+            results = workflow.run_episodes(paths, jobs=2)
+        self.assertEqual([result['status'] for result in results], ['ok', 'ok'])
+        self.assertNotIn('[1/3]', terminal.getvalue())
+        self.assertNotIn('[2/3]', terminal.getvalue())
+        self.assertEqual(terminal.getvalue().count('[总进度]'), 2)
+        self.assertIn('/2 · 20261025_001/take_001 · 成功 · scene_map', terminal.getvalue())
+        self.assertIn('视觉最低', terminal.getvalue())
+        for task in (self.task_root, second):
+            audit = (task / 'run.log').read_text()
+            for value in ('原片检查通过', '[1/3]', '[2/3]', '轨迹已发布'):
+                self.assertIn(value, audit)
+
+        with redirect_stderr(io.StringIO()) as verbose:
+            workflow.run_episodes(paths, jobs=2, force=True, verbose=True)
+        self.assertIn('[1/3]', verbose.getvalue())
+        self.assertIn('[2/3]', verbose.getvalue())
+
+    def test_failed_task_prints_public_log_after_recording_diagnostic(self):
+        self.build_scene()
+        failure = ValueError('测试轨迹失败')
+        with patch('umi.scene.task.run.routing.choose', side_effect=failure), redirect_stderr(io.StringIO()) as terminal:
+            results = workflow.run_episodes([self.episode_path])
+        self.assertEqual(results[0]['status'], 'failed')
+        log = self.task_root / 'run.log'
+        self.assertIn(f'测试轨迹失败 · 日志 {log}', terminal.getvalue())
+        self.assertNotIn('/audit/run.log', terminal.getvalue())
+        self.assertIn('测试轨迹失败 · 日志 ', log.read_text())
+        self.assertIn('/audit/run.log', log.read_text())
+
     def test_batch_summary_formatting(self):
         summaries = [
             dict(name='take_001', path='/p/.pipeline/tasks/take_001/episode.yaml', status='ok', common_interval_s=(0.5, 12.85),
@@ -1014,6 +1064,37 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertIn('take_002 · 复用 · 有效 12.00s\n    结果  /out/2', text)
         self.assertIn('快门过慢', text)
         self.assertIn('共 4 项 · 成功 1 · 复用 1 · 失败 1 · 预览 1', text)
+
+    def test_large_batch_summary_folds_normal_tasks_and_links_reports(self):
+        batch = self.batch_root
+        report = batch / 'summary.txt'
+        layout.metadata(batch, 'summary.txt').write_text('报告')
+        report.symlink_to('.pipeline/summary.txt')
+        log = self.task_root / 'run.log'
+        log.write_text('诊断')
+        normal = [dict(name=f'take_{index:03}', status='skipped') for index in range(4, 17)]
+        failed = dict(name='take_001', path=str(self.episode_path), status='failed', error='测试失败')
+        fallback = dict(name='take_002', status='local_ok', backend='independent', fallback=True)
+        quality = dict(arms=dict(right=dict(environment_poster_rms_px=1.05, longest_position_support_gap_s=.8,
+                                            tag_distance=dict(passed=False, valid_fraction=.7))))
+        measurement = dict(name='take_003', status='ok', backend='poster_vio', quality=quality)
+        items = [*normal, failed, fallback, measurement]
+        report_paths = workflow.discover_batch_summary_paths([*items, dict(path=str(batch), status='failed')])
+        self.assertEqual(report_paths, [report])
+
+        text = workflow.format_batch_summary(items, summary_paths=report_paths)
+        for entry in ('共 16 项', '需关注任务（3 项）', '已折叠 13 项', '海报 RMS 中位 1.05px / 最大 1.05px',
+                      '最长无约束 中位 0.80s / 最大 0.80s', '夹爪测距通过 0/1',
+                      f'日志  {log}', f'批次明细  {report}', 'take_001', 'take_002', 'take_003'):
+            self.assertIn(entry, text)
+        self.assertNotIn('take_004', text)
+        expanded = workflow.format_batch_summary(items, verbose=True, summary_paths=report_paths)
+        self.assertIn('take_004', expanded)
+        self.assertIn(f'批次明细  {report}', expanded)
+        self.assertNotIn('已折叠', expanded)
+        planned = workflow.format_batch_summary([dict(item, status='planned') for item in items])
+        self.assertIn('take_004', planned)
+        self.assertNotIn('已折叠', planned)
 
     def test_quiet_stage_reports_progress_and_keeps_detailed_logs(self):
         lines, events = [], []
@@ -1149,12 +1230,10 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertIn('左手  位置约束 53.9% · 最长无约束 0.20s · 海报 已融合（1.70px）', poster_summary)
         self.assertIn('take_003 · 局部成功 · 独立局部（回退） · 有效 5.00s', poster_summary)
 
-    def test_cli_batch_run_with_jobs_and_json(self):
-        self.build_scene()
-        ep1 = self.episode_path
-        ep2 = self.batch_root / '.pipeline/tasks/take_002/episode.yaml'
-        layout.owner(ep2).mkdir(exist_ok=True)
-        second = read_yaml(ep1)
+    def _register_second_task(self):
+        path = layout.metadata(self.batch_root / 'take_002', 'episode.yaml')
+        layout.owner(path).mkdir(exist_ok=True)
+        second = read_yaml(self.episode_path)
         for arm in ARMS:
             original = self.recording_paths[arm]
             duplicate = self.source / f'{arm}_take_002.insv'
@@ -1165,7 +1244,159 @@ class SceneWorkflowTests(unittest.TestCase):
                 path=str(duplicate),
                 serial='SERIAL_' + arm,
                 sha256=artifact_identity.file_hash(duplicate))
-        write_yaml(ep2, second)
+        write_yaml(path, second)
+
+    def test_batch_run_writes_summary_txt_and_json(self):
+        self.build_scene()
+        self._register_second_task()
+        outcomes = workflow.run([self.batch_root], jobs=2)
+        self.assertEqual([item['status'] for item in outcomes], ['ok', 'ok'])
+        json_path = layout.metadata(self.batch_root, 'summary.json')
+        text_path = layout.metadata(self.batch_root, 'summary.txt')
+        link = self.batch_root / 'summary.txt'
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.readlink(), Path('.pipeline/summary.txt'))
+        self.assertTrue(link.samefile(text_path))
+
+        def reject_nonfinite(token):
+            self.fail(f'非有限 JSON 数值：{token}')
+
+        summary = json.loads(json_path.read_text(), parse_constant=reject_nonfinite)
+        self.assertEqual(summary['kind'], 'umi_scene_batch_summary')
+        self.assertEqual(summary['schema_version'], 1)
+        self.assertEqual(summary['overview']['total'], 2)
+        self.assertEqual(summary['overview']['succeeded'], 2)
+        self.assertEqual(summary['overview']['by_backend'], {'scene_map': 2})
+        self.assertEqual(summary['last_run']['scope'], 'full_batch')
+        self.assertEqual(summary['metrics']['visual_constraint_fraction']['count'], 4)
+        report = text_path.read_text()
+        for heading in ('[整体总览]', '[质量分布（已发布任务）]', '[任务明细（2）]', '场景地图：'):
+            self.assertIn(heading, report)
+        self.assertIn('场景地图定位覆盖率', report)
+        self.assertRegex(report, r'场景地图定位 +覆盖 左 [\d.]+%/右 [\d.]+%')
+        self.assertNotIn('\x1b', report)
+
+    def test_batch_report_groups_localization_by_published_backend_and_map_selection(self):
+        summary_module = workflow.batch_summary
+        report = summary_module.build_batch_summary(self.batch_root)
+        cases = (
+            ('poster_vio', 'without_front_maps', .302, .404, 1.57, 1.60, True),
+            ('poster_vio', 'with_front_maps', .70, .80, .20, .18, True),
+            ('poster_independent', None, 1., 1., 0., .03, True),
+            ('scene_map', None, .10, .10, 9., 9., False),
+        )
+        tasks = []
+        for index, (backend, selection, visual, combined, visual_gap, combined_gap, fused) in enumerate(cases, 1):
+            name = f'take_{index:03}'
+            routing = {'front_map_selection': {'selected': selection}} if selection else {}
+            if backend == 'poster_independent':
+                routing['fallback'] = {'backend': 'poster_vio'}
+            metadata = dict(
+                constraint_fraction={'full': visual},
+                position_support={'fractions': {'position_supported': combined}},
+                fusion=dict(maximum_visual_gap_s=visual_gap, maximum_position_support_gap_s=combined_gap,
+                            environment_poster=dict(status='fused', final_reprojection_rms_px=.99) if fused else None),
+                tag_distance=dict(passed=True, valid_fraction=.996),
+            )
+            manifest = dict(common_interval_s=[0., 9.14], arm_results={'right': metadata}, routing=routing)
+            coordinates = SimpleNamespace(backend=backend, scope='task_poster', frame_id='test')
+            with patch.object(summary_module.task_results, 'read_result', return_value=manifest), \
+                    patch.object(summary_module.task_results, 'read_coordinates', return_value=coordinates):
+                result = summary_module._published_metrics(str(self.batch_root / name / 'results'))
+            tasks.append(dict(name=name, status='ok', **result))
+        report['tasks'] = tasks
+        report['failures'] = []
+        report['overview'], report['metrics'] = summary_module._aggregate(tasks)
+
+        text = summary_module.format_batch_report(report)
+        for line in (
+            '位置观测覆盖率（含海报）', '最低 40.4%（take_001）',
+            '最长位置观测缺口（含海报）', '最大 1.60 秒（take_001）',
+            '自然特征定位覆盖率   中位 30.2%', '自然特征与工作镜头地图定位覆盖率   中位 70.0%',
+            '本段 ORB 地图定位覆盖率   中位 100.0%', '最长 ORB 地图定位缺口   中位 0.00 秒',
+            '场景地图定位覆盖率   中位 10.0%',
+            'take_003 · 成功 · poster_independent（回退） · 有效时长 9.14 秒',
+            '含海报的位置观测   覆盖 100.0% · 最长缺口 0.03 秒', '海报重投影 RMS 0.99 px · 夹爪测距有效帧 99.6%',
+        ):
+            self.assertIn(line, text)
+        self.assertNotIn('含海报', text.rsplit('take_004 ·', 1)[1])
+        for legacy in ('视觉约束占比', '最长无位置约束', '最长无视觉约束', ' | '):
+            self.assertNotIn(legacy, text)
+        self.assertEqual(report['metrics']['visual_constraint_fraction']['count'], 4)
+
+    def test_partial_task_rerun_preserves_full_batch_summary(self):
+        self.build_scene()
+        self._register_second_task()
+        workflow.run([self.batch_root], jobs=2)
+        outcomes = workflow.run([self.task_root], force=True)
+        self.assertEqual([item['status'] for item in outcomes], ['ok'])
+        summary = json.loads(layout.metadata(self.batch_root, 'summary.json').read_text())
+        self.assertEqual(summary['overview']['total'], 2)
+        self.assertEqual([row['name'] for row in summary['tasks']], ['take_001', 'take_002'])
+        self.assertEqual([row['touched_in_last_run'] for row in summary['tasks']], [True, False])
+        self.assertEqual(summary['last_run']['scope'], 'partial')
+        self.assertEqual(summary['last_run']['touched_tasks'], ['take_001'])
+
+    def test_batch_summary_lists_failures_prominently(self):
+        self.build_scene()
+        self._register_second_task()
+        reason = '测试原片损坏'
+
+        def check(episode):
+            passed = episode.root.name == 'take_001'
+            return recording_checks.EpisodeCheckReport(passed, [] if passed else [reason])
+
+        with patch.object(recording_checks, 'check_episode', side_effect=check):
+            workflow.run([self.batch_root], jobs=2)
+        summary = json.loads(layout.metadata(self.batch_root, 'summary.json').read_text())
+        self.assertEqual(summary['overview']['succeeded'], 1)
+        self.assertEqual(summary['overview']['failed'], 1)
+        self.assertEqual(summary['failures'], [dict(name='take_002', status='rejected_preflight',
+            reason=f'原片检查未通过：{reason}', log_path='take_002/run.log')])
+        report = (self.batch_root / 'summary.txt').read_text()
+        self.assertIn('[失败与异常任务（1）]', report)
+        self.assertIn(reason, report)
+
+    def test_dry_run_does_not_write_batch_summary(self):
+        self.build_scene()
+        paths = [layout.metadata(self.batch_root, name) for name in ('summary.json', 'summary.txt')]
+        link = self.batch_root / 'summary.txt'
+        workflow.run([self.batch_root], dry_run=True)
+        self.assertFalse(any(path.exists() for path in paths))
+        self.assertFalse(link.is_symlink())
+
+        workflow.run([self.batch_root])
+        before = [(path.read_bytes(), path.lstat().st_mtime_ns) for path in (*paths, link)]
+        workflow.run([self.batch_root], dry_run=True)
+        self.assertEqual([(path.read_bytes(), path.lstat().st_mtime_ns) for path in (*paths, link)], before)
+
+    def test_batch_summary_write_error_preserves_task_results(self):
+        self.build_scene()
+        with patch.object(workflow.batch_summary, 'write_batch_summary', side_effect=OSError('磁盘错误')), \
+                redirect_stderr(io.StringIO()) as terminal:
+            outcomes = workflow.run([self.batch_root])
+        self.assertEqual([item['status'] for item in outcomes], ['ok'])
+        self.assertTrue((self.task_root / 'results/episode.json').is_file())
+        self.assertIn('写入批次总结失败：磁盘错误', terminal.getvalue())
+
+    def test_batch_summary_after_preparation_failure_includes_invalid_tasks(self):
+        self.build_scene()
+        workflow.run_episode(self.episode_path)
+        self._register_second_task()
+        layout.metadata(self.batch_root / 'take_002', 'episode.yaml').write_text('recordings: [')
+        reason = '无法准备批次'
+        with patch.object(batch_inputs, 'prepare_for_run', side_effect=ValueError(reason)):
+            outcomes = workflow.run([self.batch_root])
+        self.assertEqual([item['error'] for item in outcomes], [reason])
+        summary = json.loads(layout.metadata(self.batch_root, 'summary.json').read_text())
+        self.assertEqual(summary['last_run']['batch_error'], reason)
+        self.assertEqual(summary['last_run']['by_status'], {'failed': 1})
+        self.assertEqual(summary['overview']['by_status'], {'ok': 1, 'invalid': 1})
+        self.assertEqual(summary['failures'][0]['name'], 'take_002')
+
+    def test_cli_batch_run_with_jobs_and_json(self):
+        self.build_scene()
+        self._register_second_task()
 
         import io
 
@@ -1234,6 +1465,17 @@ class RegistryVersionTests(unittest.TestCase):
 
 
 class RecordingImportTests(unittest.TestCase):
+    def test_unregistered_batch_allows_leftover_summary_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            batch = Path(folder)
+            text = batch / 'summary.txt'
+            text.write_text('old summary')
+            (batch / 'summary.json').write_text('{}')
+            batch_inputs._validate_unregistered_directory(batch)
+            text.unlink()
+            text.symlink_to('.pipeline/summary.txt')
+            batch_inputs._validate_unregistered_directory(batch)
+
     def test_import_preserves_source_and_refuses_same_name_overwrite(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -1365,6 +1607,31 @@ class RecordingCheckTests(unittest.TestCase):
         from umi.config.reconstruction import load_reconstruction
 
         self.cfg = load_reconstruction(None)
+
+    def test_insv_trailer_ignores_gyro_record_signature_in_video(self):
+        gyro_id = insv_reader.RECORD_GYRO
+        video = b'video payload' + struct.pack('<BBI', 238, gyro_id, 3)
+        gyro = b'gyro samples'
+        records = gyro + struct.pack('<BBI', 0, gyro_id, len(gyro))
+        header = struct.pack('<32xII', len(records) + 72, 3) + insv_reader.MAGIC
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'clip.insv'
+            path.write_bytes(video + records + header)
+            trailer = insv_reader.parse_trailer(path)
+            self.assertEqual(len(trailer['records']), 1)
+            record = insv_reader.records_by_id(trailer)[gyro_id]
+            self.assertEqual(record['offset'], len(video))
+            self.assertEqual(insv_reader.read_record_bytes(path, record), gyro)
+
+    def test_insv_trailer_rejects_payload_crossing_into_video(self):
+        gyro_id = insv_reader.RECORD_GYRO
+        records = b'ab' + struct.pack('<BBI', 0, gyro_id, 8)
+        header = struct.pack('<32xII', len(records) + 72, 3) + insv_reader.MAGIC
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'clip.insv'
+            path.write_bytes(b'video payload' + records + header)
+            trailer = insv_reader.parse_trailer(path)
+        self.assertNotIn(gyro_id, insv_reader.records_by_id(trailer))
 
     def test_static_hand_in_fixed_metric_map_is_allowed(self):
         t=np.arange(0,5,.001)

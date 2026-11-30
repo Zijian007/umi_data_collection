@@ -19,7 +19,7 @@ from umi.devices.calibration_assets import SAMPLE_REAR_GEOMETRY, read_basalt
 from umi.infra.execution import ProcessingError, write_error_log
 from umi.infra.files import write_json
 from umi.infra.provenance import canonical_hash, file_hash
-from umi.infra.terminal import Console
+from umi.infra.terminal import Console, display_path
 from umi.perception.orb import slam
 from umi.perception.orb.install import orb_capabilities, orb_executable
 from umi.perception.orb.settings import slam_settings_text
@@ -51,8 +51,9 @@ class RepeatedUsableFusion(RuntimeError):
 
 def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
                  context: ReconstructionContext, *, recording_name: str,
-                 require_poster_support: bool = False) -> AttemptResult:
+                 require_poster_support: bool = False, progress_console: Console | None = None) -> AttemptResult:
     """管理重试与选择；单轮具体阶段顺序见 run_attempt()。"""
+    active = progress_console or console
     tries, last_stage = [], None
     best: tuple[int, FusionArtifacts] | None = None
     quality_only = True
@@ -69,14 +70,15 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
         try:
             fusion = run_attempt(videos, run_inputs, context, directory, recording_name=recording_name, attempt=number,
                                  alignment_failures=alignment_failures,
-                                 front_gyro_rotations=front_gyro_rotations, usable_inputs=usable_inputs)
+                                 front_gyro_rotations=front_gyro_rotations, usable_inputs=usable_inputs,
+                                 progress_console=active)
             quality = assess_try(fusion, retry, context.parameters.shared.poster,
                                  tag_fusion_enabled=context.tag_fusion_enabled,
                                  maximum_position_support_gap_s=context.maximum_position_support_gap_s,
                                  require_poster_support=require_poster_support)
         except RepeatedUsableFusion as duplicate:
             repeat_of_attempt = duplicate.previous_attempt
-            console.write(f'{duplicate}，跳过融合并停止重试', recording=Path(recording_name).stem,
+            active.write(f'{duplicate}，跳过融合并停止重试', recording=Path(recording_name).stem,
                           attempt=number, state='停止重试')
         except Exception as error:
             quality_only &= isinstance(error, FusionQualityRejection)
@@ -111,7 +113,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
             stop_reason = ('identical_poster_failure'
                            if poster_failure is not None else 'identical_alignment_inputs')
             try_entry['stop_reason'] = stop_reason
-            console.write(
+            active.write(
                 f'{reason}；结构化诊断与上一轮完全一致，停止重试',
                 recording=Path(recording_name).stem, attempt=number, state='停止重试')
             break
@@ -128,7 +130,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
                 + (f"，共同位置支持最大缺口 {quality['maximum_position_support_gap_s']:.3f} s"
                    if quality.get('coverage_basis') == 'visual_and_poster' else '')
             )
-            console.write(f'{retry_reason}；重新执行建图、定位与融合', recording=Path(recording_name).stem, attempt=number, state='重试')
+            active.write(f'{retry_reason}；重新执行建图、定位与融合', recording=Path(recording_name).stem, attempt=number, state='重试')
     if best is None:
         last = tries[-1]
         reason = f'{len(tries)} 次重建均失败（最后退出码 {last["rc"]}）：{last.get("reason")}'
@@ -169,13 +171,15 @@ def _prepare_mapping_gyro(run_inputs: RecordingData, context: ReconstructionCont
 
 def run_attempt(videos: tuple[LensVideo, ...], run_inputs: RecordingData, context: ReconstructionContext,
                 directory: Path, *, recording_name: str, attempt: int, alignment_failures=None,
-                front_gyro_rotations: Path | None = None, usable_inputs=None) -> FusionArtifacts:
+                front_gyro_rotations: Path | None = None, usable_inputs=None,
+                progress_console: Console | None = None) -> FusionArtifacts:
     """一轮完整重建。阶段产物显式传递，不从目录反推执行到了哪一步。"""
     _start_run(directory, context, recording_name)
     recording = Path(recording_name).stem
+    active = progress_console or console
 
     def report(message: str) -> None:
-        console.write(message, recording=recording, attempt=attempt)
+        active.write(message, recording=recording, attempt=attempt)
 
     stage = '建图'
     status = 'failed'
@@ -206,6 +210,20 @@ def run_attempt(videos: tuple[LensVideo, ...], run_inputs: RecordingData, contex
         record = json.loads((directory / 'logs/run.json').read_text())
         record.update(status=status, finished_at=_utc_time())
         write_json(directory / 'logs/run.json', record)
+
+
+def _format_alignment_cause(evidence: dict) -> str:
+    cause = evidence.get('message') or (evidence.get('poster_initialization') or {}).get('reason')
+    if cause:
+        return str(cause)
+    reasons = []
+    for lens in (evidence.get('lenses') or {}).values():
+        status = lens.get('status')
+        if lens.get('usable') is True or status in ('usable', 'ok', 'accepted', 'available'):
+            continue
+        if reason := lens.get('reason') or status:
+            reasons.append(str(reason))
+    return '；'.join(dict.fromkeys(reasons))
 
 
 def fuse_visual_imu(localization: tuple[LensLocalization, ...], run_inputs: RecordingData,
@@ -244,7 +262,10 @@ def fuse_visual_imu(localization: tuple[LensLocalization, ...], run_inputs: Reco
         raise RepeatedUsableFusion(usable_inputs[identity])
     if alignment_failures is not None and identity in alignment_failures:
         previous = alignment_failures[identity]
-        reason = f'融合输入与先前失败完全相同，停止重复求解；初始化诊断：{previous}'
+        previous_path, cause = previous if isinstance(previous, tuple) else (previous, '')
+        cause_suffix = f'：{cause}' if cause else ''
+        reason = (f'尺度/重力初始化仍未通过（与前次输入相同，跳过重复求解{cause_suffix}）；'
+                  f'诊断：{display_path(previous_path)}')
         log.write_text(reason + '\n', encoding='utf-8')
         raise RepeatedAlignmentFailure('IMU 融合', reason, return_code=4)
     try:
@@ -260,9 +281,11 @@ def fuse_visual_imu(localization: tuple[LensLocalization, ...], run_inputs: Reco
                 f'{evidence.get("message", "海报几何检查失败")}；诊断：{failure.path}',
                 diagnostic=evidence) from failure
         if evidence.get('code') == 'NO_USABLE_LENS':
+            cause = _format_alignment_cause(evidence)
             if alignment_failures is not None:
-                alignment_failures[identity] = failure.path
-            raise FusionQualityRejection('IMU 融合', f'尺度/重力初始化未通过；诊断：{failure.path}',
+                alignment_failures[identity] = (failure.path, cause)
+            reason = cause if '尺度' in cause else '尺度/重力初始化未通过' + (f'（{cause}）' if cause else '')
+            raise FusionQualityRejection('IMU 融合', f'{reason}；诊断：{display_path(failure.path)}',
                                          diagnostic=evidence) from failure
         raise ProcessingError('IMU 融合', f'{failure}；日志：{log}', return_code=4) from failure
     fusion = FusionArtifacts(directory / 'fuse/traj_tum.txt', directory / 'fuse/fuse_info.json', solved, identity)

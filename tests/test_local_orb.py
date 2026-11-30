@@ -304,7 +304,7 @@ class ReconstructionTests(unittest.TestCase):
 
     def failing_alignment(self, request, **options):
         request.output.mkdir()
-        diagnostic = dict(code='NO_USABLE_LENS')
+        diagnostic = dict(code='NO_USABLE_LENS', poster_initialization=dict(reason='多标签海报位置观测缺口过长'))
         path = request.output / 'alignment_failure.json'
         path.write_text(json.dumps(diagnostic))
         try:
@@ -314,12 +314,20 @@ class ReconstructionTests(unittest.TestCase):
 
     def test_identical_alignment_failure_stops_before_repeating_fusion(self):
         self.engines.failures['fuse'] = 2
-        with patch.object(fusion_runner, 'execute', side_effect=self.failing_alignment):
+        with patch.object(fusion_runner, 'execute', side_effect=self.failing_alignment), \
+                patch('umi.infra.terminal.PROJECT_ROOT', self.root):
             result = self.run_stages()
         self.assertIsNone(result.chosen)
         self.assertEqual(len(result.attempts), 2)
         self.assertEqual(result.attempts[-1]['stop_reason'], 'identical_alignment_inputs')
         self.assertEqual([kind for kind, *_ in self.engines.calls].count('fuse'), 1)
+        relative = (self.paths.attempt(1) / 'fuse/alignment_failure.json').relative_to(self.root)
+        first, repeated = (record['reason'] for record in result.attempts)
+        self.assertIn('尺度/重力初始化未通过（多标签海报位置观测缺口过长）', first)
+        self.assertIn('尺度/重力初始化仍未通过（与前次输入相同，跳过重复求解：多标签海报位置观测缺口过长）', repeated)
+        for message in (first, repeated):
+            self.assertIn(f'诊断：{relative}', message)
+            self.assertNotIn(str(self.root), message)
 
     def test_changed_visual_input_is_not_treated_as_identical_failure(self):
         self.engines.failures['fuse'] = 2

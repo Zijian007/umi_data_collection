@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 
 from umi.config.parameter_models import ReconstructionParameters
 from umi.infra.files import write_json
+from umi.infra.terminal import Console
 from umi.perception.video.recording import write_times_csv
 from umi.reconstruction.estimation.constraint_quality import longest_gap
 from umi.reconstruction.backend_result import FusedTrajectory
@@ -31,8 +32,10 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
                          parameters: ReconstructionParameters, *, poster_layout: Path | None = None, poster_detection=None,
                          detection_cache=None, require_poster_support=False, correct_poster_clock=False,
                          confirm_zupt_visually=False, tag_fusion_enabled: bool = False,
-                         maximum_position_support_gap_s: float | None = None) -> tuple[FusedTrajectory, dict]:
+                         maximum_position_support_gap_s: float | None = None,
+                         progress_console: Console | None = None) -> tuple[FusedTrajectory, dict]:
     """重建已准备的单手录像，并检查输出覆盖原片时间轴。"""
+    active = progress_console or attempts.console
     paths = OrbRecordingPaths(directory)
     paths.logs.mkdir(parents=True, exist_ok=True)
     settings = attempts.reconstruction_settings(dict(os.environ), camera_json=recording.camera.files['front'],
@@ -47,7 +50,7 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
             from umi.reconstruction.local_orb import environment_assets as calibration_assets
             manifest = calibration_assets.prepare_poster(source, directory/'environment_poster',
                 poster_layout, recording.camera.files['rear'], parameters.shared.poster,
-                progress=attempts.console.write,
+                progress=active.write,
                 detection_snapshot=poster_detection, detection_cache=detection_cache)
             settings = replace(settings,poster_manifest=manifest)
     context = ReconstructionContext(paths, settings, parameters, len(recording.video_times_s), recording.cores,
@@ -62,7 +65,7 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
     video = settings.lens.for_video('front', recording.lens_video('front').path)
     try:
         attempt = attempts.run_attempts((video,), recording_data, context,
-            recording_name=source.name, require_poster_support=require_poster_support)
+            recording_name=source.name, require_poster_support=require_poster_support, progress_console=active)
     finally:
         # 独立引擎使用指向准备缓存的软链接；发布资产必须自包含，失败目录也可能重命名。
         for linked in paths.reconstruction.glob('try_*/front/front.mp4'):

@@ -252,7 +252,8 @@ def reconstruct_local_fallback(inputs: SceneMapInput, arm: str, recording: Prepa
     result, _ = local_orb.reconstruct_prepared(inputs.videos[arm], recording, directory, inputs.parameters,
         poster_layout=inputs.tag_layout, poster_detection=poster_detection,
         tag_fusion_enabled=tag_policy.tag_fusion_enabled,
-        maximum_position_support_gap_s=inputs.options.localization.maximum_visual_gap_s)
+        maximum_position_support_gap_s=inputs.options.localization.maximum_visual_gap_s,
+        progress_console=inputs.console)
     return result
 
 

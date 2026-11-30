@@ -17,7 +17,7 @@
 ./umi-scene.sh scenes/<场景>/<批次> --dry-run
 ./umi-scene.sh scenes/<场景>/<批次>
 ./umi-view.sh scenes/<场景>/<批次>
-./umi-export.sh scenes/<场景>/<批次> --output exports/<数据集> --repo-id local/<名称>
+./umi-export.sh scenes/<场景>/<批次>          # 或在上面直接加 --export；默认值见 config/operations/export.yaml
 ```
 
 用 `hardware/kits/<套件>/kit.yaml` 配置设备与夹爪，用批次 `collection.yaml`（v2）选择使用手、后端和海报/地图设置。每次操作放在一个 `take_*` 目录中，结果从 `take_*/results/` 查看。后端选项见[场景配置与运行](docs/03-场景配置与运行.md#选择轨迹估计后端)，完整字段见[批次模板](scenes/example_scene/collection.example.yaml)。

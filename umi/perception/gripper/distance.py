@@ -32,8 +32,12 @@ class TagPoseQuality:
                 raise ValueError('夹爪标签测距质量门限必须为正')
 
 
-class TagMeasurement(TypedDict):
+class _RequiredTagMeasurement(TypedDict):
     tag_sizes_mm: dict[str, float]
+
+
+class TagMeasurement(_RequiredTagMeasurement, total=False):
+    close_threshold_mm: float
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,8 @@ def _result(request, detections, inputs, distances, sources, valid, stop_reason,
         acceptance=acceptance,
         detection=dict(output_frames=len(distances), recovery_attempted=int(detections.attempted.sum()),
                        stop_reason=stop_reason, elapsed_s=time.monotonic() - started))
+    if 'close_threshold_mm' in request.measurement:
+        report['close_threshold_mm'] = float(request.measurement['close_threshold_mm'])
     if verified is not None:
         report['detection']['verified_gap_recovery'] = verified.gaps
         if verified.short is not None:

@@ -28,6 +28,7 @@ class SceneExecutionOptions:
     map_epoch: str | None = None
     intrinsics_source: str | None = None
     overrides: SceneOverrides | None = None
+    verbose: bool = False
 
 
 @dataclass(frozen=True)

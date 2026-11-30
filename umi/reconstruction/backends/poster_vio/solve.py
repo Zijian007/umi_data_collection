@@ -309,8 +309,17 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
                     for camera in decision['natural_recovery_cameras']:
                         budget = decision['natural_budgets'][camera]
                         progress('natural_pruned', arm=arm, camera=camera, count=budget['invalid_projections_removed'])
-            if (not budget_rejected and not changed and limit < full_iterations
-                    and solved.arm_evidence[arms[0].arm]['optimizer_iterations'] >= limit):
+            hit_limit = (limit < full_iterations
+                         and max(int(evidence['optimizer_iterations'])
+                                 for evidence in solved.arm_evidence.values()) >= limit)
+            rejected_decisions = [decision for decision in decisions.values() if decision['status'] == 'rejected']
+            natural_budget_only = (
+                budget_rejected
+                and any(decision.get('reasons') for decision in rejected_decisions)
+                and all(reason.endswith('_natural_count_budget')
+                        for decision in rejected_decisions
+                        for reason in (decision.get('reasons') or ())))
+            if hit_limit and ((not budget_rejected and not changed) or natural_budget_only):
                 limit = full_iterations
                 continue
             break

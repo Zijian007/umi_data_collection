@@ -137,8 +137,6 @@ Basalt 保留 bag 输入、KB4、噪声先验和 `--fixed-scale-opt-offset`。�
 
 测试覆盖真实 D 工具、时间匹配、灰度像素、数值环境镜头后端、恢复/中断、安装边界和只读报告。真实回归状态见 [架构与验证](../../docs/dev/标定架构与验证.md)，不能用模拟替代工作镜头与环境镜头整套实测。操作见 [标定指南](../../docs/02-相机与夹爪标定.md)，配置见 [参数说明](../../config/README.md)。
 
-宽度测量辅助入口由 [umi/perception/gripper/video.py](../perception/gripper/video.py) 共用原片读取与标签叠加编码。`preview-width` 输出逐帧标签视频。`detect-width` 在固定 ROI 内采样，输出 CSV 并默认保存带标签和 ROI 框的 MP4。两者均使用基础环境。
-
 ## 内参来源选择
 
 工作镜头 `run <front目录>` 和环境镜头 `run <rear目录>` 均读取套件的 `intrinsics.front/rear` 来源，默认 front measured、rear factory；工厂内参流程用 `run <目录> --intrinsics factory` 选择。factory 表示“出厂 MEI 拟合的 KB4 + 用该 KB4 重新实测的 B”，不使用工厂相机–IMU 外参替代 B。仍要求 A/B/C/D：A 仅做固定内参的留出标签验证，B 求外参与时间偏移，C/D 按原规则验收。

@@ -34,8 +34,7 @@ def definition(scene: Scene) -> dict:
     result = dict(name=scene.name, mode=scene.mode, reference_arm=scene.reference_arm,
         environment_tag_policy=scene.environment_tag_policy,
         mapping={arm: str(path) for arm, path in scene.recordings.items()},
-        devices={serial: dict(binding, gripper={key: value for key, value in binding.get('gripper', {}).items()
-                                              if key != 'width'})
+        devices={serial: dict(binding, gripper=dict(binding.get('gripper', {})))
                  for serial, binding in scene.devices.items()},
         rear_calibrations={serial: artifact_identity.file_hash(path) for serial, path in scene.rear_calibrations.items()},
         parameters=dict(alignment=asdict(placement_parameters.alignment), placement=asdict(placement_parameters.placement),
@@ -223,7 +222,7 @@ def find_reusable_version(scene: Scene, input_identity: dict) -> dict | None:
     return None
 
 
-# 地图只依赖镜头标定和遮手图；TCP、夹爪宽度和标签测距不参与建图，也不冻结进地图版本。
+# 地图只依赖镜头标定和遮手图；TCP 和标签测距不参与建图，也不冻结进地图版本。
 MAP_CAMERA_ASSETS = ('front', 'front_manifest', 'rear', 'mask')
 
 

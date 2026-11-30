@@ -18,7 +18,7 @@ from umi.scene.collection.resolve import validate_name
 
 def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
     """解析夹爪文件路径及内联 base tag 声明；路径可引用上一级共享 kits 资产。"""
-    require_keys(declaration, {'tcp', 'width', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, 'gripper')
+    require_keys(declaration, {'tcp', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, 'gripper')
     resolved = {}
     for asset, filename in declaration.items():
         if asset == 'base_tag':
@@ -57,9 +57,8 @@ def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
         if path.suffix.lower() != suffix:
             raise ValueError(f'gripper.{asset} 需要 {suffix} 文件')
         resolved[asset] = str(path)
-    if ('base_tag' in resolved and resolved['base_tag']['id'] in (0, 1)
-            and ('width' in resolved or 'tag_distance' in resolved)):
-        raise ValueError('base tag ID 不能与夹爪宽度/测距标签 0/1 冲突')
+    if 'base_tag' in resolved and resolved['base_tag']['id'] in (0, 1) and 'tag_distance' in resolved:
+        raise ValueError('base tag ID 不能与夹爪测距标签 0/1 冲突')
     return resolved
 
 

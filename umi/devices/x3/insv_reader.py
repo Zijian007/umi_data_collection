@@ -4,6 +4,7 @@ An ``.insv`` file is an MP4-compatible container with a private trailer appended
 
   * the last 32 bytes are the magic ``8db42d694ccc418790edff439fe026bf``;
   * the trailer header is the last 72 bytes: ``padding(32) + size(u32 LE) + version(u32 LE) + magic(32)``;
+    the declared size includes this header and all trailer records;
   * records are laid out from the trailer header BACKWARDS towards the start of the file.  Each
     record is ``data`` immediately followed by a 6-byte tail ``format(u8) + id(u8) + size(u32 LE)``;
   * record id 1 = metadata (protobuf-like), id 3 = gyro/IMU samples.
@@ -50,30 +51,34 @@ def parse_trailer(path: Path, max_records: int = 64) -> dict:
     """
     path = Path(path)
     size_total = path.stat().st_size
+    header_offset = size_total - 72
+    if header_offset < 0:
+        return {"present": False}
     with open(path, "rb") as f:
-        f.seek(size_total - 32)
-        if f.read(32) != MAGIC:
-            return {"present": False}
-        f.seek(size_total - 72)
+        f.seek(header_offset)
         header = f.read(72)
+        if header[40:] != MAGIC:
+            return {"present": False}
         trailer_size = struct.unpack("<I", header[32:36])[0]
         version = struct.unpack("<I", header[36:40])[0]
         out: dict = {"present": True, "trailer_size": trailer_size, "version": version,
                      "records": []}
 
-        # records run from just before the trailer header towards the start of the file
-        cursor = size_total - 72
-        lo_bound = max(0, size_total - 72 - trailer_size - 4096)
+        trailer_start = size_total - trailer_size
+        if not 0 <= trailer_start <= header_offset:
+            return out
+        cursor = header_offset
         for _ in range(max_records):
-            if cursor - 6 <= lo_bound:
+            tail_offset = cursor - 6
+            if tail_offset < trailer_start:
                 break
-            f.seek(cursor - 6)
+            f.seek(tail_offset)
             fmt_b, id_b, rec_size = struct.unpack("<BBI", f.read(6))
-            if rec_size == 0 or rec_size > cursor - 6:
+            data_off = tail_offset - rec_size
+            if rec_size == 0 or data_off < trailer_start:
                 out["records"].append({"note": f"UNPARSED tail@{cursor}",
                                        "fmt": fmt_b, "id": id_b, "size": rec_size})
                 break
-            data_off = cursor - 6 - rec_size
             rec = {"id": id_b, "name": RECORD_NAMES.get(id_b, f"unknown_{id_b}"),
                    "format": fmt_b, "size": rec_size, "offset": data_off}
             out["records"].append(rec)

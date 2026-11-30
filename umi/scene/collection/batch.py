@@ -137,6 +137,8 @@ def _validate_unregistered_directory(directory: Path) -> None:
     for entry in directory.iterdir():
         if entry.name in (layout.SCENE_LOCK_NAME, layout.INTERNAL) or entry.name == 'collection.yaml' and entry.is_file():
             continue
+        if entry.name in {'summary.txt', 'summary.json'} and not entry.is_dir():
+            continue
         if entry.name in {'pending', 'mapping'} and entry.is_dir():
             continue
         try:

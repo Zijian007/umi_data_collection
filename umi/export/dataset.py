@@ -1,6 +1,13 @@
 """构建并发布本地 LeRobot 数据集。"""
 
+from __future__ import annotations
+
 import json
+import multiprocessing
+import os
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,12 +15,17 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from umi.export import DEFAULT_LEROBOT_VERSION, LEROBOT_VERSIONS
+from umi.export import DEFAULT_LEROBOT_VERSION, DEFAULT_POSE_TARGET, LEROBOT_VERSIONS, POSE_TARGETS
 from umi.export.episode import ARMS, discover_results, load_episode
+from umi.export.frames import POSE_FRAME
+from umi.export.video import prepare_v21_episode
 
 CAMERAS = dict(left='observation.images.hand_left_color', right='observation.images.hand_right_color')
-STATE_KEY = 'observation.state'
-STATE_NAMES = [f'{arm}_{field}' for arm in ARMS for field in ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')]
+STATE_KEY = 'state.pose'
+ACTION_KEY = 'action.pose'
+POSE_SIDE_FIELDS = ('x', 'y', 'z', *(f'rot6d_{i}' for i in range(6)), 'gripper')
+POSE_NAMES = [f'{arm}_{field}' for arm in ARMS for field in POSE_SIDE_FIELDS]
+STATE_NAMES = POSE_NAMES
 
 
 @dataclass(frozen=True)
@@ -24,6 +36,72 @@ class ExportResult:
     skipped: tuple[Path, ...]
 
 
+def _available_cpu_count() -> int:
+    if hasattr(os, 'sched_getaffinity'):
+        return max(1, len(os.sched_getaffinity(0)))
+    return max(1, os.cpu_count() or 4)
+
+
+def _episode_label(publication: Path) -> str:
+    parent = publication.parent
+    if publication.name == 'results' and parent.parent.name:
+        return f'{parent.parent.name}/{parent.name}'
+    return parent.name or str(publication)
+
+
+def _write_v21_episode(
+    dataset,
+    index: int,
+    task: str,
+    state: np.ndarray,
+    action: np.ndarray,
+    video_stats: dict[str, dict[str, np.ndarray]],
+) -> None:
+    import datasets
+    from lerobot.common.datasets.compute_stats import compute_episode_stats
+    from lerobot.common.datasets.utils import check_timestamps_sync, get_episode_data_index
+
+    length = len(state)
+    if dataset.meta.get_task_index(task) is None:
+        dataset.meta.add_task(task)
+    task_index = dataset.meta.get_task_index(task)
+    start_index = dataset.meta.total_frames
+
+    timestamps = np.arange(length, dtype=np.float32) / np.float32(dataset.fps)
+    episode_buffer = {
+        'index': np.arange(start_index, start_index + length, dtype=np.int64),
+        'episode_index': np.full((length,), index, dtype=np.int64),
+        'frame_index': np.arange(length, dtype=np.int64),
+        'timestamp': timestamps,
+        'task_index': np.full((length,), task_index, dtype=np.int64),
+        STATE_KEY: state,
+        ACTION_KEY: action,
+    }
+    ep_dataset = datasets.Dataset.from_dict(
+        {key: episode_buffer[key] for key in dataset.hf_features},
+        features=dataset.hf_features,
+        split='train',
+    )
+    ep_data_path = dataset.root / dataset.meta.get_data_file_path(ep_index=index)
+    ep_data_path.parent.mkdir(parents=True, exist_ok=True)
+    ep_dataset.to_parquet(ep_data_path)
+
+    non_video_features = {k: v for k, v in dataset.features.items() if v['dtype'] not in ['image', 'video']}
+    ep_stats = compute_episode_stats(episode_buffer, non_video_features)
+    ep_stats.update(video_stats)
+    dataset.meta.save_episode(index, length, [task], ep_stats)
+
+    ep_data_index = get_episode_data_index(dataset.meta.episodes, [index])
+    ep_data_index_np = {k: t.numpy() for k, t in ep_data_index.items()}
+    check_timestamps_sync(
+        episode_buffer['timestamp'],
+        episode_buffer['episode_index'],
+        ep_data_index_np,
+        dataset.fps,
+        dataset.tolerance_s,
+    )
+
+
 def export_dataset(
     inputs: list[Path],
     output: Path,
@@ -31,11 +109,17 @@ def export_dataset(
     repo_id: str,
     fps: int = 30,
     lerobot_version: str = DEFAULT_LEROBOT_VERSION,
+    pose_target: str = DEFAULT_POSE_TARGET,
+    workers: int | None = None,
 ) -> ExportResult:
     if type(fps) is not int or fps <= 0:
         raise ValueError('帧率必须是正整数')
     if lerobot_version not in LEROBOT_VERSIONS:
         raise ValueError(f'不支持的 LeRobot 数据集版本：{lerobot_version}')
+    if pose_target not in POSE_TARGETS:
+        raise ValueError(f'不支持的导出位姿目标：{pose_target}')
+    if workers is not None and (type(workers) is not int or workers <= 0):
+        raise ValueError('并行进程数必须是正整数')
     output = output.expanduser().absolute()
     output = output.parent.resolve() / output.name
     if output.exists() or output.is_symlink():
@@ -44,10 +128,34 @@ def export_dataset(
     if any(output.is_relative_to(paths.run) for _, paths in sources):
         raise ValueError(f'目标目录不能位于已发布轨迹的运行目录内：{output}')
 
+    os.environ.setdefault('SVT_LOG', '1')
     from av.error import FFmpegError
 
     dataset_class = _load_lerobot(lerobot_version)
     uses_v3 = lerobot_version == 'v3.0'
+
+    # Fail fast across all episodes (arm-set mismatch / resolution mismatch / corrupt CSV)
+    # before allocating worker processes or encoding videos.
+    dataset_arms: tuple[str, ...] = ()
+    camera_shapes: dict[str, tuple[int, int, int]] = {}
+    if not uses_v3:
+        for index, (publication, paths) in enumerate(sources):
+            try:
+                episode = load_episode(publication, paths, fps, pose_target=pose_target)
+                active_arms = episode.active_arms
+                shapes = {arm: episode.arms[arm].image_shape for arm in active_arms}
+                if index == 0:
+                    dataset_arms = active_arms
+                    camera_shapes = shapes
+                else:
+                    if active_arms != dataset_arms:
+                        raise ValueError(
+                            f'有效手集合 {list(active_arms)} 与数据集已有的 {list(dataset_arms)} 不一致，不能混导进同一数据集'
+                        )
+                    if shapes != camera_shapes:
+                        raise ValueError(f'视频分辨率 {shapes} 与数据集已有的分辨率 {camera_shapes} 不一致')
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, FFmpegError) as error:
+                raise ValueError(f'{publication} 导出失败：{error or type(error).__name__}') from error
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f'.{output.name}.', dir=output.parent) as scratch, ExitStack() as writer:
@@ -55,55 +163,171 @@ def export_dataset(
         episode_records = []
         endpoints = []
         frame_count = 0
-        for index, (publication, paths) in enumerate(sources):
-            try:
-                episode = load_episode(publication, paths, fps)
-                shapes = {arm: episode.arms[arm].image_shape for arm in ARMS}
-                if index == 0:
-                    camera_shapes = shapes
-                    dataset = dataset_class.create(
-                        repo_id=repo_id,
-                        fps=fps,
-                        root=staged,
-                        features=dataset_features(shapes),
-                        video_backend='pyav',
-                    )
-                    if uses_v3:
-                        writer.callback(dataset.finalize)
-                elif shapes != camera_shapes:
-                    raise ValueError(f'视频分辨率 {shapes} 与数据集已有的分辨率 {camera_shapes} 不一致')
 
-                for state, (left, right) in zip(episode.state, episode.images(), strict=True):
-                    dataset.add_frame(
-                        {
-                            STATE_KEY: state,
-                            CAMERAS['left']: left,
-                            CAMERAS['right']: right,
-                            'task': episode.task,
-                        }
+        if not uses_v3:
+            dataset = dataset_class.create(
+                repo_id=repo_id,
+                fps=fps,
+                root=staged,
+                features=dataset_features(camera_shapes),
+                video_backend='pyav',
+            )
+            cpus = _available_cpu_count()
+            worker_count = min(len(sources), workers if workers is not None else max(1, min(16, cpus // 2)))
+            encoder_threads = 2 if worker_count > 1 else min(4, cpus)
+            camera_keys = {arm: CAMERAS[arm] for arm in dataset_arms}
+            video_targets_list = [
+                {arm: staged / dataset.meta.get_video_file_path(index, CAMERAS[arm]) for arm in dataset_arms}
+                for index in range(len(sources))
+            ]
+
+            prepared: list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]] | None] = [
+                None
+            ] * len(sources)
+            total = len(sources)
+            if worker_count == 1:
+                for index, (publication, paths) in enumerate(sources):
+                    started = time.monotonic()
+                    item = prepare_v21_episode(
+                        index,
+                        publication,
+                        paths,
+                        fps,
+                        pose_target,
+                        video_targets_list[index],
+                        camera_keys,
+                        encoder_threads,
                     )
-                if uses_v3:
-                    dataset.save_episode(parallel_encoding=False)
+                    prepared[index] = item
+                    print(
+                        f'[{index + 1}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
+                        file=sys.stderr,
+                    )
+            else:
+                print(
+                    f'并行导出 {total} 条 episode（{worker_count} 进程 · H.264）→ {output}',
+                    file=sys.stderr,
+                )
+                executor = ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=multiprocessing.get_context('spawn'),
+                )
+                try:
+                    futures = {
+                        executor.submit(
+                            prepare_v21_episode,
+                            index,
+                            publication,
+                            paths,
+                            fps,
+                            pose_target,
+                            video_targets_list[index],
+                            camera_keys,
+                            encoder_threads,
+                        ): (index, publication, time.monotonic())
+                        for index, (publication, paths) in enumerate(sources)
+                    }
+                    completed_count = 0
+                    for future in as_completed(futures):
+                        index, publication, started = futures[future]
+                        item = future.result()
+                        prepared[index] = item
+                        completed_count += 1
+                        print(
+                            f'[{completed_count}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
+                            file=sys.stderr,
+                        )
+                except BaseException:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
                 else:
-                    dataset.save_episode()
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, FFmpegError) as error:
-                raise ValueError(f'{publication} 导出失败：{error or type(error).__name__}') from error
-            count = len(episode.state)
-            episode_records.append(dict(episode_index=index, frames=count, **episode.provenance))
-            endpoints.append((frame_count, episode.task, episode.state[0]))
-            if count > 1:
-                endpoints.append((frame_count + count - 1, episode.task, episode.state[-1]))
-            frame_count += count
+                    executor.shutdown(wait=True)
+
+            for index, item in enumerate(prepared):
+                assert item is not None
+                _, publication_str, task, state, action, provenance, video_stats = item
+                try:
+                    _write_v21_episode(dataset, index, task, state, action, video_stats)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, FFmpegError) as error:
+                    raise ValueError(f'{publication_str} 导出失败：{error or type(error).__name__}') from error
+                count = len(state)
+                episode_records.append(dict(episode_index=index, frames=count, **provenance))
+                endpoints.append((frame_count, task, state[0], action[0]))
+                if count > 1:
+                    endpoints.append((frame_count + count - 1, task, state[-1], action[-1]))
+                frame_count += count
+        else:
+            total = len(sources)
+            for index, (publication, paths) in enumerate(sources):
+                started = time.monotonic()
+                try:
+                    episode = load_episode(publication, paths, fps, pose_target=pose_target)
+                    active_arms = episode.active_arms
+                    shapes = {arm: episode.arms[arm].image_shape for arm in active_arms}
+                    if index == 0:
+                        dataset_arms = active_arms
+                        camera_shapes = shapes
+                        dataset = dataset_class.create(
+                            repo_id=repo_id,
+                            fps=fps,
+                            root=staged,
+                            features=dataset_features(shapes),
+                            video_backend='pyav',
+                        )
+                        writer.callback(dataset.finalize)
+                    else:
+                        if active_arms != dataset_arms:
+                            raise ValueError(
+                                f'有效手集合 {list(active_arms)} 与数据集已有的 {list(dataset_arms)} 不一致，不能混导进同一数据集'
+                            )
+                        if shapes != camera_shapes:
+                            raise ValueError(f'视频分辨率 {shapes} 与数据集已有的分辨率 {camera_shapes} 不一致')
+
+                    for state, action, frames in zip(episode.state, episode.action, episode.images(), strict=True):
+                        dataset.add_frame(
+                            {
+                                STATE_KEY: state,
+                                ACTION_KEY: action,
+                                **{CAMERAS[arm]: frame for arm, frame in zip(active_arms, frames, strict=True)},
+                                'task': episode.task,
+                            }
+                        )
+                    dataset.save_episode(parallel_encoding=False)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, FFmpegError) as error:
+                    raise ValueError(f'{publication} 导出失败：{error or type(error).__name__}') from error
+                count = len(episode.state)
+                episode_records.append(dict(episode_index=index, frames=count, **episode.provenance))
+                endpoints.append((frame_count, episode.task, episode.state[0], episode.action[0]))
+                if count > 1:
+                    endpoints.append((frame_count + count - 1, episode.task, episode.state[-1], episode.action[-1]))
+                frame_count += count
+                print(
+                    f'[{index + 1}/{total}] {_episode_label(publication)} · {count} 帧 · {time.monotonic() - started:.1f}s',
+                    file=sys.stderr,
+                )
 
         writer.close()
+        export_meta = dict(
+            schema_version=2,
+            schema_id='g2_lerobot_keys_v3',
+            fps=fps,
+            arms=list(dataset_arms),
+            pose_frame=POSE_FRAME,
+            pose_target=pose_target,
+            rotation='rot6d',
+            rot6d_convention='first_two_columns_fortran',
+            gripper_semantics='close_ratio_0_open_1_closed',
+            action_shift_frames=1,
+            action_last_frame='clamp',
+            episodes=episode_records,
+            skipped=list(map(str, skipped)),
+        )
+        if not uses_v3:
+            export_meta['video_codec'] = 'h264'
+        if len(dataset_arms) < len(ARMS):
+            export_meta['inactive_arm_fill'] = 'identity_pose'
         staged.joinpath('meta/umi_export.json').write_text(
-            json.dumps(
-                dict(schema_version=1, fps=fps, episodes=episode_records, skipped=list(map(str, skipped))),
-                ensure_ascii=False,
-                indent=2,
-                allow_nan=False,
-            )
-            + '\n',
+            json.dumps(export_meta, ensure_ascii=False, indent=2, allow_nan=False) + '\n',
             encoding='utf-8',
         )
         reopened = dataset_class(repo_id=repo_id, root=staged, video_backend='pyav')
@@ -118,15 +342,21 @@ def export_dataset(
                 reopened.meta.episodes is None
                 or len(reopened.meta.episodes) != len(episode_records)
                 or STATE_KEY not in (reopened.meta.stats or {})
+                or ACTION_KEY not in (reopened.meta.stats or {})
             ):
                 raise ValueError('LeRobot v3.0 读回的 episode 索引或位姿统计不完整')
         elif len(reopened.meta.episodes_stats) != len(episode_records):
             raise ValueError('LeRobot 读回的 episode 统计数量与写入不一致')
-        for index, instruction, state in endpoints:
+        for index, instruction, state, action in endpoints:
             sample = reopened[index]
-            if sample['task'] != instruction or not np.array_equal(sample[STATE_KEY], state):
-                raise ValueError(f'LeRobot 第 {index} 帧的任务文本或轨迹与写入不一致')
-            for arm, camera in CAMERAS.items():
+            if (
+                sample['task'] != instruction
+                or not np.array_equal(sample[STATE_KEY], state)
+                or not np.array_equal(sample[ACTION_KEY], action)
+            ):
+                raise ValueError(f'LeRobot 第 {index} 帧的任务文本、状态或动作与写入不一致')
+            for arm in dataset_arms:
+                camera = CAMERAS[arm]
                 height, width, channels = camera_shapes[arm]
                 if tuple(sample[camera].shape) != (channels, height, width):
                     raise ValueError(f'LeRobot 第 {index} 帧的 {arm} 视频图像尺寸无效')
@@ -151,9 +381,11 @@ def _load_lerobot(version: str):
 
 def dataset_features(shapes: dict) -> dict:
     return {
-        STATE_KEY: dict(dtype='float32', shape=(len(STATE_NAMES),), names=STATE_NAMES),
+        STATE_KEY: dict(dtype='float32', shape=(len(POSE_NAMES),), names=POSE_NAMES),
+        ACTION_KEY: dict(dtype='float32', shape=(len(POSE_NAMES),), names=POSE_NAMES),
         **{
             camera: dict(dtype='video', shape=shapes[arm], names=['height', 'width', 'channels'])
             for arm, camera in CAMERAS.items()
+            if arm in shapes
         },
     }

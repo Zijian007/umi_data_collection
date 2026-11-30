@@ -15,13 +15,14 @@ from umi.infra.paths import PROJECT_ROOT
 
 _print_lock = threading.Lock()
 _STATE_COLORS = {
-    '完成': '32', '预检': '32', '成功': '32',
+    '完成': '32', '预检': '32', '成功': '32', '总结': '32',
     '开始': '36', '复用': '36', '计划': '36', '总进度': '36',
     '资源': '36', '登记': '36', '预览': '36', '同步': '36',
     '同步中': '36', '输入就绪': '36', '进行中': '36',
     '提醒': '33', '回退': '33', '中断': '33', '日志': '33', '诊断': '33',
     '失败': '31;1', '错误': '31;1',
 }
+_QUIET_PASSTHROUGH_STATES = frozenset({'回退', '失败', '中断', '错误', '诊断'})
 
 
 def use_color(stream=None) -> bool:
@@ -39,11 +40,11 @@ def style(text: str, code: str, *, enabled: bool) -> str:
     return f'\033[{code}m{text}\033[0m' if enabled else text
 
 
-def display_path(path: Path | str) -> str:
+def display_path(path: Path | str, *, follow_symlinks: bool = True) -> str:
     """Shorten paths under the repository root while preserving external paths."""
     raw = str(path)
     try:
-        resolved = Path(raw).resolve()
+        resolved = Path(raw).resolve() if follow_symlinks else Path(os.path.abspath(raw))
         if resolved.is_relative_to(PROJECT_ROOT):
             return str(resolved.relative_to(PROJECT_ROOT))
     except OSError:
@@ -65,15 +66,19 @@ def format_duration(seconds: float) -> str:
 
 class Console:
     def __init__(self, tool: str, *, line_sink: Callable[[str], None] | None = None,
-                 event_sink: Callable[[dict], None] | None = None, recording: str | None = None):
+                 event_sink: Callable[[dict], None] | None = None, recording: str | None = None,
+                 quiet: bool = False, passthrough_states: frozenset[str] = _QUIET_PASSTHROUGH_STATES):
         self.tool = tool
         self._line_sink = line_sink
         self._event_sink = event_sink
         self._recording = recording
+        self._quiet = quiet
+        self._passthrough_states = passthrough_states
         self._last_visible = time.monotonic()
 
     def child(self, *, line_sink: Callable[[str], None] | None = None,
-              event_sink: Callable[[dict], None] | None = None, recording: str | None = None) -> 'Console':
+              event_sink: Callable[[dict], None] | None = None, recording: str | None = None,
+              quiet: bool | None = None) -> 'Console':
         """Create a console with additional per-run sinks.
 
         Terminal output remains owned by the parent console.  Sinks are best-effort
@@ -97,11 +102,12 @@ class Console:
 
         return Console(self.tool, line_sink=write_line if (parent_line or line_sink) else None,
                        event_sink=write_event if (parent_event or event_sink) else None,
-                       recording=recording or self._recording)
+                       recording=recording or self._recording, quiet=self._quiet if quiet is None else quiet,
+                       passthrough_states=self._passthrough_states)
 
     def write(self, message: str, *, recording: str | None = None,
               step: tuple[int, int] | None = None, attempt: int | None = None,
-              state: str | None = None, visible: bool = True) -> None:
+              state: str | None = None, visible: bool = True, force_visible: bool = False) -> None:
         labels = [self.tool]
         recording = self._recording or recording
         if recording:
@@ -114,7 +120,8 @@ class Console:
             labels.append(state)
         timestamp = time.strftime("%H:%M:%S ")
         line = timestamp + "".join(f"[{label}]" for label in labels) + " " + message
-        if visible:
+        emit_terminal = force_visible or (visible and (not self._quiet or state in self._passthrough_states))
+        if emit_terminal:
             rendered = line
             if use_color(sys.stderr):
                 parts = [style(timestamp.rstrip(), '2', enabled=True) + ' ', style(f'[{self.tool}]', '2', enabled=True)]
@@ -154,12 +161,14 @@ class Console:
         """Periodically report elapsed time for an opaque stage."""
         done = threading.Event()
         started = time.monotonic()
+        effective_interval = max(interval_s, 30.0) if self._quiet else interval_s
 
         def monitor() -> None:
-            while not done.wait(interval_s):
+            while not done.wait(effective_interval):
                 now = time.monotonic()
-                if now - self._last_visible >= interval_s:
-                    self.write(f'{message} · 已用 {now - started:.0f}s', step=step, state='进行中')
+                if now - self._last_visible >= effective_interval:
+                    self.write(f'{message} · 已用 {now - started:.0f}s', step=step, state='进行中',
+                               force_visible=self._quiet)
 
         worker = threading.Thread(target=monitor, daemon=True)
         worker.start()

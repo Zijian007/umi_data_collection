@@ -380,7 +380,10 @@ def _prepare_arm(inputs: VioTaskInput, arm: str, detections, board, parameters: 
                        inputs.fusion, rear_offset_ns=camera.measurements['rear']['cam_time_offset_ns'],
                        keyframe_maximum_dt_s=inputs.options.keyframes.maximum_dt_s,
                        solve_candidates=inputs.poster_pnp_candidates.get(arm), coverage_gap=coverage_gap)
-    base = base_tag.observation_rows(base_detections, front_offset_ns, output_times, owners_by_tag_id)
+    base = base_tag.observation_rows(
+        base_detections, front_offset_ns, output_times, owners_by_tag_id,
+        maximum_dt_s=inputs.options.keyframes.maximum_dt_s,
+        minimum_self_frames=inputs.options.base_tag.minimum_self_frames, self_arm=arm)
     streams = _feature_streams(inputs.frame_step, recording, detections, initial.rear_feature_mask,
                                initial.rear_imu_times, output_times, initial.node_times, initial.poses,
                                natural_cameras, base, parameters)

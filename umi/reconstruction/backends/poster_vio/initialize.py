@@ -4,8 +4,9 @@
 1. 标签筛选与留出划分：`_initialize_tags()` 保留完整留出帧用于最终验收，禁止参与初值和图优化。
 2. 多标签共识 PnP：`robust_seed_poses()` 仅用双标签及以上候选与 IMU 陀螺预测连续性选出无歧义板位姿。
 3. 惯性对齐：`_align_seed()` 优先执行 `align_inertial()` 线性估计重力方向、加速度零偏与节点速度；
-   仅在限值超标或跨手支撑缺口时进入鲁棒恢复分支（`fit_training_seed()` + `bridge_training_gaps()`）。
-4. 全节点补种与单标签复核：`inertial_tail_seed()` 延拓尾段状态，`reject_single_tag_geometry()` 剔除几何不自洽单标签。
+   仅在限值超标或跨手支撑缺口时进入鲁棒恢复分支（`fit_training_seed()`）。
+4. 全节点补种与单标签复核：`inertial_tail_seed()` 延拓尾段状态，`bridge_training_gaps()` 对全部长缺口做 IMU 桥接，
+   `reject_single_tag_geometry()` 剔除几何不自洽单标签。
 """
 
 from __future__ import annotations
@@ -100,10 +101,11 @@ def seed_arm(arm, detections, board, imu, output_times, rear, parameters, fusion
     seed, node_velocities, tail_seed = inertial_tail_seed(training_times, tag_seeds, velocities, node_times,
         imu, gravity, gyro_bias, acc_bias,
         parameters=parameters, fusion=fusion)
-    if 'recovery_trigger' in inertial:
-        inertial['imu_bridged_nodes'] = bridge_training_gaps(
-            training_times, tag_seeds, velocities, node_times, seed, node_velocities, imu,
-            gravity, gyro_bias, acc_bias)
+    bridged = bridge_training_gaps(
+        training_times, tag_seeds, velocities, node_times, seed, node_velocities, imu,
+        gravity, gyro_bias, acc_bias, match_endpoint_velocity=('recovery_trigger' in inertial))
+    if bridged > 0 or 'recovery_trigger' in inertial:
+        inertial['imu_bridged_nodes'] = bridged
     inertial['tail_seed'] = tail_seed
     tag_indices = np.searchsorted(node_times, tags.times)
     initialization['single_tag_geometry_rejections'] = reject_single_tag_geometry(
@@ -390,16 +392,85 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         budget=decision, removed=removed, retained_observations=int(keep.sum()))
 
 
+def _refine_static_mount(seed_matrix, corners, camera_from_imu, model, tag_points, *,
+                         maximum_rms_px: float):
+    """用全部自身四角点及解析 Jacobian 精化单个静态安装候选。"""
+    import gtsam
+    from umi.perception.poster.geometry import skew_batch, transform_points
+
+    cam_rot = camera_from_imu[:3, :3]
+    twist = np.concatenate((-skew_batch(tag_points), np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
+    penalty = np.full(len(corners) * 8, 1e4, dtype=float)
+    zero_jac = np.zeros((len(corners) * 8, 6), dtype=float)
+    seed = gtsam.Pose3(seed_matrix)
+
+    def fun(delta):
+        pose = seed.retract(delta)
+        in_camera = transform_points(camera_from_imu @ pose.matrix(), tag_points)
+        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+            return penalty
+        predicted = model.project(in_camera)
+        if not np.isfinite(predicted).all():
+            return penalty
+        return (predicted[None] - corners).ravel()
+
+    def jac(delta):
+        pose = seed.retract(delta)
+        in_camera = transform_points(camera_from_imu @ pose.matrix(), tag_points)
+        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+            return zero_jac
+        projection = model.project_jacobian(in_camera)
+        if not np.isfinite(projection).all():
+            return zero_jac
+        jac_one = np.einsum('nij,jk,nkl->nil', projection,
+                            cam_rot @ pose.rotation().matrix(), twist).reshape(8, 6)
+        return np.tile(jac_one, (len(corners), 1))
+
+    fit = least_squares(fun, np.zeros(6), jac=jac, loss='huber', f_scale=maximum_rms_px, max_nfev=100)
+    if not fit.success or not np.isfinite(fit.x).all():
+        return None
+    mount = seed.retract(fit.x).matrix()
+    in_camera = transform_points(camera_from_imu @ mount, tag_points)
+    if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+        return None
+    predicted = model.project(in_camera)
+    if not np.isfinite(predicted).all():
+        return None
+    rms = np.sqrt(np.mean(np.sum((predicted[None] - corners) ** 2, axis=2), axis=1))
+    return mount, rms
+
+
+def _cross_branch_median_rms(mount, tag_points, cross_observations) -> tuple[float, int]:
+    """计算静态安装分支在跨手多视角观测上的有效中位重投影 RMS。"""
+    from umi.perception.poster.geometry import transform_points
+
+    if not cross_observations:
+        return float('inf'), 0
+    errors = []
+    for observer_pose, owner_pose, obs_T_cam_imu, obs_model, pixels in cross_observations:
+        camera_tag = obs_T_cam_imu @ np.linalg.inv(observer_pose) @ owner_pose @ mount
+        in_camera = transform_points(camera_tag, tag_points)
+        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+            continue
+        predicted = obs_model.project(in_camera)
+        if not np.isfinite(predicted).all():
+            continue
+        errors.append(float(np.sqrt(np.mean(np.sum((predicted - pixels) ** 2, axis=1)))))
+    if not errors:
+        return float('inf'), 0
+    return float(np.median(errors)), len(errors)
+
+
 def estimate_static_tag_extrinsic(corners, camera_from_imu, model, size_m, *,
                                   maximum_rms_px=5., maximum_cull_fraction=.15,
-                                  minimum_frames=3):
+                                  minimum_frames=3, cross_observations=()):
     """Fit one rigid mount to all self observations; never average world poses.
 
-    PnP chooses a deterministic seed only. Every original corner remains in the
-    subsequent joint graph and counts toward its cumulative rejection budget.
+    PnP chooses deterministic planar branch seeds only; each branch is refined
+    against all self pixels with positive-depth checks, and planar ambiguity can
+    be broken by cross-hand observations when available.
     """
-    import gtsam
-
+    from umi.perception.poster.geometry import transform_points
     from umi.reconstruction.estimation.poster_factors import base_tag_corners_m
 
     corners = np.asarray(corners, dtype=float)
@@ -407,40 +478,87 @@ def estimate_static_tag_extrinsic(corners, camera_from_imu, model, size_m, *,
             or len(corners) < minimum_frames or not np.isfinite(corners).all()):
         raise ValueError('base tag 自身观测数量不足或四角点无效')
     tag_points = base_tag_corners_m(float(size_m))
-    candidates = []
-    for pixels in corners:
-        try:
-            camera_tag, _ = solve_frame(tag_points, pixels, model, maximum_rms_px)
-        except ValueError:
+    cam_inv = np.linalg.inv(camera_from_imu)
+
+    raw_seeds = []
+    try:
+        for _, camera_tag in solve_frame_candidates(tag_points, np.median(corners, axis=0), model):
+            raw_seeds.append(cam_inv @ camera_tag)
+    except ValueError:
+        sample_indices = np.unique(np.linspace(0, len(corners) - 1, min(16, len(corners))).astype(int))
+        for pixels in corners[sample_indices]:
+            try:
+                for _, camera_tag in solve_frame_candidates(tag_points, pixels, model):
+                    raw_seeds.append(cam_inv @ camera_tag)
+            except ValueError:
+                continue
+
+    unique_seeds = []
+    for candidate in raw_seeds:
+        if not any(Rotation.from_matrix(candidate[:3, :3].T @ kept[:3, :3]).magnitude() <= np.deg2rad(5)
+                   and np.linalg.norm(candidate[:3, 3] - kept[:3, 3]) <= 0.05
+                   for kept in unique_seeds):
+            unique_seeds.append(candidate)
+
+    if not unique_seeds:
+        raise ValueError(f'base tag 没有有效的自身位姿 PnP 候选：原始帧={len(corners)}')
+
+    refined = []
+    for seed_matrix in unique_seeds:
+        solved = _refine_static_mount(seed_matrix, corners, camera_from_imu, model, tag_points,
+                                      maximum_rms_px=maximum_rms_px)
+        if solved is None:
             continue
-        candidates.append(np.linalg.inv(camera_from_imu) @ camera_tag)
-    if len(candidates) < minimum_frames:
-        raise ValueError(
-            f'base tag 没有足够的无歧义自身位姿观测：候选帧={len(candidates)}，'
-            f'要求={minimum_frames}，原始帧={len(corners)}')
-    # Score mounts against all self pixels, not just the frame that seeded them.
-    def errors(mount):
-        points = tag_points @ (camera_from_imu @ mount)[:3, :3].T + (camera_from_imu @ mount)[:3, 3]
-        return model.project(points)[None] - corners
-    initial = min(candidates, key=lambda pose: float(np.median(np.linalg.norm(errors(pose), axis=2))))
-    seed = gtsam.Pose3(initial)
-    fit = least_squares(lambda delta: errors(seed.retract(delta).matrix()).ravel(),
-                        np.zeros(6), loss='huber', f_scale=maximum_rms_px, max_nfev=100)
-    if not fit.success or not np.isfinite(fit.x).all():
-        raise ValueError(
-            f'base tag 安装初值未收敛：success={fit.success}，状态={fit.status}，'
-            f'函数评估次数={fit.nfev}')
-    mount = seed.retract(fit.x).matrix()
-    rms = np.sqrt(np.mean(np.sum(errors(mount) ** 2, axis=2), axis=1))
+        mount_candidate, rms_candidate = solved
+        if not any(Rotation.from_matrix(mount_candidate[:3, :3].T @ kept_m[:3, :3]).magnitude() <= np.deg2rad(5)
+                   and np.linalg.norm(mount_candidate[:3, 3] - kept_m[:3, 3]) <= 0.05
+                   for kept_m, _ in refined):
+            refined.append((mount_candidate, rms_candidate))
+
+    if not refined:
+        raise ValueError('base tag 安装初值未收敛或深度无效')
+
+    refined.sort(key=lambda item: float(np.median(item[1])))
+    if len(refined) == 1:
+        mount, rms = refined[0]
+        disambiguated_by = 'unique_branch'
+    else:
+        best_self = float(np.median(refined[0][1]))
+        second_self = float(np.median(refined[1][1]))
+        if second_self > best_self + 0.1:
+            mount, rms = refined[0]
+            disambiguated_by = 'self_reprojection'
+        elif cross_observations:
+            ambiguous = [item for item in refined if float(np.median(item[1])) <= best_self + 0.1]
+            scored = sorted(
+                ((_cross_branch_median_rms(item[0], tag_points, cross_observations), item) for item in ambiguous),
+                key=lambda row: (row[0][0], float(np.median(row[1][1]))))
+            (best_cross, best_count), (mount, rms) = scored[0]
+            second_cross = scored[1][0][0]
+            separable = (best_count > 0 and np.isfinite(best_cross)
+                         and (not np.isfinite(second_cross)
+                              or best_cross < second_cross * 0.5
+                              or (best_cross + 2.0 < second_cross and best_cross < 50.0)))
+            if not separable:
+                raise ValueError('base tag 自身观测存在无法区分的平面多解')
+            disambiguated_by = 'cross_observations'
+        else:
+            raise ValueError('base tag 自身观测存在无法区分的平面多解')
+
+    in_camera = transform_points(camera_from_imu @ mount, tag_points)
+    if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+        raise ValueError('base tag 安装外参在自身相机下存在非正深度')
+
     rejected = int(np.count_nonzero(rms > maximum_rms_px))
-    budget = int(np.floor(len(rms) * maximum_cull_fraction))
-    if rejected > budget:
+    budget = int(np.floor(len(rms) * maximum_cull_fraction + 1e-12))
+    if rejected > budget or len(rms) - rejected < minimum_frames:
         raise ValueError(
             f'base tag 自身观测不符合刚性安装或残差超预算：观测帧={len(rms)}，'
             f'超阈值帧={rejected}，允许={budget}，阈值={maximum_rms_px:.3f}px，'
             f'RMS中位数={np.median(rms):.3f}px，RMS最大值={np.max(rms):.3f}px')
-    return mount, dict(observations=len(corners), pnp_candidates=len(candidates),
+    return mount, dict(observations=len(corners), pnp_candidates=len(refined),
                        per_observation_rms_px=rms.tolist(),
+                       disambiguated_by=disambiguated_by,
                        seed_only=True, observations_discarded=0)
 
 
@@ -598,8 +716,9 @@ def inertial_tail_seed(times, poses, velocities, node_times, imu, gravity, gyro_
     return seed, speeds, evidence
 
 
-def bridge_training_gaps(times, poses, velocities, node_times, seed, speeds, imu, gravity, gyro_bias, acc_bias):
-    """Fill interior nodes in long training gaps using IMU and both endpoint states."""
+def bridge_training_gaps(times, poses, velocities, node_times, seed, speeds, imu, gravity, gyro_bias, acc_bias, *,
+                         match_endpoint_velocity: bool = True):
+    """Fill interior nodes in long training gaps using IMU and endpoint states."""
     bridged = 0
     for i in np.flatnonzero(np.diff(times) >= INERTIAL_KEYFRAME_S):
         start, end = times[i : i + 2]
@@ -623,12 +742,19 @@ def bridge_training_gaps(times, poses, velocities, node_times, seed, speeds, imu
         duration = end - start
         fraction = (node_times[lo:hi] - start) / duration
         blend = fraction**2 * (3 - 2 * fraction)
-        # Hermite endpoint correction keeps both position and velocity continuous.
-        ep, ev = poses[i + 1, :3, 3] - pos, velocities[i + 1] - vel
-        seed[lo:hi, :3, 3] += np.outer(blend, ep) + np.outer(duration * fraction**2 * (fraction - 1), ev)
-        speeds[lo:hi] += np.outer(6 * fraction * (1 - fraction) / duration, ep) + np.outer(
-            fraction * (3 * fraction - 2), ev
-        )
+        ep = poses[i + 1, :3, 3] - pos
+        if match_endpoint_velocity:
+            # Hermite endpoint correction keeps both position and velocity continuous.
+            ev = velocities[i + 1] - vel
+            seed[lo:hi, :3, 3] += np.outer(blend, ep) + np.outer(duration * fraction**2 * (fraction - 1), ev)
+            speeds[lo:hi] += np.outer(6 * fraction * (1 - fraction) / duration, ep) + np.outer(
+                fraction * (3 * fraction - 2), ev
+            )
+        else:
+            # In normal align_inertial(), velocities[i] already solves the gap interval while
+            # velocities[i+1] is a noisy 1-frame difference; apply constant-velocity position closure.
+            seed[lo:hi, :3, 3] += np.outer(fraction, ep)
+            speeds[lo:hi] += ep / duration
         correction = Rotation.from_matrix(poses[i + 1, :3, :3] @ rot.T).as_rotvec()
         seed[lo:hi, :3, :3] = Rotation.from_rotvec(np.outer(blend, correction)).as_matrix() @ seed[lo:hi, :3, :3]
         bridged += hi - lo

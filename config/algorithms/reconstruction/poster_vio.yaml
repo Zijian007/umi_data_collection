@@ -3,7 +3,7 @@
 
 board_tilt_minimum_gap_s: 1.0  # 每只手的海报内部观测间隔都达到此秒数时优化共享倾角，0 关闭。
 minimum_training_observation_times: 8  # 每手最少的独立训练标签时刻数，留出后仍需满足；至少 3。
-maximum_observation_gap_s: 3.5  # 初始化标签时刻之间的最大间隔，单位 s。
+maximum_observation_gap_s: 4.5  # 初始化标签时刻之间的最大间隔，单位 s。
 minimum_time_span_s: 1.0  # 每手标签观测的最小时间跨度，单位 s。
 maximum_gravity_difference_deg: 5.0  # 两手惯性初始化重力方向夹角上限，单位 deg。
 base_tag:
