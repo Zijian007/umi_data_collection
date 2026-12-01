@@ -13,7 +13,7 @@ def inspect(paths: list[Path]) -> dict:
     maps = []
     for batch in layout.configured_batches(paths):
         try:
-            maps.append(dict(batch=str(batch), **_batch_maps(batch)))
+            maps.append(dict(batch=str(batch), **batch_maps(batch)))
         except ITEM_FAILURES as error:
             maps.append(dict(batch=str(batch), map_status='invalid', reason=str(error)))
     tasks = []
@@ -25,7 +25,7 @@ def inspect(paths: list[Path]) -> dict:
     return dict(batches=maps, tasks=tasks)
 
 
-def _batch_maps(batch: Path) -> dict:
+def batch_maps(batch: Path) -> dict:
     """批次当前绑定的默认地图和各 epoch 地图的构建状态。"""
     if not layout.metadata(batch, 'manifest.yaml').is_file():
         return dict(directory=None, version=None, maps=[], map_status='批次尚未登记；运行 ./umi-scene.sh run 后生成')
@@ -51,6 +51,9 @@ def _batch_maps(batch: Path) -> dict:
     if epoch_plan_path.is_file():
         result['map_epochs'] = _inspect_epochs(scene, epoch_plan_path)
     return result
+
+
+_batch_maps = batch_maps
 
 
 def _inspect_epochs(scene, epoch_plan_path: Path) -> dict:

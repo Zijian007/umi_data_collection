@@ -141,7 +141,7 @@ def _validated_solution(inputs, request, problem, arms, board_seed, quality_path
         scene_map_priors_used=False, actual_error='not_measured'))
     if solved.quality.status != 'solved':
         detail = _quality_rejection_detail(solved)
-        raise PosterVioQualityError(f'poster_vio 联合图质量拒绝：{solved.quality.status}；{detail}')
+        raise PosterVioQualityError(f'poster_vio 联合图质量拒绝：{detail}')
     gravity_board = np.mean(
         [np.asarray(solved.arm_evidence[item.arm]['gravity_output_m_s2'], dtype=float) for item in arms],
         axis=0,
@@ -244,42 +244,60 @@ def _fmt_float(value, *, digits: int = 2, suffix: str = '') -> str:
     return '—'
 
 
+def _holdout_rejection_detail(hand: str, label: str, evidence: dict) -> str:
+    invalid_depth = int(evidence.get('invalid_depth_observations') or 0)
+    metrics = evidence.get('metrics') or {}
+    rms_text = _fmt_float(metrics.get('rms_px'), digits=2, suffix='px')
+    if invalid_depth == 0:
+        median = metrics.get('median_px')
+        median_part = f'，中位 {_fmt_float(median, digits=2, suffix="px")}' if median is not None else ''
+        return f'{hand} {label}留出重投影误差超限（RMS {rms_text}{median_part}）'
+
+    details = [f'{invalid_depth} 个观测']
+    if label == '标签':
+        affected_times = {detail['imu_time_s'] for detail in evidence.get('invalid_depth_details') or []
+                          if detail.get('imu_time_s') is not None}
+        details.append(f'受影响时刻 {len(affected_times)}')
+    details.append(f'RMS {rms_text}')
+    depth_summary = evidence.get('depth_summary') or {}
+    if label == '标签' and depth_summary.get('min_m') is not None:
+        details.append(f'最小深度 {_fmt_float(depth_summary["min_m"], digits=3, suffix="m")}')
+        details.append(f'P01 {_fmt_float(depth_summary.get("p01_m"), digits=3, suffix="m")}')
+    return f'{hand} {label}留出存在非正深度（{"，".join(details)}）'
+
+
 def _quality_rejection_detail(solved) -> str:
     """把各手留出验证的拒绝原因汇总成一行，便于终端直接定位。"""
     diagnostics = []
     for arm, evidence in solved.arm_evidence.items():
         hand = arm_label(arm)
         for step in evidence.get('refinement', {}).get('rounds', []):
-            if step.get('status') == 'rejected' and 'round_limit' in step.get('reasons', []):
+            if step.get('status') != 'rejected':
+                continue
+            reasons = step.get('reasons', [])
+            if 'round_limit' in reasons:
                 diagnostics.append(f"{hand} 第 {step['round'] + 1} 轮达到剔除上限，仍有 {len(step['removed'])} 个待剔除观测")
-        holdout = evidence.get('holdout', {})
-        if holdout.get('status') == 'rejected':
-            depth_summary = holdout.get('depth_summary') or {}
-            invalid_depth_details = holdout.get('invalid_depth_details') or []
-            affected_times = {
-                detail.get('imu_time_s')
-                for detail in invalid_depth_details
-                if detail.get('imu_time_s') is not None
-            }
-            depth_detail = ''
-            if depth_summary.get('min_m') is not None:
-                depth_detail = (
-                    f', 最小深度 {_fmt_float(depth_summary["min_m"], digits=3, suffix="m")}'
-                    f', P01 {_fmt_float(depth_summary.get("p01_m"), digits=3, suffix="m")}'
-                    f', 受影响时刻 {len(affected_times)}')
-            rms_text = _fmt_float((holdout.get('metrics') or {}).get('rms_px'), digits=2, suffix='px')
+            base_reasons = [reason for reason in reasons if 'base_tag' in reason]
+            if base_reasons:
+                diagnostics.append(f"{hand} 第 {step['round'] + 1} 轮基座标签剔除拒绝（{', '.join(base_reasons)}）")
+        base = evidence.get('base_tag') or {}
+        corrections = base.get('corrections') or {}
+        if corrections.get('status') == 'rejected':
             diagnostics.append(
-                f'{hand} 标签留出拒绝'
-                f'（非正深度 {holdout.get("invalid_depth_observations", 0)}'
-                f', RMS {rms_text}'
-                f'{depth_detail}）')
-        natural = evidence.get('natural_holdout', {})
-        if natural.get('status') == 'rejected':
-            rms_text = _fmt_float((natural.get('metrics') or {}).get('rms_px'), digits=2, suffix='px')
-            diagnostics.append(
-                f'{hand} 自然点留出拒绝'
-                f'（非正深度 {natural.get("invalid_depth_observations", 0)}'
-                f', RMS {rms_text}）')
+                f"{hand} 基座标签安装修正超限（旋转 {_fmt_float(corrections.get('rotation_deg'), digits=2, suffix='°')}"
+                f", 平移 {_fmt_float(corrections.get('translation_m'), digits=3, suffix='m')}）")
+        for kind, label in (('self', '自身'), ('cross', '跨手')):
+            kind_metrics = base.get(kind) or {}
+            if kind_metrics.get('status') == 'rejected':
+                if kind_metrics.get('geometry_valid') is False:
+                    diagnostics.append(f'{hand} 基座标签{label}观测存在非正深度或无效投影')
+                else:
+                    rms_text = _fmt_float(kind_metrics.get('rms_px'), digits=2, suffix='px')
+                    diagnostics.append(f'{hand} 基座标签{label}残差超限（RMS {rms_text}）')
+        for key, label in (('holdout', '标签'), ('natural_holdout', '自然点')):
+            holdout = evidence.get(key) or {}
+            if holdout.get('status') == 'rejected':
+                diagnostics.append(_holdout_rejection_detail(hand, label, holdout))
         for segment in evidence.get('front_maps', ()):
             quality = segment.get('quality') or {}
             if quality.get('status') == 'rejected':

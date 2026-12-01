@@ -1,0 +1,1161 @@
+schema_version: 2
+capture:
+  kit: kit_002
+  arms:
+  - right
+  instruction: 把盒子放到货架上
+  mapping: {}
+  tasks:
+    take_001:
+      sequence: 1796017769
+      recordings:
+        right:
+          path: take_001/right/VID_20261130_134929_00_001.insv
+          sha256: 
+            c319c8261c4946f674d794c40dcbba905bc718029fec909714ea150826f2a561
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:49:29'
+    take_002:
+      sequence: 1796017865
+      recordings:
+        right:
+          path: take_002/right/VID_20261130_135105_00_002.insv
+          sha256: 
+            6c178f11465a150b7b956f4fd1817695fbeffbecb34ff73e8c5dbebd4df127f8
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:51:05'
+    take_003:
+      sequence: 1796017916
+      recordings:
+        right:
+          path: take_003/right/VID_20261130_135156_00_003.insv
+          sha256: 
+            1f3be2f8eaa448f58519589fb42932281b2077a1a38e04d12642ac362883cbfa
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:51:56'
+    take_004:
+      sequence: 1796017949
+      recordings:
+        right:
+          path: take_004/right/VID_20261130_135229_00_004.insv
+          sha256: 
+            17714845287f7fcfbeaa2a43d3405b25cf81ae1f03813afa1777e8d1244aa0ef
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:52:29'
+    take_005:
+      sequence: 1796018006
+      recordings:
+        right:
+          path: take_005/right/VID_20261130_135326_00_005.insv
+          sha256: 
+            b8123fddd48cc05c757cdcf2e71dc424c1c1382407977155642b4097239f096a
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:53:26'
+    take_006:
+      sequence: 1796018052
+      recordings:
+        right:
+          path: take_006/right/VID_20261130_135412_00_006.insv
+          sha256: 
+            5e0aa88b46dbb446a2d8bb75648a821249b4a1c5b9dc9673d37c45abd3cb7925
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:54:12'
+    take_007:
+      sequence: 1796018087
+      recordings:
+        right:
+          path: take_007/right/VID_20261130_135447_00_007.insv
+          sha256: 
+            0674ac9ba7e723472984aebb40e6f185d97d025e812868a1f6268dc5d585581a
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:54:47'
+    take_008:
+      sequence: 1796018119
+      recordings:
+        right:
+          path: take_008/right/VID_20261130_135519_00_008.insv
+          sha256: 
+            2360bd61542b0b66983aff17a509ce2a14b0629929b72965d7192505aa809ada
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:55:19'
+    take_009:
+      sequence: 1796018155
+      recordings:
+        right:
+          path: take_009/right/VID_20261130_135555_00_009.insv
+          sha256: 
+            a5f9943193bf43e406154b27c976acf7b5a6f92166715bd4279022847885dacf
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:55:55'
+    take_010:
+      sequence: 1796018185
+      recordings:
+        right:
+          path: take_010/right/VID_20261130_135625_00_010.insv
+          sha256: 
+            fa94141307c02948ceb28daece562627fb89300f5a6d410f4003d9e86eb4668c
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:56:25'
+    take_011:
+      sequence: 1796018227
+      recordings:
+        right:
+          path: take_011/right/VID_20261130_135707_00_011.insv
+          sha256: 
+            790145554bd919f4a20c11d3f2ae83c2939a6d728281634467d228ace0263948
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:57:07'
+    take_012:
+      sequence: 1796018259
+      recordings:
+        right:
+          path: take_012/right/VID_20261130_135739_00_012.insv
+          sha256: 
+            758be3154c970a1fd8d39718b1eea5c545c828d80d31e19c3aab6b972bf358b6
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:57:39'
+    take_013:
+      sequence: 1796018296
+      recordings:
+        right:
+          path: take_013/right/VID_20261130_135816_00_013.insv
+          sha256: 
+            000dfa743bc66e8a0ba12294b564592674256a1cebda7fa972064bfe357c5c69
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:58:16'
+    take_014:
+      sequence: 1796018331
+      recordings:
+        right:
+          path: take_014/right/VID_20261130_135851_00_014.insv
+          sha256: 
+            64e048e104e625008f3c4f258c64dcfc94d3e9356a58b95663e741212f398646
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:58:51'
+    take_015:
+      sequence: 1796018374
+      recordings:
+        right:
+          path: take_015/right/VID_20261130_135934_00_015.insv
+          sha256: 
+            925bfee1047339fb5ca61062d17e6fca11ebc0f54f2d869f76cb9c6a673cdd0f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T13:59:34'
+    take_016:
+      sequence: 1796018433
+      recordings:
+        right:
+          path: take_016/right/VID_20261130_140033_00_016.insv
+          sha256: 
+            6ef82a474a75fe76969442ea7849e24647daa94f7ba07c44669429e9cea5d5df
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:00:33'
+    take_017:
+      sequence: 1796018473
+      recordings:
+        right:
+          path: take_017/right/VID_20261130_140113_00_017.insv
+          sha256: 
+            c2a2b738465346fca16a9e0ab59d4236515ef07facd67344f55a8b584c5ecb93
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:01:13'
+    take_018:
+      sequence: 1796018514
+      recordings:
+        right:
+          path: take_018/right/VID_20261130_140154_00_018.insv
+          sha256: 
+            52af5c8e700d2f1e2cc9e99842bca1e402f302a0bb91e6c29b46e1fe967d91e8
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:01:54'
+    take_019:
+      sequence: 1796018550
+      recordings:
+        right:
+          path: take_019/right/VID_20261130_140230_00_019.insv
+          sha256: 
+            f2db221e930ba2f45176a60d27d423b4395bd3df583a140e405a7dd5cbceae00
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:02:30'
+    take_020:
+      sequence: 1796018595
+      recordings:
+        right:
+          path: take_020/right/VID_20261130_140315_00_020.insv
+          sha256: 
+            c0b02e15107a25cd8e761e62820014fc73d9adf441679e5e5cc66c897768c982
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:03:15'
+    take_021:
+      sequence: 1796018626
+      recordings:
+        right:
+          path: take_021/right/VID_20261130_140346_00_021.insv
+          sha256: 
+            1d13a48206bcd5a55f943cb0b3b870df222402cb405e321f80af7e39d75c61c3
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:03:46'
+    take_022:
+      sequence: 1796018658
+      recordings:
+        right:
+          path: take_022/right/VID_20261130_140418_00_022.insv
+          sha256: 
+            b2e9b46e957a592832aa9a1e4f972b87c9763d0d87e32ed0f63d4123f51e7287
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:04:18'
+    take_023:
+      sequence: 1796018690
+      recordings:
+        right:
+          path: take_023/right/VID_20261130_140450_00_023.insv
+          sha256: 
+            7f0437c9d5256dc23af6e02d28a67a7e1245137da35326d0eb61b57f4db2fc9e
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:04:50'
+    take_024:
+      sequence: 1796018721
+      recordings:
+        right:
+          path: take_024/right/VID_20261130_140521_00_024.insv
+          sha256: 
+            4a73e90711f13b8d7691fc5c0fdf4d07527f8cb07c34e96598bc8ebebdc5ea9d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:05:21'
+    take_025:
+      sequence: 1796018753
+      recordings:
+        right:
+          path: take_025/right/VID_20261130_140553_00_025.insv
+          sha256: 
+            571d0e0ba6021d40c6dd7a4fe7e38da1bda1fba1b2dd3c4dc4f62e38912586c8
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:05:53'
+    take_026:
+      sequence: 1796018779
+      recordings:
+        right:
+          path: take_026/right/VID_20261130_140619_00_026.insv
+          sha256: 
+            88a50336e01b1d2e69e632ab409a39104b9155b05eff45b0900228642c85b619
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:06:19'
+    take_027:
+      sequence: 1796018821
+      recordings:
+        right:
+          path: take_027/right/VID_20261130_140701_00_027.insv
+          sha256: 
+            df2eb71d3d05eab7882dfc0718e093bcc5427efbc8e49c3d628ed45f66540375
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:07:01'
+    take_028:
+      sequence: 1796018851
+      recordings:
+        right:
+          path: take_028/right/VID_20261130_140731_00_028.insv
+          sha256: 
+            67d3c85f2547087645b1aad2172409cea406db25066af16c2238c93dab5d3007
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:07:31'
+    take_029:
+      sequence: 1796018879
+      recordings:
+        right:
+          path: take_029/right/VID_20261130_140759_00_029.insv
+          sha256: 
+            bd7a30e326f549a8c0f247d9d265e426e7f20b86a23ac6f8ad245a4476bee4b7
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:07:59'
+    take_030:
+      sequence: 1796018925
+      recordings:
+        right:
+          path: take_030/right/VID_20261130_140845_00_030.insv
+          sha256: 
+            d5f7aab98e46a7ff2704d325fe6cf89a95a3c3dc9289eed3cee63a68194db3a5
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:08:45'
+    take_031:
+      sequence: 1796018962
+      recordings:
+        right:
+          path: take_031/right/VID_20261130_140922_00_031.insv
+          sha256: 
+            c3770cb8f378ee56d6052e30b0af545e355878cb3cce17e2473da2c4de7b1493
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:09:22'
+    take_032:
+      sequence: 1796018996
+      recordings:
+        right:
+          path: take_032/right/VID_20261130_140956_00_032.insv
+          sha256: 
+            ad3362c0e663a83a4584440e055e58730cf6a8f9d4cea705fbf489faa5078e5f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:09:56'
+    take_033:
+      sequence: 1796019020
+      recordings:
+        right:
+          path: take_033/right/VID_20261130_141020_00_033.insv
+          sha256: 
+            bba84fc21f9a35b1ba131d826b73fb470f2ebaea0689819d23ece4785f5283da
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:10:20'
+    take_034:
+      sequence: 1796019058
+      recordings:
+        right:
+          path: take_034/right/VID_20261130_141058_00_034.insv
+          sha256: 
+            e21418b4afe0f2e89ffaaadd9d2817206c5103bfbcf7b2a62b7af4e0d18f9a63
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:10:58'
+    take_035:
+      sequence: 1796019082
+      recordings:
+        right:
+          path: take_035/right/VID_20261130_141122_00_035.insv
+          sha256: 
+            d742aabe6da78c0b0a28cade9c841357453f52e4e05cf636cda47b1b3ab9d7fb
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:11:22'
+    take_036:
+      sequence: 1796019125
+      recordings:
+        right:
+          path: take_036/right/VID_20261130_141205_00_036.insv
+          sha256: 
+            16dd7c6d39bdf7fb88a5deffbf8b81ef009bf6e2d6e85a50b017fe3e9b3c8a05
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:12:05'
+    take_037:
+      sequence: 1796019164
+      recordings:
+        right:
+          path: take_037/right/VID_20261130_141244_00_037.insv
+          sha256: 
+            5e8ba023f78e5aa28eb0880ba09bb55c7c24f1b7661df07e92d623b7e50e9b54
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:12:44'
+    take_038:
+      sequence: 1796019193
+      recordings:
+        right:
+          path: take_038/right/VID_20261130_141313_00_038.insv
+          sha256: 
+            d97bd756ad0092db10b275cbe581844d008564caaba31da98a08942ff6d2bf5f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:13:13'
+    take_039:
+      sequence: 1796019216
+      recordings:
+        right:
+          path: take_039/right/VID_20261130_141336_00_039.insv
+          sha256: 
+            ec333c3016c12140861635d5731b451c103cfe12facf134a34e351f5a900151b
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:13:36'
+    take_040:
+      sequence: 1796019240
+      recordings:
+        right:
+          path: take_040/right/VID_20261130_141400_00_040.insv
+          sha256: 
+            54bdfa3aae465d384ae523527abb2f2f9f0af4f13d8c2817e98e02e7a3150c26
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:14:00'
+    take_041:
+      sequence: 1796019300
+      recordings:
+        right:
+          path: take_041/right/VID_20261130_141500_00_041.insv
+          sha256: 
+            9adfca4a56644f8f927714bde38c038dee5c7cafc4618329f2c5a1d718b25860
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:15:00'
+    take_042:
+      sequence: 1796019327
+      recordings:
+        right:
+          path: take_042/right/VID_20261130_141527_00_042.insv
+          sha256: 
+            3ed5cd0dfa9a2aa0133f9cdba2b4333c10124a2aad34f93f0c6910e27871aee0
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:15:27'
+    take_043:
+      sequence: 1796019360
+      recordings:
+        right:
+          path: take_043/right/VID_20261130_141600_00_043.insv
+          sha256: 
+            69811a0e36cd8968d0f15bf1e42e17ce6115f83fdac39535437687c240686d8b
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:16:00'
+    take_044:
+      sequence: 1796019396
+      recordings:
+        right:
+          path: take_044/right/VID_20261130_141636_00_044.insv
+          sha256: 
+            1883f83df096a6838b5ac4d2af4b47d513a0c878059f36e9b683118c58c0c450
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:16:36'
+    take_045:
+      sequence: 1796019427
+      recordings:
+        right:
+          path: take_045/right/VID_20261130_141707_00_045.insv
+          sha256: 
+            ea4c264ac14fe0a1e6572695ed1aa9f5a6a68736e7293cf8cfaa40c9af250051
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:17:07'
+    take_046:
+      sequence: 1796019451
+      recordings:
+        right:
+          path: take_046/right/VID_20261130_141731_00_046.insv
+          sha256: 
+            206ba9f46d1139bc14d12da994fe898ed1ce3e00d1dce198dba198269e42ff20
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:17:31'
+    take_047:
+      sequence: 1796019477
+      recordings:
+        right:
+          path: take_047/right/VID_20261130_141757_00_047.insv
+          sha256: 
+            5130ffdd69f78d1502a946e411ffec22ee9924e23e19593c7b8671f62c6f6305
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:17:57'
+    take_048:
+      sequence: 1796019506
+      recordings:
+        right:
+          path: take_048/right/VID_20261130_141826_00_048.insv
+          sha256: 
+            acff3712a6ccda3a1eb3d391615e7a1159c4da13a7570a19007bf473d9bbd9d0
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:18:26'
+    take_049:
+      sequence: 1796019530
+      recordings:
+        right:
+          path: take_049/right/VID_20261130_141850_00_049.insv
+          sha256: 
+            51fb2fa884371cd31587236b0b9ef7c4a651be5c15871a55e7f3733f6604a74e
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:18:50'
+    take_050:
+      sequence: 1796019554
+      recordings:
+        right:
+          path: take_050/right/VID_20261130_141914_00_050.insv
+          sha256: 
+            7f1bf1c4a7f03570be24a288487b75add6bdb97d321aefb59beb74054e997ab3
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:19:14'
+    take_051:
+      sequence: 1796019580
+      recordings:
+        right:
+          path: take_051/right/VID_20261130_141940_00_051.insv
+          sha256: 
+            af24711dcc582a681e1cb47bb2c24637d48df21f8b09a33d117796087c6f8b14
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:19:40'
+    take_052:
+      sequence: 1796019647
+      recordings:
+        right:
+          path: take_052/right/VID_20261130_142047_00_052.insv
+          sha256: 
+            9f12b5f0f0ca3188b4b2b0529ad1263941f3724704643f0ab223d5fbd556e619
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:20:47'
+    take_053:
+      sequence: 1796019671
+      recordings:
+        right:
+          path: take_053/right/VID_20261130_142111_00_053.insv
+          sha256: 
+            9b3eed9e38d8d0e07fd2958029529b9c12d3107798f516a6bc09ad81669e0caa
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:21:11'
+    take_054:
+      sequence: 1796019711
+      recordings:
+        right:
+          path: take_054/right/VID_20261130_142151_00_054.insv
+          sha256: 
+            1347108fc24167b1c02c7acfa8688f9798703b35fdc19c86fb87b03e60d34b33
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:21:51'
+    take_055:
+      sequence: 1796019757
+      recordings:
+        right:
+          path: take_055/right/VID_20261130_142237_00_055.insv
+          sha256: 
+            f617f5c4a665539c1901ba393dc482d27018a575e13db8383a5a85e289977aba
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:22:37'
+    take_056:
+      sequence: 1796019782
+      recordings:
+        right:
+          path: take_056/right/VID_20261130_142302_00_056.insv
+          sha256: 
+            12a6f70205c98fca2ca067ad3031a99d14baa7d126ce7c04c2b866903ec2400f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:23:02'
+    take_057:
+      sequence: 1796019826
+      recordings:
+        right:
+          path: take_057/right/VID_20261130_142346_00_057.insv
+          sha256: 
+            40b2489a51dbfb26474733b0186e8b1dd8c627f033dac15972794ce44d43a168
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:23:46'
+    take_058:
+      sequence: 1796019853
+      recordings:
+        right:
+          path: take_058/right/VID_20261130_142413_00_058.insv
+          sha256: 
+            e823b9930da236a93bb5abe895a72937661957d3c5628fc8c0cbda76fdfe485d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:24:13'
+    take_059:
+      sequence: 1796019876
+      recordings:
+        right:
+          path: take_059/right/VID_20261130_142436_00_059.insv
+          sha256: 
+            f842f140a1d465c661ab85bfa037ae074fb98b12143a207103a1c76bc871d8aa
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:24:36'
+    take_060:
+      sequence: 1796019905
+      recordings:
+        right:
+          path: take_060/right/VID_20261130_142505_00_060.insv
+          sha256: 
+            5a6f3a8d3e931a4ce5af615f69b3575ebe0f84fee1facbdf4cb172fc900a04a9
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:25:05'
+    take_061:
+      sequence: 1796019931
+      recordings:
+        right:
+          path: take_061/right/VID_20261130_142531_00_061.insv
+          sha256: 
+            161b00c02ca7acd97e7c13df92e2bdf2bdcca5f401824aa8ceeaec7256bb22e6
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:25:31'
+    take_062:
+      sequence: 1796019956
+      recordings:
+        right:
+          path: take_062/right/VID_20261130_142556_00_062.insv
+          sha256: 
+            f2fab8ea9c1165cfc4f6c9b849c1bf656249589d2dbe6e850a21c68d10dd0c25
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:25:56'
+    take_063:
+      sequence: 1796019981
+      recordings:
+        right:
+          path: take_063/right/VID_20261130_142621_00_063.insv
+          sha256: 
+            a335a2cf7a489733ceb5d62c887d5a4f14cec613aa3d2a8d2da1a4d6d15fa3de
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:26:21'
+    take_064:
+      sequence: 1796020043
+      recordings:
+        right:
+          path: take_064/right/VID_20261130_142723_00_064.insv
+          sha256: 
+            d6b2097c191e559fd63f78c97fa16ed5a5584dce2b4a2d50b6c54887b85f3326
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:27:23'
+    take_065:
+      sequence: 1796020075
+      recordings:
+        right:
+          path: take_065/right/VID_20261130_142755_00_065.insv
+          sha256: 
+            1a029c5473f5e1106f2fb40afeb1516b91f324d567f64d8d54fbfa614ca2b0d7
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:27:55'
+    take_066:
+      sequence: 1796020114
+      recordings:
+        right:
+          path: take_066/right/VID_20261130_142834_00_066.insv
+          sha256: 
+            e9ac334476ad183033cf3ce2109c395698846d92e34fa658aa84e30801cd2688
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:28:34'
+    take_067:
+      sequence: 1796020138
+      recordings:
+        right:
+          path: take_067/right/VID_20261130_142858_00_067.insv
+          sha256: 
+            566d50fd3baf5f8c58ad83c12f573ec65a254f99ba04262d243199598482f460
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:28:58'
+    take_068:
+      sequence: 1796020162
+      recordings:
+        right:
+          path: take_068/right/VID_20261130_142922_00_068.insv
+          sha256: 
+            c758b3104e772edee7fdf1826f497f1d8df6f296f6a1861dcf5f1a97907ea212
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:29:22'
+    take_069:
+      sequence: 1796020189
+      recordings:
+        right:
+          path: take_069/right/VID_20261130_142949_00_069.insv
+          sha256: 
+            25cc75e0ac4728d832bc3cd38da13a9aa4bedacc9c3f1f42b23bddb00b2e513d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:29:49'
+    take_070:
+      sequence: 1796020213
+      recordings:
+        right:
+          path: take_070/right/VID_20261130_143013_00_070.insv
+          sha256: 
+            9e3aa4eac8bba8b452407b640961a7c15ae315534b873dbe0f3c26237c4c37b0
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:30:13'
+    take_071:
+      sequence: 1796020236
+      recordings:
+        right:
+          path: take_071/right/VID_20261130_143036_00_071.insv
+          sha256: 
+            59b1131e5e54a78aa6726757bcfd22d6137dec1c04a2e00b08e5bc636d1152b7
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:30:36'
+    take_072:
+      sequence: 1796020280
+      recordings:
+        right:
+          path: take_072/right/VID_20261130_143120_00_072.insv
+          sha256: 
+            6d3a46aef095cdd041d763ca2fc4d50d262b9f1c07b5d7e3e5bd73fd46fdb771
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:31:20'
+    take_073:
+      sequence: 1796020321
+      recordings:
+        right:
+          path: take_073/right/VID_20261130_143201_00_073.insv
+          sha256: 
+            4e0d781ed1e54d59a5917d201785015246fe838178bcccf0ca4527a84bf2248a
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:32:01'
+    take_074:
+      sequence: 1796020345
+      recordings:
+        right:
+          path: take_074/right/VID_20261130_143225_00_074.insv
+          sha256: 
+            00dd5ca9a41130f05b67921af083bd02f4efaac2112c438d83caf89f678d97d7
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:32:25'
+    take_075:
+      sequence: 1796020384
+      recordings:
+        right:
+          path: take_075/right/VID_20261130_143304_00_075.insv
+          sha256: 
+            897e97aaa4dc8cf02dd7f8ba41360001727151f2ccff80d02883d1de1f937416
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:33:04'
+    take_076:
+      sequence: 1796020444
+      recordings:
+        right:
+          path: take_076/right/VID_20261130_143404_00_076.insv
+          sha256: 
+            eca04448d0670f68246b366f740e21ec1ef18e39963e528274bbc8663f5d656f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:34:04'
+    take_077:
+      sequence: 1796020471
+      recordings:
+        right:
+          path: take_077/right/VID_20261130_143431_00_077.insv
+          sha256: 
+            c1247d06b0d91f818ab207ea3527cf114cb4223de20ce33ed58c084f511f7813
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:34:31'
+    take_078:
+      sequence: 1796020494
+      recordings:
+        right:
+          path: take_078/right/VID_20261130_143454_00_078.insv
+          sha256: 
+            dff29c9c11254c34478e052db71ba898aaa424aabf795e107bf0006a99354f92
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:34:54'
+    take_079:
+      sequence: 1796020515
+      recordings:
+        right:
+          path: take_079/right/VID_20261130_143515_00_079.insv
+          sha256: 
+            7233892b65acf8625e91f0ca152bdb61fb48a30c5d9391dd3c52f959193a0ef8
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:35:15'
+    take_080:
+      sequence: 1796020563
+      recordings:
+        right:
+          path: take_080/right/VID_20261130_143603_00_080.insv
+          sha256: 
+            37a4c3a78e6c8d690ffc66377aa24689b4c443f6db31977e2a2e2e280d314e43
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:36:03'
+    take_081:
+      sequence: 1796020598
+      recordings:
+        right:
+          path: take_081/right/VID_20261130_143638_00_081.insv
+          sha256: 
+            9862c80ca675142dd5ded02f41ca4c3d41fa41b2a083a966ac49303bd0840734
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:36:38'
+    take_082:
+      sequence: 1796020637
+      recordings:
+        right:
+          path: take_082/right/VID_20261130_143717_00_082.insv
+          sha256: 
+            e89025db5ecdde63748207ba1445f396120b6ad5edfae989e12b0f91aa59644f
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:37:17'
+    take_083:
+      sequence: 1796020657
+      recordings:
+        right:
+          path: take_083/right/VID_20261130_143737_00_083.insv
+          sha256: 
+            11ce524147c047469cf964a623a62a3129ab00b7e9dc8fc0cbd2f85cc8fbcef8
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:37:37'
+    take_084:
+      sequence: 1796020677
+      recordings:
+        right:
+          path: take_084/right/VID_20261130_143757_00_084.insv
+          sha256: 
+            8c3716505d91a7a9d9e754f7f40d7b8af89dd90b0999a002c327e8475d6d71e4
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:37:57'
+    take_085:
+      sequence: 1796020723
+      recordings:
+        right:
+          path: take_085/right/VID_20261130_143843_00_085.insv
+          sha256: 
+            5f0aff0f9d004b64299e3807ea6c5008a74135a60db977702deb646d0997d04d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:38:43'
+    take_086:
+      sequence: 1796020749
+      recordings:
+        right:
+          path: take_086/right/VID_20261130_143909_00_086.insv
+          sha256: 
+            3cc4e5efbf68f7670849b6f78d5b4c33dabe104bcec5a8961450ace571172f0e
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:39:09'
+    take_087:
+      sequence: 1796020785
+      recordings:
+        right:
+          path: take_087/right/VID_20261130_143945_00_087.insv
+          sha256: 
+            0d46d322325dd8dd1eb749ec5f65fa478b46b9c7a903bb163a7cd74760ef6bda
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:39:45'
+    take_088:
+      sequence: 1796020828
+      recordings:
+        right:
+          path: take_088/right/VID_20261130_144028_00_088.insv
+          sha256: 
+            c8d8b832ffef3dfb58dc94f1d9175bcd2913946123379d1a2e2c4afe0739bebf
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:40:28'
+    take_089:
+      sequence: 1796020850
+      recordings:
+        right:
+          path: take_089/right/VID_20261130_144050_00_089.insv
+          sha256: 
+            ef67322a1e8753aab7570d4263ce02748640a21f1920a69782f13ab241572b3d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:40:50'
+    take_090:
+      sequence: 1796020883
+      recordings:
+        right:
+          path: take_090/right/VID_20261130_144123_00_090.insv
+          sha256: 
+            2ea2ccdeb119f9e787ba14c70db2f7f43fe0f302a8426efda9faa8e1833cf793
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:41:23'
+    take_091:
+      sequence: 1796020905
+      recordings:
+        right:
+          path: take_091/right/VID_20261130_144145_00_091.insv
+          sha256: 
+            2778459ba55f9f6079020b24e8e702f06efd21e7e0b581e1fc110a1dc2a40cb4
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:41:45'
+    take_092:
+      sequence: 1796020983
+      recordings:
+        right:
+          path: take_092/right/VID_20261130_144303_00_092.insv
+          sha256: 
+            d3bcba0acae0c09ee12e7c8acace5c454394ad40797e6b8cee7ee9d1c6a9fd6d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:43:03'
+    take_093:
+      sequence: 1796021010
+      recordings:
+        right:
+          path: take_093/right/VID_20261130_144330_00_093.insv
+          sha256: 
+            dc1f10e42787bca9d66047706ac973fa3b8b43cb05c695ba94ee7b5278cbda66
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:43:30'
+    take_094:
+      sequence: 1796021048
+      recordings:
+        right:
+          path: take_094/right/VID_20261130_144408_00_094.insv
+          sha256: 
+            130c4f289ec915f23b4d8881e069ea02eed95b26e9c72b8dc0db74beb2d7a187
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:44:08'
+    take_095:
+      sequence: 1796021073
+      recordings:
+        right:
+          path: take_095/right/VID_20261130_144433_00_095.insv
+          sha256: 
+            bf4f0c04f58f3d86c8b03d4ad57e6ebdbad6a520b10d54c1115249e7442b6d0c
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:44:33'
+    take_096:
+      sequence: 1796021096
+      recordings:
+        right:
+          path: take_096/right/VID_20261130_144456_00_096.insv
+          sha256: 
+            023dd615f7a9d2767ed1e66e5555572bc47eb1936881d52715ee0a988ac2c309
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:44:56'
+    take_097:
+      sequence: 1796021124
+      recordings:
+        right:
+          path: take_097/right/VID_20261130_144524_00_097.insv
+          sha256: 
+            21efddc7842bbf1be6cc67789e5082e251622469e9af2e68e8b26eed72934bff
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:45:24'
+    take_098:
+      sequence: 1796021145
+      recordings:
+        right:
+          path: take_098/right/VID_20261130_144545_00_098.insv
+          sha256: 
+            a3202bbfa31ec032bd19d56538d0d203815ad208787be600bf9cbca0e02c8feb
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:45:45'
+    take_099:
+      sequence: 1796021167
+      recordings:
+        right:
+          path: take_099/right/VID_20261130_144607_00_099.insv
+          sha256: 
+            20e86d686bb15a91a63c3a463c7d6e957def222bd6e4319c11fe1592e79cc209
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:46:07'
+    take_100:
+      sequence: 1796021249
+      recordings:
+        right:
+          path: take_100/right/VID_20261130_144729_00_100.insv
+          sha256: 
+            365a9217835c2cc26d9fd302999422a7c3e868b8b740080da4a9febca9e955a0
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:47:29'
+    take_101:
+      sequence: 1796021267
+      recordings:
+        right:
+          path: take_101/right/VID_20261130_144747_00_101.insv
+          sha256: 
+            3b6a23ce249428ea150e361f6dc5795a68a0877b36db3dee17801b7e365bd717
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:47:47'
+    take_102:
+      sequence: 1796021289
+      recordings:
+        right:
+          path: take_102/right/VID_20261130_144809_00_102.insv
+          sha256: 
+            abcb6a35ff5b964a562ee1c23c9cf2ec241e9a3008272bad0912d84f5e3b735d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:48:09'
+    take_103:
+      sequence: 1796021308
+      recordings:
+        right:
+          path: take_103/right/VID_20261130_144828_00_103.insv
+          sha256: 
+            4a26aa9d775d397c94a873bd58710a82cda1c6bc963ed5c62e20f97f70e27a3a
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:48:28'
+    take_104:
+      sequence: 1796021326
+      recordings:
+        right:
+          path: take_104/right/VID_20261130_144846_00_104.insv
+          sha256: 
+            b7d16279f59abb3ed6ec6b4cd71b2e6c0daa3f512d8b4b6ce38cb3971763e1af
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:48:46'
+    take_105:
+      sequence: 1796021364
+      recordings:
+        right:
+          path: take_105/right/VID_20261130_144924_00_105.insv
+          sha256: 
+            f526856f0701d36da85d823e31d79a692e2b9ccd04d1094e5e444bf821d454a2
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:49:24'
+    take_106:
+      sequence: 1796021396
+      recordings:
+        right:
+          path: take_106/right/VID_20261130_144956_00_106.insv
+          sha256: 
+            0e7fa69d362018e256beebbe03a7befe840a9589a2155013f4daeae5174641fe
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:49:56'
+    take_107:
+      sequence: 1796021416
+      recordings:
+        right:
+          path: take_107/right/VID_20261130_145016_00_107.insv
+          sha256: 
+            cc7525209c0f50d0f2592dbf67a67c96d2fb02dfb057e9f1a0b8d45ce5fc8b37
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:50:16'
+    take_108:
+      sequence: 1796021497
+      recordings:
+        right:
+          path: take_108/right/VID_20261130_145137_00_108.insv
+          sha256: 
+            5d69dd1a0b8bef87ff8e4aa62a3bcbf9811c84d7fb84655706831ab5f1e3798c
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:51:37'
+    take_109:
+      sequence: 1796021565
+      recordings:
+        right:
+          path: take_109/right/VID_20261130_145245_00_109.insv
+          sha256: 
+            ae239609b390682ac40bc9ade68cabb90b464cceb5d5ef284438dcea28ce4cd7
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:52:45'
+    take_110:
+      sequence: 1796021657
+      recordings:
+        right:
+          path: take_110/right/VID_20261130_145417_00_110.insv
+          sha256: 
+            e58e68a3ff8f7289104c622c73a5cc389f3ada70f3b0ba8b32e22fa4efbcfc9a
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:54:17'
+    take_111:
+      sequence: 1796021675
+      recordings:
+        right:
+          path: take_111/right/VID_20261130_145435_00_111.insv
+          sha256: 
+            35f57cdb7853b3bd0a3806ebc1e176f1256b65829e21703a2a07a5c14874369b
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:54:35'
+    take_112:
+      sequence: 1796021719
+      recordings:
+        right:
+          path: take_112/right/VID_20261130_145519_00_112.insv
+          sha256: 
+            2724cc127f620690b273661bfb19d17ddb9fb03c3bc6e37dacc99f1e1bf72ab3
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:55:19'
+    take_113:
+      sequence: 1796021748
+      recordings:
+        right:
+          path: take_113/right/VID_20261130_145548_00_113.insv
+          sha256: 
+            1d750e83c2c80876b89ab4e731dc34dc012100406d8c7911fc75a66d611055ab
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:55:48'
+    take_114:
+      sequence: 1796021812
+      recordings:
+        right:
+          path: take_114/right/VID_20261130_145652_00_114.insv
+          sha256: 
+            8efa3ca039e641c75efb2fc640ae4e73e54d76512eb186da9b712e6e51c2945d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:56:52'
+    take_115:
+      sequence: 1796021830
+      recordings:
+        right:
+          path: take_115/right/VID_20261130_145710_00_115.insv
+          sha256: 
+            4def10b5aa513265c5203a8426c3d4dfbcadd50122b536f9c45532936962fa97
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:57:10'
+    take_116:
+      sequence: 1796021850
+      recordings:
+        right:
+          path: take_116/right/VID_20261130_145730_00_116.insv
+          sha256: 
+            10a88c5948218157d5566553952da73f18d17465b59ffbfa5352d75189d29e9b
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:57:30'
+    take_117:
+      sequence: 1796021867
+      recordings:
+        right:
+          path: take_117/right/VID_20261130_145747_00_117.insv
+          sha256: 
+            73c8a7bcdc815014c7280fe4af03243c0d2990ef6dab8391241c143cacd77aab
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:57:47'
+    take_118:
+      sequence: 1796021885
+      recordings:
+        right:
+          path: take_118/right/VID_20261130_145805_00_118.insv
+          sha256: 
+            4cc0c6c4ee6cfd943d72ee4ed4f8a4166e0400a1325a91a6aed367c6105e4cd0
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:58:05'
+    take_119:
+      sequence: 1796021909
+      recordings:
+        right:
+          path: take_119/right/VID_20261130_145829_00_119.insv
+          sha256: 
+            b60cf8086b90eadb3a3306b24d220dfe3a6e19632bebec46c8fe27bfbdc6e00e
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:58:29'
+    take_120:
+      sequence: 1796021947
+      recordings:
+        right:
+          path: take_120/right/VID_20261130_145907_00_120.insv
+          sha256: 
+            1ccc8ffcf635511437d25cc6437082c1bd9c04ebba59b92ddad729d259fc5735
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:59:07'
+    take_121:
+      sequence: 1796021965
+      recordings:
+        right:
+          path: take_121/right/VID_20261130_145925_00_121.insv
+          sha256: 
+            d8eacf09366b04469a2fddb517f33d6e8767752792efbad0790580c5df7f2c51
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:59:25'
+    take_122:
+      sequence: 1796021985
+      recordings:
+        right:
+          path: take_122/right/VID_20261130_145945_00_122.insv
+          sha256: 
+            18551a5e13d6ca470db654e050db819264e938ea89f9b73c74dc4ade2bac1d6d
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T14:59:45'
+    take_123:
+      sequence: 1796022007
+      recordings:
+        right:
+          path: take_123/right/VID_20261130_150007_00_123.insv
+          sha256: 
+            031243b45d21238c6ee3f7bcda57a2bbc92f234ec917bccad130420aa9a8c3c5
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:00:07'
+    take_124:
+      sequence: 1796022030
+      recordings:
+        right:
+          path: take_124/right/VID_20261130_150030_00_124.insv
+          sha256: 
+            d03551181245bb88c97e800a80bbca12188ce58c7ffb8d0f261556473670dc68
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:00:30'
+    take_125:
+      sequence: 1796022051
+      recordings:
+        right:
+          path: take_125/right/VID_20261130_150051_00_125.insv
+          sha256: 
+            5d34d15bd2415120f93b6ba9179f0c942ef0503510e07ebe49b313d4711f86e4
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:00:51'
+    take_126:
+      sequence: 1796022077
+      recordings:
+        right:
+          path: take_126/right/VID_20261130_150117_00_126.insv
+          sha256: 
+            4d11ee3c33256e66e27e316011e291fe702851ef7b0296544c28c2e47054cb08
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:01:17'
+    take_127:
+      sequence: 1796022101
+      recordings:
+        right:
+          path: take_127/right/VID_20261130_150141_00_127.insv
+          sha256: 
+            ee334aface4ddcc56d0b91d3ffb96bc5bf94af25d6a4dff0c76adf3711c3f175
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:01:41'
+    take_128:
+      sequence: 1796022128
+      recordings:
+        right:
+          path: take_128/right/VID_20261130_150208_00_128.insv
+          sha256: 
+            3879e62fbfe2a0d361faf6f649c764e8f6dee986064e3989e1470fb4b8f75195
+          serial: IAQEB26097M4CP
+          captured_at: '2026-11-30T15:02:08'
+processing: {}

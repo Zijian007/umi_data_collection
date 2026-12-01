@@ -37,8 +37,8 @@ kit 绑定恢复默认，不查询当前 kit。任务 `episode.yaml` 仍只登�
 
 | 名称 | 载体与镜头 | 字典和 ID | 权威配置 | 代码与产物 |
 |---|---|---|---|---|
-| 夹爪标签 | 夹爪上的两枚小标签，工作镜头 `front` 观察 | `DICT_4X4_50`，固定 ID `0/1` | `hardware/kits/<kit>/kit.yaml` 的 `gripper.tag_distance`；开口宽度另用 `gripper.width` | `umi/perception/gripper/`；`tag_distance_*`、`gripper_width` |
-| 夹爪基座标签 | 刚性安装在夹爪基座，供双手 `poster_vio` 使用 | `DICT_4X4_100`，各手 ID 唯一，避开环境海报 ID。配置宽度或测距时避开 `0/1` | kit 的 `gripper.base_tag` 声明资产，`backend.poster_vio.base_tag` 控制使用 | `umi/reconstruction/backends/poster_vio/` |
+| 夹爪标签 | 夹爪上的两枚小标签，工作镜头 `front` 观察 | `DICT_4X4_50`，固定 ID `0/1` | `hardware/kits/<kit>/kit.yaml` 的 `gripper.tag_distance` | `umi/perception/gripper/`；`tag_distance_*` |
+| 夹爪基座标签 | 刚性安装在夹爪基座，供双手 `poster_vio` 使用 | `DICT_4X4_100`，各手 ID 唯一，避开环境海报 ID。配置测距时避开 `0/1` | kit 的 `gripper.base_tag` 声明资产，`backend.poster_vio.base_tag` 控制使用 | `umi/reconstruction/backends/poster_vio/` |
 | 环境标签 / 环境海报 | 场地中的刚性海报，环境镜头 `rear` 观察 | `DICT_4X4_100`，布局默认 ID `12–88` | `poster` 声明布局，`map.poster_scale` 声明建图用途，`backend` 声明任务中的使用方式 | `umi/perception/poster/detection.py`、`umi/perception/poster/geometry.py` |
 | 标定板标签 | 相机标定用 AprilGrid，不属于夹爪或环境海报 | `tag36h11` 等由标定板资产声明 | `hardware/calibration_targets/aprilgrid.json` 与 `umi-calib.sh --tag-size-mm` | `umi/calibration/`；只服务相机标定和轨迹初始化 |
 

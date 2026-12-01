@@ -10,7 +10,7 @@ OUTPUT_DIR=""     # 对应子命令的 --out
 DRY_RUN=0         # run 或 verify 填 1 只预检
 EXTRA_ARGS=()     # 如 devices 的 (--kit kit_001 --json)
 
-# umi-calib.sh：工作/环境镜头标定、标定板验证、夹爪标签检测与设备管理。
+# umi-calib.sh：工作/环境镜头标定、标定板验证与设备管理。
 #
 # 用法:
 #   ./umi-calib.sh <子命令> [参数] [选项]
@@ -30,14 +30,11 @@ EXTRA_ARGS=()     # 如 devices 的 (--kit kit_001 --json)
 #   recheck <完整结果目录>        按新验收规则重评已有报告（--expert-config YAML）
 #   retire <序列号>               停用一台相机
 #   check                         检查标定组件与板布局文件是否就绪
-#   preview-width <video.insv>    生成标签框、ID 和像素距离叠加 MP4（--out / --roi L T R B / --contrast G）
-#   detect-width <video.insv>     固定 ROI 检测输出 30 Hz CSV 与叠加 MP4（--roi / --hz / --out / --video-out | --no-video / --benchmark / --contrast G）
 #
 # 示例:
 #   ./umi-calib.sh run /path/to/front --tag-size-mm 24 --install
 #   ./umi-calib.sh verify /path/to/C.insv --tag-size-mm 24
 #   ./umi-calib.sh devices --kit kit_001
-#   ./umi-calib.sh detect-width recording.insv --roi 600 980 1350 1250 --contrast 2
 #   ./umi-calib.sh run --help        # 查看任意子命令完整帮助：./umi-calib.sh <子命令> --help
 #
 # 环境变量 / 文档:

@@ -7,7 +7,6 @@
 | 来源 | 版本 | 用途 | 本地修改与说明 |
 |---|---|---|---|
 | 实验室 UMI 仓库 `github.com/Torbjorn-s-Apple-Americano/umi` | 分支 `dev_Zijian`，提交 `71a124d640b998dbbfcf35504dea830e179eddfc` | X3 读取、标定流程与逐段轨迹引擎的初始代码 | 导入后已按本仓库结构重写，不带原仓库提交历史 |
-| 实验室 UMI 仓库 `github.com/Torbjorn-s-Apple-Americano/umi` | 分支 `dev_Zijian`，提交 `1910dca36093ce06f75b064628678e543ea5f098` | 指尖标记、夹爪开合宽度与任务切分 | 2026-10-26 原样导入八个文件，独立脚本见 [software/gripper_width/](../../software/gripper_width/) |
 | ORB-SLAM3（`cheng-chi/ORB_SLAM3`，UMI 使用的 fork） | 提交 `b741dca39015330ef4bcc3a85f89493503ade04b` | 纯视觉单目建图与定位 | 补丁与驱动见 [setup/trajectory/orbslam3/](../../setup/trajectory/orbslam3)，下文列出 |
 | Pangolin | 提交 `dd801d244db3a8e27b7fe8020cd751404aa818fd`（v0.6） | ORB-SLAM3 链接依赖，运行时不开窗口 | 无 |
 | Basalt | 标签 `0.1.7`（提交 `6d8637b9d68ea18a1a63c1baa72818779e156932`），BSD 3-Clause | 相机内参 A 与相机–IMU B 标定 | 预编译包、补丁与逐文件哈希见 [setup/calibration/basalt/PROVENANCE.md](../../setup/calibration/basalt/PROVENANCE.md) |

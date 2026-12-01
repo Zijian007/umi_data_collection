@@ -160,7 +160,7 @@ class ProcessingTests(unittest.TestCase):
         override_path = self.f.root/'override.yaml'
         write_yaml(override_path, dict(
             backends=dict(scene_map=dict(mapping=dict(alignment=dict(maximum_scale_relative_std=.2)))),
-            measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.7))))
+            measurements=dict(gripper_tags=dict(maximum_missing_frames=20))))
         originals = {path: path.read_bytes() for path in (self.f.scene_path, self.batch/'collection.yaml', kit_inputs.KITS/'rig/kit.yaml')}
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(['run', str(self.batch), '--expert-config', str(override_path), '--jobs', '2', '--json']), 0)
@@ -172,7 +172,7 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(manifest['runtime_overrides']['path'], str(override_path))
         result_path = self.batch/'take_001/results/episode.json'
         result = json.loads(result_path.read_text())
-        self.assertEqual(result['inputs']['reconstruction_parameters']['measurements']['gripper_width']['maximum_interpolation_gap_s'], .7)
+        self.assertEqual(result['inputs']['reconstruction_parameters']['measurements']['gripper_tags']['maximum_missing_frames'], 20)
         self.assertNotIn('poster_vio_per_tag_huber',
                          result['inputs']['reuse_identity']['parameters']['scene_map']['parameters'])
         frozen_overrides = result['runtime_overrides']['values']
@@ -190,12 +190,12 @@ class ProcessingTests(unittest.TestCase):
         # A task-only parameter rebuilds the task, preserving the existing map.
         write_yaml(override_path, dict(
             backends=dict(scene_map=dict(mapping=dict(alignment=dict(maximum_scale_relative_std=.2)))),
-            measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.8))))
+            measurements=dict(gripper_tags=dict(maximum_missing_frames=25))))
         self.assertEqual(processing.run([self.batch], overrides=SceneOverrides.load(override_path))[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, batch.map_version)
         self.assertEqual(
-            json.loads(result_path.read_text())['inputs']['reconstruction_parameters']['measurements']['gripper_width']['maximum_interpolation_gap_s'],
-            .8,
+            json.loads(result_path.read_text())['inputs']['reconstruction_parameters']['measurements']['gripper_tags']['maximum_missing_frames'],
+            25,
         )
         report = effective_report([layout.metadata(self.batch / 'take_001', 'episode.yaml')])
         self.assertEqual(report[0]['target'], str(self.batch / 'take_001'))
@@ -1184,7 +1184,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
         def write(task_inputs, arm, fusion_result, *args):
             self.assertEqual([finished for finished, _ in calls], ['left', 'right'])
             written[arm] = fusion_result
-            return f'{arm}-track', None, None
+            return f'{arm}-track', None
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(measurements, 'prepare_detections'), \
@@ -1261,7 +1261,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
 
         def write(task_inputs, arm, fusion_result, *args):
             written[arm] = fusion_result
-            return f'{arm}-track', None, None
+            return f'{arm}-track', None
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(measurements, 'prepare_detections'), \
@@ -1624,3 +1624,233 @@ class MapCleanupTests(unittest.TestCase):
         removal = cleanup.Removal()
         cleanup.prune_maps(self.batch, removal, protected_versions=map_epoch_selection.referenced_versions)
         self.assertEqual(removal.paths, [])
+
+
+class AutoExportCliTests(unittest.TestCase):
+    def _dual_result(self, output: Path, *, status: str = 'ok') -> dict:
+        return dict(
+            path=str(output.parent / '.pipeline/tasks' / output.parent.name / 'episode.yaml'),
+            name=output.parent.name,
+            status=status,
+            output=str(output),
+            quality=dict(arms=dict(left=dict(), right=dict())),
+        )
+
+    def test_export_option_validation_fails_fast_before_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            existing = root / 'existing_export'
+            existing.mkdir()
+            target = str(root / 'scenes/batch_001')
+            with patch.object(cli.scene_run, 'run') as run_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages:
+                for argv in (
+                    [target, '--export-fps', '15'],
+                    [target, '--export-repo-id', 'local/demo'],
+                    [target, '--export-lerobot-version', 'v3.0'],
+                    [target, '--export-pose-target', 'tcp'],
+                    [target, '--export', '--status'],
+                    [target, '--export-output', str(root / 'out'), '--status'],
+                    [target, '--export-output', str(root / 'out'), '--show-config'],
+                    [target, '--export-output', str(root / 'out'), '--export-fps', '0'],
+                    [target, '--export-output', str(existing)],
+                ):
+                    with self.subTest(argv=argv):
+                        messages.reset_mock()
+                        self.assertEqual(cli.main(argv), 2)
+                        self.assertEqual(messages.call_args.kwargs.get('state'), '失败')
+                run_mock.assert_not_called()
+
+    def test_preflight_export_environment_fails_fast_before_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out = root / 'exports/demo'
+            with patch.object(cli.scene_run, 'run') as run_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages, \
+                 patch.object(cli.subprocess, 'run',
+                              return_value=SimpleNamespace(returncode=1, stdout='', stderr='ModuleNotFoundError: No module named lerobot')) as sub_mock:
+                self.assertEqual(cli.main([target, '--export-output', str(out)]), 2)
+            run_mock.assert_not_called()
+            sub_mock.assert_called_once()
+            self.assertIn('v2.1', sub_mock.call_args.args[0][2])
+            self.assertTrue(any('UMI_EXPORT_PYTHON' in call.args[0] for call in messages.call_args_list))
+
+    def test_dry_run_with_export_skips_preflight_and_subprocess(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out = root / 'exports/demo'
+            planned = [dict(path='scenes/batch_001/take_001/episode.yaml', name='take_001', status='planned', output=str(root / 'take_001/results'))]
+            with patch.object(cli.scene_run, 'run', return_value=planned), \
+                 patch.object(cli.subprocess, 'run') as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages, \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([target, '--dry-run', '--export-output', str(out)]), 0)
+            sub_mock.assert_not_called()
+            self.assertTrue(any(call.kwargs.get('state') == '导出' and '预览' in call.args[0] for call in messages.call_args_list))
+
+    def test_flag_export_uses_export_yaml_and_derives_scene_batch_output(self):
+        from umi.config import operational_settings as settings
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            batch = root / 'scenes/test_shelf/20261109_002'
+            batch.mkdir(parents=True)
+            (batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+            export_root = root / 'exports'
+            res_a = batch / 'take_001/results'
+            results = [self._dual_result(res_a, status='ok')]
+            with patch.object(settings, 'resolve_export_output_root', return_value=export_root), \
+                 patch.dict(os.environ, {'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'}), \
+                 patch.object(cli, '_preflight_export_environment') as preflight_mock, \
+                 patch.object(cli.scene_run, 'run', return_value=results), \
+                 patch.object(cli.scene_run, 'discover_batch_summary_paths', return_value=()), \
+                 patch.object(cli.scene_run, 'format_batch_summary', return_value='summary'), \
+                 patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write'), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([str(batch), '--export']), 0)
+            preflight_mock.assert_called_once_with('v2.1', python_bin='/opt/lerobot/bin/python')
+            self.assertEqual(
+                sub_mock.call_args.args[0],
+                [
+                    str(cli.EXPORT_SCRIPT), str(res_a),
+                    '--output', str(export_root / 'test_shelf_20261109_002'),
+                    '--repo-id', 'local/test_shelf_20261109_002',
+                    '--fps', '30',
+                    '--lerobot-version', 'v2.1',
+                    '--pose-target', 'g2_flange',
+                ],
+            )
+            self.assertEqual(sub_mock.call_args.kwargs['env']['UMI_EXPORT_PYTHON'], '/opt/lerobot/bin/python')
+
+    def test_successful_run_invokes_umi_export_with_defaults_and_custom_flags(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out1 = root / 'exports/shelf_v21'
+            out2 = root / 'exports/shelf_v30'
+            res_a = root / 'take_001/results'
+            res_b = root / 'take_002/results'
+            results = [self._dual_result(res_a, status='ok'), self._dual_result(res_b, status='skipped')]
+            with patch.dict(os.environ, {'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'}), \
+                 patch.object(cli, '_preflight_export_environment') as preflight_mock, \
+                 patch.object(cli.scene_run, 'run', return_value=results), \
+                 patch.object(cli.scene_run, 'discover_batch_summary_paths', return_value=()), \
+                 patch.object(cli.scene_run, 'format_batch_summary', return_value='summary'), \
+                 patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write'), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([target, '--export-output', str(out1)]), 0)
+                preflight_mock.assert_called_once_with('v2.1', python_bin='/opt/lerobot/bin/python')
+                self.assertEqual(
+                    sub_mock.call_args.args[0],
+                    [
+                        str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
+                        '--output', str(out1.resolve()),
+                        '--repo-id', 'local/shelf_v21',
+                        '--fps', '30',
+                        '--lerobot-version', 'v2.1',
+                        '--pose-target', 'g2_flange',
+                    ],
+                )
+                self.assertIsNone(sub_mock.call_args.kwargs['stdout'])
+
+                preflight_mock.reset_mock()
+                sub_mock.reset_mock()
+                self.assertEqual(
+                    cli.main([
+                        target,
+                        '--export-output', str(out2),
+                        '--export-repo-id', 'team/shelf',
+                        '--export-fps', '15',
+                        '--export-lerobot-version', 'v3.0',
+                        '--export-pose-target', 'tcp',
+                    ]),
+                    0,
+                )
+                preflight_mock.assert_called_once_with('v3.0', python_bin='/opt/lerobot/bin/python')
+                self.assertEqual(
+                    sub_mock.call_args.args[0],
+                    [
+                        str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
+                        '--output', str(out2.resolve()),
+                        '--repo-id', 'team/shelf',
+                        '--fps', '15',
+                        '--lerobot-version', 'v3.0',
+                        '--pose-target', 'tcp',
+                    ],
+                )
+
+    def test_strategy_b_partial_failure_exports_only_successful_non_local_takes_and_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out = root / 'exports/partial'
+            dual_ok = root / 'take_001/results'
+            single_ok = root / 'take_002/results'
+            local_ok = root / 'take_003/local_results'
+            results = [
+                self._dual_result(dual_ok, status='ok'),
+                dict(path='scenes/batch_001/take_002/episode.yaml', name='take_002', status='ok', output=str(single_ok),
+                     quality=dict(arms=dict(right=dict()))),
+                dict(path='scenes/batch_001/take_003/episode.yaml', name='take_003', status='local_ok', output=str(local_ok),
+                     quality=dict(arms=dict(left=dict()))),
+                dict(path='scenes/batch_001/take_004/episode.yaml', name='take_004', status='failed', error='boom'),
+            ]
+            with patch.object(cli, '_preflight_export_environment'), \
+                 patch.object(cli.scene_run, 'run', return_value=results), \
+                 patch.object(cli.scene_run, 'discover_batch_summary_paths', return_value=()), \
+                 patch.object(cli.scene_run, 'format_batch_summary', return_value='summary'), \
+                 patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages, \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([target, '--export-output', str(out)]), 1)
+            sub_mock.assert_called_once()
+            self.assertEqual(
+                sub_mock.call_args.args[0][:4],
+                [str(cli.EXPORT_SCRIPT), str(dual_ok), str(single_ok), '--output'],
+            )
+            self.assertTrue(any('策略 B' in call.args[0] for call in messages.call_args_list))
+
+    def test_zero_exportable_takes_skips_export_subprocess_and_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out = root / 'exports/empty'
+            results = [
+                dict(path='scenes/batch_001/take_001/episode.yaml', name='take_001', status='failed', error='boom'),
+                dict(path='scenes/batch_001/take_002/episode.yaml', name='take_002', status='local_ok',
+                     output=str(root / 'take_002/local_results'), quality=dict(arms=dict(left=dict()))),
+            ]
+            with patch.object(cli, '_preflight_export_environment'), \
+                 patch.object(cli.scene_run, 'run', return_value=results), \
+                 patch.object(cli.scene_run, 'discover_batch_summary_paths', return_value=()), \
+                 patch.object(cli.scene_run, 'format_batch_summary', return_value='summary'), \
+                 patch.object(cli.subprocess, 'run') as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages, \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([target, '--export-output', str(out)]), 1)
+            sub_mock.assert_not_called()
+            self.assertTrue(any('跳过自动导出' in call.args[0] for call in messages.call_args_list))
+
+    def test_json_mode_keeps_stdout_valid_json_and_export_failure_returns_nonzero(self):
+        import sys
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = str(root / 'scenes/batch_001')
+            out = root / 'exports/json_run'
+            res_a = root / 'take_001/results'
+            results = [self._dual_result(res_a, status='ok')]
+            stdout_buf = io.StringIO()
+            with patch.object(cli, '_preflight_export_environment'), \
+                 patch.object(cli.scene_run, 'run', return_value=results), \
+                 patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=1)) as sub_mock, \
+                 patch.object(cli.scene_run.console, 'write') as messages, \
+                 redirect_stdout(stdout_buf):
+                self.assertEqual(cli.main([target, '--json', '--export-output', str(out)]), 1)
+            self.assertEqual(json.loads(stdout_buf.getvalue()), results)
+            self.assertIs(sub_mock.call_args.kwargs['stdout'], sys.stderr)
+            self.assertTrue(any('已发布的任务结果均已保留' in call.args[0] for call in messages.call_args_list))

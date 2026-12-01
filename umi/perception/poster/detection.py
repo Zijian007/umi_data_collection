@@ -173,8 +173,10 @@ class PosterDetection:
     """按源帧号采样环境半幅；完整源时间轴仍逐帧校验。"""
 
     def __init__(self, settings: DetectionSettings, progress: Callable[[str], None] | None = None, *,
-                 on_progress: Callable[[ScanProgress], None] | None = None):
+                 on_progress: Callable[[ScanProgress], None] | None = None,
+                 label: str = '环境标签'):
         self.settings, self.progress, self.on_progress = settings, progress, on_progress
+        self.label = label
         self.total = None
         self.detector = PosterDetector(settings)
         self.frames, self.times, self.samples, self.ids, self.corners = [], [], [], [], []
@@ -235,7 +237,7 @@ class PosterDetection:
             total = self.total if self.total is None or self.total >= len(self.times) else None
             self.on_progress(ScanProgress(len(self.times), total, timestamp, len(self.ids)))
         if self.progress is not None and time.monotonic() - self.updated >= 3:
-            self.progress(f'环境标签：已采样 {len(self.times)} 帧，原片 {timestamp:.2f} s，唯一 ID 观测 {len(self.ids)} 次')
+            self.progress(f'{self.label}：已采样 {len(self.times)} 帧，原片 {timestamp:.2f} s，唯一 ID 观测 {len(self.ids)} 次')
             self.updated = time.monotonic()
 
     def finish(self) -> TagObservations:
@@ -251,10 +253,11 @@ class PosterDetection:
 
 
 def detect(video: Path, settings: DetectionSettings, *, progress: Callable[[str], None] | None = None,
-           on_progress: Callable[[ScanProgress], None] | None = None) -> TagObservations:
+           on_progress: Callable[[ScanProgress], None] | None = None,
+           label: str = '环境标签') -> TagObservations:
     """顺序解码真实 PTS，按源帧号抽样；不读取 IMU，不插值或沿用角点。"""
     decoder = VideoDecode(video)
-    decoder.add(PosterDetection(settings, progress, on_progress=on_progress))
+    decoder.add(PosterDetection(settings, progress, on_progress=on_progress, label=label))
     return decoder.run()[0]
 
 
@@ -310,7 +313,8 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *,
            progress: Callable[[str], None] | None = None, layout: TagBoardLayout | None = None,
            decoder: VideoDecode | None = None, cache_audit=None,
            on_ready: Callable[[TagObservations, dict], None] | None = None,
-           on_progress: Callable[[ScanProgress], None] | None = None) -> dict | None:
+           on_progress: Callable[[ScanProgress], None] | None = None,
+           stage: str = 'environment_tags', label: str = '环境标签') -> dict | None:
     """角点缓存独立绑定检测身份；decoder 将缺失检测推迟到共享解码。"""
 
     video, output = video.expanduser().resolve(), output.expanduser().resolve()
@@ -334,7 +338,7 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *,
         if observations is not None:
             mark_used(output)
             if cache_audit is not None:
-                cache_audit.record(stage='environment_tags', key=key, path=str(output), status='reused',
+                cache_audit.record(stage=stage, key=key, path=str(output), status='reused',
                                    reason='detection.json 输入身份和 observations.npz 哈希校验通过')
     def publish(observations: TagObservations, reused: bool) -> dict:
         if not reused:
@@ -351,8 +355,8 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *,
             result['report_identity_hash'] = provenance.canonical_hash(dict(detection=key, layout=layout.asset_hash))
         write_json(output / 'report.json', result)
         if cache_audit is not None and not reused:
-            cache_audit.record(stage='environment_tags', key=key, path=str(output), status='computed',
-                               reason='未命中环境标签缓存，完成检测并发布角点')
+            cache_audit.record(stage=stage, key=key, path=str(output), status='computed',
+                               reason=f'未命中{label}缓存，完成检测并发布角点')
         if on_progress is not None:
             frames = result['sampled_frames']
             on_progress(ScanProgress(frames, frames, result['last_video_time_s'], result['observations'], reused))
@@ -363,7 +367,7 @@ def cached(video: Path, output: Path, settings: DetectionSettings, *,
     if observations is not None:
         return publish(observations, True)
     if decoder is not None:
-        consumer = PosterDetection(settings, progress, on_progress=on_progress)
+        consumer = PosterDetection(settings, progress, on_progress=on_progress, label=label)
         decoder.add(consumer, lambda found: publish(found, False), background=True)
         return None
-    return publish(detect(video, settings, progress=progress, on_progress=on_progress), False)
+    return publish(detect(video, settings, progress=progress, on_progress=on_progress, label=label), False)

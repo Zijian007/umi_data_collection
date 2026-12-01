@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 
 from umi.infra.files import locked as storage_lock
 from umi.infra.files import read_yaml
@@ -35,6 +37,43 @@ class Removal:
             path.unlink(missing_ok=True)
         else:
             shutil.rmtree(path)
+
+
+class _BatchRemoval:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active = True
+        self._count = self._freed_bytes = 0
+
+    def add(self, removal: Removal) -> bool:
+        with self._lock:
+            if not self._active:
+                return False
+            self._count += len(removal.paths)
+            self._freed_bytes += removal.freed_bytes
+            return True
+
+    def finish(self) -> tuple[int, int]:
+        with self._lock:
+            self._active = False
+            return self._count, self._freed_bytes
+
+
+_batch_removal: ContextVar[_BatchRemoval | None] = ContextVar('retention_batch_removal', default=None)
+
+
+@contextmanager
+def batch_reporting():
+    """合并批量清理结果。daemon_map 把上下文复制给任务线程。"""
+    aggregate = _BatchRemoval()
+    token = _batch_removal.set(aggregate)
+    try:
+        yield
+    finally:
+        _batch_removal.reset(token)
+        count, freed_bytes = aggregate.finish()
+        if count:
+            console.write(f'共清理 {count} 项已取代的运行、地图或缓存，释放约 {freed_bytes / 2**20:.0f} MB')
 
 
 def _exclusive_bytes(path: Path) -> int:
@@ -175,8 +214,9 @@ def after_batch(batch: Path, *, protected_versions: Callable[[Path], Iterable[st
 
 
 def report(removal: Removal) -> None:
-    if removal.paths:
-        console.write(f'删除 {len(removal.paths)} 项已取代的运行、地图或缓存，释放约 {removal.freed_bytes / 2**20:.0f} MB')
     for message in removal.skipped:
         console.write(message, state='提醒')
+    aggregate = _batch_removal.get()
+    if removal.paths and (aggregate is None or not aggregate.add(removal)):
+        console.write(f'删除 {len(removal.paths)} 项已取代的运行、地图或缓存，释放约 {removal.freed_bytes / 2**20:.0f} MB')
 

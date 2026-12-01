@@ -1,37 +1,126 @@
 """将已发布的双手轨迹和视频导出到本地 LeRobot 数据集。"""
 
 import argparse
+import json
 import os
 import signal
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from umi.export import DEFAULT_LEROBOT_VERSION, LEROBOT_VERSIONS
+from umi.config import operational_settings as settings
+from umi.export import (
+    LEROBOT_VERSIONS,
+    POSE_TARGETS,
+    default_export_output,
+    default_repo_id,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='umi-export.sh', description=__doc__)
-    parser.add_argument('inputs', nargs='+', type=Path, metavar='路径', help='采集批次、take 或 results 目录')
-    parser.add_argument('--output', required=True, type=Path, metavar='目录', help='新的本地数据集目录')
-    parser.add_argument('--repo-id', required=True, metavar='命名空间/名称', help='本地 LeRobot 数据集标识')
-    parser.add_argument('--fps', default=30, type=int, metavar='整数', help='导出帧率（默认 30）')
+    parser = argparse.ArgumentParser(
+        prog='umi-export.sh',
+        description=__doc__,
+        epilog='默认值来自 config/operations/export.yaml；省略 --output 时默认导出到 exports/<场景>_<批次>。',
+    )
+    parser.add_argument('inputs', nargs='*', type=Path, metavar='路径', help='场景、采集批次、take 或 results 目录')
+    parser.add_argument('--output', type=Path, default=None, metavar='目录',
+                        help='新的本地数据集目录（默认按 config/operations/export.yaml 的 output_root/<场景>_<批次> 推导）')
+    parser.add_argument('--repo-id', default=None, metavar='命名空间/名称',
+                        help='本地 LeRobot 数据集标识（默认 <repo_id_namespace>/<目录名>）')
+    parser.add_argument('--fps', default=None, type=int, metavar='整数',
+                        help='导出帧率，正整数（默认读 config/operations/export.yaml）')
     parser.add_argument(
         '--lerobot-version',
         choices=LEROBOT_VERSIONS,
-        default=DEFAULT_LEROBOT_VERSION,
-        help=f'LeRobot 数据集版本（默认 {DEFAULT_LEROBOT_VERSION}）',
+        default=None,
+        help='LeRobot 数据集版本（默认读 config/operations/export.yaml）',
     )
+    parser.add_argument(
+        '--pose-target',
+        choices=POSE_TARGETS,
+        default=None,
+        help='导出位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（原始夹爪 TCP）；默认读 config/operations/export.yaml',
+    )
+    parser.add_argument('--show-config', action='store_true',
+                        help='只输出生效导出配置 JSON，不读取轨迹或启动 LeRobot')
     return parser
+
+
+def _normalize_output(path: Path) -> Path:
+    absolute = path.expanduser().absolute()
+    return absolute.parent.resolve() / absolute.name
 
 
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.fps <= 0:
+    if args.fps is not None and args.fps <= 0:
         parser.error('--fps 必须是正整数')
 
     try:
+        defaults = settings.load('export')
+        explicit = {
+            key: getattr(args, key)
+            for key in ('fps', 'lerobot_version', 'pose_target')
+            if getattr(args, key) is not None
+        }
+        configured = settings.load(
+            'export',
+            environment={settings.SNAPSHOT_ENV: json.dumps({'export': defaults.report()})},
+            overrides=explicit,
+        )
+        output_root = settings.resolve_export_output_root(configured.values['output_root'])
+        resolved_python = settings.resolve_export_python(
+            configured.values['python'],
+            fallback_python=os.environ.get('_UMI_CALLER_PYTHON3'),
+        )
+
+        if args.show_config:
+            effective = dict(
+                configured.values,
+                resolved_python=resolved_python,
+                resolved_output_root=str(output_root),
+            )
+            if args.inputs:
+                chosen_output = args.output if args.output is not None else default_export_output(args.inputs, output_root)
+                normalized = _normalize_output(chosen_output)
+                if args.repo_id is not None:
+                    chosen_repo_id = args.repo_id.strip()
+                    if not chosen_repo_id:
+                        raise ValueError('--repo-id 不能为空')
+                else:
+                    chosen_repo_id = default_repo_id(normalized, configured.values['repo_id_namespace'])
+                effective['output'] = str(normalized)
+                effective['repo_id'] = chosen_repo_id
+            report = dict(
+                program='umi-export',
+                operation='export',
+                scope='configuration_only',
+                precedence=['project_defaults', 'environment', 'command_line'],
+                defaults=dict(defaults.values),
+                effective=effective,
+                configuration=configured.report(),
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+
+        if not args.inputs:
+            parser.error('需要至少一个输入路径（查看生效配置请使用 --show-config）')
+
+        output = args.output if args.output is not None else default_export_output(args.inputs, output_root)
+        normalized_output = _normalize_output(output)
+        if args.repo_id is not None:
+            repo_id = args.repo_id.strip()
+            if not repo_id:
+                raise ValueError('--repo-id 不能为空')
+        else:
+            repo_id = default_repo_id(normalized_output, configured.values['repo_id_namespace'])
+
+        fps = configured.values['fps']
+        lerobot_version = configured.values['lerobot_version']
+        pose_target = configured.values['pose_target']
+
         with TemporaryDirectory(prefix='umi-export-cache.') as cache:
             # LeRobot 读回本地 Parquet 时会构建 Arrow 缓存。
             previous_cache = os.environ.get('HF_DATASETS_CACHE')
@@ -41,10 +130,11 @@ def main(argv=None) -> int:
 
                 result = export_dataset(
                     args.inputs,
-                    args.output,
-                    repo_id=args.repo_id,
-                    fps=args.fps,
-                    lerobot_version=args.lerobot_version,
+                    normalized_output,
+                    repo_id=repo_id,
+                    fps=fps,
+                    lerobot_version=lerobot_version,
+                    pose_target=pose_target,
                 )
             finally:
                 if previous_cache is None:
@@ -56,7 +146,8 @@ def main(argv=None) -> int:
         return 130
     except ImportError as error:
         print(
-            f'umi-export：请用 UMI_EXPORT_PYTHON 指定支持 LeRobot {args.lerobot_version} 的 Python：{error}',
+            f'umi-export：当前解释器（{sys.executable}）无法导入 LeRobot {configured.values["lerobot_version"]}：{error}；'
+            '请检查 config/operations/export.yaml 的 python 或环境变量 UMI_EXPORT_PYTHON',
             file=sys.stderr,
         )
         return 1
@@ -67,7 +158,7 @@ def main(argv=None) -> int:
     for path in result.skipped:
         print(f'跳过未发布的 take · {path}')
     print(
-        f'已导出 LeRobot {args.lerobot_version} · {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
+        f'已导出 LeRobot {lerobot_version}（{pose_target}）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
     )
     return 0
 

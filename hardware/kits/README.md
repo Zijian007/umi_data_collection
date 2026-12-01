@@ -11,7 +11,7 @@ arms:
       rear: factory
     gripper:
       tcp: left_tcp_camera.json
-      width: left_width.json
+      tag_distance: ../shared/tag_distance.json
       base_tag:
         id: 2
         size_mm: 10.0
@@ -23,7 +23,7 @@ arms:
       rear: factory
     gripper:
       tcp: right_tcp_camera.json
-      width: right_width.json
+      tag_distance: ../shared/tag_distance.json
       base_tag:
         id: 3
         size_mm: 10.0
@@ -35,7 +35,6 @@ arms:
 | 字段 | 要求 |
 |---|---|
 | `gripper.tcp` | 必填；相机与 TCP 的安装变换 JSON，平移单位为米 |
-| `gripper.width` | 可选；当前安装的像素距离与实际开口毫米数的实测对应关系 JSON |
 | `gripper.tag_distance` | 可选；ID 0/1 黑色外框边长 JSON，用于鱼眼三维标签中心间距 |
 | `gripper.mask` | 可选；自定义遮手 PNG，省略时使用硬件通用遮手图（hardware/grippers/masks/front_hand_mask.png） |
 | `gripper.base_tag` | 可选；poster_vio 用于跨相机约束的固定夹爪基座标签，ID 必须在两手间唯一，尺寸单位为 mm |
@@ -50,15 +49,15 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内，
 尺寸确定所需安装外参。没有有效跨手观测时不创建安装变量。
 
 同一套件的 base tag ID 必须唯一，且不能与场景海报 ID 冲突；默认海报为 12–88，
-示例使用 2/3。已配置宽度或测距时也不能占用 0/1。尺寸为黑框实测边长，白边不计。
+示例使用 2/3。已配置测距时也不能占用 0/1。尺寸为黑框实测边长，白边不计。
 安装变换会在任务图内带先验联合细化，修正量和自身/跨相机残差保存在质量证据中。
 参数与验收边界见 [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)。
 
-左右安装几何相同时，可以共同引用 `../shared/tcp_camera.json`；不同时分别填写。没有实测开口关系时省略 `width`。TCP 格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)，宽度格式与测量方法见[夹爪宽度标定与接入](../../docs/05-任务同步与夹爪测量.md#夹爪宽度标定与接入)。
+左右安装几何相同时，可以共同引用 `../shared/tcp_camera.json`；不同时分别填写。TCP 格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
-只测两个标签中心的实际距离时，可单独配置 `gripper.tag_distance: tag_distance.json`，无需 `gripper.width`。JSON 格式为 `{"tag_sizes_mm": {"0": 6.0, "1": 6.0}}`；数值是每枚标签黑色外框实测边长，单位 mm，不包括外侧白边，两枚可以不同。`kit_001` 和 `kit_002` 当前按用户给定尺寸使用各 6 mm；其他套件须填写各自尺寸。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
+需要测量两枚夹爪标签中心的实际距离时，配置 `gripper.tag_distance: ../shared/tag_distance.json`。JSON 格式为 `{"tag_sizes_mm": {"0": 6.0, "1": 6.0}, "close_threshold_mm": 20.0}`；`tag_sizes_mm` 是每枚标签黑色外框实测边长，单位 mm，不包括外侧白边，两枚可以不同；`close_threshold_mm` 是导出 LeRobot 时将 `tag_distance_mm` 判定为闭合（`<= 阈值` → `1.0`，`> 阈值` → `0.0`）的毫米阈值（必须显式填写正数）。`kit_001` 和 `kit_002` 当前按用户给定尺寸使用各 6 mm、默认阈值 20.0 mm；其他套件须填写各自尺寸与阈值。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 
-运行使用该相机已选定的工作镜头 KB4 内参，输出 `tag_distance_mm`。尺寸文件随运行快照保存并校验哈希，修改尺寸后重跑会重算三维值、复用原始角点缓存。标签中心间距与夹爪接触面开口分别输出；没有开口标定时不生成开合量或闭合状态。
+运行使用该相机已选定的工作镜头 KB4 内参，输出 `tag_distance_mm`。尺寸文件随运行快照保存并校验哈希，修改尺寸后重跑会重算三维值、复用原始角点缓存。标签中心间距与夹爪内侧开口区分输出。
 
 ```text
 hardware/kits/
@@ -66,9 +65,7 @@ hardware/kits/
 │   ├── tcp_camera.json
 │   └── tag_distance.json
 └── kit_001/
-    ├── kit.yaml
-    ├── left_width.json   # 有实测数据时创建
-    └── right_width.json  # 有实测数据时创建
+    └── kit.yaml
 ```
 
 批次在 `collection.yaml` 中声明 `kit: kit_001`。每次 `run` 读取当前套件，在开始计算前解析测量并复制到运行目录 `devices/<序列号>/`，结果记录实际文件的哈希。修改文件后重跑即可，历史运行保留自己的副本。配置变更适用于下一次运行，无需编辑 `.pipeline/manifest.yaml`。

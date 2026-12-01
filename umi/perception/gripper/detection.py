@@ -363,24 +363,6 @@ class MarkerDetector:
                     break
 
 
-class CascadeMarkerDetector(MarkerDetector):
-    """先快速解码；目标缺失时在同一搜索区域执行完整补检。"""
-
-    def __init__(self, roi: tuple[int, int, int, int] | None = None, *, contrast: float = 1.) -> None:
-        super().__init__(roi, fast=True, contrast=contrast)
-        self._fallback = MarkerDetector(contrast=contrast)
-
-    def _detect_region(self, gray: np.ndarray) -> FrameDetection:
-        quick = super()._detect_region(gray)
-        if np.isfinite(quick.distance_px):
-            return quick
-        # 已发现重复目标时保留歧义，不让另一次漏检把它变成有效测量。
-        if quick.has_duplicate_targets:
-            return quick
-        complete = self._fallback._detect_region(gray)
-        return reconcile_detections(quick, complete)
-
-
 def reconcile_detections(quick: FrameDetection, complete: FrameDetection) -> FrameDetection:
     """不同检测轮次的同 ID 位置冲突或同一标签被赋予不同 ID 时，保留歧义。"""
     if quick.has_duplicate_targets:
@@ -473,16 +455,15 @@ def crop_gray(frame: av.VideoFrame, roi: tuple[int, int, int, int],
 class FrameDetector:
     """在原始工作镜头半幅的 ROI 内检测，输出同一半幅的原始像素坐标。"""
 
-    def __init__(self, roi: tuple[int, int, int, int], *, mode: Literal['full', 'fast', 'cascade'] = 'full',
+    def __init__(self, roi: tuple[int, int, int, int], *, mode: Literal['full', 'fast'] = 'full',
                  contrast: float = 1., candidate_limit: int | None = None,
                  inner_black_border: bool = False):
         self.roi = validate_roi(roi)
         left, top, right, bottom = self.roi
         local_roi = (0, 0, right - left, bottom - top)
-        self.detector = (CascadeMarkerDetector(local_roi, contrast=contrast) if mode == 'cascade' else
-                         MarkerDetector(local_roi, fast=mode == 'fast', contrast=contrast,
-                                        candidate_limit=candidate_limit,
-                                        inner_black_border=inner_black_border))
+        self.detector = MarkerDetector(local_roi, fast=mode == 'fast', contrast=contrast,
+                                       candidate_limit=candidate_limit,
+                                       inner_black_border=inner_black_border)
         self.converter = av.video.reformatter.VideoReformatter()
 
     def detect(self, frame: av.VideoFrame) -> FrameDetection:
@@ -498,5 +479,5 @@ def identity() -> dict:
 
 
 def distance_detector_identity() -> dict:
-    """3D 中心距专用检测身份：在原配置之上隔离内黑框检测策略，不影响宽度缓存。"""
+    """3D 中心距专用检测身份：在原配置之上隔离内黑框检测策略。"""
     return dict(identity(), border_mode='inner_black_v1')

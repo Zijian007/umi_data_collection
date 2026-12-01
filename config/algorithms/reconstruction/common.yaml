@@ -156,7 +156,7 @@ segment_engine:
       maximum_leading_imu_s: 5.0  # 开头 IMU 桥接超过此时长时提醒，单位 s；不表示该段实测误差。
       minimum_mapping_fraction: 0.5  # 建图跟踪帧比例低于此值时提醒，0–1；不是逐图定位成功率。
 
-# 独立验收夹爪标签中心距和开口宽度。
+# 独立验收夹爪标签中心距。
 measurements:
   gripper_tags:
     roi_px: [600, 980, 1350, 1250]  # 原始工作镜头半幅 LEFT TOP RIGHT BOTTOM，单位 px；可用 --expert-config 覆盖。
@@ -169,6 +169,3 @@ measurements:
     maximum_center_ambiguity_mm: 2.0  # 平面两解重投影误差相近时，中心距离超过此值则拒绝该测量，单位 mm。
     minimum_valid_fraction: 0.5  # 有效中心距帧的最低比例，(0, 1]。
     maximum_missing_frames: 15  # 允许连续缺失的最大输出帧数；0 不允许缺失。
-  gripper_width:
-    maximum_interpolation_gap_s: 0.2  # 宽度缺口允许插值的最大间隔，单位 s；0 表示不插值。
-    closed_threshold_mm: 3.0  # 判断夹爪闭合的宽度阈值，单位 mm。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -43,24 +44,28 @@ from umi.store.layout import locked
 def run_take(episode: Episode, requested_map: str | None, batch_map: binding.BatchMap | None, *,
              console: Console, options: SceneExecutionOptions | None = None,
              force: bool = False, cores: str = '', dry_run: bool = False, check_recordings: bool = True,
-             parallel_arms: bool = True, show_header: bool = True) -> EpisodeRunResult:
+             parallel_arms: bool = True, show_header: bool = True, verbose: bool = False) -> EpisodeRunResult:
     if options is not None:
         force, cores, dry_run, check_recordings = options.force, options.cores, options.dry_run, options.check_recordings
+        verbose = options.verbose
     task_started = time.monotonic()
     name = episode.root.name
     task_console = console.child(recording=f'{episode.session.root.name}/{name}')
+    # 先记录准备阶段，只有实际创建运行时才把它写入本次审计日志。
+    preparation_log: list[str] = []
+    prepare_console = task_console.child(line_sink=preparation_log.append)
     hands = '双手' if len(episode.expected_arms) > 1 else arm_label(episode.expected_arms[0])
-    if show_header:
-        task_console.write(f'{hands} · {episode.scene.reconstruction_mode}', state='开始')
+    prepare_console.write(f'{hands} · {episode.scene.reconstruction_mode}', state='开始', visible=show_header)
     episode, sync_cache_status, sync_cache_reason = resolve_synchronization(
-        episode, task_console, force=force, dry_run=dry_run)
+        episode, prepare_console, force=force, dry_run=dry_run)
     video_offsets_s = episode.offsets()
     check_report = preflight_recordings(
-        episode, task_console, enabled=check_recordings, dry_run=dry_run)
+        episode, prepare_console, enabled=check_recordings, dry_run=dry_run, verbose=verbose,
+        preparation_log=preparation_log)
 
     with nullcontext() if dry_run else locked(episode.root):
         resolved = resolve_inputs(
-            episode, task_console, map_version=requested_map, batch_map=batch_map, dry_run=dry_run,
+            episode, prepare_console, map_version=requested_map, batch_map=batch_map, dry_run=dry_run,
             cores=cores, force=force, video_offsets_s=video_offsets_s, check_report=check_report,
             synchronization_audit=(sync_cache_status, sync_cache_reason),
         )
@@ -87,7 +92,8 @@ def run_take(episode: Episode, requested_map: str | None, batch_map: binding.Bat
         if episode.scene.reconstruction_mode not in ('auto', 'poster_vio'):
             validate_engines(dict(os.environ))
         return _run_prepared_take(resolved, task_console, cores=cores,
-                                  parallel_arms=parallel_arms, task_started=task_started)
+                                  parallel_arms=parallel_arms, task_started=task_started, verbose=verbose,
+                                  preparation_log=preparation_log)
 
 
 
@@ -134,29 +140,43 @@ def resolve_synchronization(episode, task_console: Console, *, force: bool, dry_
 
 
 def preflight_recordings(episode: Episode, task_console: Console, *, enabled: bool,
-                     dry_run: bool) -> preflight.EpisodeCheckReport | None:
+                         dry_run: bool, verbose: bool = False,
+                         preparation_log: Sequence[str] = ()) -> preflight.EpisodeCheckReport | None:
     """Report recording warnings and reject hard failures before taking the run lock."""
     check_report = None
     if enabled:
         with task_console.heartbeat('检查原片与 IMU'):
             check_report = preflight.check_episode(episode)
         if not check_report.passed:
-            _reject_preflight(episode, check_report, task_console, dry_run=dry_run)
+            _reject_preflight(episode, check_report, task_console, dry_run=dry_run, preparation_log=preparation_log)
         task_console.write('原片检查通过', state='预检')
         for arm, report in check_report.videos.items():
             for check in report.checks:
                 if check.status in ('WARN', 'UNKNOWN'):
-                    hand = '左手' if arm == 'left' else '右手'
-                    message = ('开头静止不足' if check.name == 'initial_static' and check.status == 'WARN'
-                               else check.message)
-                    task_console.write(f'{hand} · {message}', state='提醒')
+                    hand = arm_label(arm)
+                    if check.name == 'initial_static' and check.status == 'WARN':
+                        task_console.write(f'{hand} · 开头静止不足（仅记录，不影响 poster_vio 求解）',
+                                           state='提醒', visible=verbose)
+                    else:
+                        task_console.write(f'{hand} · {check.message}', state='提醒')
     else:
         task_console.write('已跳过原片预检', state='预检')
     return check_report
 
 
 
-def _reject_preflight(episode: Episode, check_report, task_console: Console, *, dry_run: bool):
+def _display_log_path(episode_root: Path, audit_log: Path) -> str:
+    public = episode_root / 'run.log'
+    try:
+        if public.is_file() and public.resolve() == audit_log.resolve():
+            return display_path(public, follow_symlinks=False)
+    except (OSError, RuntimeError):
+        pass
+    return display_path(audit_log)
+
+
+def _reject_preflight(episode: Episode, check_report, task_console: Console, *, dry_run: bool,
+                      preparation_log: Sequence[str] = ()):
     """原片预检未通过：留下预检现场（非预览）后拒绝该任务。"""
     message = '原片检查未通过：' + '；'.join(check_report.reasons)
     if not dry_run:
@@ -168,6 +188,8 @@ def _reject_preflight(episode: Episode, check_report, task_console: Console, *, 
                             preflight=asdict(check_report))
             audit = runs.RunAudit(episode.root, session=episode.session.root.name,
                              input_identity=identity, run_directory=run_dir)
+            for line in preparation_log:
+                audit.write_line(line)
             task_console.child(line_sink=audit.write_line).write(message, state='预检', visible=False)
             audit.event('preflight', status='rejected', reasons=check_report.reasons)
             retained = runs.record_failure(episode, run_dir, message, status='rejected_preflight',
@@ -175,8 +197,8 @@ def _reject_preflight(episode: Episode, check_report, task_console: Console, *, 
             audit.finish('rejected_preflight', error=preflight.RecordingCheckError(message))
             retention.after_task(episode.root)
             task_console.write(
-                f'日志 {display_path(audit.log_path)} · 预检报告 {display_path(retained / "evidence/preflight_report.json")}',
-                state='诊断')
+                f'日志 {_display_log_path(episode.root, audit.directory / "run.log")} · '
+                f'预检报告 {display_path(retained / "evidence/preflight_report.json")}', state='诊断', force_visible=True)
     raise preflight.RecordingCheckError(message)
 
 
@@ -205,7 +227,7 @@ def resolve_inputs(episode: Episode, task_console: Console, *, map_version: str 
         input_identity['reuse_identity'] = result_reuse_identity(episode, input_identity, (mode,))
 
     map_text = (f'地图 {map_manifest["frame_id"]}' if map_manifest is not None else
-                '到达 scene_map 时准备地图' if mode == 'auto' and 'scene_map' in scene.auto_order else '无预建场景地图')
+                '到达 scene_map 时准备地图' if mode == 'auto' and 'scene_map' in scene.auto_order else '无地图模式')
     camera_text = ' · '.join(f'{arm_label(arm)} {camera.serial}' for arm, camera in cameras.items())
     task_console.write(f'{map_text} · 相机 {camera_text}', state='输入就绪')
     return ResolvedInputs(episode=episode, cameras=cameras, map_selection=map_selection,
@@ -216,7 +238,8 @@ def resolve_inputs(episode: Episode, task_console: Console, *, map_version: str 
 
 
 def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores: str,
-                    parallel_arms: bool, task_started: float) -> EpisodeRunResult:
+                      parallel_arms: bool, task_started: float, verbose: bool = False,
+                      preparation_log: Sequence[str] = ()) -> EpisodeRunResult:
     """Freeze assets and run reconstruction while the caller holds the task lock."""
     episode = resolved.episode
     video_offsets_s = resolved.video_offsets_s
@@ -233,6 +256,9 @@ def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores
     cache_audit = _create_cache_audit(episode, resolved.cameras, sync_cache_status, sync_cache_reason)
     audit = runs.RunAudit(episode.root, session=episode.session.root.name,
                      input_identity=resolved.identity, run_directory=run_dir)
+    for line in preparation_log:
+        audit.write_line(line)
+    audit_log = audit.directory / 'run.log'
     run_console = task_console.child(line_sink=audit.write_line, event_sink=audit.event)
     audit.event('stage_started', stage='isolated_run')
     audit.event(
@@ -303,19 +329,25 @@ def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores
             f'{"局部轨迹已发布" if is_local else "轨迹已发布"} · {backend_note} · {format_duration(elapsed_s)}',
             step=(3, 3), state='完成')
         audit.finish('ok', output=result_path)
-        task_console.write(display_path(audit.log_path), state='日志')
+        if verbose or arm_execution.evidence.get('fallback'):
+            task_console.write(_display_log_path(episode.root, audit_log), state='日志',
+                               force_visible=bool(arm_execution.evidence.get('fallback')))
     except KeyboardInterrupt as error:
         failed = selected if selected is not None else active
-        run_console.write(f'处理被用户中断 · 日志 {display_path(audit.log_path)}', state='诊断')
-        runs.record_failure(failed.episode, run_dir, '处理被用户中断',
-                                   identity=failed.identity, status='interrupted', error=error)
+        reason = '处理被用户中断'
+        run_console.write(f'{reason} · 日志 {display_path(audit_log)}', state='诊断', visible=False)
+        runs.record_failure(failed.episode, run_dir, reason, identity=failed.identity, status='interrupted', error=error)
         audit.finish('interrupted', error=error)
+        task_console.write(f'{reason} · 日志 {_display_log_path(episode.root, audit_log)}',
+                           state='诊断', force_visible=True)
         raise
     except Exception as error:
         failed = selected if selected is not None else active
-        run_console.write(f'{error} · 日志 {display_path(audit.log_path)}', state='诊断')
+        run_console.write(f'{error} · 日志 {display_path(audit_log)}', state='诊断', visible=False)
         runs.record_failure(failed.episode, run_dir, str(error), identity=failed.identity, error=error)
         audit.finish('failed', error=error)
+        task_console.write(f'{error} · 日志 {_display_log_path(episode.root, audit_log)}',
+                           state='诊断', force_visible=True)
         raise
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -373,14 +405,12 @@ def write_backend_result(inputs: TaskInputs, result: BackendResult, *, parallel=
 
     arms = tuple(result.trajectories)
     written = daemon_map(write, arms) if parallel else map(write, arms)
-    tracks, width_reports, tag_distance_reports = {}, {}, {}
-    for arm, (track, width, tag_distance) in written:
+    tracks, tag_distance_reports = {}, {}
+    for arm, (track, tag_distance) in written:
         tracks[arm] = track
-        if width is not None:
-            width_reports[arm] = width
         if tag_distance is not None:
             tag_distance_reports[arm] = tag_distance
-    return output.EpisodeOutput(tracks, width_reports, tag_distance_reports, result.coordinates, result.evidence)
+    return output.EpisodeOutput(tracks, tag_distance_reports, result.coordinates, result.evidence)
 
 
 def write_arm_result(inputs: TaskInputs, arm: str, fusion_result: FusedTrajectory, coordinates: OutputCoordinates):
@@ -393,12 +423,11 @@ def write_arm_result(inputs: TaskInputs, arm: str, fusion_result: FusedTrajector
     measured = measurements.measure(episode, arm, recording, video_offset_s, console=inputs.console)
     track = output.write_arm_trajectory(
         recording, fusion_result, video_offset_s, coordinates.frame_id, directory,
-        width=measured.width, tag_distance=measured.tag_distance,
+        tag_distance=measured.tag_distance,
         localization_lenses=scene.localization_lenses(arm) if coordinates.uses_map else ('front',),
     )
     return (
         track,
-        measured.width.report if measured.width is not None else None,
         measured.tag_distance.report if measured.tag_distance is not None else None,
     )
 

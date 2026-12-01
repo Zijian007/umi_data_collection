@@ -597,7 +597,6 @@ class CompactResultTests(unittest.TestCase):
         self.assertNotIn('session', metadata['coordinates'])
         self.assertNotIn('scene', metadata)
         self.assertNotIn('map', metadata)
-        self.assertNotIn('gripper_width', metadata)
         self.assertNotIn('tag_distance', metadata)
         for duplicate in ('frame_id', 'scene_version', 'session', 'synchronization', 'trajectory_code'):
             self.assertNotIn(duplicate, metadata['inputs'])

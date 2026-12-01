@@ -36,8 +36,7 @@ from umi.infra.files import write_yaml
 from umi.infra.terminal import Console
 from umi.perception.video.decode import VideoDecode
 from umi.perception.gripper import sampling
-from umi.perception.gripper import width as gripper_width
-from umi.perception.gripper.detection import CascadeMarkerDetector, FrameDetection, FrameDetector, MarkerDetector, crop_gray
+from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector, crop_gray
 from umi.perception.video.recording import RecordingData, RecordingPaths
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import layout as tag_board
@@ -310,41 +309,6 @@ def bright_markers(positions: tuple[tuple[int, int, int], ...], *, shape=(1200, 
     return gray
 
 
-class CascadeDetectionTests(unittest.TestCase):
-    def test_unique_fast_pair_skips_full_detection_and_preserves_native_coordinates(self):
-        detector = CascadeMarkerDetector((550, 650, 900, 800))
-        detector._fallback._detect_region = Mock(side_effect=AssertionError('unnecessary fallback'))
-        found = detector.detect(bright_markers(((0, 600, 700), (1, 800, 700))))
-        self.assertAlmostEqual(found.distance_px, 200., delta=.3)
-        np.testing.assert_allclose(found.centres[0], [619.5, 719.5], atol=.3)
-        detector._fallback._detect_region.assert_not_called()
-
-    def test_faint_pair_uses_full_fallback_without_reusing_previous_frame(self):
-        detector = CascadeMarkerDetector()
-        detector._fallback._detect_region = Mock(wraps=detector._fallback._detect_region)
-        found = detector.detect(dark_markers((0, 1), size=(20, 12), sigma=.3, positions=(40, 180)))
-        self.assertAlmostEqual(found.distance_px, 140., delta=.4)
-        self.assertEqual(detector._fallback._detect_region.call_count, 1)
-        self.assertFalse(np.isfinite(detector.detect(np.zeros((240, 320), np.uint8)).distance_px))
-
-    def test_duplicate_detected_by_fast_pass_cannot_be_hidden_by_fallback(self):
-        detector = CascadeMarkerDetector()
-        detector._fallback._detect_region = Mock(side_effect=AssertionError('ambiguity must be retained'))
-        found = detector.detect(bright_markers(((0, 100, 100), (0, 200, 100), (1, 300, 100))))
-        self.assertFalse(np.isfinite(found.distance_px))
-        detector._fallback._detect_region.assert_not_called()
-
-    def test_disagreeing_positions_or_ids_between_passes_are_rejected(self):
-        polygon = np.array([[[20., 30.], [40., 30.], [40., 50.], [20., 50.]]], dtype=np.float32)
-        quick = FrameDetection((polygon,), np.array([[0]]), {0: polygon[0].mean(axis=0)})
-        for corners in ((polygon + 50, polygon + 100), (polygon + 100, polygon)):
-            complete = FrameDetection(corners, np.array([[0], [1]]),
-                                      {tag: p[0].mean(axis=0) for tag, p in enumerate(corners)})
-            with self.subTest(corners=corners), patch.object(MarkerDetector, '_detect_region', side_effect=[quick, complete]):
-                found = CascadeMarkerDetector().detect(np.zeros((240, 320), np.uint8))
-                self.assertFalse(np.isfinite(found.distance_px))
-
-
 class MarkerDetectionTests(unittest.TestCase):
     def test_fast_recovers_faint_noisy_tags_without_moving_native_centres(self):
         for brightness, gain in ((.25, 2), (.4, 1)):
@@ -597,7 +561,6 @@ class SharedDecodingTests(unittest.TestCase):
 
     def prepare(self, cache, *, settings=None, queries=None):
         decoder = VideoDecode(self.video)
-        gripper_width.prepare_scan(self.video, cache / 'width', self.digest, decoder=decoder)
         sampled = sampling.SampledDetectionCache(
             self.video, cache, self.digest, self.queries if queries is None else queries, None)
         sampled.load(decoder=decoder)
@@ -611,12 +574,10 @@ class SharedDecodingTests(unittest.TestCase):
             decoder.run()
         self.assertEqual(opened.call_count, 1)
         independent = self.root / 'independent'
-        gripper_width.prepare_scan(self.video, independent / 'width', self.digest)
         reference = sampling.SampledDetectionCache(self.video, independent, self.digest, self.queries, None)
         reference.load()
         poster_detection.cached(self.video, independent / 'poster', self.settings)
         for actual, expected in (
-            (next((cache / 'width').glob('*/detections.npz')), next((independent / 'width').glob('*/detections.npz'))),
             (sampled.directory / 'quick.npz', reference.directory / 'quick.npz'),
             (cache / 'poster/observations.npz', independent / 'poster/observations.npz'),
         ):
@@ -630,10 +591,9 @@ class SharedDecodingTests(unittest.TestCase):
         cache = self.root / 'partial'
         decoder, sampled = self.prepare(cache)
         decoder.run()
-        paths = [next((cache / 'width').glob('*/detections.npz')), sampled.directory / 'quick.npz']
+        paths = [sampled.directory / 'quick.npz']
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
-        with patch.object(gripper_width.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
-                patch.object(sampling.QuickDetection, 'consume', side_effect=AssertionError('quick cache')), \
+        with patch.object(sampling.QuickDetection, 'consume', side_effect=AssertionError('quick cache')), \
                 patch('av.open', wraps=av.open) as opened:
             changed, _ = self.prepare(cache, settings=replace(self.settings, frame_step=3))
             changed.run()
@@ -646,8 +606,7 @@ class SharedDecodingTests(unittest.TestCase):
         cache = self.root / 'partial'
         decoder, original = self.prepare(cache)
         decoder.run()
-        with patch.object(gripper_width.WidthDetection, 'consume', side_effect=AssertionError('width cache')), \
-                patch.object(poster_detection.PosterDetection, 'consume', side_effect=AssertionError('poster cache')), \
+        with patch.object(poster_detection.PosterDetection, 'consume', side_effect=AssertionError('poster cache')), \
                 patch('av.open', wraps=av.open) as opened:
             changed, sampled = self.prepare(cache, queries=self.times[1::2])
             changed.run()
@@ -709,7 +668,7 @@ class SharedDecodingTests(unittest.TestCase):
             scene=SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT,
                                   environment_tag_detection=True,
                                   parameters=load_reconstruction()))
-        prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(width=Path('width.json'), tag_distance=Path('tags.json'))),
+        prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(tag_distance=Path('tags.json'))),
                                    video_times_s=self.queries)
         output = []
         inputs = TaskInputs(episode, {'left': prepared}, {'left': 0.}, batch, None, None,
@@ -741,7 +700,6 @@ class SharedDecodingTests(unittest.TestCase):
         np.testing.assert_array_equal(clipped.native_times_s, full.native_times_s[1:])
         with patch('av.open', side_effect=AssertionError('already prepared')):
             measurements.prepare_detections(episode, 'left', prepared)
-            self.assertIsNotNone(gripper_width.prepare_scan(self.video, cache / 'gripper_width', self.digest))
             sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries, None).load()
             board = tag_board.load(tag_board.DEFAULT_LAYOUT)
             result = poster_detection.cached(self.video, cache / 'environment_tags/left',

@@ -9,7 +9,6 @@ from umi.core.arms import arm_label
 from umi.infra.execution import daemon_map
 from umi.infra.terminal import Console
 from umi.perception.gripper import distance as tag_distance
-from umi.perception.gripper import width
 from umi.perception.video.decode import ScanProgress
 from umi.scene.task.inputs.prepare import TaskInputs
 from umi.store import layout
@@ -133,8 +132,7 @@ def prepare_detection_group(inputs: TaskInputs, arms: tuple[str, ...], *, parall
     expected = {arm: ({'poster'} if scene.environment_tag_detection else set())
                 | ({'gripper'} if 'tag_distance' in inputs.recordings[arm].camera.files else set())
                 for arm in pending}
-    if not scene.environment_tag_detection and not any(
-            {'width', 'tag_distance'} & inputs.recordings[arm].camera.files.keys() for arm in pending):
+    if not scene.environment_tag_detection:
         return [prepare_task_detections(inputs, arm) for arm in arms]
     inputs.console.write(stage + ('（双手并行）' if is_parallel else ''), recording=recording, step=(2, 3))
     with DetectionSummary(inputs.console, recording, pending, expected) as summary:
@@ -163,14 +161,14 @@ def prepare_task_detections(inputs: TaskInputs, arm: str, *, summary: DetectionS
 
 def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording, *, cache_audit=None,
                        summary: DetectionSummary | None = None, console: Console | None = None):
-    """为后端准备海报观测，或提前完成两类夹爪检测的共用解码。"""
+    """为后端准备海报观测，并在启用海报时与夹爪标签测距共用一次原片解码。"""
     active = console or globals()['console']
     hand = arm_label(arm)
     camera, scene = recording.camera, episode.scene
-    if not scene.environment_tag_detection and not {'width', 'tag_distance'} <= camera.files.keys():
+    if not scene.environment_tag_detection:
         if cache_audit is not None:
-            cache_audit.record(stage='gripper_detection', key=f'{arm}:none', path='', status='not_applicable',
-                               reason='本手未配置夹爪宽度、夹爪标签测距或环境标签检测')
+            cache_audit.record(stage='environment_tags', key=f'{arm}:none', path='', status='not_applicable',
+                               reason='环境标签检测开关未开启或场景未配置布局')
         return
     from umi.perception.poster import detection as environment_tags
     from umi.perception.poster import layout as tag_board
@@ -188,11 +186,6 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
         return None
 
     progress = write_progress if summary is None else None
-    if 'width' in camera.files:
-        width.prepare_scan(video, cache / 'gripper_width', digest, decoder=decoder)
-    elif cache_audit is not None:
-        cache_audit.record(stage='gripper_width', key=f'{arm}:none', path='', status='not_applicable',
-                           reason='本手未配置夹爪宽度标定')
     if 'tag_distance' in camera.files:
         full_times = getattr(recording, 'full_video_times_s', None)
         times = recording.video_times_s if full_times is None else full_times

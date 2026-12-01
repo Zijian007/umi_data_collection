@@ -32,8 +32,11 @@ from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
 from umi.calibration.pipeline import runtime as calibration_runtime
 from umi.infra import provenance
+from umi.infra.execution import daemon_map
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.paths import KITS_ROOT, PROJECT_ROOT, python_executable
+from umi.infra.terminal import Console
+from umi.store import retention
 from umi.store import runs as episodes
 from umi.scene import schedule as processing
 from umi.scene import schedule as workflow
@@ -108,6 +111,11 @@ class EntrypointPathTests(unittest.TestCase):
                         check=True, capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.stdout.split('\0')[:-1],
                         ['-m', module, *expected, '--extra', 'two words', *terminal])
+                    if command == 'umi-scene.sh':
+                        legacy = subprocess.run([editable, 'run', *terminal], cwd=folder, env=environment,
+                            check=True, capture_output=True, text=True, timeout=20)
+                        self.assertEqual(legacy.stdout.split('\0')[:-1],
+                            ['-m', module, 'run', *expected, '--extra', 'two words', *terminal])
 
 
 class CalibrationStartupTests(unittest.TestCase):
@@ -232,18 +240,73 @@ class SolverEnvironmentTests(unittest.TestCase):
                 execute.assert_not_called()
 
 
+class TerminalReportingTests(unittest.TestCase):
+    def test_quiet_console_preserves_sinks_and_priority_messages(self):
+        lines, events = [], []
+        console = Console('场景', quiet=True, line_sink=lines.append, event_sink=events.append)
+        child = console.child(recording='take_001')
+        with redirect_stderr(io.StringIO()) as output:
+            child.write('普通阶段', state='进行中')
+            for state in ('回退', '失败', '中断', '错误', '诊断'):
+                child.write(f'提示 {state}', state=state)
+            child.write('完整审计', state='诊断', visible=False)
+            child.write('强制显示', state='日志', visible=False, force_visible=True)
+        self.assertNotIn('普通阶段', output.getvalue())
+        self.assertNotIn('完整审计', output.getvalue())
+        self.assertIn('[take_001][日志] 强制显示', output.getvalue())
+        for state in ('回退', '失败', '中断', '错误', '诊断'):
+            self.assertIn(f'[{state}] 提示 {state}', output.getvalue())
+        self.assertEqual(len(lines), 8)
+        self.assertEqual([event['terminal'] for event in events], lines)
+        self.assertIn('普通阶段', lines[0])
+        self.assertIn('完整审计', lines[-2])
+
+    def test_batch_retention_aggregates_workers_and_prints_warnings_immediately(self):
+        def prune(task, removal, *, used_since):
+            removal.paths.append(task)
+            removal.freed_bytes += 2**20
+            removal.skipped.append(f'{task.name} 清理提醒')
+
+        with patch.object(retention, 'prune_task', side_effect=prune), redirect_stderr(io.StringIO()) as output:
+            with retention.batch_reporting():
+                daemon_map(retention.after_task, [Path('take_001'), Path('take_002')], max_workers=2)
+                self.assertIn('take_001 清理提醒', output.getvalue())
+                self.assertIn('take_002 清理提醒', output.getvalue())
+                self.assertNotIn('共清理', output.getvalue())
+                self.assertNotIn('删除', output.getvalue())
+            self.assertEqual(output.getvalue().count('共清理'), 1)
+            self.assertIn('共清理 2 项', output.getvalue())
+            self.assertIn('释放约 2 MB', output.getvalue())
+
+
 class CommandHelpTests(unittest.TestCase):
     def test_scene_parser_accepts_direct_paths_and_run_alias(self):
         parser = scene_cli.build_parser()
         direct = parser.parse_args(['scenes/test_shelf', '--jobs', '2', '--force'])
         legacy = parser.parse_args(['run', 'scenes/test_shelf', '--jobs', '2', '--force'])
         self.assertEqual(direct, legacy)
+        self.assertFalse(direct.verbose)
+        for flag in ('-v', '--verbose'):
+            self.assertTrue(parser.parse_args(['scenes/test_shelf', flag]).verbose)
+        parsed_export = parser.parse_args([
+            '--export', '--export-output', 'exports/demo', '--export-repo-id', 'local/demo',
+            '--export-fps', '15', '--export-lerobot-version', 'v3.0', '--export-pose-target', 'tcp',
+            'scenes/test_shelf',
+        ])
+        self.assertTrue(parsed_export.export)
+        self.assertEqual(parsed_export.export_output, Path('exports/demo'))
+        self.assertEqual(parsed_export.export_repo_id, 'local/demo')
+        self.assertEqual(parsed_export.export_fps, 15)
+        self.assertEqual(parsed_export.export_lerobot_version, 'v3.0')
+        self.assertEqual(parsed_export.export_pose_target, 'tcp')
         for help_argv in (['--help'], ['run', '--help']):
             with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
                 parser.parse_args(help_argv)
             self.assertEqual(error.exception.code, 0)
-            for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config', '--status', '--show-config',
-                           '--dry-run', '--json'):
+            for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config',
+                           '--export', '--export-output', '--export-repo-id', '--export-fps',
+                           '--export-lerobot-version', '--export-pose-target',
+                           '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
                 self.assertIn(option, output.getvalue())
 
     def test_launcher_header_options_match_argparse(self):
@@ -278,7 +341,7 @@ class CommandHelpTests(unittest.TestCase):
 
     def test_calibration_help_groups_daily_and_maintenance_commands(self):
         daily = ('run', 'verify', 'install', 'devices')
-        tools = ('check', 'recheck', 'retire', 'preview-width', 'detect-width', 'joint')
+        tools = ('check', 'recheck', 'retire', 'joint')
         parser = calibration_cli.build_parser()
         daily_help, maintenance_help = parser.format_help().split('日常操作\n')[1].split('维护与诊断\n')
         self.assertEqual(tuple(line.split()[0] for line in daily_help.splitlines() if line.strip()), daily)

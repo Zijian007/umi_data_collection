@@ -8,10 +8,9 @@ arms:  # 设备绑定表；只写 left / right / 两者；这不是采集使用�
     gripper:  # 必填：夹爪资产；文件路径相对本 kit.yaml，允许 ../shared/ 共享资产，路径须在 hardware/kits/ 内。
       tcp: ../shared/tcp_camera.json  # 必填 .json 相机–TCP 安装变换路径；米制，不可用标签尺寸替代。
       tag_distance: ../shared/tag_distance.json  # 可选 .json ID 0/1 标签实测黑框尺寸，用于中心距；省略不输出中心距，不等于夹爪开口。
-      # 未配置 width：当前没有右手实测的像素距离–开口 mm 关系。
       # 未配置 mask：使用硬件通用遮手图 hardware/grippers/masks/front_hand_mask.png。
       base_tag:  # 右手固定夹爪基座标签。
-        id: 2  # 整数 0–99；左右唯一，需避开场景海报 ID 及宽度/测距保留 ID 0/1。
+        id: 2  # 整数 0–99；左右唯一，需避开场景海报 ID 及测距保留 ID 0/1。
         size_mm: 13.0  # 有限正数，单位 mm；实测黑框边长，不含白边。
         dictionary: DICT_4X4_100  # 当前唯一支持的基座标签字典。
   left:  # 左手设备与夹爪安装；可省略此整项表示套件没有左手。
@@ -22,10 +21,9 @@ arms:  # 设备绑定表；只写 left / right / 两者；这不是采集使用�
     gripper:  # 必填：夹爪资产；文件路径相对本 kit.yaml，允许 ../shared/ 共享资产，路径须在 hardware/kits/ 内。
       tcp: ../shared/tcp_camera.json  # 必填 .json 相机–TCP 安装变换路径；米制，不可用标签尺寸替代。
       tag_distance: ../shared/tag_distance.json  # 可选 .json ID 0/1 标签实测黑框尺寸，用于中心距；省略不输出中心距，不等于夹爪开口。
-      # 未配置 width：当前没有左手实测的像素距离–开口 mm 关系。
       # 未配置 mask：使用硬件通用遮手图 hardware/grippers/masks/front_hand_mask.png。
       base_tag:  # 左手固定夹爪基座标签。
-        id: 3  # 整数 0–99；左右唯一，需避开场景海报 ID 及宽度/测距保留 ID 0/1。
+        id: 3  # 整数 0–99；左右唯一，需避开场景海报 ID 及测距保留 ID 0/1。
         size_mm: 13.0  # 有限正数，单位 mm；实测黑框边长，不含白边。
         dictionary: DICT_4X4_100  # 当前唯一支持的基座标签字典。
 

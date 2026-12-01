@@ -40,7 +40,7 @@ def independent_input(inputs: TaskInputs):
         parameters=scene.parameters,
         options=scene.parameters.backends.poster_independent, directory=inputs.directory,
         detection_cache=layout.metadata(episode.root, 'cache/environment_tags'),
-        detections=inputs.detections, parallel=bool(inputs.arm_cpu_sets),
+        detections=inputs.detections, parallel=bool(inputs.arm_cpu_sets), console=inputs.console,
     )
 
 

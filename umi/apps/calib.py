@@ -33,9 +33,8 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
                 report = effective_report(args, run_request)
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return 0
-        if args.cmd in ('run', 'verify', 'preview-width', 'detect-width'):
-            settings.current('runtime')
         if args.cmd in ('run', 'verify'):
+            settings.current('runtime')
             startup_summary = settings.summary(cores=getattr(args, 'cores', '') or '', workers=getattr(args, 'workers', None), calibration=True)
         if prepare_environment:
             if args.cmd == 'run' and not args.dry_run:
@@ -50,8 +49,6 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
         return 130
     if args.cmd in ('run', 'verify'):
         runtime.console.write(startup_summary)
-    if args.cmd in ('preview-width', 'detect-width'):
-        return _run_gripper_diagnostic(args)
     if args.cmd == 'joint':
         return _run_joint_calibration(args)
     if args.cmd == 'run':
@@ -74,31 +71,6 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
         return runtime.check() or int(bool(problems))
     parser.print_help()
     return 2
-
-
-def _run_gripper_diagnostic(args: argparse.Namespace) -> int:
-    from av.error import FFmpegError
-    from cv2 import error as OpenCVError
-
-    from umi.perception.gripper import default_tag_roi
-    from umi.perception.gripper import video as gripper_video
-
-    try:
-        roi = default_tag_roi() if args.roi is None else args.roi
-        if args.cmd == 'preview-width':
-            result = gripper_video.preview(args.video, args.out, roi=roi, contrast=args.contrast)
-        else:
-            video_output = None if args.no_video else (args.video_out or args.video.with_name(args.video.stem + '_width_detect.mp4'))
-            result = gripper_video.monitor(args.video, roi, hz=args.hz, output=args.out,
-                                 benchmark=args.benchmark, video_output=video_output, contrast=args.contrast)
-    except (OSError, ValueError, RuntimeError, FFmpegError, OpenCVError) as error:
-        runtime.console.write(str(error), state='失败')
-        return 2
-    except KeyboardInterrupt:
-        runtime.console.write('宽度处理已中断', state='中断')
-        return 130
-    print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr if args.cmd == 'detect-width' else sys.stdout)
-    return 0
 
 
 def _run_joint_calibration(args: argparse.Namespace) -> int:
@@ -130,26 +102,6 @@ def build_parser() -> argparse.ArgumentParser:
     joint.add_argument('--cache', type=Path, help='可跨运行复用的板观测缓存目录')
     joint.add_argument('--poster-layout', type=Path, help='本次双板录像对应的海报布局，默认使用项目海报')
     joint.add_argument('--workers', type=int, help='每个板检测任务的工作线程数')
-    width_preview = commands.add_parser('preview-width', description='从 INSV 生成标签框、ID 和像素距离叠加 MP4')
-    width_preview.add_argument('video', type=Path, help='X3 原始 3840×1920 INSV')
-    width_preview.add_argument('--out', type=Path, help='输出 MP4，默认原片旁的 <原名>_width_preview.mp4；已有文件拒绝覆盖')
-    width_preview.add_argument('--roi', type=int, nargs=4,
-                               metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'),
-                               help='工作镜头原始半幅的固定范围；默认读取 reconstruction/common.yaml 的 measurements.gripper_tags.roi_px')
-    width_detection = commands.add_parser('detect-width', description='固定 ROI 无界面检测，默认以 30 Hz 输出 CSV 并保存叠加 MP4')
-    width_detection.add_argument('video', type=Path, help='X3 原始 3840×1920 INSV')
-    width_detection.add_argument('--roi', type=int, nargs=4,
-                                 metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'),
-                                 help='工作镜头原始半幅的固定范围；默认读取 reconstruction/common.yaml 的 measurements.gripper_tags.roi_px')
-    width_detection.add_argument('--hz', type=float, default=30., help='视频时间上的采样频率，须为有限正数，默认 %(default)g Hz；不补帧')
-    width_detection.add_argument('--out', type=Path, help='保存 CSV，默认逐条输出到终端；已有文件拒绝覆盖')
-    video_options = width_detection.add_mutually_exclusive_group()
-    video_options.add_argument('--video-out', type=Path, help='MP4 路径，默认原片旁的 <原名>_width_detect.mp4；已有文件拒绝覆盖，与 --no-video 互斥')
-    video_options.add_argument('--no-video', action='store_true', help='仅输出 CSV，关闭 MP4 编码')
-    width_detection.add_argument('--benchmark', action='store_true', help='不按原速等待，测量包含解码的最大处理频率')
-    for width_command in (width_preview, width_detection):
-        width_command.add_argument('--contrast', type=float, default=1.,
-                                   help='检测区域灰度增益（有限数值且 ≥1），默认 %(default)g；暗光可试 2，预览区域同步增强')
     run_parser = commands.add_parser('run', description=(
         '从 A/B/C/D 四段录像求解、验收并自动对照工厂参数\n'
         '根据 front / rear 目录名选择镜头。默认用 A 求内参，工厂内参模式用 A 验证。'

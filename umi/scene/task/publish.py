@@ -26,7 +26,6 @@ from umi.core.geometry import (
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import write_json
 from umi.perception.gripper.distance import TagDistanceResult
-from umi.perception.gripper.width import SOURCE_NAMES, WidthResult
 from umi.reconstruction.estimation.constraint_quality import position_support
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.store import runs
@@ -59,7 +58,6 @@ class PublicationInputs:
 class EpisodeOutput:
     """各手发布轨迹、测量和实际输出坐标。"""
     tracks: dict[str, ArmTrajectory]
-    width_reports: dict[str, dict]
     tag_distance_reports: dict[str, dict]
     coordinates: OutputCoordinates
     evidence: dict = field(default_factory=dict)
@@ -141,7 +139,6 @@ def publish_episode(resolved: PublicationInputs, *, result: EpisodeOutput,
         elapsed_s=elapsed_s,
         map_path=map_path,
         preflight=preflight,
-        gripper_width=result.width_reports,
         tag_distance=result.tag_distance_reports,
     )
 
@@ -199,7 +196,7 @@ def _published_arm_metadata(metadata: dict) -> dict:
 def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *,
                            common_interval_s: list[float], coordinates: OutputCoordinates, evidence: dict,
                            video_offsets_s: dict[str, float], preflight: dict | None,
-                           gripper_width: dict, tag_distance: dict) -> str:
+                           tag_distance: dict) -> str:
     """Summarize the evidence needed for human review of a published task."""
     local = coordinates.scope == 'local'
     poster_frame = coordinates.scope == 'task_poster'
@@ -295,8 +292,6 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
                 longest = distance['acceptance']['longest_missing_frames']
                 text += f'（未通过测距验收，最长缺失 {longest} 帧）'
             measurements.append(text)
-        if arm in gripper_width:
-            measurements.append(f'开口宽度有效 {gripper_width[arm]["valid_fraction"]:.1%}')
         if measurements:
             lines.append('夹爪测量：' + ' · '.join(measurements))
     accuracy = '轨迹实际误差：未测量。'
@@ -309,7 +304,7 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
 def write_episode_result(episode: Episode, tracks: dict[str, ArmTrajectory], directory: Path, *,
                   common_interval_s: list[float], coordinates: OutputCoordinates, evidence: dict, input_identity: dict,
                   video_offsets_s: dict[str, float], elapsed_s: float, map_path: Path | None, preflight: dict | None,
-                  gripper_width: dict | None = None, tag_distance: dict | None = None) -> None:
+                  tag_distance: dict | None = None) -> None:
     """写任务报告与资产清单，供发布阶段更新结果指针。"""
     local = coordinates.scope == 'local'
     if local and len(tracks) != 1:
@@ -319,7 +314,7 @@ def write_episode_result(episode: Episode, tracks: dict[str, ArmTrajectory], dir
     report = _format_episode_report(
         episode, tracks, common_interval_s=common_interval_s, coordinates=coordinates, evidence=evidence,
         video_offsets_s=video_offsets_s, preflight=preflight,
-        gripper_width=gripper_width or {}, tag_distance=tag_distance or {},
+        tag_distance=tag_distance or {},
     )
     published = runs.stage_result(directory, tuple(tracks), report)
     assets = artifact_identity.artifact_hashes(published, ('report.txt', *tracks, 'bimanual.csv'))
@@ -341,8 +336,6 @@ def write_episode_result(episode: Episode, tracks: dict[str, ArmTrajectory], dir
         tcp_frames={arm: track.tcp_frame for arm, track in tracks.items()},
         arm_results={arm: _published_arm_metadata(track.metadata) for arm, track in tracks.items()},
         evidence_assets=evidence_assets, diagnostics='diagnostics.json', preflight=preflight)
-    if gripper_width:
-        metadata['gripper_width'] = gripper_width
     if tag_distance:
         metadata['tag_distance'] = tag_distance
     if episode.scene.overrides is not None:
@@ -366,7 +359,7 @@ def adopt_attempt(attempt: Path, run_dir: Path) -> None:
 
 def write_arm_trajectory(recording: PreparedRecording, result: FusedTrajectory,
               offset_s: float, frame_id: str, directory: Path,
-              *, width: WidthResult | None = None, tag_distance: TagDistanceResult | None = None,
+              *, tag_distance: TagDistanceResult | None = None,
               localization_lenses: tuple[str, ...] = ('front',)) -> ArmTrajectory:
     directory.mkdir(parents=True, exist_ok=True)
     details = directory / 'details'
@@ -377,7 +370,7 @@ def write_arm_trajectory(recording: PreparedRecording, result: FusedTrajectory,
     tcp_poses = result.T_reference_imu @ imu_from_camera(camera.measurements['front']) @ camera_from_tcp(geometry)
     # The file uses the common video clock. The solve already handled the camera/IMU offset.
     times = recording.video_times_s + offset_s
-    _write_tcp_csv(directory / 'trajectory.csv', recording.video_times_s, times, tcp_poses, width, tag_distance)
+    _write_tcp_csv(directory / 'trajectory.csv', recording.video_times_s, times, tcp_poses, tag_distance)
     support = position_support(recording.video_times_s, result.tracked,
                                result.evidence.get('environment_poster'))
     _write_frame_provenance(details / 'frames.csv', recording, result, times, support)
@@ -390,29 +383,17 @@ def write_arm_trajectory(recording: PreparedRecording, result: FusedTrajectory,
     return ArmTrajectory(times, tcp_poses, frame_id, tcp_frame, metadata)
 
 
-def _write_tcp_csv(path, video_times, times, tcp_poses, width, tag_distance):
+def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
     if tag_distance is not None and (len(tag_distance.samples.times_s) != len(times)
             or not np.allclose(tag_distance.samples.times_s, times, rtol=0, atol=1e-8)):
         raise ValueError('标签间距与轨迹时间轴不一致')
     distance_valid = tag_distance.samples.valid if tag_distance is not None else None
     quaternions = Rotation.from_matrix(tcp_poses[:, :3, :3]).as_quat()
-    if width is not None:
-        width_valid = width.samples.valid
-        close_01 = np.clip(1 - width.samples.width_mm / width.report['calibration']['open_width_mm'], 0, 1)
     with path.open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw']
-                        + (['width_mm', 'close_01', 'closed', 'valid', 'source'] if width is not None else [])
                         + (['tag_distance_mm', 'tag_distance_valid', 'tag_distance_source'] if tag_distance else []))
         for index, timestamp in enumerate(times):
-            opening = []
-            if width is not None:
-                valid = bool(width_valid[index])
-                measured_mm = width.samples.width_mm[index]
-                opening = [f'{measured_mm:.6f}' if valid else '',
-                    f'{close_01[index]:.9f}' if valid else '',
-                    int(measured_mm <= width.closed_threshold_mm) if valid else '',
-                    int(valid), SOURCE_NAMES[int(width.samples.source[index])]]
             distance_columns = []
             if tag_distance is not None:
                 valid = bool(distance_valid[index])
@@ -420,7 +401,7 @@ def _write_tcp_csv(path, video_times, times, tcp_poses, width, tag_distance):
                                     int(valid), str(tag_distance.samples.source[index])]
             writer.writerow([index, f'{video_times[index]:.9f}', f'{timestamp:.9f}',
                 *[f'{value:.6f}' for value in tcp_poses[index, :3, 3]],
-                *[f'{value:.9f}' for value in quaternions[index]], *opening, *distance_columns])
+                *[f'{value:.9f}' for value in quaternions[index]], *distance_columns])
 
 
 def _write_frame_provenance(path, recording, result, times, support):

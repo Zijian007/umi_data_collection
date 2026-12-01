@@ -91,8 +91,6 @@ _ZERO_ALLOWED = frozenset({
     'segment_engine.reporting.warnings.minimum_localized_fraction',
     'segment_engine.reporting.warnings.maximum_leading_imu_s',
     'segment_engine.reporting.warnings.minimum_mapping_fraction',
-    'measurements.gripper_width.maximum_interpolation_gap_s',
-    'measurements.gripper_width.closed_threshold_mm',
     'measurements.gripper_tags.maximum_missing_frames',
     'backends.poster_vio.culling.maximum_rounds',
     'backends.poster_vio.culling.maximum_natural_fraction',

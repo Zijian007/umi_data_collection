@@ -41,7 +41,7 @@ from umi.devices import calibration_assets, registry
 from umi.infra.files import read_yaml, write_yaml
 from umi.perception.orb import settings as orb_settings
 from umi.perception.gripper import distance as tag_distance
-from umi.perception.gripper import detection, width
+from umi.perception.gripper import detection
 from umi.perception.gripper.detection import MarkerDetector
 from umi.perception.video.lens import prepare_mask
 from umi.reconstruction.estimation.models import FusionArtifacts
@@ -430,7 +430,7 @@ class OperationalSettingsTests(unittest.TestCase):
         environment = patch.dict(os.environ, dict(os.environ))
         environment.start()
         self.addCleanup(environment.stop)
-        for name in (settings.SNAPSHOT_ENV, 'UMI_OPENCV_THREADS'):
+        for name in (settings.SNAPSHOT_ENV, 'UMI_OPENCV_THREADS', 'UMI_EXPORT_PYTHON', '_UMI_CALLER_PYTHON3'):
             os.environ.pop(name, None)
         settings.current.cache_clear()
         self.addCleanup(settings.current.cache_clear)
@@ -461,6 +461,23 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(configured.values['port'], 0)
         self.assertEqual(configured.origins['port'], 'command_line:--port')
         self.assertEqual(self.defaults['viewer']['port'], 9092)
+        export_defaults = settings.load('export', environment={})
+        self.assertEqual(export_defaults.values['output_root'], 'exports')
+        self.assertEqual(export_defaults.values['repo_id_namespace'], 'local')
+        self.assertEqual(export_defaults.values['fps'], 30)
+        self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
+        self.assertEqual(export_defaults.values['pose_target'], 'g2_flange')
+        overridden_export = settings.load('export', environment={'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'})
+        self.assertEqual(overridden_export.values['python'], '/opt/lerobot/bin/python')
+        self.assertEqual(overridden_export.origins['python'], 'environment:UMI_EXPORT_PYTHON')
+        self.overlay('export', python='')
+        empty_python = settings.load('export', environment={})
+        self.assertEqual(empty_python.values['python'], '')
+        self.assertEqual(settings.resolve_export_python('', fallback_python='/tmp/caller/python3'), '/tmp/caller/python3')
+        self.assertEqual(
+            settings.resolve_export_python('../openpi/.venv/bin/python'),
+            os.path.normpath(str(settings.PROJECT_ROOT / '../openpi/.venv/bin/python')),
+        )
 
     def test_invalid_fields_types_ranges_duplicates_and_relations(self):
         cases = [('runtime', {'decode_threads': True}), ('runtime', {'decode_threads': 0}),
@@ -468,7 +485,10 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('runtime', {'unknown': 2}), ('viewer', {'port': 65536}),
                  ('viewer', {'preview_workers': 3, 'preview_pending': 2}),
                  ('viewer', {'preview_width': 721}), ('viewer', {'map_max_points': 50001}),
-                 ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')})]
+                 ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')}),
+                 ('export', {'fps': 0}), ('export', {'lerobot_version': 'v1.0'}),
+                 ('export', {'pose_target': 'other'}), ('export', {'output_root': ''}),
+                 ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '})]
         for kind, overlay in cases:
             with self.subTest(kind=kind, overlay=overlay):
                 self.overlay(kind, **overlay)
@@ -505,10 +525,30 @@ class OperationalSettingsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '--cores'):
                 settings.execution_report(cores='40-42')
 
+    def test_dual_arm_mode_label_distinguishes_multijob_and_low_cpu(self):
+        self.overlay('runtime', arm_min_cpus=3)
+        cases = (
+            (1, '0-5', True, '单任务内双手并行'),
+            (4, '0-15', False, '单任务内顺序处理左右手'),
+            (1, '0-3', False, 'CPU 不足，单任务内顺序处理左右手'),
+        )
+        with patch.object(settings.os, 'sched_getaffinity', return_value=set(range(16))):
+            for jobs, cores, eligible, expected in cases:
+                with self.subTest(jobs=jobs, cores=cores):
+                    resources = settings.execution_report(cores=cores, jobs=jobs)['resources']
+                    self.assertIs(resources['dual_arm_eligible'], eligible)
+                    self.assertEqual(settings.dual_arm_mode_label(resources), expected)
+                    summary = settings.summary(cores=cores, jobs=jobs)
+                    self.assertIn(f'任务并发 {jobs}', summary)
+                    self.assertIn(expected, summary)
+                    if jobs > 1:
+                        self.assertNotIn('不足', summary)
+                        self.assertNotIn('不满足', summary)
+
     def test_runtime_changes_reuse_detection_but_detection_changes_invalidate_final_inputs(self):
-        original = [function() for function in (detection.identity, width.identity, tag_distance.identity)]
+        original = [function() for function in (detection.identity, tag_distance.identity)]
         self.overlay('runtime', decode_threads=2, slam_timeout_base_s=900)
-        self.assertEqual(original, [function() for function in (detection.identity, width.identity, tag_distance.identity)])
+        self.assertEqual(original, [function() for function in (detection.identity, tag_distance.identity)])
 
         document = read_yaml(reconstruction_config.COMMON_PATH)
         document['measurements']['gripper_tags'].update(candidate_limit=48, full_search_interval=10)
@@ -517,17 +557,14 @@ class OperationalSettingsTests(unittest.TestCase):
         with patch.object(reconstruction_config, 'COMMON_PATH', common_override):
             reconstruction_config.clear_caches()
             self.addCleanup(reconstruction_config.clear_caches)
-            for before, function in zip(original, (detection.identity, width.identity, tag_distance.identity)):
+            for before, function in zip(original, (detection.identity, tag_distance.identity)):
                 self.assertNotEqual(before, function())
             detector = MarkerDetector()
             self.assertEqual(detector._candidate_limit, 48)
             self.assertEqual(detector._full_search_interval, 10)
         reconstruction_config.clear_caches()
 
-    def test_gripper_roi_default_is_shared_by_scene_width_commands_and_detection(self):
-        from umi.apps import calib
-        from umi.perception.gripper import video as gripper_video
-
+    def test_gripper_roi_default_is_shared_by_scene_and_detection(self):
         roi = (620, 990, 1330, 1240)
         prior_identity = detection.identity()
         document = read_yaml(reconstruction_config.COMMON_PATH)
@@ -546,13 +583,6 @@ class OperationalSettingsTests(unittest.TestCase):
             )
             self.assertNotEqual(detection.identity(), prior_identity)
             self.assertEqual(detection.identity()['default_roi_px'], list(roi))
-            for command, function in (('preview-width', 'preview'), ('detect-width', 'monitor')):
-                with self.subTest(command=command), patch.object(gripper_video, function, return_value={}) as called, \
-                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    for value, extra in ((roi, []), ([5, 6, 7, 8], ['--roi', '5', '6', '7', '8'])):
-                        self.assertEqual(calib.main([command, 'recording.insv', *extra]), 0)
-                        selected_roi = called.call_args.kwargs['roi'] if function == 'preview' else called.call_args.args[1]
-                        self.assertEqual(selected_roi, value)
         reconstruction_config.clear_caches()
 
     def test_viewer_content_changes_invalidate_only_related_artifacts(self):
@@ -646,12 +676,14 @@ class CollectionDefaultsTests(unittest.TestCase):
             write_yaml(path, dict(sync=dict(mode='assumed_simultaneous', algorithm='kiwi'),
                                   map=dict(layout='shared', reference_arm='right'),
                                   backend=dict(mode='poster_vio', auto_order=['poster_vio', 'scene_map'],
-                                               poster_vio=dict(base_tag=False))))
+                                               poster_vio=dict(base_tag=False),
+                                               edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5))))
             config = collection_schema.load_defaults(path)
         self.assertEqual(config.values, dict(audio_sync=dict(enabled=False, algorithm='kiwi'),
                                              map=dict(layout='shared', reference_arm='right'),
                                              backend=dict(mode='poster_vio', auto_order=('poster_vio', 'scene_map'),
-                                                          base_tag_enabled=False)))
+                                                          base_tag_enabled=False,
+                                                          edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5))))
 
     def test_invalid_missing_and_out_of_scope_fields_are_rejected(self):
         default = read_yaml(collection_schema.DEFAULT_COLLECTION_PATH)
@@ -670,6 +702,8 @@ class CollectionDefaultsTests(unittest.TestCase):
                 (('backend', 'poster_vio', 'base_tag'), 1),
                 (('backend', 'poster_vio', 'base_tag'), {'enabled': True}),
                 (('backend', 'poster_vio', 'robust_inertial_seed'), True),
+                (('backend', 'edge_trim', 'enabled'), 'yes'),
+                (('backend', 'edge_trim', 'minimum_missing_duration_s'), 0),
                 (('backend', 'scene_map'), {}),
                 (('kit',), 'kit_001'),
                 (('tasks',), {}),
@@ -682,7 +716,9 @@ class CollectionDefaultsTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 validate_collection_defaults(document)
         for path in (('sync',), ('sync', 'mode'), ('sync', 'algorithm'), ('map', 'layout'), ('backend', 'mode'),
-                     ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag')):
+                     ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag'),
+                     ('backend', 'edge_trim'), ('backend', 'edge_trim', 'enabled'),
+                     ('backend', 'edge_trim', 'minimum_missing_duration_s')):
             document = deepcopy(default)
             section = document
             for key in path[:-1]:
@@ -717,6 +753,36 @@ class CollectionSchemaTests(unittest.TestCase):
         self.assertEqual(overridden['reconstruction']['backend'], 'auto')
         self.assertEqual(overridden['scene']['layout'], 'shared')
         self.assertEqual(overridden['scene']['map_reference_arm'], 'right')
+
+    def test_edge_trim_inherits_defaults_and_honors_batch_and_task_overrides(self):
+        with TemporaryDirectory() as directory:
+            options = defaults_document()
+            options['backend']['edge_trim'] = dict(enabled=True, minimum_missing_duration_s=1.5)
+            with patched_defaults(directory, options):
+                document = dict(kit='kit', arms=['left'], mapping={})
+                inherited = normalize_collection(document)
+                disabled = normalize_collection({**document, 'backend': {'edge_trim': {'enabled': False}}})
+                task_override = normalize_collection({
+                    **document,
+                    'tasks': {'take_001': {'backend': {'edge_trim': {'enabled': False}}}},
+                })
+                self.assertEqual(inherited['reconstruction']['poster_edge_trim'],
+                                 dict(enabled=True, minimum_missing_duration_s=1.5))
+                self.assertEqual(disabled['reconstruction']['poster_edge_trim'], dict(enabled=False))
+                self.assertEqual(task_override['tasks']['take_001']['reconstruction']['poster_edge_trim'],
+                                 dict(enabled=False))
+
+                options['backend']['edge_trim'] = dict(enabled=False, minimum_missing_duration_s=2.2)
+            with patched_defaults(directory, options):
+                from umi.config.collection_schema import apply_backend_options
+                from umi.scene.models import Scene
+                from umi.config.reconstruction import load_reconstruction
+
+                enabled_batch = normalize_collection({**document, 'backend': {'edge_trim': {'enabled': True}}})
+                scene = Scene(Path(directory) / 'collection.yaml', 'batch', 'auto', 'left',
+                              {}, {}, load_reconstruction())
+                applied = apply_backend_options(scene, enabled_batch['reconstruction'])
+                self.assertEqual(applied.recording_trim, dict(enabled=True, minimum_missing_duration_s=2.2))
 
     def test_normalizes_map_poster_reconstruction_and_task_override(self):
         document = self.base()

@@ -9,6 +9,7 @@ from umi.config import audio_sync as sync_config
 from umi.config import reconstruction
 from umi.config.collection_schema import (
     collection_declaration,
+    edge_trim_defaults,
     normalize_collection,
     task_modes,
     uses_edge_trim,
@@ -40,6 +41,7 @@ def _backend_report(scene) -> dict:
     setting_values = parameters.record()
     map_uses_poster = scene.scene_map_poster_constraint_enabled
     trim = scene.recording_trim
+    default_trim = edge_trim_defaults()
 
     def option(path):
         value = setting_values
@@ -56,8 +58,9 @@ def _backend_report(scene) -> dict:
                         maximum_observation_gap_s=parameters.backends.poster_vio.maximum_observation_gap_s),
         poster_independent=dict(maximum_position_support_gap_s=parameters.backends.poster_independent.maximum_position_support_gap_s,
                                 maximum_gravity_difference_deg=parameters.backends.poster_independent.maximum_gravity_difference_deg),
-        edge_trim=dict(enabled=trim.get('enabled', False),
-                       minimum_missing_duration_s=trim.get('minimum_missing_duration_s', 1.0),
+        edge_trim=dict(enabled=trim.get('enabled', default_trim['enabled']),
+                       minimum_missing_duration_s=trim.get('minimum_missing_duration_s',
+                                                           default_trim['minimum_missing_duration_s']),
                        scene_map_applies=uses_edge_trim(scene, 'scene_map')),
     )
 
@@ -112,6 +115,7 @@ def _report_targets(paths: list[Path]) -> list[Path]:
 
 # collection.yaml 省略时取 config/collection_defaults.yaml 的字段；任务级同名声明也算显式声明。
 DEFAULTABLE_FIELDS = (('backend', 'mode'), ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag'),
+                      ('backend', 'edge_trim', 'enabled'), ('backend', 'edge_trim', 'minimum_missing_duration_s'),
                       ('map', 'layout'), ('map', 'reference_arm'), ('sync', 'mode'), ('sync', 'algorithm'))
 
 
@@ -124,6 +128,7 @@ def _declares(document, path: tuple[str, ...]) -> bool:
 
 
 def _project_defaults_used(document: dict | None, task: str | None, *, auto_enabled: bool,
+                           edge_trim_enabled: bool = False,
                            cli_backend: str | None = None) -> list[str]:
     if document is None:
         return []
@@ -132,9 +137,13 @@ def _project_defaults_used(document: dict | None, task: str | None, *, auto_enab
     task_paths = {('backend', 'mode'): ('backend', 'mode'),
                   ('backend', 'auto_order'): ('backend', 'auto_order'),
                   ('backend', 'poster_vio', 'base_tag'): ('backend', 'poster_vio', 'base_tag'),
+                  ('backend', 'edge_trim', 'enabled'): ('backend', 'edge_trim', 'enabled'),
+                  ('backend', 'edge_trim', 'minimum_missing_duration_s'): (
+                      'backend', 'edge_trim', 'minimum_missing_duration_s'),
                   ('sync', 'mode'): ('sync',)}
     return ['.'.join(path) for path in DEFAULTABLE_FIELDS
             if (auto_enabled or path != ('backend', 'auto_order'))
+            and (edge_trim_enabled or path != ('backend', 'edge_trim', 'minimum_missing_duration_s'))
             and not (cli_backend is not None and path[0] == 'backend' and path[:2] in (('backend', 'mode'), ('backend', 'auto_order')))
             and not _declares(document, path)
             and not (path in task_paths and _declares(task_document, task_paths[path]))]
@@ -242,6 +251,7 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
                 document,
                 task_root.name if task_root else None,
                 auto_enabled=scene.reconstruction_mode == 'auto',
+                edge_trim_enabled=bool(scene.recording_trim.get('enabled', edge_trim_defaults()['enabled'])),
                 cli_backend=overrides.backend if overrides else None,
             ),
             changed_from_defaults=_changed_values(effective_tree, default_tree),

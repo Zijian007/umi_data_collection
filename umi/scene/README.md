@@ -46,7 +46,7 @@ umi/scene/
 
 各批次独立持有 `.pipeline/maps/` 及当前地图指针，任务内部数据集中在同一批次 `.pipeline/tasks/<任务>/`。目录层次为 `hardware/kits/<套件>/kit.yaml` 与 `scenes/<场景>/<批次>/.pipeline/manifest.yaml`，任务位于批次目录下。输入读取校验目录与清单身份一致；查看器从批次清单读取套件身份。
 
-每个套件只有一个 `hardware/kits/<套件>/kit.yaml`；`collection.kit.read_kit()` 读取当前配置，`validate_kit()` 校验当前配置与批次快照的共同结构。处理批次时核对实际测量并把配置保存到 `.pipeline/manifest.yaml`（schema 5），run 每次读取当前配置，记录不反向覆盖 kit.yaml。套件没有独立版本目录或指针文件，相机按前后镜头来源选择当前参数，内部历史身份与地图版本保留用于追溯。夹爪配置包含必填的 gripper.tcp、可选的 gripper.width、gripper.tag_distance 和 gripper.mask，路径相对 kit.yaml；输入入口统一解析测量，计算前复制到运行目录 evidence/devices/<序列号>/，后续直接使用解析值与副本。
+每个套件只有一个 `hardware/kits/<套件>/kit.yaml`；`collection.kit.read_kit()` 读取当前配置，`validate_kit()` 校验当前配置与批次快照的共同结构。处理批次时核对实际测量并把配置保存到 `.pipeline/manifest.yaml`（schema 5），run 每次读取当前配置，记录不反向覆盖 kit.yaml。套件没有独立版本目录或指针文件，相机按前后镜头来源选择当前参数，内部历史身份与地图版本保留用于追溯。夹爪配置包含必填的 gripper.tcp、可选的 gripper.tag_distance、gripper.mask 和 gripper.base_tag，路径相对 kit.yaml；输入入口统一解析测量，计算前复制到运行目录 evidence/devices/<序列号>/，后续直接使用解析值与副本。
 
 场景名称和当前套件 ID 从目录推导，上级场景和批次清单由固定层级确定。生成清单省略空描述、默认模式、空覆盖和未绑定地图；当前套件省略 ID，批次快照仍保存 ID 和标定资产版本。批次快照不复制套件描述。
 
@@ -165,17 +165,15 @@ umi-scene.sh run → schedule.run()
 
 `run.py` 负责锁、地图选择和执行顺序。`output.py` 在所有使用手的轨迹和测量写入成功后，再更新 `results/` 或 `local_results/` 及运行状态。
 
-宽度模块复用 `umi/perception/gripper/detection.py` 的检测器和现有毫米映射；原片像素检测只按原片和检测器缓存，换算、处理策略与固定时间偏移在缓存后应用。宽度资产不进入相机几何身份，另在 inputs.identity.episode_inputs 中记录内容哈希；episode.json 统一保留规范化测量快照和报告，不重复写各手 JSON。宽度数值与 TCP 统一保存在 `trajectory.csv`。参考 [宽度模块](../perception/gripper/README.md)。
+`gripper.tag_distance` 启用独立的夹爪标签中心三维间距，按输出时间点采样并缓存角点，KB4 内参和各夹爪标签实测边长用于位姿解算；结果写入同一 CSV 的 `tag_distance_*` 三列，报告汇入 `episode.json`。尺寸资产不进入地图/相机几何身份，单独进入任务输入指纹；修改边长或质量门限重用角点，重算三维值，缺失不插值填充。环境海报由批次 `poster` 与 `config/algorithms/reconstruction/common.yaml` 中的海报参数管理。
 
-`gripper.tag_distance` 启用独立的夹爪标签中心三维间距。与宽度共用基础检测器，但按输出时间点独立采样、缓存角点，KB4 内参和各夹爪标签实测边长用于位姿解算；结果写入同一 CSV 的 `tag_distance_*` 三列，报告汇入 `episode.json`。尺寸资产不进入地图/相机几何身份，单独进入任务输入指纹；修改边长或质量门限重用角点，重算三维值。该测量不依赖开口锚点，不生成归一化开合量，缺失不插值填充。环境海报由批次 `poster` 与 `config/algorithms/reconstruction/common.yaml` 中的海报参数管理。
-
-`umi/scene/task/inputs/detections.py` 在各手重建前准备海报观测。配置了夹爪宽度或中心距时，未命中的检测共用一次原片顺序解码。只有一种夹爪测量时，由测量步骤按需检测。中心距补检仍按需执行。
+`umi/scene/task/inputs/detections.py` 在各手重建前准备海报观测。启用环境海报且配置了夹爪标签测距时，未命中的检测共用一次原片顺序解码；未启用海报时由测量步骤按需检测。中心距补检仍按需执行。
 
 ## 单手独立回退
 
 `routing.execute()` 在地图不可用或后端返回明确的质量拒绝时继续尝试下一个候选，`poster_vio` 前端无法解码也可触发回退。显式 `scene_map` 的局部回退要求预期手和实际准备录像都恰好为一只手。`local_orb/reconstruct.py` 将冻结的工作镜头标定、已裁切视频、原始 IMU 和完整帧时间表交给 `run_attempts()`。该路径沿用独立模式的尺度和初始化质量门限、重试策略。输入和引擎错误会终止当前任务。
 
-适配器返回 `models.FusedTrajectory`，其 `T_reference_imu` 明确表示声明参考系中的 IMU 位姿。v8 结果中 `coordinates.scope='local'`、唯一 `local:…` `frame_id`、`kind='umi_scene_episode'` 和 `coordinates.source_map=None` 声明局部坐标语义；所有下游读取均须遵守此声明。成功发布到 `local_results`，状态为 `local_ok/local_skipped`，不覆盖 `results`。宽度和标签间距由 `measurements.measure()` 在发布前统一验收，返回 `ArmMeasurements`；查看器支持局部结果且不加载共享地图。
+适配器返回 `models.FusedTrajectory`，其 `T_reference_imu` 明确表示声明参考系中的 IMU 位姿。v8 结果中 `coordinates.scope='local'`、唯一 `local:…` `frame_id`、`kind='umi_scene_episode'` 和 `coordinates.source_map=None` 声明局部坐标语义；所有下游读取均须遵守此声明。成功发布到 `local_results`，状态为 `local_ok/local_skipped`，不覆盖 `results`。标签间距由 `measurements.measure()` 在发布前统一验收，返回 `ArmMeasurements`；查看器支持局部结果且不加载共享地图。
 
 ## 验证
 

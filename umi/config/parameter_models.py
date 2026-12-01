@@ -548,15 +548,8 @@ class GripperTagMeasurementParameters:
 
 
 @dataclass(frozen=True)
-class GripperWidthMeasurementParameters:
-    maximum_interpolation_gap_s: float
-    closed_threshold_mm: float
-
-
-@dataclass(frozen=True)
 class MeasurementParameters:
     gripper_tags: GripperTagMeasurementParameters
-    gripper_width: GripperWidthMeasurementParameters
 
 
 @dataclass(frozen=True)

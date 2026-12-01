@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 
 from umi.devices import calibration_assets, rear_fallback, registry
-from umi.devices.gripper_assets import read_tag_sizes, read_tcp_geometry, read_width_calibration
+from umi.devices.gripper_assets import read_tag_sizes, read_tcp_geometry
 from umi.infra.paths import PROJECT_ROOT
 from umi.infra.provenance import canonical_hash, file_hash
 
@@ -29,7 +29,6 @@ class CalibratedCamera:
     selected: SelectedCalibration
     measurements: dict[str, dict]
     files: dict[str, Path]
-    width_measurement: dict | None = None
     tag_distance_measurement: dict | None = None
     factory_rear: FactoryRearCalibration | None = None
     base_tag: dict | None = None
@@ -48,7 +47,7 @@ class CalibratedCamera:
         return dict(
             serial=self.serial,
             assets={name: digest for name, digest in self.asset_hashes.items()
-                    if name not in ('width', 'tag_distance')},
+                    if name != 'tag_distance'},
             intrinsics_source=self.selected.intrinsics_source,
             calibration_version=self.selected.calibration_id,
         )
@@ -150,10 +149,6 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
     asset_paths = dict(front=assets.camera_json, mask=assets.front_mask)
     if tcp_path is not None:
         asset_paths['tcp'] = tcp_path
-    width_measurement = None
-    if 'width' in gripper:
-        asset_paths['width'] = Path(gripper['width'])
-        width_measurement = read_width_calibration(asset_paths['width'])
     tag_distance_measurement = None
     if 'tag_distance' in gripper:
         asset_paths['tag_distance'] = Path(gripper['tag_distance'])
@@ -184,7 +179,7 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
     if require_poster and 'rear' not in lens_calibrations:
         raise ValueError('启用环境海报融合需要海报布局与本设备可用的环境镜头参数')
     return CalibratedCamera(device_record['serial'], calibration_selection, lens_calibrations, asset_paths,
-                            width_measurement, tag_distance_measurement, factory_rear=factory_rear, base_tag=base_tag)
+                            tag_distance_measurement=tag_distance_measurement, factory_rear=factory_rear, base_tag=base_tag)
 
 
 def snapshot_cameras(cameras: dict[str, CalibratedCamera], directory: Path,

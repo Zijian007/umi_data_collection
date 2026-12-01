@@ -882,7 +882,7 @@ class CheckpointContractTests(unittest.TestCase):
             fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             fake.chmod(0o755)
             (deps/'env.sh').write_text(f'export UMI_PY="{fake}"\n')
-            for command in ('verify', 'preview-width', 'detect-width'):
+            for command in ('verify',):
                 with self.subTest(command=command):
                     result=subprocess.run([str(calibration_runtime.REPO/'umi-calib.sh'),command,'missing.insv'],
                         env=dict(os.environ,UMI_DEPS=str(deps)),capture_output=True,text=True)

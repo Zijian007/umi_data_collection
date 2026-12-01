@@ -8,13 +8,27 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 
-from ruamel.yaml.error import YAMLError
+try:
+    from ruamel.yaml.error import YAMLError
+    from umi.infra.files import read_yaml as _read_yaml
+except ModuleNotFoundError:
+    import yaml
 
-from umi.infra.files import read_yaml
-from umi.infra.paths import CONFIG_ROOT
+    YAMLError = yaml.YAMLError
+
+    def _read_yaml(path: Path) -> dict:
+        with path.open(encoding='utf-8') as stream:
+            document = yaml.safe_load(stream)
+        if not isinstance(document, dict):
+            raise ValueError(f'{path} 需要 YAML 映射（键: 值）；空内容请写 {{}}')
+        return document
+
+from umi.infra.paths import CONFIG_ROOT, PROJECT_ROOT
 
 DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
+_EXPORT_LEROBOT_VERSIONS = ('v2.1', 'v3.0')
+_EXPORT_POSE_TARGETS = ('g2_flange', 'tcp')
 # Schema only: numeric defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
     'runtime': {
@@ -33,6 +47,14 @@ SCHEMA = {
         'frame_quality': (int, 2, 31), 'preview_crf': (int, 0, 63),
         'map_max_points': (int, 1, 50000),
     },
+    'export': {
+        'python': (str, None, None),
+        'output_root': (str, None, None),
+        'repo_id_namespace': (str, None, None),
+        'fps': (int, 1, None),
+        'lerobot_version': (str, None, None),
+        'pose_target': (str, None, None),
+    },
 }
 
 
@@ -47,13 +69,24 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
         raise ValueError(f'{kind} 缺少配置项：{sorted(schema.keys() - values.keys())}')
     for key, value in values.items():
         expected, lower, upper = schema[key]
-        if (type(value) is not expected or expected is str and not value.strip()
+        allow_empty = kind == 'export' and key == 'python'
+        blank_str = expected is str and ((value != '' and not value.strip()) if allow_empty else not value.strip())
+        if (type(value) is not expected or blank_str
                 or lower is not None and value < lower or upper is not None and value > upper):
             raise ValueError(f'{kind}.{key} 无效：{value!r}；类型 {expected.__name__}，范围 {lower}..{upper}')
     if complete and kind == 'viewer' and values['preview_pending'] < values['preview_workers']:
         raise ValueError('viewer.preview_pending 必须 ≥ preview_workers（包含正在运行的任务）')
     if kind == 'viewer' and 'preview_width' in values and values['preview_width'] % 2:
         raise ValueError('viewer.preview_width 必须是偶数（YUV420 编码要求）')
+    if kind == 'export':
+        if 'lerobot_version' in values and values['lerobot_version'] not in _EXPORT_LEROBOT_VERSIONS:
+            raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {_EXPORT_LEROBOT_VERSIONS}')
+        if 'pose_target' in values and values['pose_target'] not in _EXPORT_POSE_TARGETS:
+            raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {_EXPORT_POSE_TARGETS}')
+        if 'repo_id_namespace' in values:
+            namespace = values['repo_id_namespace']
+            if '/' in namespace or any(ch.isspace() for ch in namespace):
+                raise ValueError(f'export.repo_id_namespace 不能包含斜杠或空白字符：{namespace!r}')
 
 
 @dataclass(frozen=True)
@@ -82,7 +115,7 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
     else:
         path = directory / f'{kind}.yaml'
         try:
-            values = read_yaml(path)
+            values = _read_yaml(path)
             _validate(kind, values, complete=True)
         except (OSError, ValueError, YAMLError) as error:
             raise ValueError(f'无法加载配置 {path}：{error}') from error
@@ -94,6 +127,9 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
             except ValueError as error:
                 raise ValueError('UMI_OPENCV_THREADS 必须是正整数') from error
             origins['opencv_threads'] = 'environment:UMI_OPENCV_THREADS'
+        if kind == 'export' and environment.get('UMI_EXPORT_PYTHON'):
+            values['python'] = environment['UMI_EXPORT_PYTHON']
+            origins['python'] = 'environment:UMI_EXPORT_PYTHON'
     if overrides:
         _validate(kind, overrides)
         values.update(overrides)
@@ -101,6 +137,25 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
                         for key in overrides})
     _validate(kind, values, complete=True)
     return Settings(MappingProxyType(values), MappingProxyType(origins), tuple(sources))
+
+
+def resolve_export_python(configured_python: str, *, fallback_python: str | None = None) -> str:
+    """Resolve export.python without dereferencing virtualenv interpreter symlinks."""
+    raw = configured_python.strip()
+    if not raw:
+        return fallback_python or 'python3'
+    if raw.startswith('~/'):
+        return str(Path(raw).expanduser())
+    if '/' in raw and not Path(raw).is_absolute():
+        return os.path.normpath(str(PROJECT_ROOT / raw))
+    return raw
+
+
+def resolve_export_output_root(output_root: str) -> Path:
+    root = Path(output_root).expanduser()
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    return root.resolve()
 
 
 @lru_cache(maxsize=None)
@@ -170,11 +225,20 @@ def execution_report(*, cores: str = '', workers=None, jobs: int = 1, calibratio
             dual_arm_eligible=jobs == 1 and len(cpus) >= 2 * config['arm_min_cpus']))
 
 
+def dual_arm_mode_label(resources: dict) -> str:
+    """说明双手调度方式及其原因。"""
+    if resources['dual_arm_eligible']:
+        return '单任务内双手并行'
+    if resources['jobs'] > 1:
+        return '单任务内顺序处理左右手'
+    return 'CPU 不足，单任务内顺序处理左右手'
+
+
 def summary(*, cores: str = '', workers=None, jobs: int = 1, calibration: bool = False) -> str:
     report = execution_report(cores=cores, workers=workers, jobs=jobs, calibration=calibration)
     resources = report['resources']
     budget = (f'，标定线程预算 {resources["calibration_workers"]}' if calibration else
-              f'，双手并行预算 {"满足" if resources["dual_arm_eligible"] else "不足或多任务串行分手"}')
+              f'，{dual_arm_mode_label(resources)}')
     return ('配置：operations/runtime.yaml'
             + f'；可用 CPU {resources["cpu_count"]}，任务并发 {jobs}，'
             f'解码线程 {resources["decode_threads"]}，OpenCV {resources["opencv_threads"]}'
