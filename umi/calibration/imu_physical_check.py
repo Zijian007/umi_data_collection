@@ -20,7 +20,7 @@
   无合格窗口 → **INSUFFICIENT_QUASI_STATIC_COVERAGE**；输入坏/参数非法/重复 --euroc → **INVALID_INPUT**；输出文件已存在 → **REFUSED_OUTPUT_EXISTS**（不覆盖）。
 - **单一重力方向绝不能称为校准有效**（逐轴 scale/bias 不可分离）；本工具不能替代六姿态静止标定、强平移 B 段重录与独立复测。
 
-用法：python -m umi.calibration.tools.imu_physical_check --calib calibration.json --euroc <root1> [--euroc <root2> ...] --out <dir>
+用法：python -m umi.calibration.imu_physical_check --calib calibration.json --euroc <root1> [--euroc <root2> ...] --out <dir>
       [--window-s 0.5 --gyro-max-dps 2 --acc-std-max 0.05 --min-window-samples 20 --gravity 9.81 --max-gravity-residual 0.3 --distinct-dir-cos 0.95]
 退出码：0 REPORT_ONLY / CONSISTENT_ON_OBSERVED_WINDOWS_NOT_VALIDATED；2 INVALID_INPUT；3 FAIL_PHYSICAL_INCONSISTENCY；4 INSUFFICIENT_QUASI_STATIC_COVERAGE；5 REFUSED_OUTPUT_EXISTS。
 """

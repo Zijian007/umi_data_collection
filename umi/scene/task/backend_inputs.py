@@ -45,7 +45,7 @@ def independent_input(inputs: TaskInputs):
 
 
 def vio_input(inputs: TaskInputs):
-    from umi.reconstruction.backends.poster_vio.inputs.prepare import VioTaskInput
+    from umi.reconstruction.backends.poster_vio.prepare import VioTaskInput
 
     episode = inputs.episode
     scene = episode.scene

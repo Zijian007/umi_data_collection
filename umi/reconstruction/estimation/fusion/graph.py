@@ -23,7 +23,7 @@ from scipy.spatial.transform import Rotation as Rot
 from umi.config import parameter_models
 from umi.core.frame import output_frame_rate
 from umi.reconstruction.estimation.fusion.alignment import AlignmentResult
-from umi.reconstruction.estimation.fusion.data import MapAnchor, MapPlacements, PoseAnchor
+from umi.reconstruction.estimation.fusion.models import MapAnchor, MapPlacements, PoseAnchor
 from umi.reconstruction.estimation.fusion.factors import (
     make_lens_map_residual_factor,
     make_rotation_only_factor,

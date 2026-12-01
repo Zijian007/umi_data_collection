@@ -14,7 +14,7 @@ Basalt calibration.hpp 约定），IMU 不变——因为 basalt_vio 不应用 c
 （sqrt_keypoint_vio.cpp 中该行被注释）。生成 `<bag>.manifest.json` 记录源 sha256、偏移、计数、话题、编码。
 
 若 `rosbags` 不可用：退出码 8 并打印 BLOCKED_FOR_MONO_BAG_CONVERSION（不得宣称一键可跑）。
-用法：python -m umi.calibration.tools.euroc_to_bag --euroc <root> --out <file.bag> [--cam-time-offset-ns 0] [--compression lz4|bz2|none] [--cam-topic /cam0/image_raw] [--imu-topic /imu0]
+用法：python -m umi.calibration.euroc_to_bag --euroc <root> --out <file.bag> [--cam-time-offset-ns 0] [--compression lz4|bz2|none] [--cam-topic /cam0/image_raw] [--imu-topic /imu0]
 默认 LZ4 chunk 压缩（Basalt 内置 rosbag 读取器编译了 roslz4；未压缩 60–90 s×1440² mono 达数 GB）。
 --workers 默认 4；并行读 PNG，预读队列最多为线程数的两倍，按时间顺序串行写入 bag。
 """

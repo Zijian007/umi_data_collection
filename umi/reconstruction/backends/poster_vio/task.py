@@ -28,8 +28,8 @@ from umi.reconstruction.backends.poster_vio.models import (
     validate_problem,
 )
 from umi.reconstruction.backends.poster_vio.solve import solve_joint_poster_imu
-from umi.reconstruction.backends.poster_vio.inputs import assets
-from umi.reconstruction.backends.poster_vio.inputs.prepare import PosterVioRequest, VioTaskInput, prepare_task_inputs
+from umi.reconstruction.backends.poster_vio import assets
+from umi.reconstruction.backends.poster_vio.prepare import PosterVioRequest, VioTaskInput, prepare_task_inputs
 from umi.reconstruction.estimation.constraint_quality import longest_gap, maximum_support_gap
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory

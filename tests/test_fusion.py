@@ -51,7 +51,7 @@ from umi.reconstruction.estimation.fusion.alignment import (
     estimate_lens_alignment,
     sampling_stability,
 )
-from umi.reconstruction.estimation.fusion.data import MapAnchor, MapPlacements
+from umi.reconstruction.estimation.fusion.models import MapAnchor, MapPlacements
 from umi.reconstruction.estimation.inertial import camera_gyro_rotations
 from umi.scene.task import publish as trajectory_writers
 from umi.scene.task.publish import ArmTrajectory

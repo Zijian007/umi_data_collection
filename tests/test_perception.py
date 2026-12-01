@@ -944,8 +944,8 @@ class TagTrimmingTests(unittest.TestCase):
     def test_cropped_vio_features_keep_original_insv_indices(self):
         from test_poster_vio import PosterVioWorkflowTests, vio_input
 
-        from umi.reconstruction.backends.poster_vio.inputs import assets as vio_assets
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import assets as vio_assets
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         fixture = PosterVioWorkflowTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)

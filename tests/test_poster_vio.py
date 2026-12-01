@@ -35,10 +35,10 @@ from umi.reconstruction.backends.poster_vio.observations import quality as obser
 from umi.reconstruction.backends.poster_vio.observations import selection as observation_selection
 from umi.reconstruction.backends.poster_vio.constraints import base_tag as base_tags
 from umi.reconstruction.backends.poster_vio.constraints import graph
-from umi.reconstruction.backends.poster_vio.inputs import assets as vio_assets
-from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
-from umi.reconstruction.backends.poster_vio.inputs.assets import track_cameras
-from umi.reconstruction.backends.poster_vio.inputs.prepare import PosterVioRequest
+from umi.reconstruction.backends.poster_vio import assets as vio_assets
+from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
+from umi.reconstruction.backends.poster_vio.assets import track_cameras
+from umi.reconstruction.backends.poster_vio.prepare import PosterVioRequest
 from umi.reconstruction.backends.poster_vio import task as poster_vio
 from umi.reconstruction.backends.poster_vio import solve as refinement
 from umi.reconstruction.backends.poster_vio.track import (
@@ -2287,7 +2287,7 @@ class CrossCameraBaseTagTests(unittest.TestCase):
 
 class BaseTagWorkflowTests(unittest.TestCase):
     def prepared(self):
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper = PosterVioWorkflowTests('runTest')
         helper.setUp()
         self.addCleanup(helper.doCleanups)
@@ -2405,7 +2405,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
 
     def production_fixture(self, *, pairs=(), self_frames=None, single=False, outside_only=False):
         from umi.perception.poster import geometry
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper = PosterVioWorkflowTests('runTest')
         helper.setUp()
         self.addCleanup(helper.doCleanups)
@@ -2489,7 +2489,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_single_hand_skips_base_detection_and_fitting_with_declared_tag(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(single=True)
         with patch.object(detection, 'cached', side_effect=detect) as detector, \
                 patch.object(base_tags, 'estimate_static_tag_extrinsic') as fit:
@@ -2507,7 +2507,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_self_only_sparse_observations_do_not_fit_or_reject_trajectories(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(self_frames={'left': 1, 'right': 1})
         with patch.object(detection, 'cached', side_effect=detect), \
                 patch.object(base_tags, 'estimate_static_tag_extrinsic') as fit:
@@ -2525,7 +2525,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_one_way_cross_sighting_only_fits_owner_mount(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper, mounts, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'left': 1})
         with patch.object(detection, 'cached', side_effect=detect), \
                 patch.object(base_tags, 'estimate_static_tag_extrinsic',
@@ -2544,7 +2544,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_cross_sighting_outside_overlap_does_not_require_mount(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), outside_only=True,
                                                    self_frames={'left': 1, 'right': 1})
         with patch.object(detection, 'cached', side_effect=detect), \
@@ -2560,7 +2560,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_required_owner_still_needs_sufficient_self_observations(self):
         from unittest.mock import patch
 
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1})
         with patch.object(detection, 'cached', side_effect=detect), \
                 self.assertRaisesRegex(ValueError, 'right.*自身观测'):
@@ -2662,7 +2662,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
         self.assertEqual(decision['base_tag_budgets']['right']['skipped_observations'], 4)
 
     def test_insufficient_self_frames_writes_inputs_failure_and_rejection_detail_includes_base_tag(self):
-        from umi.reconstruction.backends.poster_vio.inputs import prepare as poster_vio_inputs
+        from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
 
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1})
         with patch.object(detection, 'cached', side_effect=detect), \
@@ -2707,7 +2707,7 @@ class BaseTagDetectionTests(unittest.TestCase):
 
     def test_base_tag_detection_disables_roi_double_scan_and_propagates_frame_step(self):
         from umi.perception.poster.detection import DetectionSettings, PosterDetection
-        from umi.reconstruction.backends.poster_vio.inputs import assets as vio_assets_mod
+        from umi.reconstruction.backends.poster_vio import assets as vio_assets_mod
 
         consumer = PosterDetection(DetectionSettings(border_bits=1, frame_step=1, full_frame_every=1, ids=(2,), lens='front'))
         polygon = np.array([[700., 700.], [800., 700.], [800., 800.], [700., 800.]])

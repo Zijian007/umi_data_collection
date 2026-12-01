@@ -47,7 +47,7 @@ from umi.scene.collection import batch as processing_batch
 from umi.scene.collection import ingest
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection import recordings as raw_recordings
-from umi.devices.x3 import metadata
+from umi.devices.x3 import insv_reader as metadata
 from umi.store import layout
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import result_paths
@@ -83,7 +83,8 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
         synchronization={'offsets_s': {'left': 0.0}},
         routing={'requested_mode': 'poster_vio'},
         coordinates={'frame_id': 'poster:abc', 'scope': 'task_poster', 'backend': 'poster_vio',
-                     'axes': 'board_layout', 'units': 'metres', 'source_map': None, 'T_output_map': None},
+                     'axes': 'poster_plane', 'units': 'metres', 'source_map': None,
+                     'T_output_map': None, 'T_output_board': np.eye(4).tolist()},
         inputs={'cameras': {'left': {'serial': 'camera'}},
                 'reconstruction_parameters': {'recording': {'video': {'frame_step': 2}}}},
         arm_results={'left': {
@@ -119,15 +120,15 @@ class ViewerDataTests(unittest.TestCase):
         self.assertEqual(catalog.video_path(key), video)
         self.assertEqual(episode / 'data/left/front.mp4', video)
 
-    def test_read_coordinates_supports_z_up_and_legacy_board_layout(self):
+    def test_read_coordinates_requires_modern_poster_axes_and_transform(self):
         from umi.store.task_results import read_coordinates
 
         episode, _ = _write_scene_episode(self.root / 'results')
         manifest = json.loads((episode / 'data/episode.json').read_text(encoding='utf-8'))
-        # Legacy board_layout without T_output_board stays valid
-        legacy = read_coordinates(manifest)
-        self.assertEqual(legacy.axes, 'board_layout')
-        self.assertIsNone(legacy.T_output_board)
+        manifest['coordinates']['axes'] = 'board_layout'
+        manifest['coordinates'].pop('T_output_board', None)
+        with self.assertRaisesRegex(ValueError, '坐标声明无效'):
+            read_coordinates(manifest)
         # Modern z_up and poster_plane both require valid T_output_board
         for axes_name in ('z_up', 'poster_plane'):
             manifest['coordinates']['axes'] = axes_name
@@ -614,20 +615,6 @@ class CompactResultTests(unittest.TestCase):
         (output / 'left/traj_tcp.txt').write_text('0 0 0 0 0 0 0 1\n')
         self.assertEqual(catalog.scan()['recordings'], [])
 
-    def test_v7_coordinate_results_remain_readable_and_reusable(self):
-        fixture = self.fixture
-        fixture.build_scene()
-        output = fixture.task_root / 'results'
-        self.assertEqual(workflow.run_episode(fixture.episode_path)['status'], 'ok')
-        paths = result_paths(output)
-        current = json.loads(paths.manifest.read_text())
-        write_json(paths.manifest, dict(current, schema_version=7))
-        self.assertEqual(workflow.run_episode(fixture.episode_path)['status'], 'skipped')
-        catalog = RecordingCatalog(paths.published)
-        entry, = catalog.scan()['recordings']
-        self.assertTrue(catalog.load(entry['id'])['times'])
-        self.assertEqual(catalog.map_data(entry['id'])['kind'], 'umi_map_view')
-
     def test_retired_results_are_hidden_and_recomputed(self):
         fixture = self.fixture
         fixture.build_scene()
@@ -635,7 +622,7 @@ class CompactResultTests(unittest.TestCase):
         output = fixture.task_root / 'results'
         paths = result_paths(output)
         manifest = json.loads(paths.manifest.read_text())
-        for version in (3, 4, 5, 6):
+        for version in (3, 4, 5, 6, 7):
             manifest['schema_version'] = version
             with self.assertRaisesRegex(ValueError, '受支持的结果版本'):
                 scene_reference(manifest)
@@ -952,7 +939,8 @@ class RelativeEvaluationTests(unittest.TestCase):
         manifest = dict(kind='umi_scene_episode', schema_version=8, status='ok', scene_name='fixture',
             routing={},
             coordinates=dict(frame_id='poster:fixture', scope='task_poster', backend='poster_vio',
-                             source_map=None, T_output_map=None, axes='board_layout', units='metres'),
+                             source_map=None, T_output_map=None, T_output_board=np.eye(4).tolist(),
+                             axes='poster_plane', units='metres'),
             arms=dict(left='left', right='right'), assets=assets,
             evidence_assets={'diagnostics.json': provenance.file_hash(diagnostics)},
             synchronization=dict(confirmed=confirmed, offsets_s=dict(left=0., right=0.)),

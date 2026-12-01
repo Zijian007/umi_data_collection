@@ -54,6 +54,7 @@ SCHEMA = {
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'pose_target': (str, None, None),
+        'image_size': (int, 2, None),
     },
 }
 
@@ -69,6 +70,8 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
         raise ValueError(f'{kind} 缺少配置项：{sorted(schema.keys() - values.keys())}')
     for key, value in values.items():
         expected, lower, upper = schema[key]
+        if kind == 'export' and key == 'image_size' and value is None:
+            continue
         allow_empty = kind == 'export' and key == 'python'
         blank_str = expected is str and ((value != '' and not value.strip()) if allow_empty else not value.strip())
         if (type(value) is not expected or blank_str
@@ -87,6 +90,8 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             namespace = values['repo_id_namespace']
             if '/' in namespace or any(ch.isspace() for ch in namespace):
                 raise ValueError(f'export.repo_id_namespace 不能包含斜杠或空白字符：{namespace!r}')
+        if 'image_size' in values and values['image_size'] is not None and values['image_size'] % 2:
+            raise ValueError('export.image_size 必须是偶数（YUV420 编码要求）')
 
 
 @dataclass(frozen=True)

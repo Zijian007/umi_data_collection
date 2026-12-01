@@ -12,7 +12,6 @@ from pathlib import Path
 from umi.infra import provenance as artifact_identity
 from umi.store.coordinates import (
     DEFAULT_AXES,
-    LEGACY_POSTER_AXES,
     POSTER_PLANE_AXES,
     MapReference,
     OutputCoordinates,
@@ -23,7 +22,6 @@ from umi.store.coordinates import (
 
 TCP_COLUMNS = ('t_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
 SCENE_RESULT_VERSION = 8
-SCENE_RESULT_VERSIONS = (7, SCENE_RESULT_VERSION)
 _ROUTING_FIELDS = ('attempts', 'fallback', 'front_map_selection', 'recording_trim')
 
 
@@ -170,14 +168,11 @@ def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
             raise ValueError('独立局部结果的坐标声明无效')
         axes = DEFAULT_AXES
     else:
-        if not frame_id.startswith('poster:') or axes not in (POSTER_PLANE_AXES, DEFAULT_AXES, LEGACY_POSTER_AXES):
+        if not frame_id.startswith('poster:') or axes not in (POSTER_PLANE_AXES, DEFAULT_AXES):
             raise ValueError('任务海报坐标声明无效')
-        if axes in (POSTER_PLANE_AXES, DEFAULT_AXES):
-            if board_transform is None:
-                raise ValueError('任务海报坐标声明无效')
-            validate_poster_placement(board_transform)
-        elif board_transform is not None:
-            validate_poster_placement(board_transform)
+        if board_transform is None:
+            raise ValueError('任务海报坐标声明无效')
+        validate_poster_placement(board_transform)
         arms = [manifest['arm_results'][arm]['fusion'] for arm in manifest['arms']]
         fused = [record.get('environment_poster', {}).get('status') == 'fused' for record in arms]
         if source is not None:
@@ -195,7 +190,7 @@ def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
 
 def read_coordinates(manifest: dict) -> OutputCoordinates:
     """读取唯一的场景坐标声明，并核对它与输入摘要中的地图身份一致。"""
-    if manifest.get('schema_version') not in SCENE_RESULT_VERSIONS:
+    if manifest.get('schema_version') != SCENE_RESULT_VERSION:
         raise ValueError('任务清单需要受支持的结果版本')
     return _read_explicit_coordinates(manifest)
 
@@ -219,7 +214,7 @@ def _manifest(directory: Path, manifest: dict | None) -> dict:
             raise ValueError(f'缺少当前格式任务清单：{path}')
         manifest = json.loads(path.read_text(encoding='utf-8'))
     if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') not in SCENE_RESULT_VERSIONS):
+            or manifest.get('schema_version') != SCENE_RESULT_VERSION):
         raise ValueError('任务清单需要受支持的场景结果版本')
     arm = directory.name
     if manifest['arms'].get(arm) != arm or arm not in manifest['arm_results']:
@@ -342,7 +337,7 @@ def published_episode_arms(paths: ResultPaths, manifest: dict) -> dict[str, Path
     """Validate a published scene manifest and locate its arm trajectories."""
     local = manifest.get('status') == 'local_ok'
     if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') not in SCENE_RESULT_VERSIONS
+            or manifest.get('schema_version') != SCENE_RESULT_VERSION
             or manifest.get('status') != ('local_ok' if local else 'ok')
             or not isinstance(manifest.get('arms'), dict) or not manifest['arms']
             or manifest['arms'].keys() - {'left', 'right'}):

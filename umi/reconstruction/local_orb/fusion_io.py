@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 from umi.core.timing import canonical_to_video_seconds, euroc_ns_to_seconds, video_to_canonical_seconds
 from umi.devices.calibration_assets import read_basalt
-from umi.reconstruction.estimation.fusion.data import FusionInputs, FusionOutput, FusionSolution
+from umi.reconstruction.estimation.fusion.models import FusionInputs, FusionOutput, FusionSolution
 from umi.reconstruction.estimation.map_information import camera_covariance
 
 

@@ -24,7 +24,7 @@ from umi.devices.x3.imu_reader import read_imu_and_meta
 from umi.infra.files import write_json
 from umi.infra.provenance import file_hash
 from umi.perception.poster import layout as posters
-from umi.devices.x3.metadata import inspect
+from umi.devices.x3.insv_reader import inspect
 
 
 def _sources(directory, dual):

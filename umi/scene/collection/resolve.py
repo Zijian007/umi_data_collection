@@ -95,7 +95,7 @@ def scene_definition(scene_document: dict, name: str, *, default_mode: str = 'sh
 
 def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[ReconstructionParameters, Path, bool]:
     """解析 scene.tags：布局、检测总开关、建图/尺度/融合开关和融合方法。"""
-    from umi.perception.poster.layout import load, resolve_layout_path
+    from umi.perception.poster.layout import load
     if not isinstance(tags, dict):
         raise ValueError('scene.tags 必须是配置表')
     require_keys(tags, {'enabled', 'layout', 'mapping', 'fusion'}, {'enabled', 'layout'}, 'scene.tags')
@@ -129,7 +129,7 @@ def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[
         'backends.scene_map.poster.tag_fusion_enabled': values['fusion'],
         'backends.scene_map.poster.tag_fusion_method': method,
     })
-    tag_layout = resolve_layout_path(resolve_path(base, tags['layout']))
+    tag_layout = resolve_path(base, tags['layout'])
     load(tag_layout)  # 在创建运行目录或清理旧结果之前验证几何资产。
     return parameters, tag_layout, values['enabled']
 

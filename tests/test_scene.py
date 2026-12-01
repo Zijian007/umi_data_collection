@@ -74,7 +74,6 @@ from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader
-from umi.devices.x3 import metadata as x3_metadata
 from umi.scene.task.inputs import sync as synchronization
 from umi.scene.task.inputs import preflight as recording_checks
 from umi.scene.task.inputs.prepare import select_camera
@@ -1484,7 +1483,7 @@ class RecordingImportTests(unittest.TestCase):
             managed = root / 'recordings'
             destination = managed / 'market/20261025_001/take_001/left'
             with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
-                metadata = x3_metadata.inspect(video)
+                metadata = insv_reader.inspect(video)
                 imported = raw_recordings.import_video(video, destination, metadata=metadata)
                 self.assertEqual(imported.parent.name, 'left')
                 self.assertEqual(imported.name, video.name)
@@ -1492,7 +1491,7 @@ class RecordingImportTests(unittest.TestCase):
                 self.assertEqual(raw_recordings.import_video(imported, destination, metadata=metadata), imported)
                 video.write_bytes(b'different')
                 with self.assertRaisesRegex(ValueError, '同名录像'):
-                    raw_recordings.import_video(video, destination, metadata=x3_metadata.inspect(video))
+                    raw_recordings.import_video(video, destination, metadata=insv_reader.inspect(video))
                 self.assertEqual(imported.read_bytes(), b'original')
                 self.assertFalse(list(imported.parent.glob('.import-*')))
 
@@ -1958,7 +1957,7 @@ class SceneSyncTests(unittest.TestCase):
         self.enterContext(patch.object(kit, 'KITS', self.root / 'kits'))
         write_yaml(kit.KITS / 'rig/kit.yaml', dict(arms={arm: dict(serial=arm) for arm in self.recordings}))
         self.enterContext(patch.object(registry, 'read_insv_serial', side_effect=lambda path: path.read_text()))
-        self.enterContext(patch.object(x3_metadata, 'video_duration_s', return_value=4.))
+        self.enterContext(patch.object(insv_reader, 'video_duration_s', return_value=4.))
         self.estimate = self.enterContext(patch.object(synchronization, 'estimate_offset_from_files',
                                                       return_value=ESTIMATE))
         self.pcm = {path: np.zeros(4) for path in self.recordings.values()}
@@ -2109,7 +2108,7 @@ class SceneSyncWorkflowTests(unittest.TestCase):
         config['sync'] = dict(algorithm='kiwi')
         write_yaml(batch_config, config)
         with patch.object(landmark_audio.RecordingPair, 'read') as read, \
-             patch.object(x3_metadata, 'video_duration_s', return_value=8.), redirect_stdout(io.StringIO()):
+             patch.object(insv_reader, 'video_duration_s', return_value=8.), redirect_stdout(io.StringIO()):
             estimate = read.return_value.estimate
             estimate.return_value = replace(KIWI_ESTIMATE, other_started_later_s=.25)
             fixture.build_scene()

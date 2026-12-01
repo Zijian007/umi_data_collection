@@ -38,6 +38,7 @@ def encode_arm_video_and_stats(
     *,
     fps: int,
     threads: int = 2,
+    image_size: int | None = None,
 ) -> dict[str, np.ndarray]:
     """从原视频按帧映射流式直编 H.264 MP4，并按 LeRobot 规则抽取帧计算通道统计量。"""
     import av
@@ -48,7 +49,7 @@ def encode_arm_video_and_stats(
     for pos, frame_idx in enumerate(sampled_indices):
         positions_by_index.setdefault(frame_idx, []).append(pos)
 
-    height, width, _ = recording.image_shape
+    height, width = (image_size, image_size) if image_size is not None else recording.image_shape[:2]
     sampled_array: np.ndarray | None = None
 
     av.logging.set_level(av.logging.ERROR)
@@ -70,7 +71,7 @@ def encode_arm_video_and_stats(
             stream.pix_fmt = VIDEO_PIX_FMT
             stream.time_base = Fraction(1, fps)
 
-            for frame_idx, rgb in enumerate(selected_frames(src, recording, rows)):
+            for frame_idx, rgb in enumerate(selected_frames(src, recording, rows, image_size=image_size)):
                 video_frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
                 video_frame.pts = frame_idx
                 for packet in stream.encode(video_frame):
@@ -112,6 +113,7 @@ def prepare_v21_episode(
     video_targets: dict[str, Path],
     camera_keys: dict[str, str],
     encoder_threads: int,
+    image_size: int | None = None,
 ) -> tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]:
     """在独立 worker 中加载轨迹、直编 H.264 视频并计算视频统计量。"""
     try:
@@ -124,6 +126,7 @@ def prepare_v21_episode(
                 video_targets[arm],
                 fps=fps,
                 threads=encoder_threads,
+                image_size=image_size,
             )
         return (
             index,

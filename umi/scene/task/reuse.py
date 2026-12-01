@@ -14,7 +14,7 @@ from umi.scene.maps.epochs import map_epoch_identity
 from umi.scene.task.publish import PublicationInputs
 from umi.store import layout, retention, runs
 from umi.store.task_results import (
-    SCENE_RESULT_VERSIONS,
+    SCENE_RESULT_VERSION,
     quality_summary,
     read_result,
     result_paths,
@@ -247,7 +247,7 @@ def reuse_episode(episode: Episode, input_identity: dict, *, force: bool, identi
         if not paths.manifest.is_file():
             continue
         old = read_result(paths)
-        if (old.get('schema_version') not in SCENE_RESULT_VERSIONS or old.get('kind') != 'umi_scene_episode'
+        if (old.get('schema_version') != SCENE_RESULT_VERSION or old.get('kind') != 'umi_scene_episode'
                 or old.get('status') != result_status):
             continue
         stored = stored_reuse_identity(old.get('inputs') or {})

@@ -9,19 +9,6 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-def read_tum(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """读取 TUM 轨迹的秒时间戳、位置和 xyzw 四元数。"""
-    import numpy as np
-
-    rows = [
-        list(map(float, line.split()))
-        for line in path.read_text(encoding='utf-8').splitlines()
-        if line.strip() and not line.startswith('#')
-    ]
-    trajectory = np.array(rows)
-    return trajectory[:, 0], trajectory[:, 1:4], trajectory[:, 4:8]
-
-
 def write_tum(
     path: Path, times_s: np.ndarray, positions: np.ndarray, quaternions_xyzw: np.ndarray, header: str
 ) -> None:

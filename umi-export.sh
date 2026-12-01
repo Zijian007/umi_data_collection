@@ -2,12 +2,13 @@
 # 导出 LeRobot 数据集。默认值在 config/operations/export.yaml，环境变量 UMI_EXPORT_PYTHON 可单次覆盖解释器。
 set -euo pipefail
 
-INPUTS=()           # 如 ("scenes/my scene/batch_001")
+INPUTS=("/home/zijianwang/umi_data_collection/scenes/test_basket")           # 如 ("scenes/my scene/batch_001")
 OUTPUT_DIR=""       # 留空按 export.yaml 默认导到 exports/<场景>_<批次>
 REPO_ID=""          # 留空默认 <repo_id_namespace>/<目录名>（如 local/my_scene_batch_001）
 FPS=""              # 留空使用 config/operations/export.yaml 的 fps
 LEROBOT_VERSION=""  # 留空使用 config/operations/export.yaml 的 lerobot_version
 POSE_TARGET=""      # 留空使用 config/operations/export.yaml 的 pose_target
+IMAGE_SIZE=""       # 留空使用 config/operations/export.yaml 的 image_size（偶数边长，如 224）
 EXTRA_ARGS=()
 
 # umi-export.sh：将已发布的双手轨迹和视频导出到本地 LeRobot 数据集。
@@ -23,6 +24,7 @@ EXTRA_ARGS=()
 #   --fps N                导出帧率，正整数（默认读 config/operations/export.yaml）
 #   --lerobot-version VER  目标 LeRobot 数据集格式版本（v2.1 / v3.0，默认读 config/operations/export.yaml）
 #   --pose-target TARGET   导出位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（原始夹爪 TCP）
+#   --image-size N         可选导出视频正方形边长，大于 0 的偶数（默认读 config/operations/export.yaml）
 #   --show-config          只输出生效导出配置 JSON 并退出
 #   -h, --help             显示完整帮助
 #
@@ -41,6 +43,7 @@ if [[ -n $REPO_ID ]]; then args+=(--repo-id "$REPO_ID"); fi
 if [[ -n $FPS ]]; then args+=(--fps "$FPS"); fi
 if [[ -n $LEROBOT_VERSION ]]; then args+=(--lerobot-version "$LEROBOT_VERSION"); fi
 if [[ -n $POSE_TARGET ]]; then args+=(--pose-target "$POSE_TARGET"); fi
+if [[ -n $IMAGE_SIZE ]]; then args+=(--image-size "$IMAGE_SIZE"); fi
 
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
 PROJECT_ROOT=${SCRIPT_PATH%/*}

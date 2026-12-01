@@ -226,16 +226,6 @@ def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable
     return candidates, raw_poses, raw_group_lens
 
 
-def _frame_pnp_hypotheses(local_points, local_pixels, rays, usable, model, parameters,
-                          solve_candidates, reuse_rays, *, cull_limit: float, minimum_seed_tags: int = 2) -> list[tuple]:
-    """为单帧生成整板与标签对 PnP 假设，并用一次向量化 KB4 重投影筛选严格多数共识候选。"""
-    groups = _build_hypothesis_groups(np.flatnonzero(usable), parameters, minimum_seed_tags=minimum_seed_tags)
-    candidates, _, _ = _evaluate_hypothesis_groups(
-        groups, local_points, local_pixels, rays, usable, model, parameters,
-        solve_candidates, reuse_rays, cull_limit=cull_limit, minimum_seed_tags=minimum_seed_tags)
-    return candidates
-
-
 def _select_frame_consensus(candidates, errors, max_rotation_step_deg,
                             local_points, local_pixels, model, parameters):
     """按 IMU 旋转连续性、多解歧义门限和内点重投影检查选出单帧唯一板位姿。"""

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import publish_link, read_yaml, write_json
 from umi.store import layout
-from umi.store.task_results import SCENE_RESULT_VERSIONS
+from umi.store.task_results import SCENE_RESULT_VERSION
 from umi.store.task_results import read_result
 from umi.store.task_results import result_paths
 
@@ -126,7 +126,7 @@ def read_task_state(root: Path, episode_path: Path, session_path: Path, expected
         if not paths.manifest.resolve().is_relative_to(layout.metadata(root, 'runs').resolve()) or not paths.manifest.is_file():
             continue
         try:
-            if read_result(paths).get('schema_version') not in SCENE_RESULT_VERSIONS:
+            if read_result(paths).get('schema_version') != SCENE_RESULT_VERSION:
                 continue
         except (OSError, ValueError):
             continue

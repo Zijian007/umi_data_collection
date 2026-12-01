@@ -20,7 +20,7 @@ from umi.config import operational_settings as settings
 from umi.core.frame import LENS_HALF, PROFILE, SRC_H, SRC_W, crop_xywh, output_frame_rate
 from umi.infra.paths import deps_root
 from umi.infra.provenance import canonical_hash
-from umi.store.task_results import SCENE_RESULT_VERSIONS
+from umi.store.task_results import SCENE_RESULT_VERSION
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import is_published_arm
 
@@ -223,7 +223,7 @@ def preview_file(video: Path, version: str | None, clip: RearClip | None = None)
 @lru_cache(maxsize=64)
 def _clip_inputs(arm: str, manifest_identity: tuple, frames_identity: tuple):
     manifest = json.loads(Path(manifest_identity[0]).read_bytes())
-    if manifest.get('schema_version') not in SCENE_RESULT_VERSIONS:
+    if manifest.get('schema_version') != SCENE_RESULT_VERSION:
         return None
     metadata = manifest['arm_results'][arm]
     identity = manifest['inputs']['recordings'][arm]

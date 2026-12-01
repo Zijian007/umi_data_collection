@@ -237,12 +237,105 @@ def resolve_inputs(episode: Episode, task_console: Console, *, map_version: str 
 
 
 
+def _prepare_take_recordings(
+    episode,
+    cameras,
+    video_offsets_s,
+    *,
+    work_dir: Path,
+    cores: str,
+    parallel_arms: bool,
+    cache_audit,
+    audit: runs.RunAudit,
+    run_console: Console,
+):
+    audit.event('stage_started', stage='prepare_recordings')
+    run_console.write('准备录像和时间轴', step=(1, 3))
+    arm_cpu_sets = recordings.arm_cores(tuple(episode.recordings), cores, parallel=parallel_arms)
+    with run_console.heartbeat('准备录像和时间轴', step=(1, 3)):
+        prepared = recordings.prepare_episode_recordings(
+            episode,
+            cameras,
+            video_offsets_s,
+            work_dir=work_dir,
+            cores=cores,
+            arm_cores=arm_cpu_sets,
+            cache_audit=cache_audit,
+            console=run_console,
+        )
+    run_console.write(_recordings_summary(prepared, video_offsets_s), step=(1, 3), state='完成')
+    audit.event('stage_finished', stage='prepare_recordings')
+    return prepared, arm_cpu_sets
+
+
+def _estimate_take_tracks(
+    resolved: ResolvedInputs,
+    episode,
+    prepared_recordings,
+    arm_cpu_sets,
+    *,
+    run_dir: Path,
+    work_dir: Path,
+    cores: str,
+    cache_audit,
+    audit: runs.RunAudit,
+    run_console: Console,
+):
+    audit.event('stage_started', stage='estimate_tracks')
+    task_inputs = TaskInputs(
+        episode,
+        prepared_recordings,
+        resolved.video_offsets_s,
+        run_dir,
+        arm_cpu_sets,
+        cache_audit,
+        run_console,
+        work_directory=work_dir,
+    )
+    partials: list[routing.PartialCandidate] = []
+    with run_console.heartbeat('轨迹重建', step=(2, 3)):
+        try:
+            candidate = routing.choose(task_inputs, resolved, audit=audit, cores=cores, partials=partials)
+            selected = publication_inputs(resolved, candidate)
+        finally:
+            for diagnostic in partials:
+                try:
+                    write_backend_result(
+                        diagnostic.task, diagnostic.result, parallel=bool(diagnostic.task.arm_cpu_sets)
+                    )
+                except Exception as error:
+                    diagnostic.error.add_note(f'保留已求解手的诊断轨迹失败：{error}')
+        arm_execution = materialize_candidate(candidate, run_dir)
+    audit.update_input_identity(selected.identity)
+    run_console.write(_backend_summary(arm_execution, episode.scene.reconstruction_mode), step=(2, 3), state='完成')
+    audit.event('stage_finished', stage='estimate_tracks')
+    return selected, arm_execution
+
+
+def _record_run_failure(
+    failed: ResolvedInputs,
+    run_dir: Path,
+    *,
+    status: str,
+    reason: str,
+    error: BaseException,
+    audit: runs.RunAudit,
+    audit_log: Path,
+    run_console: Console,
+    task_console: Console,
+) -> None:
+    run_console.write(f'{reason} · 日志 {display_path(audit_log)}', state='诊断', visible=False)
+    runs.record_failure(failed.episode, run_dir, reason, identity=failed.identity, status=status, error=error)
+    audit.finish(status, error=error)
+    task_console.write(f'{reason} · 日志 {_display_log_path(failed.episode.root, audit_log)}',
+                       state='诊断', force_visible=True)
+
+
 def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores: str,
-                      parallel_arms: bool, task_started: float, verbose: bool = False,
-                      preparation_log: Sequence[str] = ()) -> EpisodeRunResult:
+                       parallel_arms: bool, task_started: float, verbose: bool = False,
+                       preparation_log: Sequence[str] = ()) -> EpisodeRunResult:
     """Freeze assets and run reconstruction while the caller holds the task lock."""
     episode = resolved.episode
-    video_offsets_s = resolved.video_offsets_s
     mode = episode.scene.reconstruction_mode
     active = resolved
     sync_cache_status, sync_cache_reason = resolved.synchronization_audit
@@ -255,7 +348,7 @@ def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores
     published = selected = None
     cache_audit = _create_cache_audit(episode, resolved.cameras, sync_cache_status, sync_cache_reason)
     audit = runs.RunAudit(episode.root, session=episode.session.root.name,
-                     input_identity=resolved.identity, run_directory=run_dir)
+                          input_identity=resolved.identity, run_directory=run_dir)
     for line in preparation_log:
         audit.write_line(line)
     audit_log = audit.directory / 'run.log'
@@ -278,46 +371,23 @@ def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores
         cameras = camera_selection.snapshot_cameras(resolved.cameras, run_dir, share_identical=True)
         episode = _freeze_tag_layout(episode, run_dir, resolved.identity)
         active = replace(active, episode=episode, cameras=cameras)
-        # Step 1: 准备录像与公共时间区间
-        audit.event('stage_started', stage='prepare_recordings')
-        run_console.write('准备录像和时间轴', step=(1, 3))
-        arm_cpu_sets = recordings.arm_cores(tuple(episode.recordings), cores, parallel=parallel_arms)
-        with run_console.heartbeat('准备录像和时间轴', step=(1, 3)):
-            prepared_recordings = recordings.prepare_episode_recordings(episode, cameras, video_offsets_s,
-                work_dir=work_dir, cores=cores, arm_cores=arm_cpu_sets, cache_audit=cache_audit,
-                console=run_console)
-        run_console.write(_recordings_summary(prepared_recordings, video_offsets_s), step=(1, 3), state='完成')
-        # Step 2: 各手独立求解轨迹、夹爪测量与共享海报融合
-        audit.event('stage_finished', stage='prepare_recordings')
-        audit.event('stage_started', stage='estimate_tracks')
-        task_inputs = TaskInputs(episode, prepared_recordings, video_offsets_s, run_dir, arm_cpu_sets, cache_audit,
-                                 run_console, work_directory=work_dir)
-        partials: list[routing.PartialCandidate] = []
-        with run_console.heartbeat('轨迹重建', step=(2, 3)):
-            try:
-                candidate = routing.choose(task_inputs, resolved, audit=audit, cores=cores, partials=partials)
-                selected = publication_inputs(resolved, candidate)
-            finally:
-                for diagnostic in partials:
-                    try:
-                        write_backend_result(diagnostic.task, diagnostic.result,
-                                             parallel=bool(diagnostic.task.arm_cpu_sets))
-                    except Exception as error:
-                        diagnostic.error.add_note(f'保留已求解手的诊断轨迹失败：{error}')
-            arm_execution = materialize_candidate(candidate, run_dir)
-        audit.update_input_identity(selected.identity)
-        run_console.write(_backend_summary(arm_execution, mode), step=(2, 3), state='完成')
-        audit.event('stage_finished', stage='estimate_tracks')
-        # Step 3: 校验冻结输入、保存报告并发布结果。
+
+        prepared_recordings, arm_cpu_sets = _prepare_take_recordings(
+            episode, cameras, resolved.video_offsets_s,
+            work_dir=work_dir, cores=cores, parallel_arms=parallel_arms,
+            cache_audit=cache_audit, audit=audit, run_console=run_console,
+        )
+        selected, arm_execution = _estimate_take_tracks(
+            resolved, episode, prepared_recordings, arm_cpu_sets,
+            run_dir=run_dir, work_dir=work_dir, cores=cores,
+            cache_audit=cache_audit, audit=audit, run_console=run_console,
+        )
+
         audit.event('stage_started', stage='publish')
         run_console.write('发布轨迹和报告', step=(3, 3))
         published = output.publish_episode(
-            selected,
-            result=arm_execution,
-            run_dir=run_dir,
-            cache_audit=cache_audit,
-            preflight=check_record,
-            started=started,
+            selected, result=arm_execution, run_dir=run_dir,
+            cache_audit=cache_audit, preflight=check_record, started=started,
         )
         is_local = published.is_local
         result_path = published.output
@@ -333,32 +403,28 @@ def _run_prepared_take(resolved: ResolvedInputs, task_console: Console, *, cores
             task_console.write(_display_log_path(episode.root, audit_log), state='日志',
                                force_visible=bool(arm_execution.evidence.get('fallback')))
     except KeyboardInterrupt as error:
-        failed = selected if selected is not None else active
-        reason = '处理被用户中断'
-        run_console.write(f'{reason} · 日志 {display_path(audit_log)}', state='诊断', visible=False)
-        runs.record_failure(failed.episode, run_dir, reason, identity=failed.identity, status='interrupted', error=error)
-        audit.finish('interrupted', error=error)
-        task_console.write(f'{reason} · 日志 {_display_log_path(episode.root, audit_log)}',
-                           state='诊断', force_visible=True)
+        _record_run_failure(
+            selected if selected is not None else active, run_dir,
+            status='interrupted', reason='处理被用户中断', error=error,
+            audit=audit, audit_log=audit_log, run_console=run_console, task_console=task_console,
+        )
         raise
     except Exception as error:
-        failed = selected if selected is not None else active
-        run_console.write(f'{error} · 日志 {display_path(audit_log)}', state='诊断', visible=False)
-        runs.record_failure(failed.episode, run_dir, str(error), identity=failed.identity, error=error)
-        audit.finish('failed', error=error)
-        task_console.write(f'{error} · 日志 {_display_log_path(episode.root, audit_log)}',
-                           state='诊断', force_visible=True)
+        _record_run_failure(
+            selected if selected is not None else active, run_dir,
+            status='failed', reason=str(error), error=error,
+            audit=audit, audit_log=audit_log, run_console=run_console, task_console=task_console,
+        )
         raise
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         retention.after_task(episode.root, used_since=started_at if published is not None else None)
 
-    common_interval_s = published.common_interval_s
     return dict(
         status='local_ok' if is_local else 'ok',
         output=str(result_path),
         frame_id=arm_execution.coordinates.frame_id,
-        common_interval_s=common_interval_s,
+        common_interval_s=published.common_interval_s,
         synchronization=selected.episode.synchronization,
         quality=published.quality,
         backend='independent' if is_local else arm_execution.coordinates.backend,

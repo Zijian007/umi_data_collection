@@ -39,7 +39,7 @@ def prepare_poster(
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     frozen_layout, frozen_rear = directory / 'layout.json', directory / 'rear.json'
-    shutil.copyfile(tag_board.resolve_layout_path(layout), frozen_layout)
+    shutil.copyfile(layout, frozen_layout)
     shutil.copyfile(rear, frozen_rear)
     board = tag_board.load(frozen_layout)
     if expected is not None and (

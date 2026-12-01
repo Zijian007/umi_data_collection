@@ -34,7 +34,7 @@ from umi.reconstruction.estimation.fusion.alignment import (
     AlignmentResult,
     align_recording,
 )
-from umi.reconstruction.estimation.fusion.data import (
+from umi.reconstruction.estimation.fusion.models import (
     FusionInputs,
     FusionSolution,
     LensView,

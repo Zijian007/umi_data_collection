@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
 from pathlib import Path
 
@@ -116,27 +115,6 @@ def assess_required_poster_support(times, visual, poster, *, minimum_frames, max
     return support, (f'自然视觉和海报共同约束缺口过长：{gap:.3f} s' if gap > maximum_gap_s else None)
 
 
-def tracked_counts(run_txt: Path) -> dict:
-    """'map: rc=0 TRACKED a / b' lines recorded by reconstruction.py."""
-    structured = run_txt.parent / 'tracking.json'
-    if structured.is_file():
-        tracking_report = json.loads(structured.read_text())
-        return {('map' if key == 'front/map' else key): [record['tracked'], record['rows']]
-                for key, record in tracking_report.items() if record.get('accepted')}
-    tracking_counts = {}
-    if not run_txt.is_file():
-        return tracking_counts
-    for line in run_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
-        if len(parts) >= 6 and parts[0].endswith(":") and "TRACKED" in parts:
-            i = parts.index("TRACKED")
-            try:
-                tracking_counts[parts[0][:-1]] = [int(parts[i + 1]), int(parts[i + 3])]
-            except (IndexError, ValueError):
-                pass
-    return tracking_counts
-
-
 def front_tracked(frames_csv: Path, n: int) -> np.ndarray:
     ok = np.zeros(n, dtype=bool)
     if frames_csv.is_file():
@@ -146,32 +124,6 @@ def front_tracked(frames_csv: Path, n: int) -> np.ndarray:
                 if k < n and row["ok"] == "1":
                     ok[k] = True
     return ok
-
-
-def evaluate_notes(summary: dict, parameters: parameter_models.SegmentEngineWarningParameters) -> list[str]:
-    """Re-evaluable explanation rules; all required measurements are in summary."""
-    notes = []
-    evidence = summary['quality_evidence']
-    full = evidence['full_fraction']
-    has_full = summary['camera_map_chains'] > 0
-    lead = evidence['map_position_starts_at_s']
-    tracked = summary['tracking']['front_map_build_tracked']
-    if not has_full:
-        poster = (summary.get('fusion') or {}).get('environment_poster') or {}
-        if poster.get('status') == 'fused' and poster.get('position_support_video_times_s'):
-            notes.append('Position support comes from the environment poster and IMU.')
-        else:
-            notes.append('No frame got a position from the camera map: the trajectory is IMU-only and not usable.')
-    elif full < parameters.minimum_localized_fraction:
-        notes.append('Camera-map position coverage is %.1f%%, below the configured %.1f%%; treat the trajectory with care.'
-                     % (100 * full, 100 * parameters.minimum_localized_fraction))
-    if has_full and lead > parameters.maximum_leading_imu_s:
-        notes.append('The camera map only starts to hold after %.1f s; the part before it is IMU-bridged.' % lead)
-    if tracked and tracked[1] and tracked[0] / tracked[1] < parameters.minimum_mapping_fraction:
-        notes.append('Mapping tracked only %d of %d frames (blur, darkness, plain walls or covered lens?).' % tuple(tracked))
-    if not (summary.get('frames') or {}).get('regular', True):
-        notes.append('Frame timing is irregular (frames dropped by the camera); processed with --allow-irregular, unvalidated.')
-    return notes
 
 
 def scale_consistency(segments):

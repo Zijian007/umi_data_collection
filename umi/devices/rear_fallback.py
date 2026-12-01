@@ -82,18 +82,3 @@ def derive(video: Path, *, front_path: Path, serial: str, front_source: str) -> 
     Console('环境镜头').write('未绑定 rear 标定：使用 INSV 工厂内参/双镜头外参 + front B；'
                              '沿用 front 时差，rear 精度未经独立验收', recording=video.name, state='兜底')
     return derived
-
-
-def read_snapshot(path: Path, *, serial: str, expected_source: str) -> dict:
-    """Run snapshots have hashes checked by their caller; registry remains strict."""
-    document = json.loads(path.read_text())
-    if document.get('kind') != KIND:
-        return calibration_assets.read_rear(path, serial=serial, expected_source=expected_source)[0]
-    origin = document.get('provenance', {})
-    if (document.get('schema_version') != 1 or document.get('camera_serial') != serial
-            or document.get('lens') != 'rear' or expected_source != 'factory'
-            or document.get('validation') != dict(verdict='NOT_EVALUATED', rear_b_measured=False)
-            or origin.get('extrinsics_source') != 'front_b_composed_with_insv_offset_v3'
-            or origin.get('time_offset_source') != 'front_b_shared_video_frame_clock'):
-        raise ValueError('rear 工厂兜底快照身份或来源无效')
-    return FactoryRearCalibration(path.read_text()).measurement

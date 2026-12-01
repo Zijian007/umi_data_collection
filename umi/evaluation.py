@@ -17,7 +17,7 @@ from umi.core.geometry import (
 )
 from umi.infra import provenance
 from umi.store.task_results import (
-    SCENE_RESULT_VERSIONS,
+    SCENE_RESULT_VERSION,
     pose_rows,
     read_result,
     result_paths,
@@ -53,7 +53,7 @@ def evaluate_rigid_pair(run_dir: Path, reference_path: Path) -> dict:
     manifest_hash = provenance.file_hash(manifest_path)
     manifest = read_result(paths)
     if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') not in SCENE_RESULT_VERSIONS or manifest.get('status') != 'ok'
+            or manifest.get('schema_version') != SCENE_RESULT_VERSION or manifest.get('status') != 'ok'
             or manifest.get('arms') != dict(left='left', right='right')):
         raise ValueError('固定夹具评估需要同一坐标系下的完整双手成功结果')
     coordinates = validate_result(paths, manifest)
@@ -211,7 +211,7 @@ def load_published_camera_trajectory(task_or_results_dir: Path, arm: str) -> tup
     paths = _resolve_published_paths(task_or_results_dir)
     manifest = read_result(paths)
     if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') not in SCENE_RESULT_VERSIONS
+            or manifest.get('schema_version') != SCENE_RESULT_VERSION
             or manifest.get('status') != 'ok'):
         raise ValueError(f'任务未发布有效成功结果：{paths.published}')
     coordinates = validate_result(paths, manifest)

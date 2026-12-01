@@ -295,7 +295,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), source_bytes)
 
     def test_child_physical_check_uses_explicit_values_without_reloading_defaults(self):
-        from umi.calibration.tools import imu_physical_check as physical
+        from umi.calibration import imu_physical_check as physical
         argv = ['--calib', str(calibration_assets.SAMPLE_CAMERA_JSON), '--euroc', str(self.root/'dataset'),
                 '--out', str(self.root/'check'), '--window-s', '.7', '--gyro-max-dps', '3',
                 '--acc-std-max', '.06', '--min-window-samples', '25', '--gravity', '9.81',
@@ -401,7 +401,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
             imu_command = next(command for command in commands if '--gyro-noise-std' in command)
             self.assertEqual(float(imu_command[imu_command.index('--gyro-noise-std')+1]), .0004)
-            gravity_command = next(command for command in commands if any('umi.calibration.tools.imu_physical_check' in part for part in command))
+            gravity_command = next(command for command in commands if any('umi.calibration.imu_physical_check' in part for part in command))
             self.assertEqual(float(gravity_command[gravity_command.index('--window-s')+1]), .7)
             self.assertEqual(float(gravity_command[gravity_command.index('--min-window-span-fraction')+1]), .9)
             from umi.calibration.pipeline import board_detection
@@ -467,6 +467,7 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['pose_target'], 'g2_flange')
+        self.assertIsNone(export_defaults.values['image_size'])
         overridden_export = settings.load('export', environment={'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'})
         self.assertEqual(overridden_export.values['python'], '/opt/lerobot/bin/python')
         self.assertEqual(overridden_export.origins['python'], 'environment:UMI_EXPORT_PYTHON')
@@ -488,7 +489,8 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')}),
                  ('export', {'fps': 0}), ('export', {'lerobot_version': 'v1.0'}),
                  ('export', {'pose_target': 'other'}), ('export', {'output_root': ''}),
-                 ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '})]
+                 ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '}),
+                 ('export', {'image_size': 0}), ('export', {'image_size': 225}), ('export', {'image_size': True})]
         for kind, overlay in cases:
             with self.subTest(kind=kind, overlay=overlay):
                 self.overlay(kind, **overlay)

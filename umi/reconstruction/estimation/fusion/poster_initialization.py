@@ -10,7 +10,7 @@ from umi.perception.poster.geometry import camera_model
 from umi.perception.poster.pnp import solve_frame
 from umi.perception.poster.quality import position_support_metrics
 from umi.reconstruction.estimation.fixed_map.geometry import gravity_rotation
-from umi.reconstruction.estimation.fusion.data import TrajectorySeed
+from umi.reconstruction.estimation.fusion.models import TrajectorySeed
 from umi.reconstruction.estimation.fusion.poster import eligible_sightings
 from umi.reconstruction.estimation.metric_initialization import INERTIAL_KEYFRAME_S, fit_training_seed
 

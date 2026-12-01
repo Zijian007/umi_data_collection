@@ -135,7 +135,7 @@ def write_task(session, name: str, recording_paths: dict, *, expected_arms=None,
     """Arrange a task record for tests of readers, maps and results; no CLI behavior."""
     from umi.store import layout
     from umi.scene.collection import recordings as raw_recordings
-    from umi.devices.x3 import metadata as x3_metadata
+    from umi.devices.x3 import insv_reader as x3_metadata
     from umi.infra.files import write_yaml
     import os
 

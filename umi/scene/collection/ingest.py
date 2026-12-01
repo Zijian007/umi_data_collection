@@ -22,7 +22,7 @@ from umi.scene.collection.batch import (
 )
 from umi.scene.collection.task import episode_from_recordings, read_episode_document, write_episode
 from umi.scene.collection import recordings as raw_recordings
-from umi.devices.x3 import metadata as x3_metadata
+from umi.devices.x3 import insv_reader as x3_metadata
 from umi.scene.collection.recordings import insv_files
 from umi.scene.maps import epochs as map_epoch_selection
 from umi.scene.maps.epochs import EpochPlan

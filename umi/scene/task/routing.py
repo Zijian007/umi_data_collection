@@ -119,7 +119,7 @@ def _run_poster_vio(inputs: TaskInputs, selection: MapSelection) -> BackendResul
     if selection.manifest is not None:
         raise ValueError('poster_vio 不接受场景地图输入')
     from umi.reconstruction.backends.poster_vio import task as poster_vio
-    from umi.reconstruction.backends.poster_vio.inputs.prepare import preparation_jobs
+    from umi.reconstruction.backends.poster_vio.prepare import preparation_jobs
 
     request = backend_inputs.vio_input(inputs)
     with preparation_jobs(request) as jobs:

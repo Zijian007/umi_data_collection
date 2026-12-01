@@ -26,7 +26,7 @@ from umi.infra.files import read_yaml, write_yaml
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as tag_board
-from umi.perception.poster.layout import DEFAULT_LAYOUT, load, resolve_layout_path
+from umi.perception.poster.layout import DEFAULT_LAYOUT, load
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
 from umi.reconstruction.backends.poster_independent import task as poster_independent
@@ -39,7 +39,7 @@ from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityErr
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.estimation.fusion import poster as fusion_poster
 from umi.reconstruction.estimation.fusion import solver as fusion_solver
-from umi.reconstruction.estimation.fusion.data import FusionInputs
+from umi.reconstruction.estimation.fusion.models import FusionInputs
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.scene.task.inputs import detections as measurements
@@ -64,11 +64,6 @@ from umi.store.task_results import scene_reference
 
 
 class TagBoardTests(unittest.TestCase):
-    def test_existing_default_layout_path_resolves_to_moved_asset(self):
-        legacy = DEFAULT_LAYOUT.parents[1] / 'calibration_targets' / DEFAULT_LAYOUT.name
-        self.assertEqual(resolve_layout_path(legacy), DEFAULT_LAYOUT)
-        self.assertEqual(load(legacy).asset_hash, load().asset_hash)
-
     def test_pdf_asset_dimensions_corner_order_and_source(self):
         board = load()
         self.assertEqual(board.ids, tuple(range(12, 89)))
@@ -1269,7 +1264,7 @@ class IndependentPosterTests(unittest.TestCase):
         times = np.array([0.,.1,.2,.3,.4])
         rear = {k:(np.array([t+.013,0.,0.]),np.eye(3)) for k,t in enumerate(times)}
         inputs = replace(inputs,video_times_s=times,observations=dict(front={},rear=rear),map_ids=dict(front={},rear={0:'a',1:'a',2:'b',3:'b',4:'b'}))
-        from umi.reconstruction.estimation.fusion.data import retime_rear
+        from umi.reconstruction.estimation.fusion.models import retime_rear
         result = retime_rear(inputs, inputs.poster.measured)
         self.assertNotIn(0,result.observations['rear'])
         self.assertNotIn(2,result.observations['rear'])

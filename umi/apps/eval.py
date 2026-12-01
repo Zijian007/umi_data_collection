@@ -161,55 +161,17 @@ def _resolve_kit_and_arm(
     )
 
 
-def _extract_board_reference(
+def _decode_and_solve_reference_frames(
     video: Path,
-    front_calibration: Path,
+    kb4: tuple[float, ...],
+    pts3d: dict,
+    board,
     *,
-    out_dir: Path,
-    tag_size_mm: float,
     ref_hz: float,
     workers: int,
-    force_reference: bool,
-    console: Console,
-) -> tuple[np.ndarray, np.ndarray, dict]:
-    """提取或复用前镜头 AprilGrid PnP 参考轨迹 `(times_s, T_board_camera, metadata)`。"""
+) -> list[tuple[int, float, np.ndarray, int, float]]:
     import av
 
-    grid = calibration_inputs.load_board(tag_size_mm)
-    board = config_loader.load('calibration').values.board
-    kb4 = board_pnp.read_kb4(front_calibration)
-    pts3d = board_pnp.grid_points_3d(grid)
-    cache_path = out_dir / 'board_reference.npz'
-    marker_path = out_dir / 'board_reference.json'
-    identity = dict(
-        version=1,
-        video_sha256=provenance.file_hash(video),
-        front_kb4=list(kb4),
-        grid=grid,
-        board=asdict(board),
-        ref_hz=float(ref_hz),
-        opencv=cv2.__version__,
-    )
-
-    with recompute(force_reference):
-        cached = read_npz_cache(cache_path, marker_path, identity)
-    if cached is not None:
-        arrays, digest = cached
-        times = np.asarray(arrays['times'], dtype=float)
-        poses = np.asarray(arrays['T_board_camera'], dtype=float)
-        console.write(f'复用 AprilGrid 参考真值：{len(times)} 帧（{display_path(cache_path)}）', state='复用')
-        return times, poses, dict(
-            source='extracted_cached',
-            path=str(cache_path),
-            sha256=digest,
-            frames=int(len(times)),
-            ref_hz=float(ref_hz),
-            tag_size_mm=float(tag_size_mm),
-            reproj_deg_median=float(np.median(arrays['reproj_deg_med'])) if 'reproj_deg_med' in arrays else None,
-        )
-
-    console.write(f'开始提取前镜头 AprilGrid 参考真值 · {ref_hz:g} Hz · 线程 {workers}', state='开始')
-    started = time.monotonic()
     crop_x, crop_y, crop_w, crop_h = crop_xywh(LENS_HALF['front'])
     tls = threading.local()
 
@@ -255,8 +217,58 @@ def _extract_board_reference(
             result = job.result()
             if result is not None:
                 rows.append(result)
-
     rows.sort(key=lambda item: item[0])
+    return rows
+
+
+def _extract_board_reference(
+    video: Path,
+    front_calibration: Path,
+    *,
+    out_dir: Path,
+    tag_size_mm: float,
+    ref_hz: float,
+    workers: int,
+    force_reference: bool,
+    console: Console,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """提取或复用前镜头 AprilGrid PnP 参考轨迹 `(times_s, T_board_camera, metadata)`。"""
+    grid = calibration_inputs.load_board(tag_size_mm)
+    board = config_loader.load('calibration').values.board
+    kb4 = board_pnp.read_kb4(front_calibration)
+    pts3d = board_pnp.grid_points_3d(grid)
+    cache_path = out_dir / 'board_reference.npz'
+    marker_path = out_dir / 'board_reference.json'
+    identity = dict(
+        version=1,
+        video_sha256=provenance.file_hash(video),
+        front_kb4=list(kb4),
+        grid=grid,
+        board=asdict(board),
+        ref_hz=float(ref_hz),
+        opencv=cv2.__version__,
+    )
+
+    with recompute(force_reference):
+        cached = read_npz_cache(cache_path, marker_path, identity)
+    if cached is not None:
+        arrays, digest = cached
+        times = np.asarray(arrays['times'], dtype=float)
+        poses = np.asarray(arrays['T_board_camera'], dtype=float)
+        console.write(f'复用 AprilGrid 参考真值：{len(times)} 帧（{display_path(cache_path)}）', state='复用')
+        return times, poses, dict(
+            source='extracted_cached',
+            path=str(cache_path),
+            sha256=digest,
+            frames=int(len(times)),
+            ref_hz=float(ref_hz),
+            tag_size_mm=float(tag_size_mm),
+            reproj_deg_median=float(np.median(arrays['reproj_deg_med'])) if 'reproj_deg_med' in arrays else None,
+        )
+
+    console.write(f'开始提取前镜头 AprilGrid 参考真值 · {ref_hz:g} Hz · 线程 {workers}', state='开始')
+    started = time.monotonic()
+    rows = _decode_and_solve_reference_frames(video, kb4, pts3d, board, ref_hz=ref_hz, workers=workers)
     if len(rows) < _MINIMUM_REFERENCE_FRAMES:
         raise ValueError(
             f'{video.name} 有效前镜头 AprilGrid 参考帧不足（仅 {len(rows)} 帧，至少需要 {_MINIMUM_REFERENCE_FRAMES} 帧）'
@@ -492,38 +504,37 @@ def _validate_inputs(args: argparse.Namespace) -> dict:
     )
 
 
-def _run(args: argparse.Namespace, console: Console) -> int:
-    plan = _validate_inputs(args)
+def _serialize_selection(selection: dict) -> dict:
+    return {k: str(v) if isinstance(v, Path) else v for k, v in selection.items()}
+
+
+def _emit_dry_run(args: argparse.Namespace, plan: dict, console: Console) -> None:
     video: Path = plan['video']
     selection: dict = plan['selection']
     out_dir: Path = plan['out_dir']
     variants: tuple[str, ...] = plan['variants']
-
-    if args.dry_run:
-        preview = dict(
-            mode='dry_run',
-            video=str(video),
-            selection={k: str(v) if isinstance(v, Path) else v for k, v in selection.items()},
-            variants=list(variants),
-            poster_layout=str(plan['layout_path']),
-            reference=str(plan['reference_path']) if plan['reference_path'] else f'auto_extract@{args.ref_hz:g}Hz',
-            out=str(out_dir),
+    preview = dict(
+        mode='dry_run',
+        video=str(video),
+        selection=_serialize_selection(selection),
+        variants=list(variants),
+        poster_layout=str(plan['layout_path']),
+        reference=str(plan['reference_path']) if plan['reference_path'] else f'auto_extract@{args.ref_hz:g}Hz',
+        out=str(out_dir),
+    )
+    if args.json:
+        print(json.dumps(preview, ensure_ascii=False, indent=2))
+    else:
+        console.write(
+            f"{video.name} · 套件 {selection['kit']}（{selection['arm']} 手 · {selection['serial']}）· "
+            f"后端 {'、'.join(variants)} · 输出 {display_path(out_dir)}",
+            state='预览',
         )
-        if args.json:
-            print(json.dumps(preview, ensure_ascii=False, indent=2))
-        else:
-            console.write(
-                f"{video.name} · 套件 {selection['kit']}（{selection['arm']} 手 · {selection['serial']}）· "
-                f"后端 {'、'.join(variants)} · 输出 {display_path(out_dir)}",
-                state='预览',
-            )
-        return 0
 
-    resources = settings.execution_report(cores=args.cores, jobs=1)['resources']
-    cv2.setNumThreads(resources['opencv_threads'])
-    workers = n_workers(args.workers)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
+def _load_or_extract_reference(
+    args: argparse.Namespace, plan: dict, workers: int, console: Console
+) -> tuple[np.ndarray, np.ndarray, dict]:
     if plan['reference_path'] is not None:
         ref_times, ref_poses = evaluation.read_board_reference(plan['reference_path'])
         reference_meta = dict(
@@ -536,37 +547,29 @@ def _run(args: argparse.Namespace, console: Console) -> int:
             f"使用指定 AprilGrid 参考：{len(ref_times)} 帧（{display_path(plan['reference_path'])}）",
             state='输入就绪',
         )
-    else:
-        ref_times, ref_poses, reference_meta = _extract_board_reference(
-            video,
-            selection['front_calibration'],
-            out_dir=out_dir,
-            tag_size_mm=args.tag_size_mm,
-            ref_hz=args.ref_hz,
-            workers=workers,
-            force_reference=args.force_reference,
-            console=console,
-        )
+        return ref_times, ref_poses, reference_meta
+    return _extract_board_reference(
+        plan['video'],
+        plan['selection']['front_calibration'],
+        out_dir=plan['out_dir'],
+        tag_size_mm=args.tag_size_mm,
+        ref_hz=args.ref_hz,
+        workers=workers,
+        force_reference=args.force_reference,
+        console=console,
+    )
 
-    trials: list[tuple[dict, tuple[np.ndarray, np.ndarray] | None]] = []
-    for variant in variants:
-        trials.append(
-            _run_variant(
-                variant,
-                video,
-                out_dir=out_dir,
-                kit_name=selection['kit'],
-                arm=selection['arm'],
-                layout_path=plan['layout_path'],
-                expert_config=plan['expert_config'],
-                force=args.force,
-                cores=args.cores,
-                console=console,
-            )
-        )
 
+def _score_trials(
+    trials: list[tuple[dict, tuple[np.ndarray, np.ndarray] | None]],
+    ref_times: np.ndarray,
+    ref_poses: np.ndarray,
+    *,
+    align_window_s: float,
+    console: Console,
+) -> tuple[dict[str, dict], int]:
     common = np.ones(len(ref_times), dtype=bool)
-    for record, trajectory in trials:
+    for _, trajectory in trials:
         if trajectory is not None:
             v_times = trajectory[0]
             common &= (ref_times >= v_times[0] - 1e-9) & (ref_times <= v_times[-1] + 1e-9)
@@ -581,20 +584,57 @@ def _run(args: argparse.Namespace, console: Console) -> int:
                     ref_poses[common],
                     trajectory[0],
                     trajectory[1],
-                    align_window_s=args.align_window_s,
+                    align_window_s=align_window_s,
                 )
             except ValueError as error:
                 record['status'] = 'failed'
                 record['error'] = f'轨迹评分失败：{error}'
                 console.write(record['error'], recording=record['variant'], state='失败')
         runs_report[record['variant']] = record
+    return runs_report, common_frames
+
+
+def _run(args: argparse.Namespace, console: Console) -> int:
+    plan = _validate_inputs(args)
+    if args.dry_run:
+        _emit_dry_run(args, plan, console)
+        return 0
+
+    video: Path = plan['video']
+    selection: dict = plan['selection']
+    out_dir: Path = plan['out_dir']
+    variants: tuple[str, ...] = plan['variants']
+    resources = settings.execution_report(cores=args.cores, jobs=1)['resources']
+    cv2.setNumThreads(resources['opencv_threads'])
+    workers = n_workers(args.workers)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ref_times, ref_poses, reference_meta = _load_or_extract_reference(args, plan, workers, console)
+    trials = [
+        _run_variant(
+            variant,
+            video,
+            out_dir=out_dir,
+            kit_name=selection['kit'],
+            arm=selection['arm'],
+            layout_path=plan['layout_path'],
+            expert_config=plan['expert_config'],
+            force=args.force,
+            cores=args.cores,
+            console=console,
+        )
+        for variant in variants
+    ]
+    runs_report, common_frames = _score_trials(
+        trials, ref_times, ref_poses, align_window_s=args.align_window_s, console=console
+    )
 
     report_path = out_dir / 'accuracy.json'
     report = dict(
         kind='umi_dualboard_evaluation',
         schema_version=1,
         video=dict(path=str(video), sha256=provenance.file_hash(video)),
-        selection={k: str(v) if isinstance(v, Path) else v for k, v in selection.items()},
+        selection=_serialize_selection(selection),
         poster_layout=str(plan['layout_path']),
         reference=reference_meta,
         common_reference_frames=common_frames,

@@ -6,7 +6,7 @@ from umi.config.parameter_models import ReconstructionParameters
 from umi.perception.poster.quality import cumulative_culling_record
 from umi.reconstruction.estimation.fusion import poster as fusion_poster
 from umi.reconstruction.estimation.fusion.alignment import AlignmentResult
-from umi.reconstruction.estimation.fusion.data import FusionInputs, MapPlacements, TrajectorySeed
+from umi.reconstruction.estimation.fusion.models import FusionInputs, MapPlacements, TrajectorySeed
 from umi.reconstruction.estimation.fusion.graph import TrajectoryOptimizationResult, optimize_fused_trajectory
 
 

@@ -31,7 +31,7 @@ from umi.reconstruction.estimation import poster_factors
 from umi.reconstruction.estimation.fixed_map import fusion as fixed_map_fusion
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.estimation.fusion.alignment import align_recording
-from umi.reconstruction.estimation.fusion.data import FusionInputs
+from umi.reconstruction.estimation.fusion.models import FusionInputs
 from umi.reconstruction.estimation.fusion.graph import optimize_fused_trajectory
 from umi.reconstruction.estimation.fusion.solver import place_maps, recover_trajectory
 from umi.reconstruction.estimation.inertial import build_inertial_graph

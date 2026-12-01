@@ -384,7 +384,7 @@ def build_epoch(batch: Path, name: str, *, force: bool = False, cores: str = '',
     """Build the requested map and bind its version to the epoch after success."""
     from umi.scene.collection.batch import read_batch
     from umi.scene.collection.resolve import resolve_path
-    from umi.devices.x3 import metadata
+    from umi.devices.x3 import insv_reader as metadata
     from umi.devices import camera_selection
     from umi.scene.maps import build as map_build
     from umi.scene.maps import versions

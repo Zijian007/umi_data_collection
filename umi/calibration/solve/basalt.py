@@ -93,7 +93,7 @@ def prepare_bag(dataset, execution, *, name, log_name, cancelled=None):
     bag = execution.paths.work / (name + '.bag')
     bag.unlink(missing_ok=True)
     log = execution.paths.logs / log_name
-    to_bag = [sys.executable, '-m', 'umi.calibration.tools.euroc_to_bag', '--euroc', dataset, '--out', bag,
+    to_bag = [sys.executable, '-m', 'umi.calibration.euroc_to_bag', '--euroc', dataset, '--out', bag,
               '--workers', min(settings.values('runtime')['calibration_bag_threads'], execution.workers)]
     role = 'A' if name == 'camera_intrinsics' else 'B'
     label = f'{role} 求解数据准备' + ('（后台，与 A 并行）' if cancelled is not None else '')

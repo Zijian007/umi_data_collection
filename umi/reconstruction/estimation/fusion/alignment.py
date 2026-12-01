@@ -25,7 +25,7 @@ from scipy.spatial.transform import Rotation as Rot
 from umi.config import parameter_models
 from umi.config.parameter_models import FusionParameters
 from umi.core.frame import output_frame_rate
-from umi.reconstruction.estimation.fusion.data import FusionInputs, LensView
+from umi.reconstruction.estimation.fusion.models import FusionInputs, LensView
 from umi.reconstruction.estimation.inertial import estimate_gyro_bias, integrate_gyro_rotation, preintegrate_samples
 
 

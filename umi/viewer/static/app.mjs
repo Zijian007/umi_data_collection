@@ -154,9 +154,7 @@ function selectMap() {
 }
 function updateMapLegend() {
   const sceneInfo = state.recording?.summary?.scene;
-  const legacyPoster = sceneInfo?.scope === 'task_poster' && sceneInfo?.axes === 'board_layout';
-  const axes = legacyPoster ? '任务海报坐标（旧版 · 原点左上角）· Z 指入纸面'
-    : sceneInfo?.scope === 'task_poster' && sceneInfo?.axes === 'poster_plane' ? '任务海报坐标（中心 · +Z 垂直长边向上）'
+  const axes = sceneInfo?.scope === 'task_poster' && sceneInfo?.axes === 'poster_plane' ? '任务海报坐标（中心 · +Z 垂直长边向上）'
     : sceneInfo?.scope === 'task_poster' ? '任务海报坐标（重力 +Z 朝上）'
     : sceneInfo?.scope === 'local' ? '局部米制坐标 · Z 朝上'
     : '共享场景坐标 · Z 朝上';

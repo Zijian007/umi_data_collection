@@ -9,7 +9,7 @@ import numpy as np
 
 from umi.perception.orb.merge import merge as REAL_MERGE
 from umi.reconstruction.estimation.constraint_quality import scale_consistency
-from umi.reconstruction.estimation.fusion.data import FusionOutput
+from umi.reconstruction.estimation.fusion.models import FusionOutput
 
 REAL_RUN = subprocess.run
 

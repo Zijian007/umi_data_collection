@@ -54,7 +54,7 @@ umi/reconstruction/estimation/fusion/
 
 求解器可直接导入，不解析命令行、不打开录像、不创建输出。输入和输出显式传递；尺度、跟踪段、偏置、GTSAM 图与优化结果都属于单次调用。文件边界独立，`write_solution()` 保留原轨迹、辅助 CSV 及 JSON 字段。`state.csv` 中历史兼容列仍保留，其零值不代表这些量已被估计。
 
-算法内部使用视频秒。`FusionInputs.imu_video_clock` 已将 IMU 样本换到视频时钟，`FusionSolution.video_times_s` 与 `T_world_imu` 明确时间和位姿语义。`fusion.data` 在文件边界处理 EuRoC 人工 +1 秒，转换集中在 `umi/core/timing.py`；求解核心不处理文件时钟。
+算法内部使用视频秒。`FusionInputs.imu_video_clock` 已将 IMU 样本换到视频时钟，`FusionSolution.video_times_s` 与 `T_world_imu` 明确时间和位姿语义。`fusion.models` 在文件边界处理 EuRoC 人工 +1 秒，转换集中在 `umi/core/timing.py`；求解核心不处理文件时钟。
 
 `RefinedChains` 汇集细分后通过独立复核的区间、估计与诊断。`RecoveredState` 明确区分每帧位姿、速度和 IMU 零偏；全帧恢复与段尺度统计分别实现。融合工作进程写出的文件路径使用 `umi.reconstruction.estimation.models.FusionArtifacts`，与算法内存中的 `FusionSolution` 分开。
 

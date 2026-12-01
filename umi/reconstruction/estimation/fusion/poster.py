@@ -30,7 +30,7 @@ from umi.perception.poster.quality import (
     position_support_metrics,
     without_sightings,
 )
-from umi.reconstruction.estimation.fusion.data import TrajectorySeed
+from umi.reconstruction.estimation.fusion.models import TrajectorySeed
 from umi.reconstruction.estimation.poster_factors import (
     add_rear_seat,
     add_tag_depth_barrier_factors,

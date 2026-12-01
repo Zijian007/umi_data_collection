@@ -28,7 +28,7 @@ from umi.scene.collection.resolve import (
 from umi.scene.collection.kit import read_devices, read_kit, select_kit, validate_kit
 from umi.scene.errors import ITEM_FAILURES
 from umi.scene.collection import recordings as raw_recordings
-from umi.devices.x3 import metadata as x3_metadata
+from umi.devices.x3 import insv_reader as x3_metadata
 from umi.devices import camera_selection
 from umi.scene.maps import epochs as map_epoch_selection
 from umi.scene.maps import versions as map_repository

@@ -40,7 +40,7 @@ from umi.calibration.pipeline.board_detection import GridDetector
 from umi.calibration.pipeline.inputs import discover_recordings
 from umi.calibration.pipeline.steps import StageRunner
 from umi.calibration.solve import basalt, board_pnp
-from umi.calibration.tools.euroc_to_bag import write_mono_bag
+from umi.calibration.euroc_to_bag import write_mono_bag
 from umi.calibration.validation import gravity, trajectory
 from umi.config import loader as config
 from umi.devices import calibration_assets, registry
@@ -826,7 +826,7 @@ class CheckpointContractTests(unittest.TestCase):
             args.config=override
             commands.clear()
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)),0)
-            gravity = next(command for command in commands if 'umi.calibration.tools.imu_physical_check' in command)
+            gravity = next(command for command in commands if 'umi.calibration.imu_physical_check' in command)
             self.assertEqual(gravity[gravity.index('--window-s')+1], '0.7')
             original = result_io.read(Path(args.out))
             updated = result_io.read(Path(tmp)/'out_v002')

@@ -12,7 +12,7 @@ from umi.perception.video.lens import LensSettings
 from umi.perception.video.recording import RecordingPaths as VideoRecordingPaths
 
 if TYPE_CHECKING:
-    from umi.reconstruction.estimation.fusion.data import FusionOutput
+    from umi.reconstruction.estimation.fusion.models import FusionOutput
 
 
 @dataclass(frozen=True)

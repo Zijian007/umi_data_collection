@@ -36,7 +36,7 @@ from umi.reconstruction.backends.poster_vio.models import (
 from umi.reconstruction.backends.poster_vio.observations.quality import natural_support_nodes
 from umi.reconstruction.backends.poster_vio.observations.selection import select_keyframes
 from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput
-from umi.reconstruction.backends.poster_vio.inputs import assets
+from umi.reconstruction.backends.poster_vio import assets
 from umi.reconstruction.prepare_recording import PreparedRecording
 from umi.store.task_results import task_poster_frame
 

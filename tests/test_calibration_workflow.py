@@ -234,7 +234,7 @@ class FullWorkflowTests(unittest.TestCase):
                 destination = Path(command[command.index("--result-path") + 1])
                 (destination / "calibration.json").write_bytes(tcal.SAMPLE_CAMERA_JSON.read_bytes())
                 (destination / "corners.cereal").touch()
-            if any("umi.calibration.tools.imu_physical_check" in part for part in command):
+            if any("umi.calibration.imu_physical_check" in part for part in command):
                 destination = Path(command[command.index("--out") + 1])
                 destination.mkdir(exist_ok=True)
                 (destination / "imu_calib_physical_check.json").write_text(json.dumps({
@@ -589,8 +589,8 @@ class FullWorkflowTests(unittest.TestCase):
             tcal.describe(out, "registry")
             self.assertEqual(len(commands), 5)  # A bag, A solve, B bag, B solve, D check
             for command in (commands[0], commands[2]):
-                self.assertEqual(command[1:3], ['-m', 'umi.calibration.tools.euroc_to_bag'])
-            self.assertEqual(commands[4][1:3], ['-m', 'umi.calibration.tools.imu_physical_check'])
+                self.assertEqual(command[1:3], ['-m', 'umi.calibration.euroc_to_bag'])
+            self.assertEqual(commands[4][1:3], ['-m', 'umi.calibration.imu_physical_check'])
             self.assertIn("--fixed-scale-opt-offset", commands[3])
             self.assertFalse((out / "run" / "work").exists())
             self.assertEqual({p.name for p in out.iterdir()}, {"report.txt", "calibration.json", "manifest.json", "run"})

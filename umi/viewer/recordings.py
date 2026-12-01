@@ -206,9 +206,7 @@ def _poster_board_geometry(summary: dict, manifest: dict) -> dict | None:
         return None
     matrix = scene.get('T_output_board')
     if matrix is None:
-        if scene.get('axes') != 'board_layout':
-            return None
-        matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]
+        return None
 
     sheet = (manifest.get('inputs') or {}).get('environment_tags', {}).get('sheet_size_m')
     if (isinstance(sheet, (list, tuple)) and len(sheet) == 2

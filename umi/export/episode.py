@@ -69,7 +69,7 @@ class ExportEpisode:
     def active_arms(self) -> tuple[str, ...]:
         return tuple(arm for arm in ARMS if arm in self.arms)
 
-    def images(self) -> Iterator[tuple[np.ndarray, ...]]:
+    def images(self, *, image_size: int | None = None) -> Iterator[tuple[np.ndarray, ...]]:
         """顺序解码，每手只保留当前的 RGB 帧。"""
         import av
 
@@ -77,7 +77,7 @@ class ExportEpisode:
         with ExitStack() as stack:
             sources = [stack.enter_context(av.open(str(self.arms[arm].video))) for arm in active]
             frames = (
-                selected_frames(source, self.arms[arm], self.rows[arm])
+                selected_frames(source, self.arms[arm], self.rows[arm], image_size=image_size)
                 for arm, source in zip(active, sources, strict=True)
             )
             yield from zip(*frames, strict=True)
@@ -337,8 +337,14 @@ def nearest_rows(times: np.ndarray, query: np.ndarray) -> np.ndarray:
     return np.where(query - times[before] <= times[after] - query + TIME_TOLERANCE_S, before, after)
 
 
-def selected_frames(container, recording: ArmRecording, rows: np.ndarray) -> Iterator[np.ndarray]:
-    from av.video.reformatter import VideoReformatter
+def selected_frames(
+    container,
+    recording: ArmRecording,
+    rows: np.ndarray,
+    *,
+    image_size: int | None = None,
+) -> Iterator[np.ndarray]:
+    from av.video.reformatter import Interpolation, VideoReformatter
 
     reformatter = VideoReformatter()
     written = count = 0
@@ -347,9 +353,23 @@ def selected_frames(container, recording: ArmRecording, rows: np.ndarray) -> Ite
         if count > len(recording.times):
             break
         if written < len(rows) and rows[written] == index:
-            image = reformatter.reformat(frame, format='rgb24').to_ndarray()
-            if image.shape != recording.image_shape:
+            if (frame.height, frame.width, 3) != recording.image_shape:
                 raise ValueError(f'{recording.video} 第 {index} 帧分辨率发生变化')
+            if image_size is not None and (image_size, image_size) != (frame.height, frame.width):
+                interpolation = (
+                    Interpolation.AREA
+                    if image_size < max(frame.height, frame.width)
+                    else Interpolation.BICUBIC
+                )
+                image = reformatter.reformat(
+                    frame,
+                    width=image_size,
+                    height=image_size,
+                    format='rgb24',
+                    interpolation=interpolation,
+                ).to_ndarray()
+            else:
+                image = reformatter.reformat(frame, format='rgb24').to_ndarray()
             while written < len(rows) and rows[written] == index:
                 yield image
                 written += 1

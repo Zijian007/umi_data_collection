@@ -10,7 +10,6 @@ from umi.infra import provenance
 
 DEFAULT_AXES = 'z_up'
 POSTER_PLANE_AXES = 'poster_plane'
-LEGACY_POSTER_AXES = 'board_layout'
 
 
 @dataclass(frozen=True)

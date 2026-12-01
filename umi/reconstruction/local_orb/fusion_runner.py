@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from umi.reconstruction.estimation.fusion.data import FusionOutput
+    from umi.reconstruction.estimation.fusion.models import FusionOutput
 
 _worker_progress: Connection | None = None
 

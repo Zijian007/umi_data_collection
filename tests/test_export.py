@@ -104,9 +104,11 @@ def write_take(
     frame = dict(
         scope=scope,
         frame_id=f'local:{name}' if scope == 'local' else f'poster:{name}',
-        axes='z_up' if scope == 'local' else 'board_layout',
+        axes='z_up' if scope == 'local' else 'poster_plane',
         units='metres',
     )
+    if scope != 'local':
+        frame['T_output_board'] = np.eye(4).tolist()
     fusion = dict(scene_map_priors_used=False, environment_poster=dict(status='fused'))
     default_tcp_frames = {
         arm: dict(
@@ -315,14 +317,12 @@ class ExportTests(unittest.TestCase):
             load_episode(*wrong_results[0], fps=20)
 
     def test_supported_coordinate_versions_and_rejects_legacy_versions(self):
-        for version in (7, 8):
-            with self.subTest(version=version):
-                take = write_take(self.batch, f'take_{version:03}', version=version)
-                results, _ = discover_results([take / 'results'])
-                loaded = load_episode(*results[0], fps=20)
-                self.assertEqual(loaded.state.shape, (6, 20))
-                self.assertEqual(loaded.action.shape, (6, 20))
-        for legacy_version in (5, 6):
+        take = write_take(self.batch, 'take_008', version=8)
+        results, _ = discover_results([take / 'results'])
+        loaded = load_episode(*results[0], fps=20)
+        self.assertEqual(loaded.state.shape, (6, 20))
+        self.assertEqual(loaded.action.shape, (6, 20))
+        for legacy_version in (5, 6, 7):
             with self.subTest(legacy_version=legacy_version):
                 take = write_take(self.batch, f'take_{legacy_version:03}', version=legacy_version)
                 results, _ = discover_results([take / 'results'])
@@ -580,13 +580,15 @@ class ExportTests(unittest.TestCase):
             default_export_output([batch_dir, other_batch], out_root)
 
         with redirect_stdout(io.StringIO()) as stdout_buf:
-            self.assertEqual(export_cli.main([str(batch_dir), '--show-config', '--fps', '15']), 0)
+            self.assertEqual(export_cli.main([str(batch_dir), '--show-config', '--fps', '15', '--image-size', '224']), 0)
         report = json.loads(stdout_buf.getvalue())
         self.assertEqual(report['program'], 'umi-export')
         self.assertEqual(report['effective']['fps'], 15)
+        self.assertEqual(report['effective']['image_size'], 224)
         self.assertEqual(report['effective']['output'].endswith('exports/test_shelf_20261109_002'), True)
         self.assertEqual(report['effective']['repo_id'], 'local/test_shelf_20261109_002')
         self.assertEqual(report['configuration']['origins']['fps'], 'command_line:--fps')
+        self.assertEqual(report['configuration']['origins']['image_size'], 'command_line:--image-size')
 
         with self.assertRaisesRegex(ValueError, '输入路径不存在'):
             default_export_output([self.root / 'missing'], out_root)
@@ -598,3 +600,32 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(skipped, (second_batch / 'take_003',))
         with self.assertRaisesRegex(ValueError, '重复输入'):
             discover_results([scene_dir, batch_dir])
+
+    @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
+    def test_export_resized_images_v21(self):
+        import os
+        from unittest.mock import patch
+
+        take = write_take(self.root, 'take_resize')
+        output = self.root / 'exported_resized'
+        with patch.dict(os.environ, {'HF_DATASETS_CACHE': str(self.root / 'hf_cache')}):
+            result = export_dataset(
+                [take],
+                output,
+                repo_id='local/resized',
+                fps=10,
+                lerobot_version='v2.1',
+                image_size=16,
+                workers=1,
+            )
+            self.assertEqual(result.frames, 3)
+            from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+
+            dataset = LeRobotDataset('local/resized', root=output, video_backend='pyav')
+            sample = dataset[0]
+            for arm, camera in CAMERAS.items():
+                self.assertEqual(tuple(sample[camera].shape), (3, 16, 16))
+                self.assertEqual(tuple(dataset.meta.info['features'][camera]['shape']), (16, 16, 3))
+                np.testing.assert_allclose(sample[camera].mean(), 20 / 255, atol=5 / 255)
+        provenance = json.loads((output / 'meta/umi_export.json').read_text())
+        self.assertEqual(provenance['image_size'], 16)
