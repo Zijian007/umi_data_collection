@@ -21,7 +21,7 @@ recording:
   # 镜头视频用于建图、定位和查看；frame_step 也决定处理后的帧计数。
   video:
     crop:
-      size_px: 1440  # 偶数，2–1440；1440 表示保留全部标定视野。
+      size_px: 1440  # 偶数，2–1920；默认 1440 居中视野供训练/查看，1920 为完整标定半幅。
       offset_x_px: 0  # 相对居中位置的水平偏移，单位 px，正数向右，可为负。
       offset_y_px: 0  # 垂直偏移，单位 px，正数向下；需保证裁切仍在标定视野内。
     frame_step: 2  # 每 N 帧保留一帧，输出 fps 为 (60000/1001) / N。
@@ -36,7 +36,7 @@ recording:
 
 # 多个后端及本地 ORB 重建复用的观测模型与数值设置。
 shared:
-  # ORB 提取和标签辅助初始化；VIO 开启 front_map 时也会运行 ORB。
+  # ORB 提取和标签辅助初始化。
   orb:
     features: 1250  # 每帧目标特征数；正整数，越大通常计算量越高。
     scale_factor: 1.2  # 相邻金字塔层缩放因子；必须 >1，越接近 1 尺度采样越密。
@@ -107,9 +107,11 @@ shared:
     detection:
       minimum_side_px: 8.0  # 单个标签的最短投影边长，单位 px。
       minimum_pose_observation_times: 3  # 海报位姿估计至少需要的独立观测时刻数。
+      max_radius_half_px: 880.0  # 原片单镜头半幅的圆形有效半径，单位 px。
+      minimum_decision_margin: 8.0  # 标记格最小灰度判别裕量（仅作用于前置单标签 base_tag，后置多标签环境海报不使用），0 关闭。
     corners:
       sigma_px: 1.0  # 角点基础像素标准差，单位 px。
-      sigma_per_radius_px: 40.0  # 远离主点后的角点噪声增量系数，单位 px；0 关闭。
+      sigma_per_radius_px: 12.0  # 远离主点后的角点噪声增量系数，单位 px；0 关闭。
       huber: 1.345  # 角点鲁棒核阈值，作用于归一化残差。
     acceptance:
       maximum_reprojection_rms_px: 5.0  # 海报角点重投影 RMS 上限，单位 px。

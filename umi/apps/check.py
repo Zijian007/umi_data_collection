@@ -8,7 +8,6 @@ import subprocess
 
 from umi.calibration import devices as inventory
 from umi.devices import camera_selection as trajectory_calibration
-from umi.devices.calibration_assets import SAMPLE_CAMERA_JSON
 from umi.infra.paths import ORB_SETTINGS_ROOT, PROJECT_ROOT
 from umi.infra.terminal import Console
 from umi.perception.orb.install import orb_child_environment, orb_directory, orb_executable, orb_vocabulary
@@ -64,7 +63,6 @@ def check() -> int:
                 (result.stderr or result.stdout)[-300:] if result.returncode else "",
             )
     for path in (
-        SAMPLE_CAMERA_JSON,
         ORB_SETTINGS_ROOT / "front_x3_r1440_720.yaml",
         trajectory_calibration.DEFAULT_FRONT_MASK,
     ):

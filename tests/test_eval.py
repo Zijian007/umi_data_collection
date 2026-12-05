@@ -17,7 +17,6 @@ from scipy.spatial.transform import Rotation
 
 from umi import evaluation
 from umi.apps import eval as eval_cli
-from umi.config import loader as config_loader
 from umi.infra import provenance
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.store.task_results import SCENE_RESULT_VERSION
@@ -197,19 +196,10 @@ class OpticalCenterScoringTests(unittest.TestCase):
 
 
 class EvalCliTests(unittest.TestCase):
-    def test_variant_resolution_and_dict_merge(self):
-        self.assertEqual(eval_cli._resolve_variants(['poster_vio'], False), ('poster_vio',))
-        self.assertEqual(eval_cli._resolve_variants(['poster_vio'], True), ('poster_vio_front_map',))
-        self.assertEqual(
-            eval_cli._resolve_variants(['all', 'poster_independent'], False),
-            ('poster_vio', 'poster_independent', 'poster_vio_front_map'),
-        )
-        merged = config_loader.merge_dict_trees(
-            {'backends': {'poster_vio': {'culling': {'maximum_rounds': 5}, 'front_map': {'enabled': False}}}},
-            {'backends': {'poster_vio': {'front_map': {'enabled': True}}}},
-        )
-        self.assertEqual(merged['backends']['poster_vio']['culling']['maximum_rounds'], 5)
-        self.assertTrue(merged['backends']['poster_vio']['front_map']['enabled'])
+    def test_variant_resolution(self):
+        self.assertEqual(eval_cli._resolve_variants(['poster_vio']), ('poster_vio',))
+        self.assertEqual(eval_cli._resolve_variants(['all', 'poster_independent']),
+                         ('poster_vio', 'poster_independent'))
 
     def test_auto_kit_selection_prefers_measured_rear_and_rejects_ambiguity(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -269,7 +259,7 @@ class EvalCliTests(unittest.TestCase):
                 explicit = eval_cli._resolve_kit_and_arm('CAM_SER', kit_name='kit_a', arm_name='left', kits_root=kits)
             self.assertEqual(explicit['kit'], 'kit_a')
 
-    def test_prepare_variant_batch_hardlinks_recording_and_merges_front_map_config(self):
+    def test_prepare_variant_batch_hardlinks_recording_and_keeps_expert_config(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             video = root / 'clip.insv'
@@ -282,7 +272,7 @@ class EvalCliTests(unittest.TestCase):
 
             with patch.object(eval_cli.SceneOverrides, 'load', side_effect=lambda p: p) as load_mock:
                 batch_dir, overrides = eval_cli._prepare_variant_batch(
-                    'poster_vio_front_map',
+                    'poster_vio',
                     video,
                     out_dir=out_dir,
                     kit_name='kit_001',
@@ -291,7 +281,7 @@ class EvalCliTests(unittest.TestCase):
                     expert_config=expert,
                 )
             self.assertTrue(load_mock.called)
-            self.assertEqual(overrides, out_dir / 'runs/poster_vio_front_map/expert_config.yaml')
+            self.assertEqual(overrides, out_dir / 'runs/poster_vio/expert_config.yaml')
             linked = batch_dir / 'take_001/left/clip.insv'
             self.assertTrue(linked.is_file() and not linked.is_symlink())
             self.assertEqual(os.stat(linked).st_ino, os.stat(video).st_ino)
@@ -299,7 +289,6 @@ class EvalCliTests(unittest.TestCase):
             collection = read_yaml(batch_dir / 'collection.yaml')
             self.assertEqual(collection['processing']['backend']['mode'], 'poster_vio')
             overlay = read_yaml(overrides)
-            self.assertTrue(overlay['backends']['poster_vio']['front_map']['enabled'])
             self.assertEqual(overlay['backends']['poster_vio']['culling']['maximum_rounds'], 4)
 
     def test_dry_run_and_end_to_end_scoring_report(self):

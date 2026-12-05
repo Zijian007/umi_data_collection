@@ -41,7 +41,7 @@ from umi.scene.task.inputs import prepare as camera_assets
 """真实 KB4 投影下的中心间距、拒绝条件、尺寸配置、缓存和场景输出。"""
 
 
-CAMERA = dict(camera_type='kb4', resolution=[1440, 1440], fx=532., fy=531., cx=724., cy=725.,
+CAMERA = dict(camera_type='kb4', resolution=[1920, 1920], fx=532., fy=531., cx=964., cy=965.,
               k=[.099, -.066, .032, -.0068])
 SIZES = dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.)
 
@@ -54,7 +54,7 @@ def projected(e=None, *, poses=None):
     e = e or estimator()
     poses = poses or [(np.array([2.8, .2, .1]), np.array([-.025, .015, .10])),
                       (np.array([2.6, -.3, .1]), np.array([.025, .017, .11]))]
-    corners = np.array([cv2.fisheye.projectPoints(e.object_corners_m_by_tag[tag].reshape(4, 1, 3), r, t, e.camera_matrix, e.distortion_coefficients)[0][:, 0] + 240
+    corners = np.array([cv2.fisheye.projectPoints(e.object_corners_m_by_tag[tag].reshape(4, 1, 3), r, t, e.camera_matrix, e.distortion_coefficients)[0][:, 0]
                         for tag, (r, t) in enumerate(poses)])
     return corners, float(np.linalg.norm(poses[0][1] - poses[1][1]) * 1000)
 
@@ -86,7 +86,7 @@ class DistanceGeometryTests(unittest.TestCase):
         for change, expected in [('missing', 'missing'), ('outside', 'outside_calibration'), ('collapsed', 'invalid_geometry')]:
             corners = base.copy()
             if change == 'missing': corners[0] = np.nan
-            elif change == 'outside': corners[0, 0, 0] = 200
+            elif change == 'outside': corners[0, 0, 0] = -10.
             else: corners[0, 1:] = corners[0, 0]
             with self.subTest(change=change):
                 value, source = estimator().distance(corners)
@@ -105,7 +105,7 @@ class DistanceGeometryTests(unittest.TestCase):
         rotations = [np.zeros((3, 1)), np.zeros((3, 1))]
         translations = [np.array([[0.], [0.], [.1]]), np.array([[.01], [0.], [.1]])]
         with patch.object(cv2, 'solvePnPGeneric', return_value=(2, rotations, translations, None)), \
-             patch.object(cv2.fisheye, 'projectPoints', return_value=((corners[0]-240).reshape(4, 1, 2), None)):
+             patch.object(cv2.fisheye, 'projectPoints', return_value=(corners[0].reshape(4, 1, 2), None)):
             value, source = estimator().distance(corners)
         self.assertTrue(np.isnan(value))
         self.assertEqual(source, 'ambiguous_pose')

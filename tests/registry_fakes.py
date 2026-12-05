@@ -8,11 +8,13 @@ from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.provenance import file_hash
 from umi.scene.collection import kit as kit_inputs
 
+SAMPLE_CAMERA_JSON = Path(__file__).parent / 'fixtures/sample_camera.json'
+
 
 def legacy_bundle(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     target = path / 'calibration_r1440.json'
-    shutil.copyfile(calibration_assets.SAMPLE_CAMERA_JSON, target)
+    shutil.copyfile(SAMPLE_CAMERA_JSON, target)
     measured = calibration_assets.read_basalt(target)
     write_json(path / 'bundle.json', dict(kind='umi_traj_calibration_bundle', schema_version=2,
         calibration_sha256=file_hash(target), T_imu_cam={'p': measured['p'], 'q_xyzw': measured['q_xyzw']},
@@ -21,8 +23,11 @@ def legacy_bundle(path: Path) -> Path:
 
 
 def device_record() -> dict:
-    record = calibration_assets.describe(calibration_assets.SAMPLE_CAMERA_JSON.parent, 'factory')
-    return dict(record, serial='TEST_CAMERA', status='active')
+    measured = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
+    return dict(serial='TEST_CAMERA', status='active', source='user', intrinsics_source='measured',
+                dir=str(SAMPLE_CAMERA_JSON.parent), json=str(SAMPLE_CAMERA_JSON), id=file_hash(SAMPLE_CAMERA_JSON)[:12],
+                measurement=measured, cam_time_offset_ns=measured['cam_time_offset_ns'],
+                T_imu_cam={'p': measured['p'], 'q_xyzw': measured['q_xyzw']})
 
 
 def write_kit(name: str, arms: dict, *, description='') -> dict:
@@ -41,6 +46,14 @@ def write_kit(name: str, arms: dict, *, description='') -> dict:
             for field in ('calibration', 'rear_calibration', 'calibrations', 'intrinsics_source', 'rear_intrinsics_source'):
                 binding.pop(field, None)
         for asset, filename in binding['gripper'].items():
+            if asset == 'base_tag':
+                if isinstance(filename, dict) and filename.get('extrinsic'):
+                    ext_source = Path(filename['extrinsic'])
+                    if ext_source.is_absolute():
+                        filename['extrinsic'] = ext_source.name
+                        if ext_source.exists() and ext_source.resolve() != (directory / ext_source.name).resolve():
+                            shutil.copyfile(ext_source, directory / ext_source.name)
+                continue
             source = Path(filename)
             if source.is_absolute():
                 binding['gripper'][asset] = source.name

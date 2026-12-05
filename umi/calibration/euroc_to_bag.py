@@ -15,7 +15,7 @@ Basalt calibration.hpp 约定），IMU 不变——因为 basalt_vio 不应用 c
 
 若 `rosbags` 不可用：退出码 8 并打印 BLOCKED_FOR_MONO_BAG_CONVERSION（不得宣称一键可跑）。
 用法：python -m umi.calibration.euroc_to_bag --euroc <root> --out <file.bag> [--cam-time-offset-ns 0] [--compression lz4|bz2|none] [--cam-topic /cam0/image_raw] [--imu-topic /imu0]
-默认 LZ4 chunk 压缩（Basalt 内置 rosbag 读取器编译了 roslz4；未压缩 60–90 s×1440² mono 达数 GB）。
+默认 LZ4 chunk 压缩（Basalt 内置 rosbag 读取器编译了 roslz4；未压缩 60–90 s×1920² mono 达数 GB）。
 --workers 默认 4；并行读 PNG，预读队列最多为线程数的两倍，按时间顺序串行写入 bag。
 """
 
@@ -83,8 +83,10 @@ def ros_lz4_compress(x: bytes) -> bytes:
 
 
 def write_mono_bag(euroc: Path, out_bag: Path, cam_time_offset_ns: int = 0, cam_topic: str = "/cam0/image_raw", imu_topic: str = "/imu0",
-                   frame_id_cam: str = "cam0", frame_id_imu: str = "imu0", compression: str = "lz4", *, workers: int = 4) -> dict:
-    """compression: lz4（默认）| bz2 | none（仅测试）。60–90 s × 1440² mono8 未压缩约 4–5 GB。
+                   frame_id_cam: str = "cam0", frame_id_imu: str = "imu0", compression: str = "lz4", *, workers: int = 4,
+                   selected_timestamps_ns: set[int] | list[int] | None = None,
+                   imu_window_ns: tuple[int, int] | None = None) -> dict:
+    """compression: lz4（默认）| bz2 | none（仅测试）。60–90 s × 1920² mono8 未压缩约 7–10 GB。
     LZ4 帧标志必须与 ROS roslz4 写法一致（FLG=0x64：block independence=1、无 content-size 字段、content checksum=1、4 MB block）：
     Basalt 内置 rosbag 读取器（roslz4，libbasalt.so 含 rosbag::Bag::decompressLz4Chunk）在官方 0.1.7 二进制上实测——
     rosbags 默认 lz4.frame.compress(x)（linked blocks + content-size，FLG 0x68/0x60 变体）→ 'ROSLZ4_DATA_ERROR: malformed data'；
@@ -99,6 +101,19 @@ def write_mono_bag(euroc: Path, out_bag: Path, cam_time_offset_ns: int = 0, cam_
     if out_bag.exists():
         raise FileExistsError(f"{out_bag} exists — refuse to overwrite")
     imgs, imu = read_euroc_folder(euroc)
+    source_n_images, source_n_imu = len(imgs), int(len(imu))
+    if selected_timestamps_ns is not None:
+        selected_set = {int(t) for t in selected_timestamps_ns}
+        imgs = [(t, name) for t, name in imgs if t in selected_set]
+        if not imgs:
+            raise ValueError("筛选后没有可写入 bag 的图像帧")
+    if imu_window_ns is not None:
+        imu_start_ns, imu_end_ns = int(imu_window_ns[0]), int(imu_window_ns[1])
+        if imu_end_ns < imu_start_ns:
+            raise ValueError("IMU 裁剪窗口结束时间不能早于开始时间")
+        imu = imu[(imu[:, 0] >= imu_start_ns) & (imu[:, 0] <= imu_end_ns)]
+        if len(imu) == 0:
+            raise ValueError("筛选后的 IMU 窗口为空")
     ts = _get_typestore(_Stores.ROS1_NOETIC)
     Image = ts.types["sensor_msgs/msg/Image"]
     Imu = ts.types["sensor_msgs/msg/Imu"]
@@ -166,7 +181,11 @@ def write_mono_bag(euroc: Path, out_bag: Path, cam_time_offset_ns: int = 0, cam_
         w.close()
     man = {"kind": "mono_rosbag_from_euroc_folder", "backend": BAG_BACKEND, "source_euroc": str(euroc.resolve()), "bag": str(out_bag.resolve()),
            "bag_sha256": file_hash(out_bag), "cam_csv_sha256": file_hash(euroc / "mav0" / "cam0" / "data.csv"), "imu_csv_sha256": file_hash(euroc / "mav0" / "imu0" / "data.csv"),
-           "topics": {"cam0": cam_topic, "imu0": imu_topic}, "n_images": n_img, "n_imu": int(len(imu)), "image_wh_encoding": shape,
+           "topics": {"cam0": cam_topic, "imu0": imu_topic}, "n_images": n_img, "n_imu": int(len(imu)),
+           "source_n_images": source_n_images, "source_n_imu": source_n_imu,
+           "selected_filter_applied": selected_timestamps_ns is not None,
+           "imu_window_ns": [int(imu_window_ns[0]), int(imu_window_ns[1])] if imu_window_ns is not None else None,
+           "image_wh_encoding": shape,
            "cam_time_offset_ns_applied": int(cam_time_offset_ns), "compression": compression, "bag_bytes": int(out_bag.stat().st_size),
            "time_semantics": "image header.stamp = original t_ns + cam_time_offset_ns (t_imu = t_cam + offset, Basalt calibration.hpp); imu unchanged; "
                              "offset != 0 => shifted view for basalt_vio (which ignores calibration cam_time_offset_ns): output TUM t = IMU clock",
@@ -184,14 +203,37 @@ def main() -> int:
     ap.add_argument("--imu-topic", default="/imu0")
     ap.add_argument("--compression", choices=COMPRESSIONS, default="lz4", help="rosbag chunk 压缩：lz4（默认，Basalt 可读）| bz2 | none（仅测试）")
     ap.add_argument("--workers", type=int, default=4, help="图像解码线程数（默认 4，预读最多为线程数的 2 倍）")
+    ap.add_argument("--selected-timestamps-file", type=Path, default=None, help="可选图像时间戳白名单文件（JSON 整数列表或逐行整数）")
+    ap.add_argument("--imu-start-ns", type=int, default=None, help="可选 IMU 窗口起始时间戳（纳秒，含）")
+    ap.add_argument("--imu-end-ns", type=int, default=None, help="可选 IMU 窗口结束时间戳（纳秒，含）")
     a = ap.parse_args()
     if a.workers < 1:
         ap.error("--workers 必须为正整数")
+    if (a.imu_start_ns is None) != (a.imu_end_ns is None):
+        ap.error("--imu-start-ns 与 --imu-end-ns 必须同时提供")
+    selected_ts = None
+    if a.selected_timestamps_file is not None:
+        raw_text = a.selected_timestamps_file.read_text(encoding="utf-8").strip()
+        if raw_text.startswith("["):
+            selected_ts = [int(v) for v in json.loads(raw_text)]
+        else:
+            selected_ts = [int(line.strip()) for line in raw_text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    imu_window = (a.imu_start_ns, a.imu_end_ns) if a.imu_start_ns is not None else None
     cv2.setNumThreads(1)
     if _BagWriter is None:
         print(f"{BLOCKED}: python package 'rosbags' unavailable ({_BACKEND_ERR}); install with `pip install rosbags` (pure Python, ~150 KB)")
         return 8
-    man = write_mono_bag(a.euroc, a.out, a.cam_time_offset_ns, a.cam_topic, a.imu_topic, compression=a.compression, workers=a.workers)
+    man = write_mono_bag(
+        a.euroc,
+        a.out,
+        a.cam_time_offset_ns,
+        a.cam_topic,
+        a.imu_topic,
+        compression=a.compression,
+        workers=a.workers,
+        selected_timestamps_ns=selected_ts,
+        imu_window_ns=imu_window,
+    )
     print(json.dumps({k: man[k] for k in ("n_images", "n_imu", "image_wh_encoding", "cam_time_offset_ns_applied", "compression", "bag_bytes", "bag_sha256")}))
     return 0
 

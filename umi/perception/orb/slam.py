@@ -88,6 +88,11 @@ def supports_inprocess_localization(context: OrbContext) -> bool:
     return orb_capabilities(context.engine.directory, context.environment).get('inprocess_localization') is True
 
 
+def supports_keypoint_mask(context: OrbContext) -> bool:
+    """检查当前 ORB 二进制是否支持非破坏性关键点级遮罩（建图与定位均可安全共用遮罩）。"""
+    return orb_capabilities(context.engine.directory, context.environment).get('keypoint_mask') is True
+
+
 def _merge_localized_maps(lens_dir: Path, lens: str, maps: tuple[AtlasMap, ...],
                           context: OrbContext, directory: Path) -> LensLocalization:
     merged = lens_dir / 'loc/frames.csv'
@@ -170,9 +175,14 @@ def build_and_localize_maps(videos: tuple[LensVideo, ...], context: OrbContext, 
                             front_information_stride: int = 0) -> tuple[tuple[MapAtlas, ...], tuple[LensLocalization, ...]]:
     """支持时在单进程建图结束后直接完成固定地图定位，否则回退为两遍流程。"""
     inprocess_capable = supports_inprocess_localization(context)
+    keypoint_mask_capable = supports_keypoint_mask(context)
     atlases, localizations = [], []
     for video in videos:
-        same_mask = video.mask is None or (front_information_stride > 0 and video.lens == 'front')
+        same_mask = (
+            video.mask is None
+            or keypoint_mask_capable
+            or (front_information_stride > 0 and video.lens == 'front')
+        )
         if not (inprocess_capable and same_mask):
             (atlas,) = build_maps((video,), context, directory)
             (localization,) = relocalize_all_maps((atlas,), context, directory,
@@ -213,9 +223,10 @@ def localize_map(atlas: MapAtlas, index: int, output: Path,
     extra = ['--load_map', str(atlas.archive), '--localization_only']
     if pose_priors is not None:
         extra += ['--localization_pose_priors', str(pose_priors)]
+    use_mask = bool(information_stride) or supports_keypoint_mask(context)
     run_orb(atlas.video, output, context, directory, stage=f'定位（{atlas.video.lens}，地图 {index}）',
              extra=extra, information_stride=information_stride, map_index=index,
-             mask=atlas.video.mask if information_stride else None,
+             mask=atlas.video.mask if use_mask else None,
              reverse=reverse, frame_range=frame_range, warm_reverse=warm_reverse)
 
 

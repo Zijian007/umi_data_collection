@@ -1,0 +1,15 @@
+{
+  "version": "base_tag_id3_64b0f40a3880bb6e",
+  "assets": {
+    "base_tag_extrinsic.json": "64aa86c2855ba0a9ec091c612823817fe2a1b721549beb5457bdb8c7c44acb4e"
+  },
+  "kind": "umi_base_tag_camera_extrinsic",
+  "serial": "IAQEB2609JPAR3",
+  "tag_id": 3,
+  "tag_size_mm": 22.0,
+  "summary": {
+    "reprojection_rms_px": 1.5947,
+    "inlier_frames": 154
+  },
+  "installed_at": "2026-12-04T22:25:34+08:00"
+}

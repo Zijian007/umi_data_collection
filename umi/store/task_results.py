@@ -22,52 +22,40 @@ from umi.store.coordinates import (
 
 TCP_COLUMNS = ('t_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
 SCENE_RESULT_VERSION = 8
-_ROUTING_FIELDS = ('attempts', 'fallback', 'front_map_selection', 'recording_trim')
+_ROUTING_FIELDS = ('attempts', 'fallback', 'front_natural_selection', 'recording_trim')
 
 
 @dataclass(frozen=True)
 class ResultPaths:
     run: Path
     published: Path
-    data: Path
     evidence: Path
 
     @property
     def manifest(self) -> Path:
-        return self.data / 'episode.json'
+        return self.published / 'episode.json'
 
 
-def _internal_publication(directory: Path) -> bool:
-    run = directory.parent
-    return (directory.name == 'published' and run.parent.name == 'runs'
-            and run.parent.parent.parent.name == 'tasks'
+def _internal_run(run: Path) -> bool:
+    return (run.parent.name == 'runs' and run.parent.parent.parent.name == 'tasks'
             and run.parent.parent.parent.parent.name == '.pipeline')
 
 
-def _result_paths(run: Path, published: Path) -> ResultPaths:
-    modern = (published / 'episode.json').is_file()
-    return ResultPaths(run, published, published if modern else published / 'data',
-                       run / 'evidence' if modern else run)
-
-
 def result_paths(directory: Path) -> ResultPaths:
-    """Resolve a run, publication, or legacy publication data directory."""
+    """Resolve a run directory or its published result."""
     directory = directory.resolve()
-    if _internal_publication(directory):
-        return _result_paths(directory.parent, directory)
-    published = directory / 'published'
-    if (published / 'episode.json').is_file() or (published / 'data/episode.json').is_file():
-        return _result_paths(directory, published)
-    if directory.name == 'data' and _internal_publication(directory.parent):
-        return _result_paths(directory.parent.parent, directory.parent)
-    if directory.name == 'published':
-        return _result_paths(directory, directory)
-    return ResultPaths(directory, directory, directory / 'data', directory)
+    if directory.name == 'published' and _internal_run(directory.parent):
+        run, published = directory.parent, directory
+    elif _internal_run(directory) or (directory / 'published' / 'episode.json').is_file():
+        run, published = directory, directory / 'published'
+    else:
+        run = published = directory
+    return ResultPaths(run, published, run / 'evidence')
 
 
 def is_published_arm(directory: Path) -> bool:
     parent = directory.resolve().parent
-    return parent.name in ('data', 'published') and (parent / 'episode.json').is_file()
+    return (parent / 'episode.json').is_file()
 
 
 def published_arm_run(directory: Path) -> Path:
@@ -168,7 +156,7 @@ def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
             raise ValueError('独立局部结果的坐标声明无效')
         axes = DEFAULT_AXES
     else:
-        if not frame_id.startswith('poster:') or axes not in (POSTER_PLANE_AXES, DEFAULT_AXES):
+        if not frame_id.startswith('poster:') or axes != POSTER_PLANE_AXES:
             raise ValueError('任务海报坐标声明无效')
         if board_transform is None:
             raise ValueError('任务海报坐标声明无效')
@@ -347,9 +335,9 @@ def published_episode_arms(paths: ResultPaths, manifest: dict) -> dict[str, Path
     for arm, relative in manifest['arms'].items():
         if relative != arm:
             raise ValueError('共享场景手路径无效')
-        path = (paths.data / relative).resolve()
+        path = (paths.published / relative).resolve()
         tcp_path = path / 'trajectory.csv'
-        if not path.is_relative_to(paths.data) or not tcp_path.is_file():
+        if not path.is_relative_to(paths.published) or not tcp_path.is_file():
             raise ValueError('共享场景手路径缺失或越界')
         arms[arm] = path
     return arms

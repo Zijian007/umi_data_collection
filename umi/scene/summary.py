@@ -86,8 +86,7 @@ def _published_metrics(output: str) -> dict:
         )
     return dict(backend=coordinates.backend, local_fallback=coordinates.scope == 'local',
                 fallback=bool(routing.get('fallback')), trimmed=bool(routing.get('recording_trim')),
-                common_interval_s=interval, duration_s=duration, quality=dict(arms=arms),
-                front_map_used=(routing.get('front_map_selection') or {}).get('selected') == 'with_front_maps')
+                common_interval_s=interval, duration_s=duration, quality=dict(arms=arms))
 
 
 def _task_record(batch: Path, path: Path, run_item: dict | None) -> dict:
@@ -239,7 +238,7 @@ def _distribution(stats: dict, spec: str, unit: str, *, percentile: bool = True)
 def _localization_label(row: dict) -> str:
     match row.get('backend'):
         case 'poster_vio':
-            return '自然特征与工作镜头地图定位' if row.get('front_map_used') else '自然特征定位'
+            return '自然特征定位'
         case 'poster_independent' | 'independent':
             return '本段 ORB 地图定位'
         case 'scene_map':

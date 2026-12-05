@@ -1,7 +1,7 @@
 """Camera registry: current measured calibrations; assembly geometry belongs to kits.
 
 The trajectory engine looks up the serial in the recording's INSV trailer. Missing serial, missing record,
-retired device, or hash mismatch is a refusal -- never a silent fall-back to the lab sample.
+or hash mismatch is reported as an explicit device error.
 ``UMI_TRAJ_CALIB`` explicitly selects calibration assets for an engine invocation, including
 candidate validation by ``umi-calib``.
 """
@@ -13,9 +13,11 @@ import os
 import re
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from umi.devices import calibration_assets
+from umi.devices import calibration_assets, gripper_assets
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import locked, write_json
 from umi.infra.paths import REGISTRY_ROOT
@@ -23,8 +25,6 @@ from umi.infra.paths import REGISTRY_ROOT
 ROOT = REGISTRY_ROOT
 INDEX = ROOT / "index.json"
 CAMERAS = ROOT / "cameras"
-SAMPLE_SERIAL = "sample"
-STATUSES = ("sample", "active", "retired")
 
 
 class RegistryError(RuntimeError):
@@ -58,9 +58,14 @@ def load_index() -> dict:
             if not isinstance(variants, dict) or variants.keys()-{'measured', 'factory'}:
                 raise RegistryError(f'设备的 {field} 必须为 measured/factory 当前参数映射')
             for version in variants.values(): validate_id(version)
-        calibration = record.get('calibration')
-        if calibration is not None:
-            validate_id(calibration)
+        legacy = record.pop('calibration', None)
+        if legacy is not None and not record.get('calibration_sources'):
+            legacy = validate_id(legacy)
+            matches = [source for source, directory in iter_version_directories(serial, 'front')
+                       if directory.name == legacy]
+            if len(matches) != 1:
+                raise RegistryError(f'相机 {serial} 旧标定指针 {legacy} 无法迁移，请重新安装工作镜头标定')
+            record['calibration_sources'] = {matches[0]: legacy}
     return idx
 
 
@@ -71,7 +76,7 @@ def save_index(idx: dict) -> None:
         if record.get('serial', serial) != serial:
             raise RegistryError(f'设备键名与序列号不一致：{serial}')
         devices[serial] = {key: value for key, value in record.items()
-                           if key not in ('serial', 'note')}
+                           if key not in ('serial', 'note', 'calibration')}
     write_json(INDEX, dict(idx, devices=devices))
 
 
@@ -89,13 +94,20 @@ def version_assets(directory: Path) -> dict:
     return manifest
 
 
+def _now_iso() -> str:
+    return datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(timespec='seconds')
+
+
+_MUTABLE_MANIFEST_KEYS = frozenset({'note', 'installed_at', 'summary'})
+
+
 def store_version(parent: Path, version: str, files: dict[str, Path], **metadata) -> Path:
     """先在临时目录完整复制，再发布新版本；已有版本永不覆盖。"""
     directory = parent / validate_id(version)
     wanted = {name: artifact_identity.file_hash(source) for name, source in files.items()}
     if directory.exists():
         existing = version_assets(directory)
-        if any(existing.get(key) != value for key, value in metadata.items() if key != 'note'):
+        if any(existing.get(key) != value for key, value in metadata.items() if key not in _MUTABLE_MANIFEST_KEYS):
             raise RegistryError(f'已有版本身份不匹配：{directory}')
         if any(existing['assets'].get(name) != digest for name, digest in wanted.items()):
             raise RegistryError(f'同名版本内容不同，拒绝覆盖：{directory}')
@@ -109,7 +121,9 @@ def store_version(parent: Path, version: str, files: dict[str, Path], **metadata
             shutil.copy2(source, target)
         if any(artifact_identity.file_hash(temporary / name) != digest for name, digest in wanted.items()):
             raise RegistryError('安装期间源资产发生变化，拒绝发布')
-        write_json(temporary / 'manifest.json', dict(version=version, assets=wanted, **metadata))
+        payload = {key: value for key, value in metadata.items() if value is not None}
+        payload.setdefault('installed_at', _now_iso())
+        write_json(temporary / 'manifest.json', dict(version=version, assets=wanted, **payload))
         temporary.rename(directory)
     finally:
         if temporary.exists():
@@ -135,7 +149,7 @@ def _version_directory(serial: str, lens: str, source: str, version: str) -> Pat
             / validate_id(version))
 
 
-def _iter_version_directories(serial: str, lens: str):
+def iter_version_directories(serial: str, lens: str):
     root = CAMERAS / validate_id(serial) / 'calibrations' / lens
     for source in ('measured', 'factory'):
         parent = root / source
@@ -146,7 +160,20 @@ def _iter_version_directories(serial: str, lens: str):
                 yield source, directory
 
 
-def _find_version(serial: str, lens: str, identity: str) -> Path:
+def _base_tag_version_directory(serial: str, version: str) -> Path:
+    return CAMERAS / validate_id(serial) / 'calibrations' / 'base_tag' / validate_id(version)
+
+
+def iter_base_tag_version_directories(serial: str):
+    root = CAMERAS / validate_id(serial) / 'calibrations' / 'base_tag'
+    if not root.is_dir():
+        return
+    for directory in sorted(root.iterdir()):
+        if directory.is_dir():
+            yield directory
+
+
+def find_version(serial: str, lens: str, identity: str) -> Path:
     """Resolve an immutable version ID; source names resolve through current pointers."""
     identity = validate_id(identity)
     try:
@@ -156,7 +183,7 @@ def _find_version(serial: str, lens: str, identity: str) -> Path:
     field = {'front': 'calibration_sources', 'rear': 'rear_calibration_sources'}.get(lens)
     current = record.get(field, {})
     identity = current.get(identity, identity)
-    for _, directory in _iter_version_directories(serial, lens):
+    for _, directory in iter_version_directories(serial, lens):
         if directory.name == identity:
             return directory
     # Independent trajectory rear assets are installed directly under the
@@ -190,15 +217,19 @@ def read_insv_serial(path: Path) -> str:
     return read_insv_identity(path)["serial"]
 
 
-def _record_view(serial: str, device_record: dict, *, calibration: str | None = None,
-                 allow_retired: bool = False) -> dict:
-    if device_record.get('status') == 'retired' and not allow_retired:
-        raise RegistryError(f'相机 {serial} 已在设备档案中停用')
-    if device_record.get('status') not in STATUSES:
+def default_front_version(record: dict) -> str | None:
+    sources = record.get('calibration_sources', {})
+    return sources.get('measured') or sources.get('factory')
+
+
+def _record_view(serial: str, device_record: dict, *, calibration: str | None = None) -> dict:
+    if device_record.get('status') != 'active':
         raise RegistryError(f'相机 {serial} 的档案状态无效')
-    requested = calibration or device_record['calibration']
-    validate_id(requested)
     sources = device_record.get('calibration_sources', {})
+    requested = calibration or default_front_version(device_record)
+    if not requested:
+        raise RegistryError(f'相机 {serial} 尚未登记工作镜头（front）标定；请标定 front 后执行 ./umi-calib.sh install')
+    validate_id(requested)
     source_hint = requested if requested in sources else None
     version = sources.get(requested, requested)
     # 设备测量来源必须明确；场景模式拒绝跨设备借用标定。
@@ -213,7 +244,7 @@ def _record_view(serial: str, device_record: dict, *, calibration: str | None = 
 
 def read_front_version(serial: str, version: str) -> dict:
     """读取设备自身 front 的不可变版本。"""
-    directory = _find_version(serial, 'front', version)
+    directory = find_version(serial, 'front', version)
     try:
         version_manifest = version_assets(directory)
     except OSError as error:
@@ -237,7 +268,7 @@ def read_front_version(serial: str, version: str) -> dict:
     return calibration_description
 
 
-def get(serial: str, *, calibration: str | None = None, allow_retired: bool = False,
+def get(serial: str, *, calibration: str | None = None,
         intrinsics_source: str | None = None) -> dict:
     index_data = load_index()
     device_record = index_data['devices'].get(serial)
@@ -247,7 +278,9 @@ def get(serial: str, *, calibration: str | None = None, allow_retired: bool = Fa
         calibration_assets.validate_intrinsics_source(intrinsics_source)
         if calibration is None:
             calibration = device_record.get('calibration_sources', {}).get(intrinsics_source)
-    selected = _record_view(serial, device_record, calibration=calibration, allow_retired=allow_retired)
+            if calibration is None:
+                raise ValueError(f'相机 {serial} 缺少 {intrinsics_source} 来源的工作镜头标定')
+    selected = _record_view(serial, device_record, calibration=calibration)
     calibration_assets.require_intrinsics_source(selected, intrinsics_source, label=f'相机 {serial} 标定')
     return selected
 
@@ -261,10 +294,9 @@ def pin(serial: str, *, intrinsics_source: str | None = None) -> dict:
     return binding
 
 
-def register_rear(source: Path) -> dict:
+def register_rear(source: Path, *, note: str | None = None, summary: dict | None = None) -> dict:
     rear_calibration_record = json.loads(source.read_text())
     serial = validate_id(rear_calibration_record.get('camera_serial'))
-    get(serial)
     try:
         measurement, _ = calibration_assets.read_rear(source, serial=serial)
     except ValueError as error:
@@ -273,14 +305,19 @@ def register_rear(source: Path) -> dict:
     files = {'rear_calibration.json': source}
     version = _version_id(serial=serial, lens='rear', source=key, files=files)
     with locked(ROOT, '.registry.lock'):
+        index = load_index()
+        previous = index['devices'].get(serial, {})
         store_version(_version_directory(serial, 'rear', key, version).parent, version, files,
                       kind='umi_rear_calibration', serial=serial, lens='rear',
-                      intrinsics_source=key)
-        index = load_index()
-        record = index['devices'][serial]
-        rear_sources = dict(record.get('rear_calibration_sources', {}))
-        rear_sources[measurement['intrinsics_source']] = version
-        record['rear_calibration_sources'] = rear_sources
+                      intrinsics_source=key, note=note, summary=summary)
+        rear_sources = dict(previous.get('rear_calibration_sources', {}))
+        rear_sources[key] = version
+        index['devices'][serial] = dict(
+            previous,
+            serial=serial,
+            status=previous.get('status', 'active'),
+            rear_calibration_sources=rear_sources,
+        )
         save_index(index)
     return dict(serial=serial, version=version, source=key)
 
@@ -313,7 +350,7 @@ def current_camera(serial: str, *, front: str, rear: str) -> dict:
 
 
 def rear_path(serial: str, version: str) -> Path:
-    directory = _find_version(serial, 'rear', version)
+    directory = find_version(serial, 'rear', version)
     try:
         metadata = version_assets(directory)
     except OSError as error:
@@ -323,6 +360,87 @@ def rear_path(serial: str, version: str) -> Path:
     if 'rear_calibration.json' not in metadata['assets']:
         raise RegistryError('环境镜头测量未纳入资产哈希清单')
     return directory / 'rear_calibration.json'
+
+
+def register_base_tag(
+    source: Path,
+    *,
+    camera_serial: str | None = None,
+    note: str | None = None,
+    summary: dict | None = None,
+) -> dict:
+    """登记夹爪基座标签相对工作镜头的离线标定外参（不可变版本 + 当前指针）。"""
+    source = Path(source).expanduser().resolve()
+    try:
+        document = gripper_assets.read_base_tag_extrinsic(source)
+    except (OSError, ValueError) as error:
+        raise RegistryError(f'无法读取 base_tag 外参文件：{error}') from error
+    file_serial = document.get('camera_serial')
+    serial = validate_id((camera_serial or file_serial or '').strip())
+    if file_serial and file_serial != serial:
+        raise RegistryError(f'base_tag 外参相机序列号 {file_serial} 与目标 {serial} 不一致')
+    get(serial)
+    tag_id = document.get('tag_id')
+    tag_size_mm = document.get('tag_size_mm')
+    files = {'base_tag_extrinsic.json': source}
+    digest = artifact_identity.canonical_hash(dict(
+        serial=serial,
+        kind='umi_base_tag_camera_extrinsic',
+        assets={'base_tag_extrinsic.json': artifact_identity.file_hash(source)},
+    ))
+    tag_part = f'id{tag_id}' if tag_id is not None else 'tag'
+    version = f'base_tag_{tag_part}_{digest[:16]}'
+    if summary is None:
+        raw_doc = json.loads(source.read_text(encoding='utf-8'))
+        metrics = raw_doc.get('provenance') or raw_doc.get('validation') or {}
+        if isinstance(metrics, dict):
+            summary = {
+                key: metrics[key]
+                for key in ('reprojection_rms_px', 'inlier_frames')
+                if key in metrics
+            } or None
+    with locked(ROOT, '.registry.lock'):
+        store_version(
+            _base_tag_version_directory(serial, version).parent,
+            version,
+            files,
+            kind='umi_base_tag_camera_extrinsic',
+            serial=serial,
+            tag_id=tag_id,
+            tag_size_mm=tag_size_mm,
+            note=note,
+            summary=summary,
+        )
+        index = load_index()
+        record = index['devices'][serial]
+        record['base_tag_calibration'] = version
+        save_index(index)
+    return dict(serial=serial, version=version, tag_id=tag_id, tag_size_mm=tag_size_mm)
+
+
+def base_tag_path(serial: str, version: str) -> Path:
+    directory = _base_tag_version_directory(serial, version)
+    if not directory.is_dir():
+        raise RegistryError(f'base_tag 标定不可变版本不存在：{serial}/base_tag/{version}')
+    try:
+        metadata = version_assets(directory)
+    except OSError as error:
+        raise RegistryError(f'base_tag 标定不存在或已损坏：{directory}') from error
+    if metadata.get('kind') != 'umi_base_tag_camera_extrinsic' or metadata.get('serial') != serial:
+        raise RegistryError('base_tag 标定版本身份不匹配')
+    if 'base_tag_extrinsic.json' not in metadata['assets']:
+        raise RegistryError('base_tag 外参文件未纳入资产哈希清单')
+    return directory / 'base_tag_extrinsic.json'
+
+
+def current_base_tag_version(serial: str) -> str | None:
+    record = load_index()['devices'].get(validate_id(serial))
+    if record is None:
+        raise UnknownCameraError(f'相机 {serial} 尚未登记')
+    version = record.get('base_tag_calibration')
+    if version is not None:
+        gripper_assets.read_base_tag_extrinsic(base_tag_path(serial, version))
+    return version
 
 
 def resolve_insv(path: Path, device: str | None = None, *, intrinsics_source: str | None = None) -> dict:
@@ -335,8 +453,7 @@ def resolve_insv(path: Path, device: str | None = None, *, intrinsics_source: st
         calibration_assets.validate_intrinsics_source(intrinsics_source)
     env = (os.environ.get("UMI_TRAJ_CALIB") or "").strip()
     if env:
-        cal = (calibration_assets.describe(calibration_assets.SAMPLE_CAMERA_JSON.parent, 'factory')
-               if env == 'factory' else calibration_assets.describe(Path(env).expanduser().resolve(), 'registry'))
+        cal = calibration_assets.describe(Path(env).expanduser().resolve(), 'registry')
         calibration_assets.require_intrinsics_source(cal, intrinsics_source)
         try:
             ident = read_insv_identity(path)
@@ -352,10 +469,10 @@ def resolve_insv(path: Path, device: str | None = None, *, intrinsics_source: st
 
 
 def register(serial: str, bundle_dir: Path, *, status: str = "active",
-             note: str | None = None) -> dict:
+             note: str | None = None, summary: dict | None = None) -> dict:
     serial = validate_id(serial.strip())
-    if serial == SAMPLE_SERIAL or status not in ('active', 'retired'):
-        raise RegistryError('不能覆盖样例设备，状态应为 active 或 retired')
+    if status != 'active':
+        raise RegistryError('登记设备的状态必须为 active')
     description = calibration_assets.describe(bundle_dir, 'registry')
     if description['bundle_schema_version'] == 3:
         metadata = json.loads((bundle_dir / 'manifest.json').read_text())
@@ -369,27 +486,85 @@ def register(serial: str, bundle_dir: Path, *, status: str = "active",
         version = _version_id(serial=serial, lens='front', source=source, files=files)
         store_version(_version_directory(serial, 'front', source, version).parent, version, files,
                       kind='umi_camera_calibration', serial=serial, lens='front',
-                      intrinsics_source=source, note=note)
+                      intrinsics_source=source, note=note, summary=summary)
         idx = load_index()
         previous = idx['devices'].get(serial, {})
         variants = dict(previous.get('calibration_sources', {}))
         variants[source] = version
-        record = dict(previous, serial=serial, status=status, calibration=version,
-                      calibration_sources=variants)
+        record = dict(previous, serial=serial, status=status, calibration_sources=variants)
         if note is not None:
             record['note'] = note
         idx['devices'][serial] = record
         save_index(idx)
-    return get(serial)
+    return get(serial, intrinsics_source=source)
 
 
-def retire(serial: str) -> None:
+def activate_version(version_id: str) -> dict:
+    """将设备档案中已校验完整的历史不可变版本设为当前生效指针（原子回滚）。"""
+    version_id = validate_id(version_id.strip())
+    with locked(ROOT, '.registry.lock'):
+        index = load_index()
+        matches: list[tuple[str, str, str | None]] = []
+        for serial in sorted(index['devices']):
+            for lens in ('front', 'rear'):
+                for source, directory in iter_version_directories(serial, lens):
+                    if directory.name == version_id:
+                        matches.append((serial, lens, source))
+            for directory in iter_base_tag_version_directories(serial):
+                if directory.name == version_id:
+                    matches.append((serial, 'base_tag', None))
+        if not matches:
+            raise RegistryError(f'设备档案中找不到标定版本：{version_id}')
+        if len(matches) > 1:
+            raise RegistryError(f'标定版本 {version_id} 命中了多个设备，无法唯一切换')
+        serial, lens, source = matches[0]
+        record = index['devices'][serial]
+        if lens == 'front':
+            camera = read_front_version(serial, version_id)
+            resolved_source = _current_key(camera['intrinsics_source'])
+            variants = dict(record.get('calibration_sources', {}))
+            variants[resolved_source] = version_id
+            record['calibration_sources'] = variants
+            save_index(index)
+            return dict(serial=serial, lens='front', version=version_id, intrinsics_source=resolved_source)
+        if lens == 'rear':
+            path = rear_path(serial, version_id)
+            camera, _ = calibration_assets.read_rear(path, serial=serial)
+            resolved_source = _current_key(camera['intrinsics_source'])
+            rear_sources = dict(record.get('rear_calibration_sources', {}))
+            rear_sources[resolved_source] = version_id
+            record['rear_calibration_sources'] = rear_sources
+            save_index(index)
+            return dict(serial=serial, lens='rear', version=version_id, intrinsics_source=resolved_source)
+        path = base_tag_path(serial, version_id)
+        document = gripper_assets.read_base_tag_extrinsic(path)
+        record['base_tag_calibration'] = version_id
+        save_index(index)
+        return dict(
+            serial=serial,
+            lens='base_tag',
+            version=version_id,
+            tag_id=document.get('tag_id'),
+            tag_size_mm=document.get('tag_size_mm'),
+        )
+
+
+def uninstall(serial: str) -> dict:
+    """将指定相机的已安装标定从设备档案下线并清空其归档目录（不影响原片与结果目录）。"""
+    serial = validate_id(serial.strip())
     with locked(ROOT, '.registry.lock'):
         idx = load_index()
-        rec = idx['devices'].get(serial)
-        if rec is None:
+        record = idx['devices'].get(serial)
+        camera_dir = CAMERAS / serial
+        if record is None and not camera_dir.exists():
             raise UnknownCameraError(f"相机 {serial} 尚未登记")
-        if serial == SAMPLE_SERIAL:
-            raise RegistryError("不能停用样例相机")
-        rec['status'] = 'retired'
+        removed_versions = 0
+        if camera_dir.is_dir():
+            for lens in ('front', 'rear'):
+                removed_versions += sum(1 for _ in iter_version_directories(serial, lens))
+            removed_versions += sum(1 for _ in iter_base_tag_version_directories(serial))
+        idx['devices'].pop(serial, None)
         save_index(idx)
+        if camera_dir.exists():
+            shutil.rmtree(camera_dir)
+    return dict(serial=serial, removed_versions=removed_versions)

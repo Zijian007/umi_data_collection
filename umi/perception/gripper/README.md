@@ -27,7 +27,7 @@ umi/perception/gripper/
 
 场景同时启用环境海报和中心距时，首次扫描通过 `umi/perception/video/decode.py` 共用一次顺序解码，检测和缓存仍分别维护；缓存全部命中时不解码。中心距的有界补检仍按需从关键帧开始，不改变补检顺序或验收门限。
 
-三维计算再将原始角点减去 240 像素边距，转换到已标定的 1440 中心裁切坐标；不使用 720 视频内参直接解释原片角点。超出标定裁切或前向 85° 射线范围、退化/过小四边形、无正深度解、重投影误差超限的观测保持缺失。使用 IPPE_SQUARE 两解并按鱼眼重投影误差选择；两解误差相差不超过 0.25 px、中心差超过配置门限时保留 `ambiguous_pose`。
+三维计算直接使用 1920×1920 标定全半幅坐标与对应 KB4 内参；不使用 720 播放视频内参直接解释原片角点。超出有效鱼眼视场（r ≤ 880 px）或前向 85° 射线范围、退化/过小四边形、无正深度解、重投影误差超限的观测保持缺失。使用 IPPE_SQUARE 两解并按鱼眼重投影误差选择；两解误差相差不超过 0.25 px、中心差超过配置门限时保留 `ambiguous_pose`。
 
 质量参数在 `reconstruction/common.yaml` 的 `measurements.gripper_tags`：`maximum_reprojection_error_px` 默认 2.0（每角点二维残差的 RMS），`maximum_center_ambiguity_mm` 默认 2.0；用 `--expert-config` 按同一字段路径覆盖。原片测量按最近的实际帧对齐轨迹时钟，限制在半个源帧周期内；不补缺口或用前帧值代替当前缺失。`trajectory.csv` 增加 `tag_distance_mm`、`tag_distance_valid`、`tag_distance_source`，无效数值留空；来源包括 `two_tags`、`missing`、`outside_calibration`、`invalid_geometry`、`pose_failed`、`high_reprojection_error`、`ambiguous_pose`、`ambiguous_detection`、`unmatched_time`。
 

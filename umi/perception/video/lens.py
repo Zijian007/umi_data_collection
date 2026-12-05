@@ -17,20 +17,29 @@ from umi.infra.execution import ProcessingError, run_stage_command
 from umi.infra.paths import PROJECT_ROOT
 from umi.perception.video.recording import RecordingPaths
 
+import numpy as np
+
+BARE_RING_RADIUS_PX = 880.0
+
 
 @dataclass(frozen=True)
 class LensSettings:
     """镜头视频准备使用的环境、标定和遮手图。"""
 
     environment: dict[str, str]
-    front_settings: Path
-    front_mask: Path
-    rear_settings: Path
+    front_settings: Path | None
+    front_mask: Path | None
+    rear_settings: Path | None
+    rear_mask: Path | None = None
 
     def for_video(self, lens: str, path: Path) -> LensVideo:
         if lens == 'front':
+            if self.front_settings is None:
+                raise ValueError('视觉设置缺少 front 镜头')
             return LensVideo(lens, path, self.front_settings, self.front_mask)
-        return LensVideo(lens, path, self.rear_settings, None)
+        if self.rear_settings is None:
+            raise ValueError('视觉设置缺少 rear 镜头')
+        return LensVideo(lens, path, self.rear_settings, self.rear_mask)
 
 
 @dataclass(frozen=True)
@@ -41,23 +50,44 @@ class LensVideo:
     mask: Path | None
 
 
-def prepare_lens_settings(environment: dict[str, str], *, lens_settings: dict[str, str], front_mask: Path,
+def prepare_lens_settings(environment: dict[str, str], *, lens_settings: dict[str, str], front_mask: Path | None = None,
+                          rear_mask: Path | None = None, front_ring_center: tuple[float, float] | None = None,
                           output: Path, video: parameter_models.VideoParameters) -> LensSettings:
-    """写显式指定的镜头设置与遮手图；不选择或回退任何镜头标定。"""
-    if 'front' not in lens_settings or set(lens_settings)-{'front', 'rear'}:
-        raise ValueError('视觉设置需要 front，且只允许 front/rear 镜头')
+    """写显式指定的镜头设置与遮罩；支持单 front、单 rear 或双镜头，不回退任何标定。"""
+    if not lens_settings or set(lens_settings) - {'front', 'rear'}:
+        raise ValueError('视觉设置至少需要 front 或 rear 之一，且只允许 front/rear 镜头')
+    if 'front' in lens_settings and front_mask is None:
+        raise ValueError('front 视觉设置需要指定遮手图')
     output.mkdir(parents=True, exist_ok=True)
     paths = {}
     for lens, text in lens_settings.items():
         paths[lens] = output / f'{lens}.yaml'
         paths[lens].write_text(text, encoding='utf-8')
-    mask = prepare_mask(front_mask, output / 'front_mask.png', video.size_px,
-                        crop=video.crop)
+    effective_front_mask = front_mask
+    if ('front' in lens_settings and front_mask is not None and front_ring_center is not None
+            and (abs(float(front_ring_center[0]) - CROP / 2.0) > 1.0
+                 or abs(float(front_ring_center[1]) - CROP / 2.0) > 1.0)):
+        effective_front_mask = compose_gripper_ring_mask(
+            front_mask,
+            {'cx': float(front_ring_center[0]), 'cy': float(front_ring_center[1])},
+            output / 'front_combined_source.png',
+        )
+    mask = (
+        prepare_mask(effective_front_mask, output / 'front_mask.png', video.size_px, crop=video.crop)
+        if 'front' in lens_settings and effective_front_mask is not None
+        else None
+    )
+    rear_prepared_mask = (
+        prepare_mask(rear_mask, output / 'rear_mask.png', video.size_px, crop=video.crop)
+        if 'rear' in lens_settings and rear_mask is not None
+        else None
+    )
     return LensSettings(
         environment=dict(environment),
-        front_settings=paths['front'],
+        front_settings=paths.get('front'),
         front_mask=mask,
-        rear_settings=paths.get('rear', paths['front']),
+        rear_settings=paths.get('rear', paths.get('front')),
+        rear_mask=rear_prepared_mask,
     )
 
 
@@ -116,6 +146,43 @@ def prepare_mask(source: Path, output: Path, size_px: int, *, crop=None) -> Path
     resized = cv2.resize(mask, (size_px, size_px), interpolation=cv2.INTER_NEAREST)
     if not cv2.imwrite(str(output), resized):
         raise ValueError(f'无法写入本次运行的遮手图：{output}')
+    return output
+
+
+def ring_mask_array(cx: float, cy: float, *, radius_px: float = BARE_RING_RADIUS_PX, size_px: int = CROP) -> np.ndarray:
+    """0/255 uint8 mask centred at (cx, cy); 255 excludes pixels outside the valid fisheye disc."""
+    yy, xx = np.mgrid[0:size_px, 0:size_px]
+    return (((xx - float(cx)) ** 2 + (yy - float(cy)) ** 2) > float(radius_px) ** 2).astype(np.uint8) * 255
+
+
+def write_bare_ring_mask(measured: dict, output: Path, *, radius_px: float = BARE_RING_RADIUS_PX) -> Path:
+    """Write a 1920×1920 bare-camera fisheye ring mask centred at the lens's measured (cx, cy)."""
+    import cv2
+
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    mask = ring_mask_array(float(measured['cx']), float(measured['cy']), radius_px=radius_px, size_px=CROP)
+    if not cv2.imwrite(str(output), mask):
+        raise ValueError(f'无法写入裸镜头圆环遮罩：{output}')
+    return output
+
+
+def compose_gripper_ring_mask(gripper_mask: Path, measured: dict, output: Path,
+                              *, radius_px: float = BARE_RING_RADIUS_PX) -> Path:
+    """Combine a static gripper silhouette mask with a principal-point-centred fisheye ring mask."""
+    import cv2
+
+    base = cv2.imread(str(gripper_mask), cv2.IMREAD_GRAYSCALE)
+    if base is None or base.shape[0] != base.shape[1]:
+        raise ValueError(f'遮手图必须是可读取的正方形图像：{gripper_mask}')
+    if base.shape != (CROP, CROP):
+        base = cv2.resize(base, (CROP, CROP), interpolation=cv2.INTER_NEAREST)
+    ring = ring_mask_array(float(measured['cx']), float(measured['cy']), radius_px=radius_px, size_px=CROP)
+    combined = np.maximum(base, ring)
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(output), combined):
+        raise ValueError(f'无法写入合成遮罩：{output}')
     return output
 
 

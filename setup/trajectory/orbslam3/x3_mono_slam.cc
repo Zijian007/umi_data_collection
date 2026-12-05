@@ -196,7 +196,7 @@ void signal_callback_handler(int signum) {
 
 int main(int argc, char **argv) {
   if (argc == 2 && std::string(argv[1]) == "--capabilities") {
-    cout << "{\"schema_version\":1,\"kb4_geometry\":\"forward_v1\",\"maximum_ray_angle_degrees\":85,\"offline_sync\":true,\"reverse_localization\":true,\"warm_reverse_localization\":true,\"inprocess_localization\":true,\"localization_pose_prior\":true,\"gyro_aided_mapping\":true}\n";
+    cout << "{\"schema_version\":1,\"kb4_geometry\":\"forward_v1\",\"maximum_ray_angle_degrees\":85,\"offline_sync\":true,\"reverse_localization\":true,\"warm_reverse_localization\":true,\"inprocess_localization\":true,\"localization_pose_prior\":true,\"gyro_aided_mapping\":true,\"keypoint_mask\":true}\n";
     return 0;
   }
   signal(SIGINT, signal_callback_handler);
@@ -302,13 +302,20 @@ int main(int argc, char **argv) {
   cv::Mat mask_img;
   if (!mask_img_path.empty()) {
     mask_img = cv::imread(mask_img_path, cv::IMREAD_GRAYSCALE);
-    if (mask_img.size() != img_size) cv::resize(mask_img, mask_img, img_size);
+    if (mask_img.empty()) {
+      cerr << "Failed to open mask image at: " << mask_img_path << endl;
+      return -1;
+    }
+    if (mask_img.size() != img_size) cv::resize(mask_img, mask_img, img_size, 0, 0, cv::INTER_NEAREST);
   }
 
   cv::Ptr<cv::aruco::Dictionary> aruco_dict =
       cv::makePtr<cv::aruco::Dictionary>(cv::aruco::getPredefinedDictionary(aruco_dict_id));
   ORB_SLAM3::System SLAM(vocabulary, setting, ORB_SLAM3::System::MONOCULAR, false, load_map, save_map,
                          aruco_dict, init_tag_id, init_tag_size, !async_mapping, offline_keyframe_interval_s);
+  if (!mask_img.empty()) {
+    SLAM.SetKpMask(mask_img);
+  }
   if (localization_only) {
     SLAM.ActivateLocalizationMode();
     cout << "localization_only: requested" << endl;
@@ -355,7 +362,6 @@ int main(int argc, char **argv) {
       cv::Mat image;
       if (!cap.read(image)) return 2;
       if (image.size() != img_size) cv::resize(image, image, img_size);
-      if (!mask_img.empty()) image.setTo(cv::Scalar(0, 0, 0), mask_img);
       SLAM.LocalizeMonocular(image, static_cast<double>(i) / fps);
     }
     reverse_clock_offset = (frame_end + 1.) / fps;
@@ -388,7 +394,6 @@ int main(int argc, char **argv) {
     }
     im_track = im;
     if (im_track.size() != img_size) cv::resize(im_track, im_track, img_size);
-    if (!mask_img.empty()) im_track.setTo(cv::Scalar(0, 0, 0), mask_img);
 
     double t = (double)frame_idx / fps;
     // The tracker requires increasing time. CSV retains original frame indices

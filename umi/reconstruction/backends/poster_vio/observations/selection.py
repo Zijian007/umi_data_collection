@@ -31,11 +31,26 @@ def sample_tag_frames(times, maximum_dt_s):
     return np.isin(times, selected_times)
 
 
-def select_tag_observations(detections, board, offset_ns, parameters, *, start_s=None, end_s=None):
+def forward_fov_mask(pixels, model, *, max_angle_deg: float = 85.0) -> np.ndarray:
+    """Keep tag observations whose four corners unproject inside the calibrated forward cone."""
+    pixels = np.asarray(pixels, dtype=float)
+    if not len(pixels):
+        return np.zeros(0, dtype=bool)
+    cos_fov_limit = float(np.cos(np.deg2rad(max_angle_deg)))
+    rays = model.unproject(pixels.reshape(-1, 2)).reshape(len(pixels), 4, 3)
+    return np.isfinite(rays).all(axis=(1, 2)) & (rays[:, :, 2] > cos_fov_limit).all(axis=1)
+
+
+def select_tag_observations(detections, board, offset_ns, parameters, *, start_s=None, end_s=None, model=None):
     """Return aligned tag observations that are safe to pass to the graph."""
     detections.validate()
+    det_cfg = parameters.shared.poster.detection
+    if model is not None and hasattr(model, 'cx') and hasattr(model, 'cy') and hasattr(detections, 'with_principal_disc'):
+        detections = detections.with_principal_disc(
+            model.cx, model.cy, max_radius_px=det_cfg.max_radius_half_px, minimum_side_px=det_cfg.minimum_side_px
+        )
     times = detections.imu_times_s(offset_ns)
-    valid = (detections.usable & (detections.side_px >= parameters.shared.poster.detection.minimum_side_px)
+    valid = (detections.usable & (detections.side_px >= det_cfg.minimum_side_px)
              & np.isin(detections.tag_ids, board.ids))
     if start_s is not None:
         valid &= times >= float(start_s)
@@ -44,9 +59,15 @@ def select_tag_observations(detections, board, offset_ns, parameters, *, start_s
     selected = np.flatnonzero(valid)
     if len(selected) == 0:
         raise PosterInitializationQualityError('poster_vio 没有可用的海报角点观测')
+    pixels = np.asarray(detections.corners_px[selected], dtype=float)
+    if model is not None:
+        in_fov = forward_fov_mask(pixels, model)
+        if not np.any(in_fov):
+            raise PosterInitializationQualityError('poster_vio 没有在相机前向有效视野内的海报角点观测')
+        selected = selected[in_fov]
+        pixels = pixels[in_fov]
     ids = detections.tag_ids[selected].astype(int, copy=False)
     points = np.asarray([board.corners_m[int(tag_id)] for tag_id in ids], dtype=float)
-    pixels = np.asarray(detections.corners_px[selected], dtype=float)
     return ids, points, pixels, times[selected]
 
 
@@ -109,9 +130,8 @@ def training_subset(item, selection):
             else np.asarray(item.tag_holdout_mask, dtype=bool))
     holdout_nodes = np.unique(item.tag_indices[held]) if np.any(held) else None
     holdout_poses = item.seed_poses[holdout_nodes].copy() if holdout_nodes is not None else None
-    barrier_mask = tags | held
-    barrier_points = item.board_points_m[barrier_mask]
-    barrier_indices = item.tag_indices[barrier_mask]
+    barrier_points = item.board_points_m[tags]
+    barrier_indices = item.tag_indices[tags]
     tracks = []
     for track in item.natural_tracks:
         keep = selection['tracks'][track_key(track)]
@@ -158,9 +178,14 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
             camera = item.natural_cameras.get(key[0])
             ext = item.T_cam_imu if camera is None else camera.T_cam_imu
             model = item.camera_model if camera is None else camera.model
+            frontend_cfg = item.parameters.backends.poster_vio.frontend
+            min_parallax = float(getattr(frontend_cfg, 'minimum_parallax_deg', 0.5))
+            min_depth = float(getattr(frontend_cfg, 'minimum_landmark_depth_m', 0.15))
+            max_depth = float(getattr(frontend_cfg, 'maximum_landmark_depth_m', 6.0))
             if triangulate_track(np.asarray(track['node_indices'])[keep], np.asarray(track['pixels'])[keep],
                     triangulation_poses, ext, model,
-                    maximum_rms_px=threshold_px) is None:
+                    maximum_rms_px=threshold_px, minimum_parallax_deg=min_parallax,
+                    minimum_depth_m=min_depth, maximum_depth_m=max_depth) is None:
                 keep[:] = False
         for index, error, invalid_projection, is_bad in zip(indices, errors, invalid, bad):
             if not keep[index]:
@@ -185,13 +210,14 @@ def _cull_base_tags(item, selection, evidence):
             if 'base_tag_eligible' not in selection:
                 base_eligible[original] = False
             continue
-        if record['status'] != 'used' or record['rms_px'] is None:
+        error = record.get('whitened_rms_px', record.get('rms_px'))
+        if record['status'] != 'used' or error is None:
             continue
-        if record['rms_px'] > limit:
+        if error > limit:
             base_keep[original] = False
             removed.append(dict(kind='base_tag', observation=original,
                 target=observation.base_tag_target_arms[original],
-                time_s=float(observation.base_tag_times_s[original]), error_px=record['rms_px']))
+                time_s=float(observation.base_tag_times_s[original]), error_px=error))
     return base_keep, base_eligible, removed
 
 
@@ -224,9 +250,6 @@ def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid
                                     cumulative_removed=count, maximum_removed=maximum)
         if count > maximum:
             reasons.append(target + '_base_tag_count_budget')
-        if target == item.arm and count:
-            if len(np.unique(observation.base_tag_times_s[eligible & base_keep])) < vio.base_tag.minimum_self_frames:
-                reasons.append('base_tag_self_coverage')
     budgets, recovered_cameras = {}, []
     for camera in ('front', 'rear'):
         original = [track for track in item.natural_tracks if track_key(track)[0] == camera]
@@ -254,7 +277,7 @@ def propose_cull(item, selection, evidence, *, poses=None):
     triangulation_poses = item.seed_poses if poses is None else poses
     tags = selection['tags'].copy()
     tag_indices = np.flatnonzero(tags)
-    tag_errors = np.asarray(evidence['tag_observation_rms_px'])
+    tag_errors = np.asarray(evidence.get('tag_observation_whitened_rms_px', evidence.get('tag_observation_rms_px')))
     tags[tag_indices[tag_errors > cull_threshold(item.parameters.shared.poster)]] = False
     removed = [dict(kind='tag', observation=int(index), tag_id=int(observation.tag_ids[index]),
                     time_s=float(observation.times_s[index]), error_px=float(error))

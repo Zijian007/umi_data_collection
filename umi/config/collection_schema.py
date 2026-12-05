@@ -227,12 +227,13 @@ def normalize_collection(document: dict) -> dict:
         if key not in document:
             raise ValueError(f'collection.yaml 需要 {key}')
     defaults = current_defaults().values
+    arms = _arms(document['arms'], 'arms')
     backend = _mapping(document.get('backend', {}), 'backend')
     reconstruction = _backend({'mode': defaults['backend']['mode'], **backend}, 'backend', batch=True)
-    reconstruction.setdefault('base_tag', {}).setdefault('enabled', defaults['backend']['base_tag_enabled'])
+    default_base_tag = defaults['backend']['base_tag_enabled'] and len(arms) > 1
+    reconstruction.setdefault('base_tag', {}).setdefault('enabled', default_base_tag)
     if 'poster_edge_trim' not in reconstruction and defaults['backend']['edge_trim']['enabled']:
         reconstruction['poster_edge_trim'] = dict(defaults['backend']['edge_trim'])
-    arms = _arms(document['arms'], 'arms')
     audio_sync = _sync_section(document.get('sync', {}), 'sync')
     description, instruction = (_text(document, key) for key in ('description', 'instruction'))
     map_options = _mapping(document.get('map', {}), 'map')

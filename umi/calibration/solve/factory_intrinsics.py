@@ -9,6 +9,7 @@ import numpy as np
 from umi.calibration.models import IntrinsicsResult, Kb4
 from umi.calibration.solve import board_pnp
 from umi.calibration.validation import factory_comparison as diagnostics
+from umi.core.frame import CROP
 from umi.devices import calibration_assets as assets
 from umi.devices.calibration_assets import optical_hash
 from umi.devices.x3 import factory_kb4
@@ -20,7 +21,7 @@ from umi.infra.files import write_json
 def initial_calibration(kb4: dict, imu) -> dict:
     """No foreign device extrinsics, bias or vignette are used as measurements."""
     return dict(value0=dict(T_imu_cam=[dict(px=0., py=0., pz=0., qx=0., qy=0., qz=0., qw=1.)],
-        intrinsics=[dict(camera_type='kb4', intrinsics=kb4)], resolution=[[1440, 1440]],
+        intrinsics=[dict(camera_type='kb4', intrinsics=kb4)], resolution=[[CROP, CROP]],
         calib_accel_bias=[0.]*9, calib_gyro_bias=[0.]*12, imu_update_rate=1000.,
         accel_noise_std=[imu.acc_noise]*3, gyro_noise_std=[imu.gyro_noise]*3,
         accel_bias_std=[imu.acc_bias_rw]*3, gyro_bias_std=[imu.gyro_bias_rw]*3,
@@ -31,12 +32,12 @@ def generate(source, lens, execution, imu, parameters, *, native=None):
     native = native if native is not None else diagnostics.sources(source.recordings, source.camera_serial)
     index = WORKING_LENS_INDEX if lens == 'front' else ENVIRONMENT_LENS_INDEX
     selected = next(x for x in native['recordings']['B']['lenses'] if x['index'] == index)
-    mei = lens_model(selected, 1440)
+    mei = lens_model(selected, CROP)
     forward = factory_kb4.fit_forward(mei, parameters)
     fit, pixels, rays, conversion = forward.fit, forward.pixels, forward.rays, forward.conversion
     differences = {}
     for role, recording in native['recordings'].items():
-        other = lens_model(next(x for x in recording['lenses'] if x['index'] == index), 1440)
+        other = lens_model(next(x for x in recording['lenses'] if x['index'] == index), CROP)
         other_rays = other.unproject(pixels)
         delta = np.degrees(np.arctan2(np.linalg.norm(np.cross(rays, other_rays), axis=1),
                                      np.sum(rays*other_rays, axis=1)))
@@ -52,7 +53,7 @@ def generate(source, lens, execution, imu, parameters, *, native=None):
                     for role, path in source.recordings.items()}, native=native, fit=fit,
         conversion_forward_pixels=conversion, recording_ray_difference_degrees=differences,
         geometry=dict(kind='kb4_forward', maximum_ray_angle_degrees=85.,
-                      crop_px=1440, sensor_radius_px=960))
+                      crop_px=CROP, sensor_radius_px=factory_kb4.FIT_RADIUS_PX))
     path = execution.paths.work/'camera_intrinsics/calibration.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, initial_calibration(fit['kb4'], imu))
@@ -67,7 +68,7 @@ def validate_images(found, kb4, grid, parameters):
                 if eligible else [])
     observations = {k: found['dets'][k] for k in selected}
     report, _, _ = diagnostics.board_comparison(observations,
-        {'selected_kb4': Kb4Model(*kb4)}, board_pnp.grid_points_3d(grid), 1440)
+        {'selected_kb4': Kb4Model(*kb4)}, board_pnp.grid_points_3d(grid), CROP)
     pixels = report['models']['selected_kb4']['heldout_pixels']
     return dict(method='heldout_tags_fixed_intrinsics', common_frames=report['common_frames'],
                 heldout_pixels=pixels, sampled_frames=report['sampled_frames'],

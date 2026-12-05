@@ -24,7 +24,7 @@ _OPENCV_TO_KALIBR = [1, 0, 3, 2]
 class GridDetector:
     """detect(gray) -> {tag_id: 4×2 float 像素角点，顺序 BL,BR,TR,TL（Kalibr/Basalt）}。"""
 
-    def __init__(self, border_bits: int = BLACK_BORDER_BITS, refine: bool = True):
+    def __init__(self, border_bits: int = BLACK_BORDER_BITS, refine: bool = True, *, grid_tag_count: int = 36):
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
         p = cv2.aruco.DetectorParameters()
         p.markerBorderBits = int(border_bits)
@@ -33,16 +33,24 @@ class GridDetector:
             # CORNER_REFINE_SUBPIX（鞍点假设）偏 ~0.8–1.4 px，CONTOUR ~1.4 px。
             p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
         self.det = cv2.aruco.ArucoDetector(dictionary, p)
+        self.grid_tag_count = int(grid_tag_count)
+        self.last_wild_tags: bool = False
 
     def detect(self, gray: np.ndarray) -> dict:
         if gray.ndim == 3:
             gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self.det.detectMarkers(gray)
         out = {}
+        self.last_wild_tags = False
         if ids is None:
             return out
-        for c, i in zip(corners, ids.ravel()):
-            out[int(i)] = c.reshape(4, 2).astype(float)[_OPENCV_TO_KALIBR]
+        raw_ids = [int(i) for i in ids.ravel()]
+        self.last_wild_tags = (
+            len(raw_ids) != len(set(raw_ids))
+            or any(i < 0 or i >= self.grid_tag_count for i in raw_ids)
+        )
+        for c, i in zip(corners, raw_ids):
+            out[i] = c.reshape(4, 2).astype(float)[_OPENCV_TO_KALIBR]
         return out
 
 

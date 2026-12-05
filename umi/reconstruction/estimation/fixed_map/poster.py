@@ -113,11 +113,24 @@ def _initial_sighting_errors(board_pose, cameras, points, pixels, model):
     return sighting_rms_px(prediction, pixels)
 
 
+def _align_detections_disc(detections, measured, parameters):
+    if (isinstance(measured, dict) and 'cx' in measured and 'cy' in measured
+            and hasattr(detections, 'with_principal_disc')):
+        return detections.with_principal_disc(
+            measured['cx'],
+            measured['cy'],
+            max_radius_px=parameters.detection.max_radius_half_px,
+            minimum_side_px=parameters.detection.minimum_side_px,
+        )
+    return detections
+
+
 def _usable_sightings(detections, measured, times, parameters):
     """可用于融合的海报观测：可用、投影足够大且落在输出时间范围内。
 
     返回所有观测的 IMU 时钟时间和被选中的观测下标。
     """
+    detections = _align_detections_disc(detections, measured, parameters)
     sighting_times = detections.imu_times_s(measured['cam_time_offset_ns'])
     valid = (detections.usable & (detections.side_px >= parameters.detection.minimum_side_px)
              & (sighting_times >= times[0]) & (sighting_times <= times[-1]))
@@ -239,6 +252,7 @@ def fuse_poster(inputs: FixedMapPosterInputs, *, _allow_cull=True) -> FusedTraje
     maximum_rms_px = tags.acceptance.maximum_reprojection_rms_px
     enabled = parameters.backends.scene_map.poster.tag_fusion_enabled
     detections.validate()
+    detections = _align_detections_disc(detections, measured, tags)
     evidence = dict(layout=board.record(), method=inputs.method, enabled=enabled,
                     actual_error='not_measured', pose_scope='this_recording',
                     map_scale='fixed', timestamp_policy='exact_rear_imu_nodes', timestamp_tolerance_s=1e-9)

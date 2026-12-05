@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -51,6 +51,18 @@ class PreparedRecording:
         if self.render_lens is None or lens not in self.camera.measurements:
             raise ValueError(f'录像没有可用的 {lens} 镜头')
         return self.render_lens(lens, self.paths, self.frame_count, self.source_frame_start)
+
+
+def lock_measured_rear_rotation(parameters: ReconstructionParameters,
+                                camera: CalibratedCamera) -> ReconstructionParameters:
+    """Use the installed rotation when the rear calibration was measured."""
+    rear = camera.measurements.get('rear', {})
+    if rear.get('intrinsics_source') != 'measured' or camera.factory_rear is not None:
+        return parameters
+    shared = parameters.shared
+    poster = shared.poster
+    refinement = replace(poster.rear_rotation_refinement, enabled=False)
+    return replace(parameters, shared=replace(shared, poster=replace(poster, rear_rotation_refinement=refinement)))
 
 
 def preparation_inputs(video: Path, camera: CalibratedCamera, video_parameters: VideoParameters) -> dict:
@@ -102,11 +114,25 @@ def prepare_recording(recording_path: Path, camera: CalibratedCamera, parameters
             raise ValueError('录像设备身份在处理期间发生变化')
         environment = dict(os.environ)
         engine = validate_engines(environment) if require_slam else None
+        rear_mask = getattr(camera, 'files', {}).get('rear_mask') if 'rear' in camera.measurements else None
+        front_meas = camera.measurements.get('front')
+        front_ring_center = (
+            (float(front_meas['cx']), float(front_meas['cy']))
+            if isinstance(front_meas, dict) and 'cx' in front_meas and 'cy' in front_meas
+            else None
+        )
+        extra_mask_kwargs = {}
+        if rear_mask is not None:
+            extra_mask_kwargs['rear_mask'] = rear_mask
+        if front_ring_center is not None:
+            extra_mask_kwargs['front_ring_center'] = front_ring_center
         settings = prepare_lens_settings(environment,
             lens_settings={lens: slam_settings_text(measured, parameters)
                            for lens, measured in camera.measurements.items()},
-            front_mask=camera.selected.assets.front_mask, output=cache_dir / 'settings',
-            video=video_parameters)
+            front_mask=camera.selected.assets.front_mask if 'front' in camera.measurements else None,
+            output=cache_dir / 'settings',
+            video=video_parameters,
+            **extra_mask_kwargs)
         frame_count = extracted_data.manifest['frames']['n_frames_used']
         if defer_lens_videos:
             lens_videos = ()

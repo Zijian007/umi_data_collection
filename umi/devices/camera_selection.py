@@ -13,14 +13,15 @@ from typing import TYPE_CHECKING
 
 
 from umi.devices import calibration_assets, rear_fallback, registry
-from umi.devices.gripper_assets import read_tag_sizes, read_tcp_geometry
-from umi.infra.paths import PROJECT_ROOT
+from umi.devices.gripper_assets import read_base_tag_extrinsic, read_tag_sizes, read_tcp_geometry, validate_tag_sizes
+from umi.infra.files import write_json
+from umi.infra.paths import GRIPPERS_ROOT
 from umi.infra.provenance import canonical_hash, file_hash
 
 if TYPE_CHECKING:
     from umi.devices.rear_fallback import FactoryRearCalibration
 
-DEFAULT_FRONT_MASK = PROJECT_ROOT / 'hardware/grippers/masks/front_hand_mask.png'
+DEFAULT_FRONT_MASK = GRIPPERS_ROOT / 'masks/front_hand_mask.png'
 
 
 @dataclass(frozen=True)
@@ -36,8 +37,14 @@ class CalibratedCamera:
     @cached_property
     def asset_hashes(self) -> dict[str, str]:
         hashes = {name: file_hash(path) for name, path in sorted(self.files.items())}
+        if self.tag_distance_measurement is not None and 'tag_distance' not in hashes:
+            hashes['tag_distance'] = canonical_hash(self.tag_distance_measurement)
         if self.base_tag is not None:
-            hashes['base_tag'] = canonical_hash(self.base_tag)
+            identity = {
+                key: value for key, value in self.base_tag.items()
+                if key not in ('extrinsic', 'T_camera_base_tag_matrix')
+            }
+            hashes['base_tag'] = canonical_hash(identity)
         if self.factory_rear is not None:
             hashes['rear'] = self.factory_rear.sha256
         return hashes
@@ -110,7 +117,7 @@ def require_calibration_source(kit: dict, requested_source: str) -> None:
     """核对固定版本的来源，不把旧批次自动切换到另一套测量。"""
     calibration_assets.validate_intrinsics_source(requested_source)
     for binding in kit['arms'].values():
-        camera = registry.get(binding['serial'], calibration=binding['calibration'], allow_retired=True)
+        camera = registry.get(binding['serial'], calibration=binding['calibration'])
         calibration_assets.require_intrinsics_source(camera, requested_source)
         if binding.get('rear_calibration'):
             calibration_assets.read_rear(registry.rear_path(binding['serial'], binding['rear_calibration']),
@@ -128,7 +135,7 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
     if serial not in devices:
         raise ValueError(f'相机 {serial} 未固定到场景/采集套件，请先登记设备配置')
     device_binding = devices[serial]
-    device_record = registry.get(serial, calibration=device_binding['calibration'], allow_retired=True)
+    device_record = registry.get(serial, calibration=device_binding['calibration'])
     recorded_source = device_record.get('intrinsics_source', 'measured')
     expected_source = device_binding.get('intrinsics_source') or recorded_source
     calibration_assets.require_intrinsics_source(device_record, expected_source, label=f'相机 {serial} 工作镜头')
@@ -138,7 +145,7 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
         calibration_assets.check_recording(recording_path, device_record['intrinsics_provenance'])
     if not re.fullmatch(r'[A-Za-z0-9_-]+', device_record['serial']):
         raise ValueError('相机序列号包含非法路径字符')
-    if device_record['status'] not in ('active', 'retired') or device_record.get('calibration_owner', serial) != serial:
+    if device_record['status'] != 'active' or device_record.get('calibration_owner', serial) != serial:
         raise ValueError('共享场景需要本设备已登记的完整相机标定，不能使用 sample')
     gripper = device_binding.get('gripper', {})
     tcp_path = Path(gripper['tcp']) if 'tcp' in gripper else None
@@ -151,9 +158,39 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
         asset_paths['tcp'] = tcp_path
     tag_distance_measurement = None
     if 'tag_distance' in gripper:
-        asset_paths['tag_distance'] = Path(gripper['tag_distance'])
-        tag_distance_measurement = read_tag_sizes(asset_paths['tag_distance'])
-    base_tag = gripper.get('base_tag')
+        raw_tag_distance = gripper['tag_distance']
+        if isinstance(raw_tag_distance, dict):
+            tag_distance_measurement = validate_tag_sizes(raw_tag_distance)
+        else:
+            asset_paths['tag_distance'] = Path(raw_tag_distance)
+            tag_distance_measurement = read_tag_sizes(asset_paths['tag_distance'])
+    base_tag = dict(gripper['base_tag']) if isinstance(gripper.get('base_tag'), dict) else gripper.get('base_tag')
+    if isinstance(base_tag, dict):
+        extrinsic_path = None
+        if base_tag.get('extrinsic'):
+            extrinsic_path = Path(base_tag['extrinsic'])
+        elif device_binding.get('base_tag_calibration'):
+            extrinsic_path = registry.base_tag_path(serial, device_binding['base_tag_calibration'])
+        if extrinsic_path is not None:
+            extrinsic_doc = read_base_tag_extrinsic(extrinsic_path)
+            if 'tag_id' in extrinsic_doc and extrinsic_doc['tag_id'] != base_tag.get('id'):
+                raise ValueError(
+                    f"base_tag 外参文件 tag_id={extrinsic_doc['tag_id']} 与 kit 配置 id={base_tag.get('id')} 不一致"
+                )
+            if (
+                'tag_size_mm' in extrinsic_doc
+                and 'size_mm' in base_tag
+                and abs(float(extrinsic_doc['tag_size_mm']) - float(base_tag['size_mm'])) > 0.05
+            ):
+                raise ValueError(
+                    f"base_tag 外参文件 tag_size_mm={extrinsic_doc['tag_size_mm']} 与 kit 配置 size_mm={base_tag['size_mm']} 不一致"
+                )
+            if 'camera_serial' in extrinsic_doc and extrinsic_doc['camera_serial'] != serial:
+                raise ValueError(
+                    f"base_tag 外参文件 camera_serial={extrinsic_doc['camera_serial']} 与相机 {serial} 不一致"
+                )
+            asset_paths['base_tag_extrinsic'] = extrinsic_path
+            base_tag['T_camera_base_tag_matrix'] = extrinsic_doc['T_camera_base_tag_matrix']
     lens_calibrations = dict(front=dict(device_record['measurement'], intrinsics_source=recorded_source))
     manifest = Path(device_record['dir'])/'manifest.json'
     if manifest.is_file(): asset_paths['front_manifest'] = manifest
@@ -196,7 +233,7 @@ def snapshot_cameras(cameras: dict[str, CalibratedCamera], directory: Path,
             target = directory / 'devices' / camera.serial / (name + source.suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink(missing_ok=True)
-            if share_identical and name in ('mask', 'tcp', 'tag_distance'):
+            if share_identical and name in ('mask', 'tcp', 'tag_distance', 'base_tag_extrinsic'):
                 key = (name, file_hash(source))
                 frozen = shared.get(key)
                 if frozen is None:
@@ -213,10 +250,29 @@ def snapshot_cameras(cameras: dict[str, CalibratedCamera], directory: Path,
         if camera.factory_rear is not None:
             files['rear'] = directory / 'devices' / camera.serial / 'rear.json'
             camera.factory_rear.freeze(files['rear'])
+        if (
+            'tag_distance' not in files
+            and camera.tag_distance_measurement is not None
+            and (only is None or 'tag_distance' in only)
+        ):
+            target = directory / 'devices' / camera.serial / 'tag_distance.json'
+            write_json(target, camera.tag_distance_measurement)
+            files['tag_distance'] = target
         if 'tag_distance' in files:
-            if (file_hash(files['tag_distance']) != expected_tag_hash
-                    or read_tag_sizes(files['tag_distance']) != camera.tag_distance_measurement):
+            if (
+                ('tag_distance' in camera.files and file_hash(files['tag_distance']) != expected_tag_hash)
+                or read_tag_sizes(files['tag_distance']) != camera.tag_distance_measurement
+            ):
                 raise ValueError('标签尺寸在读取与冻结之间发生变化，请重新运行')
         assets = CalibrationAssets(files['front'], files.get('tcp'), files['mask'])
-        snapshots[arm] = replace(camera, selected=replace(camera.selected, assets=assets), files=files, factory_rear=None)
+        base_tag = camera.base_tag
+        if isinstance(base_tag, dict) and 'base_tag_extrinsic' in files:
+            base_tag = dict(base_tag, extrinsic=str(files['base_tag_extrinsic']))
+        snapshots[arm] = replace(
+            camera,
+            selected=replace(camera.selected, assets=assets),
+            files=files,
+            factory_rear=None,
+            base_tag=base_tag,
+        )
     return snapshots

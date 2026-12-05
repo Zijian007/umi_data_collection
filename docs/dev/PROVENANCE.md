@@ -74,9 +74,9 @@ commit `da29719cdbaa366df0599984068ad4553d9cc86d` (MIT, Hybrid Robotics).
 The reference paths, local adaptations and complete MIT notice are retained in
 [poster_vio/NOTICE.md](../../umi/reconstruction/backends/poster_vio/NOTICE.md).
 
-## 样例资产
+## 测试标定夹具
 
-[umi/devices/assets/samples/calibration_r1440.json](../../umi/devices/assets/samples/calibration_r1440.json) 是实验室为某一台 X3 做的标定样例，由上表 Basalt 预编译程序算出，不是厂家出厂标定，也不是其他设备可用的默认标定。
+[tests/fixtures/sample_camera.json](../../tests/fixtures/sample_camera.json) 来自实验室 X3 的 Basalt 标定，供单测构造相机模型。
 
 ## 维护
 

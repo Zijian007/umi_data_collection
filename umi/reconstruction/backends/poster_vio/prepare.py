@@ -20,7 +20,6 @@ from umi.core.geometry import imu_from_camera
 from umi.core.timing import video_to_imu_seconds
 from umi.infra.execution import cancellation_scope, daemon_map
 from umi.infra.files import write_json
-from umi.perception.orb.slam import OrbUnavailable
 from umi.perception.poster.geometry import camera_model
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
@@ -70,6 +69,7 @@ class VioTaskInput:
     cache_audit: CacheAudit | None = None
     poster_pnp_candidates: dict[str, Callable] = field(default_factory=dict)
     detections: dict[str, DetectionSnapshot | None] = field(default_factory=dict)
+    gripper_tag_cache: Path | None = None
 
     @property
     def options(self) -> PosterVioOptions:
@@ -88,7 +88,8 @@ class PosterVioRequest:
     coordinate_record: dict[str, Any]
     base_tag_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     clock_offsets_s: dict[str, float] = field(default_factory=dict)
-    front_map_selection: dict | None = None
+    front_natural_selection: dict | None = None
+    base_tag_polygons: dict[str, dict] = field(default_factory=dict)
 
     def problem(self) -> PosterVioProblem:
         return PosterVioProblem(self.arms, self.observations, self.base_tag_specs, self.clock_offsets_s)
@@ -127,18 +128,18 @@ def prepare_task_inputs(inputs: VioTaskInput, *, jobs=None):
     with (preparation_jobs(inputs) if jobs is None else nullcontext(jobs)) as jobs:
         _report_stage(inputs, '准备每手初值')
         observations, board, owners_by_tag_id = _stage_observations(inputs, arms, base_tag_specs)
-        prepared_arms = _prepare_arms(inputs, arms, observations, board, parameters, owners_by_tag_id)
+        prepared_arms = _prepare_arms(inputs, arms, observations, board, parameters, owners_by_tag_id, base_tag_specs)
         jobs.start_deferred_front_videos()
 
         _report_stage(inputs, '组装视觉观测')
         tracked = _track_features(inputs, prepared_arms, tracking)
         _recover_partner_coverage(inputs, prepared_arms, tracked, observations, board, parameters, tracking,
-                                  owners_by_tag_id)
+                                  owners_by_tag_id, base_tag_specs)
+        front_natural_selection = _bridge_pre_solve_front_gaps(inputs, prepared_arms, tracked, tracking)
         request, solve_inputs, diagnostics, shared_gravity = _assemble_solver_inputs(
             inputs, arms, prepared_arms, tracked, parameters, board, base_tag_specs)
-        solve_inputs = jobs.attach_front_maps(solve_inputs)
-        if jobs.front_map_selection is not None:
-            request = replace(request, front_map_selection=jobs.front_map_selection)
+        if front_natural_selection is not None:
+            request = replace(request, front_natural_selection=front_natural_selection)
         jobs.wait_for_front_videos()
 
     _report_stage(inputs, '冻结求解输入')
@@ -150,7 +151,7 @@ def _report_stage(inputs: VioTaskInput, message: str) -> None:
     inputs.console.write(f'VIO 阶段 · {message}', recording=inputs.name, step=(2, 3), visible=False)
 
 
-def _prepare_arms(inputs, arms, observations, board, parameters, owners_by_tag_id):
+def _prepare_arms(inputs, arms, observations, board, parameters, owners_by_tag_id, base_tag_specs):
     parallel_init = len(arms) > 1
     init_started = time.monotonic()
     inputs.console.write(
@@ -160,7 +161,8 @@ def _prepare_arms(inputs, arms, observations, board, parameters, owners_by_tag_i
     def prepare_one_arm(pair):
         arm, (poster, base) = pair
         return _prepare_arm(inputs, arm, poster, board, parameters,
-                            base_detections=base, owners_by_tag_id=owners_by_tag_id)
+                            base_detections=base, owners_by_tag_id=owners_by_tag_id,
+                            base_tag_specs=base_tag_specs)
 
     arm_pairs = list(zip(arms, observations))
     prepared_arms = (list(daemon_map(prepare_one_arm, arm_pairs)) if parallel_init
@@ -181,11 +183,11 @@ def _assemble_solver_inputs(inputs, arms, prepared_arms, tracked, parameters, bo
     clock_offsets = assets.clock_offsets(inputs, arms)
     request = PosterVioRequest(arms, board.asset_hash, tuple(item.observation for item in solve_inputs),
                                camera_assets, imu_assets,
-                               coordinate, base_tag_specs=base_tag_specs, clock_offsets_s=clock_offsets)
+                               coordinate, base_tag_specs=base_tag_specs, clock_offsets_s=clock_offsets,
+                               base_tag_polygons={item.arm: item.base.frame_polygons for item in prepared_arms})
     problem = request.problem()
     try:
-        solve_inputs, mount_evidence = base_tag.fit_mounts(problem, solve_inputs,
-            minimum_frames=inputs.options.base_tag.minimum_self_frames)
+        solve_inputs, mount_evidence = base_tag.fit_mounts(problem, solve_inputs)
     except base_tag.BaseTagMountError as error:
         _record_mount_evidence(diagnostics, error.evidence)
         write_json(inputs.directory / 'poster_vio' / 'inputs_failure.json', dict(
@@ -201,39 +203,20 @@ def _assemble_solver_inputs(inputs, arms, prepared_arms, tracked, parameters, bo
 def _record_mount_evidence(diagnostics, fits):
     for arm, evidence in fits.items():
         diagnostics[arm]['base_tag_mount_status'] = 'no_cross_camera_observations' if evidence is None else 'enabled'
-        diagnostics[arm]['base_tag_self_evidence'] = evidence
+        diagnostics[arm]['base_tag_mount_evidence'] = evidence
 
 
 class _PreparationJobs:
-    """Manage the optional front videos and ORB maps around numerical preparation."""
+    """Render deferred front videos in the background during numerical preparation."""
 
     def __init__(self, inputs: VioTaskInput, arms: tuple[str, ...], stack: ExitStack):
         self.inputs, self.arms, self.stack = inputs, arms, stack
         self.cancel_event = threading.Event()
-        self.front_map_enabled = inputs.options.front_map.enabled
         self.can_background = bool(inputs.parallel_arms) or (len(arms) == 1 and (os.cpu_count() or 1) >= 8)
-        self.stride = inputs.fusion.node_stride
-        self.front_map_started = None
-        self.front_map_futures = {}
         self.front_video_futures = {}
-        self.front_map_selection = None
-
-    def start_front_maps(self):
-        if not self.front_map_enabled or not self.can_background:
-            return
-        pool = self.stack.enter_context(ThreadPoolExecutor(max_workers=len(self.arms)))
-        self.front_map_started = time.monotonic()
-        inputs = self.inputs
-        inputs.console.write('工作镜头 ORB 地图定位与像素权重（后台并行）',
-                             recording=inputs.name, step=(2, 3))
-        self.front_map_futures = {
-            arm: pool.submit(copy_context().run, _optional_front_map, assets.build_front_map, inputs.recordings[arm],
-                             inputs.directory / 'poster_vio' / arm / 'front_map', self.stride,
-                             cancel_event=self.cancel_event)
-            for arm in self.arms}
 
     def start_deferred_front_videos(self):
-        if self.front_video_futures or self.front_map_enabled or not self.can_background:
+        if self.front_video_futures or not self.can_background:
             return
         recordings = self.inputs.recordings
         deferred_arms = [
@@ -250,88 +233,9 @@ class _PreparationJobs:
 
         self.front_video_futures = {arm: pool.submit(copy_context().run, prerender_front, arm) for arm in deferred_arms}
 
-    def attach_front_maps(self, solve_inputs):
-        if not self.front_map_enabled:
-            return solve_inputs
-        inputs = self.inputs
-        recording = inputs.name
-        started = time.monotonic()
-        rejected_segments = []
-        if self.front_map_started is not None:
-            localizations = {arm: future.result() for arm, future in self.front_map_futures.items()}
-            maps = {}
-            for item in solve_inputs:
-                localization = localizations[item.arm]
-                if isinstance(localization, OrbUnavailable):
-                    maps[item.arm] = localization
-                else:
-                    arm_rejections = []
-                    maps[item.arm] = assets.align_front_map(
-                        inputs.recordings[item.arm], item, localization, rejections=arm_rejections)
-                    rejected_segments.extend(_format_rejected_segment(item.arm, row) for row in arm_rejections)
-            message = (f'工作镜头地图准备完成（总耗时 {time.monotonic() - self.front_map_started:.1f}s，'
-                       f'主线程等待 {time.monotonic() - started:.1f}s）')
-        else:
-            inputs.console.write('工作镜头 ORB 地图定位与像素权重', recording=recording, step=(2, 3))
-
-            def prepare(item):
-                arm_rejections = []
-                aligned = _optional_front_map(
-                    assets.prepare_front_map, inputs.recordings[item.arm], item,
-                    inputs.directory / 'poster_vio' / item.arm / 'front_map', self.stride,
-                    rejections=arm_rejections)
-                return aligned, [_format_rejected_segment(item.arm, row) for row in arm_rejections]
-
-            maps = {}
-            for item in solve_inputs:
-                maps[item.arm], arm_rejected = prepare(item)
-                rejected_segments.extend(arm_rejected)
-            message = f'工作镜头地图准备耗时 {time.monotonic() - started:.1f}s'
-
-        failures = [dict(arm=arm, category=value.category, reason=str(value), return_code=value.return_code)
-                    for arm, value in maps.items() if isinstance(value, OrbUnavailable)]
-        if not failures and not any(maps.values()):
-            failures = (rejected_segments if rejected_segments
-                        else [dict(category='no_usable_map', reason='未发现可用的工作镜头地图段')])
-        elif failures and rejected_segments:
-            failures.extend(rejected_segments)
-        if failures:
-            retry_preparation = any(item.get('category') != 'inconsistent_map' for item in failures)
-            self.front_map_selection = dict(
-                selected='without_front_maps', preparation_failures=failures, retry_preparation=retry_preparation)
-            write_json(inputs.directory / 'poster_vio' / 'front_map_selection.json', self.front_map_selection)
-            inputs.console.write('工作镜头地图未通过前置检验，回到基础 VIO · '
-                                 + '；'.join(item['reason'] for item in failures),
-                                 recording=recording, step=(2, 3))
-            return solve_inputs
-        if rejected_segments:
-            self.front_map_selection = dict(selected='with_front_maps', rejected_segments=rejected_segments)
-            inputs.console.write(
-                message + '（已过滤异常段：' + '；'.join(item['reason'] for item in rejected_segments) + '）',
-                recording=recording, step=(2, 3))
-        else:
-            inputs.console.write(message, recording=recording, step=(2, 3))
-        return tuple(replace(item, front_maps=maps[item.arm]) for item in solve_inputs)
-
     def wait_for_front_videos(self):
         for future in self.front_video_futures.values():
             future.result()
-
-
-def _optional_front_map(prepare, *args, **kwargs):
-    try:
-        return prepare(*args, **kwargs)
-    except OrbUnavailable as error:
-        return error
-
-
-def _format_rejected_segment(arm: str, record: dict) -> dict:
-    scale_part = (f'，分段尺度比 {record["split_scale_ratio"]:.3f}'
-                  if record.get('split_scale_ratio') is not None else '')
-    reason = (f'{arm_label(arm)} 工作镜头地图 {record["map"]} 与初值不一致'
-              f'（位置 RMS {record["position_rms_m"] * 1000:.1f}mm'
-              f'，旋转 RMS {record["rotation_rms_deg"]:.2f}°{scale_part}）')
-    return dict(arm=arm, category='inconsistent_map', reason=reason, **record)
 
 
 @contextmanager
@@ -339,7 +243,6 @@ def preparation_jobs(inputs: VioTaskInput):
     with ExitStack() as stack:
         jobs = _PreparationJobs(inputs, inputs.arms, stack)
         try:
-            jobs.start_front_maps()
             jobs.start_deferred_front_videos()
             yield jobs
         except BaseException:
@@ -361,13 +264,14 @@ def _stage_observations(inputs: VioTaskInput, arms: tuple[str, ...], base_tag_sp
 
 
 def _prepare_arm(inputs: VioTaskInput, arm: str, detections, board, parameters: ReconstructionParameters, *,
-                 base_detections, owners_by_tag_id: dict, coverage_gap=None) -> _PreparedArm:
+                 base_detections, owners_by_tag_id: dict, base_tag_specs: dict | None = None,
+                 coverage_gap=None) -> _PreparedArm:
     """一只手：选取海报观测 → 留出与鲁棒初值 → 惯性对齐 → 求解采样 → 节点种子 → 特征流。"""
     recording = inputs.recordings[arm]
     camera = recording.camera
     if not {'front', 'rear'} <= camera.measurements.keys():
         raise ValueError(f'{arm} poster_vio 缺少 front/rear 相机标定')
-    if 'mask' not in camera.files:
+    if inputs.options.frontend.use_front_natural and 'mask' not in camera.files:
         raise ValueError(f'{arm} poster_vio front 自然特征缺少冻结遮手图')
     natural_cameras = {
         lens: NaturalCamera(np.linalg.inv(imu_from_camera(camera.measurements[lens])),
@@ -380,51 +284,131 @@ def _prepare_arm(inputs: VioTaskInput, arm: str, detections, board, parameters: 
                        inputs.fusion, rear_offset_ns=camera.measurements['rear']['cam_time_offset_ns'],
                        keyframe_maximum_dt_s=inputs.options.keyframes.maximum_dt_s,
                        solve_candidates=inputs.poster_pnp_candidates.get(arm), coverage_gap=coverage_gap)
+    det_cfg = parameters.shared.poster.detection
+    bt_cfg = inputs.options.base_tag
+    tag_sizes_m = ({owner: float(spec['size_m']) for owner, spec in base_tag_specs.items()}
+                   if base_tag_specs else None)
     base = base_tag.observation_rows(
         base_detections, front_offset_ns, output_times, owners_by_tag_id,
         maximum_dt_s=inputs.options.keyframes.maximum_dt_s,
-        minimum_self_frames=inputs.options.base_tag.minimum_self_frames, self_arm=arm)
-    streams = _feature_streams(inputs.frame_step, recording, detections, initial.rear_feature_mask,
+        cross_maximum_dt_s=bt_cfg.cross_maximum_dt_s,
+        minimum_cross_frames=bt_cfg.minimum_cross_frames,
+        observer_arm=arm, model=natural_cameras['front'].model,
+        max_radius_px=det_cfg.max_radius_half_px,
+        minimum_side_px=det_cfg.minimum_side_px,
+        tag_sizes_m=tag_sizes_m,
+        maximum_single_tag_rms_px=bt_cfg.maximum_single_tag_rms_px,
+        cross_maximum_grazing_deg=bt_cfg.cross_maximum_grazing_deg)
+    streams = _feature_streams(inputs, arm, inputs.frame_step, recording, detections, initial.rear_feature_mask,
                                initial.rear_imu_times, output_times, initial.node_times, initial.poses,
                                natural_cameras, base, parameters)
     return _PreparedArm(arm, recording, streams, base, natural_cameras, initial)
 
 
-def _feature_streams(frame_step, recording, detections, feature_selected, all_rear_times, output_times,
-                     node_times, seed, natural_cameras, base: base_tag.BaseTagRows, parameters):
-    """工作镜头与环境镜头各一路关键帧特征流；标签区域从自然特征中排除。"""
+def _merge_imu_windows(intervals: list[tuple[float, float]], t_min: float, t_max: float,
+                       margin_s: float) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    margin_s = max(0.0, float(margin_s))
+    expanded = sorted((max(t_min, float(a) - margin_s), min(t_max, float(b) + margin_s))
+                      for a, b in intervals if float(b) >= float(a))
+    merged: list[list[float]] = []
+    for start, end in expanded:
+        if end <= start:
+            continue
+        if not merged or start > merged[-1][1] + 1e-6:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    return [(float(a), float(b)) for a, b in merged]
+
+
+def _build_front_stream(inputs: VioTaskInput, arm: str, frame_step: int, recording, output_times: np.ndarray,
+                        node_times: np.ndarray, seed: np.ndarray, front: NaturalCamera,
+                        base_polygons: dict, parameters: ReconstructionParameters, *,
+                        imu_windows: list[tuple[float, float]] | None = None) -> FeatureCameraInput | None:
+    front_nodes_all = np.searchsorted(node_times, np.round(output_times, 9))
+    front_selection = select_keyframes(output_times, seed[front_nodes_all], parameters)
+    frontend_cfg = parameters.backends.poster_vio.frontend
+    if imu_windows is not None:
+        selected_imu = output_times[front_selection]
+        keep = np.zeros(len(front_selection), dtype=bool)
+        for w0, w1 in imu_windows:
+            keep |= (selected_imu >= w0 - 1e-9) & (selected_imu <= w1 + 1e-9)
+        front_selection = front_selection[keep]
+        min_len = int(getattr(frontend_cfg, 'front_minimum_track_length', frontend_cfg.minimum_track_length))
+        if len(front_selection) < min_len:
+            return None
+    else:
+        if not len(front_selection):
+            return None
+        min_len = min(
+            int(getattr(frontend_cfg, 'front_minimum_track_length', frontend_cfg.minimum_track_length)),
+            max(int(frontend_cfg.minimum_track_length), min(len(front_selection), 5)),
+        )
+        if len(front_selection) < int(frontend_cfg.minimum_track_length):
+            min_len = max(2, len(front_selection))
+
+    scale = float(getattr(frontend_cfg, 'front_base_tag_mask_scale', 3.5))
+    excluded = assets.inflate_polygons(base_polygons, scale)
+    jaw_polys = assets.gripper_jaw_polygons(inputs, arm, recording, frame_step, front_selection)
+    for frame_idx, polys in jaw_polys.items():
+        excluded.setdefault(int(frame_idx), []).extend(polys)
+
+    return FeatureCameraInput(
+        'front', getattr(recording, 'source_frame_start', 0) + front_selection * frame_step,
+        np.asarray(recording.video_times_s)[front_selection],
+        front_nodes_all[front_selection],
+        seed, front.T_cam_imu, front.model,
+        excluded_polygons=excluded,
+        minimum_track_length=min_len if imu_windows is not None else None,
+        purify_front=True,
+    )
+
+
+def _feature_streams(inputs: VioTaskInput, arm: str, frame_step, recording, detections, feature_selected,
+                     all_rear_times, output_times, node_times, seed, natural_cameras,
+                     base: base_tag.BaseTagRows, parameters):
+    """工作镜头与环境镜头各一路关键帧特征流；标签与双指夹持区域从自然特征中排除。"""
     frame_polygons = {}
     for sample, corners in zip(detections.sample_indices, detections.corners_px):
         if feature_selected[sample]:
             frame_polygons.setdefault(int(detections.source_frame_indices[sample]), []).append(corners)
-    front_selection = select_keyframes(output_times, seed[np.searchsorted(node_times, np.round(output_times, 9))], parameters)
     rear_samples = np.flatnonzero(feature_selected)
     rear_nodes = np.searchsorted(node_times, np.round(all_rear_times[rear_samples], 9))
     rear_selection = select_keyframes(all_rear_times[rear_samples], seed[rear_nodes], parameters)
     rear_samples = rear_samples[rear_selection]
     front, rear = natural_cameras['front'], natural_cameras['rear']
-    return (
-        FeatureCameraInput('front', getattr(recording, 'source_frame_start', 0) + front_selection * frame_step,
-            np.asarray(recording.video_times_s)[front_selection],
-            np.searchsorted(node_times, np.round(output_times[front_selection], 9)),
-            seed, front.T_cam_imu, front.model,
-            excluded_polygons=base.frame_polygons),
-        FeatureCameraInput('rear', detections.source_frame_indices[rear_samples],
-            detections.video_times_s[rear_samples], rear_nodes[rear_selection],
-            seed, rear.T_cam_imu, rear.model, excluded_polygons=frame_polygons),
+    rear_stream = FeatureCameraInput(
+        'rear', detections.source_frame_indices[rear_samples],
+        detections.video_times_s[rear_samples], rear_nodes[rear_selection],
+        seed, rear.T_cam_imu, rear.model, excluded_polygons=frame_polygons,
     )
+    if not getattr(parameters.backends.poster_vio.frontend, 'use_front_natural', False):
+        return (rear_stream,)
+    front_stream = _build_front_stream(
+        inputs, arm, frame_step, recording, output_times, node_times, seed, front,
+        base.frame_polygons, parameters, imu_windows=None)
+    if front_stream is None:
+        return (rear_stream,)
+    return (front_stream, rear_stream)
 
 
 def _recover_partner_coverage(inputs, prepared_arms, tracked, observations, board, parameters, tracking,
-                              owners_by_tag_id):
+                              owners_by_tag_id, base_tag_specs=None):
     """Retry an uncovered partner once, selecting on training observations alone."""
     if not any('recovery_trigger' in item.initial.inertial for item in prepared_arms):
         return
     maximum_gap = inputs.options.maximum_position_support_gap_s
+    clock_offsets = (
+        assets.clock_offsets(inputs, tuple(inputs.arms))
+        if len(prepared_arms) > 1 and hasattr(inputs, 'offsets_s') and hasattr(inputs, 'arms')
+        else {}
+    )
     for index, (item, (tracks, _)) in enumerate(zip(prepared_arms, tracked)):
         if 'recovery_trigger' in item.initial.inertial:
             continue
-        gap = _potential_support_gap(item, tracks)
+        gap = _potential_support_gap(item, tracks, prepared_arms=prepared_arms, clock_offsets=clock_offsets)
         if gap <= maximum_gap:
             continue
         # Even perfect reprojections cannot fill this training gap. Try the
@@ -436,12 +420,17 @@ def _recover_partner_coverage(inputs, prepared_arms, tracked, observations, boar
         try:
             poster, base = observations[index]
             candidate = _prepare_arm(inputs, item.arm, poster, board, parameters,
-                base_detections=base, owners_by_tag_id=owners_by_tag_id, coverage_gap=gap)
+                base_detections=base, owners_by_tag_id=owners_by_tag_id,
+                base_tag_specs=base_tag_specs, coverage_gap=gap)
             candidate_tracks = _track_features(inputs, [candidate], tracking)[0]
         except ValueError as error:
             attempt.update(accepted=False, reason=str(error))
             continue
-        candidate_gap = _potential_support_gap(candidate, candidate_tracks[0])
+        candidate_arms = list(prepared_arms)
+        candidate_arms[index] = candidate
+        candidate_gap = _potential_support_gap(
+            candidate, candidate_tracks[0], prepared_arms=candidate_arms, clock_offsets=clock_offsets
+        )
         attempt.update(candidate_gap_s=candidate_gap,
                        accepted=candidate_gap <= maximum_gap)
         if attempt['accepted']:
@@ -449,8 +438,8 @@ def _recover_partner_coverage(inputs, prepared_arms, tracked, observations, boar
             prepared_arms[index], tracked[index] = candidate, candidate_tracks
 
 
-def _potential_support_gap(item, tracks_by_camera):
-    """Lower bound on the final support gap, counting every eligible training tag."""
+def _potential_support_gap(item, tracks_by_camera, *, prepared_arms=(), clock_offsets=None):
+    """Lower bound on the final support gap, counting training tags, natural tracks, and cross base_tag sightings."""
     tags = item.initial.tags
     training = ~tags.holdout & (tags.initialized | tags.single_tag)
     events = [item.initial.node_times[[0, -1]], tags.times[training]]
@@ -458,7 +447,282 @@ def _potential_support_gap(item, tracks_by_camera):
         if tracks:
             nodes = np.concatenate([np.asarray(t['node_indices'])[natural_training(t)] for t in tracks])
             events.append(item.initial.node_times[natural_support_nodes(nodes)])
+    own_base = getattr(item, 'base', None)
+    if own_base is not None and len(own_base.times):
+        cross_own = np.array([target != item.arm for target in own_base.target_arms], dtype=bool)
+        if np.any(cross_own):
+            events.append(own_base.times[cross_own])
+    if clock_offsets and len(prepared_arms) > 1:
+        t0, t1 = float(item.initial.node_times[0]), float(item.initial.node_times[-1])
+        for peer in prepared_arms:
+            peer_base = getattr(peer, 'base', None)
+            if getattr(peer, 'arm', None) == getattr(item, 'arm', None) or peer_base is None or not len(peer_base.times):
+                continue
+            sees_item = np.array([target == item.arm for target in peer_base.target_arms], dtype=bool)
+            if np.any(sees_item):
+                mapped = np.round(
+                    peer_base.times[sees_item] + clock_offsets[peer.arm] - clock_offsets[item.arm], 9
+                )
+                in_span = mapped[(mapped >= t0) & (mapped <= t1)]
+                if len(in_span):
+                    events.append(in_span)
     return float(np.diff(np.unique(np.concatenate(events))).max())
+
+
+def _support_events(item: _PreparedArm, tracks_by_camera: dict, *, prepared_arms=(), clock_offsets=None) -> np.ndarray:
+    tags = item.initial.tags
+    training = ~tags.holdout & (tags.initialized | tags.single_tag)
+    events = [item.initial.node_times[[0, -1]], tags.times[training]]
+    for tracks in tracks_by_camera.values():
+        if tracks:
+            nodes = np.concatenate([np.asarray(t['node_indices'])[natural_training(t)] for t in tracks])
+            events.append(item.initial.node_times[natural_support_nodes(nodes)])
+    own_base = getattr(item, 'base', None)
+    if own_base is not None and len(own_base.times):
+        cross_own = np.array([target != item.arm for target in own_base.target_arms], dtype=bool)
+        if np.any(cross_own):
+            events.append(own_base.times[cross_own])
+    if clock_offsets and len(prepared_arms) > 1:
+        t0, t1 = float(item.initial.node_times[0]), float(item.initial.node_times[-1])
+        for peer in prepared_arms:
+            peer_base = getattr(peer, 'base', None)
+            if getattr(peer, 'arm', None) == getattr(item, 'arm', None) or peer_base is None or not len(peer_base.times):
+                continue
+            sees_item = np.array([target == item.arm for target in peer_base.target_arms], dtype=bool)
+            if np.any(sees_item):
+                mapped = np.round(
+                    peer_base.times[sees_item] + clock_offsets[peer.arm] - clock_offsets[item.arm], 9
+                )
+                in_span = mapped[(mapped >= t0) & (mapped <= t1)]
+                if len(in_span):
+                    events.append(in_span)
+    return np.unique(np.concatenate(events))
+
+
+def _windowed_front_track_budget(maximum_tracks: int, windows: list[tuple[float, float]],
+                                 t_min: float, t_max: float) -> int:
+    total_span = max(float(t_max - t_min), 1e-6)
+    covered = sum(max(0.0, b - a) for a, b in windows)
+    fraction = min(1.0, covered / total_span)
+    return max(32, min(int(maximum_tracks), int(round(maximum_tracks * max(0.25, fraction)))))
+
+
+def _bridge_pre_solve_front_gaps(inputs: VioTaskInput, prepared_arms: list[_PreparedArm],
+                                 tracked: list, tracking: PosterVioOptions) -> dict | None:
+    """Tier 2A：若求解前已确认 rear 存在超出上限的位置盲区，仅在盲区外扩窗口提取净化版 front 特征。"""
+    frontend = tracking.frontend
+    if frontend.use_front_natural or not getattr(frontend, 'front_natural_fallback', True):
+        return None
+    maximum_gap = float(inputs.options.maximum_position_support_gap_s)
+    margin_s = float(getattr(frontend, 'front_bridge_margin_s', 1.5))
+    clock_offsets = (
+        assets.clock_offsets(inputs, tuple(inputs.arms))
+        if len(prepared_arms) > 1 and hasattr(inputs, 'offsets_s') and hasattr(inputs, 'arms')
+        else {}
+    )
+    arm_records = {}
+    for index, (item, (tracks_by_camera, frontend_diag)) in enumerate(zip(prepared_arms, tracked)):
+        camera_files = getattr(item.recording.camera, 'files', None) or {}
+        if 'mask' not in camera_files:
+            continue
+        events = _support_events(item, tracks_by_camera, prepared_arms=prepared_arms, clock_offsets=clock_offsets)
+        if len(events) < 2:
+            continue
+        diffs = np.diff(events)
+        bad_idx = np.flatnonzero(diffs > maximum_gap)
+        if not len(bad_idx):
+            continue
+        t_min, t_max = float(item.initial.node_times[0]), float(item.initial.node_times[-1])
+        raw_gaps = [(float(events[i]), float(events[i + 1])) for i in bad_idx]
+        windows = _merge_imu_windows(raw_gaps, t_min, t_max, margin_s)
+        if not windows:
+            continue
+        front_offset_ns = item.recording.camera.measurements['front']['cam_time_offset_ns']
+        output_times = video_to_imu_seconds(item.recording.video_times_s, front_offset_ns)
+        front_stream = _build_front_stream(
+            inputs, item.arm, inputs.frame_step, item.recording, output_times,
+            item.initial.node_times, item.initial.poses, item.natural_cameras['front'],
+            item.base.frame_polygons, inputs.parameters, imu_windows=windows)
+        if front_stream is None:
+            continue
+        inputs.console.write(
+            f'{arm_label(item.arm)} 环境镜头存在 {float(diffs[bad_idx].max()):.2f}s 盲区，启用工作镜头局部桥接（{len(windows)} 段）',
+            recording=inputs.name, step=(2, 3))
+        front_diag = {}
+        budget = _windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
+        raw_front = assets.track_cameras(
+            inputs.videos[item.arm], (front_stream,), masks={'front': camera_files['mask']},
+            max_features=frontend.maximum_features,
+            maximum_tracks=budget,
+            minimum_track_length=frontend.minimum_track_length,
+            maximum_track_length=frontend.maximum_track_length,
+            maximum_observations_per_track=frontend.maximum_observations_per_track,
+            parameters=tracking, diagnostics=front_diag).get('front', ())
+        if not raw_front:
+            continue
+        merged_tracks = dict(tracks_by_camera, front=raw_front)
+        merged_diag = dict(frontend_diag, **front_diag)
+        tracked[index] = (merged_tracks, merged_diag)
+        arm_records[item.arm] = dict(
+            trigger='pre_solve_gap',
+            max_gap_s=float(diffs[bad_idx].max()),
+            imu_windows_s=[[round(a, 4), round(b, 4)] for a, b in windows],
+            retained_tracks=len(raw_front),
+        )
+    if not arm_records:
+        return None
+    return dict(selected='window_bridge', stage='pre_solve', arms=arm_records)
+
+
+def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
+                         arms: tuple[ArmSolveInput, ...], *, initial_error: str):
+    """Tier 2B：当纯 rear 求解因位置支持缺口或盲区邻域留出漂移被拒时，按需增量提取净化版 front 特征桥接重算。"""
+    import json
+
+    frontend = inputs.options.frontend
+    if frontend.use_front_natural or not getattr(frontend, 'front_natural_fallback', True):
+        return None
+    quality_path = inputs.directory / 'poster_vio' / 'quality.json'
+    quality_data = None
+    if quality_path.is_file():
+        try:
+            quality_data = json.loads(quality_path.read_text(encoding='utf-8'))
+        except Exception:
+            quality_data = None
+
+    min_gap_s = float(getattr(frontend, 'front_bridge_minimum_gap_s', 0.8))
+    margin_s = float(getattr(frontend, 'front_bridge_margin_s', 1.5))
+    updated_arms = list(arms)
+    arm_records = dict((request.front_natural_selection or {}).get('arms') or {})
+    added_any = False
+
+    for index, item in enumerate(arms):
+        recording = inputs.recordings[item.arm]
+        camera_files = getattr(recording.camera, 'files', None) or {}
+        if 'mask' not in camera_files:
+            continue
+        t_min, t_max = float(item.times_s[0]), float(item.times_s[-1])
+        front_offset = float(recording.camera.measurements['front']['cam_time_offset_ns']) * 1e-9
+        raw_intervals: list[tuple[float, float]] = []
+
+        arm_q = (quality_data or {}).get('arms', {}).get(item.arm)
+        if arm_q is not None:
+            pos_frames = (arm_q.get('position_support') or {}).get('frames') or []
+            shift = front_offset if 'maximum_position_support_gap_s' in arm_q else 0.0
+            poster_sup = np.array([float(f['video_time_s']) + shift for f in pos_frames if f.get('position_supported')], dtype=float)
+            rear_sup = np.asarray(((arm_q.get('natural_by_camera') or {}).get('rear') or {}).get('support_imu_times_s', []), dtype=float)
+            cross_vid = arm_q.get('cross_base_tag_support_video_times_s')
+            cross_sup = (np.asarray(cross_vid, dtype=float) + front_offset) if cross_vid is not None else np.empty(0, dtype=float)
+            events = np.unique(np.clip(np.r_[t_min, t_max, poster_sup, rear_sup, cross_sup], t_min, t_max))
+            if len(events) >= 2:
+                diffs = np.diff(events)
+                for gap_i in np.flatnonzero(diffs >= min_gap_s):
+                    raw_intervals.append((float(events[gap_i]), float(events[gap_i + 1])))
+            holdout_q = arm_q.get('holdout') or {}
+            if holdout_q.get('status') == 'rejected':
+                for t_ho in holdout_q.get('imu_times_s') or []:
+                    raw_intervals.append((float(t_ho), float(t_ho)))
+        else:
+            # Fallback to training tag + rear track support on ArmSolveInput
+            held = np.zeros(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None else np.asarray(item.tag_holdout_mask, dtype=bool)
+            tag_sup = item.times_s[item.tag_indices[~held]]
+            rear_tracks = [t for t in item.natural_tracks if t.get('camera', 'rear') == 'rear']
+            rear_nodes = (natural_support_nodes(np.concatenate([np.asarray(t['node_indices'])[natural_training(t)] for t in rear_tracks]))
+                          if rear_tracks else np.empty(0, dtype=int))
+            events = np.unique(np.clip(np.r_[t_min, t_max, tag_sup, item.times_s[rear_nodes]], t_min, t_max))
+            if len(events) >= 2:
+                diffs = np.diff(events)
+                for gap_i in np.flatnonzero(diffs >= min_gap_s):
+                    raw_intervals.append((float(events[gap_i]), float(events[gap_i + 1])))
+
+        prev = arm_records.get(item.arm)
+        if prev and prev.get('imu_windows_s'):
+            for w0, w1 in prev['imu_windows_s']:
+                raw_intervals.append((float(w0), float(w1)))
+        windows = _merge_imu_windows(raw_intervals, t_min, t_max, margin_s)
+        if not windows:
+            continue
+        if prev and prev.get('imu_windows_s') == [[round(a, 4), round(b, 4)] for a, b in windows]:
+            continue
+
+        output_times = video_to_imu_seconds(recording.video_times_s, recording.camera.measurements['front']['cam_time_offset_ns'])
+        base_polys = request.base_tag_polygons.get(item.arm, {})
+
+        front_stream = _build_front_stream(
+            inputs, item.arm, inputs.frame_step, recording, output_times,
+            item.times_s, item.seed_poses, item.natural_cameras['front'],
+            base_polys, inputs.parameters, imu_windows=windows)
+        if front_stream is None:
+            continue
+        inputs.console.write(
+            f'{arm_label(item.arm)} 纯环境镜头未通过验收，启用工作镜头局部桥接重算（{len(windows)} 段）',
+            recording=inputs.name, step=(2, 3))
+        front_diag = {}
+        budget = _windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
+        raw_front = assets.track_cameras(
+            inputs.videos[item.arm], (front_stream,), masks={'front': camera_files['mask']},
+            max_features=frontend.maximum_features,
+            maximum_tracks=budget,
+            minimum_track_length=frontend.minimum_track_length,
+            maximum_track_length=frontend.maximum_track_length,
+            maximum_observations_per_track=frontend.maximum_observations_per_track,
+            parameters=inputs.options, diagnostics=front_diag).get('front', ())
+        existing_rear = tuple(t for t in item.natural_tracks if t.get('camera', 'rear') == 'rear')
+        existing_front = tuple(t for t in item.natural_tracks if t.get('camera', 'rear') == 'front')
+        if not raw_front or len(raw_front) <= len(existing_front):
+            continue
+        new_obs = replace(item.observation, natural_tracks=tuple(raw_front) + existing_rear)
+        updated_arms[index] = replace(item, observation=new_obs)
+        arm_records[item.arm] = dict(
+            trigger='post_solve_fallback',
+            imu_windows_s=[[round(a, 4), round(b, 4)] for a, b in windows],
+            retained_tracks=len(raw_front),
+        )
+        added_any = True
+
+    if not added_any:
+        return None
+
+    directory = inputs.directory / 'poster_vio'
+    rejected_name = None
+    if quality_path.is_file():
+        rejected_path = directory / 'rear_only_attempt.json'
+        quality_path.replace(rejected_path)
+        rejected_name = rejected_path.name
+
+    selection = dict(
+        selected='window_bridge',
+        stage='post_solve_fallback',
+        initial_rejection=initial_error,
+        **(dict(rejected_evidence=rejected_name) if rejected_name else {}),
+        arms=arm_records,
+    )
+    updated_tuple = tuple(updated_arms)
+    updated_request = replace(
+        request,
+        observations=tuple(item.observation for item in updated_tuple),
+        front_natural_selection=selection,
+    )
+    new_hashes = assets._write_numerical_inputs(inputs, updated_tuple)
+    inputs_json_path = directory / 'inputs.json'
+    if inputs_json_path.is_file():
+        try:
+            saved_inputs = json.loads(inputs_json_path.read_text(encoding='utf-8'))
+            saved_inputs['assets'] = new_hashes
+            saved_inputs['front_natural_selection'] = selection
+            for item in updated_tuple:
+                arm_d = (saved_inputs.get('diagnostics') or {}).get(item.arm)
+                if isinstance(arm_d, dict):
+                    arm_d['feature_tracks'] = len(item.natural_tracks)
+                    arm_d['feature_tracks_by_camera'] = {
+                        lens: sum(1 for t in item.natural_tracks if t.get('camera', 'rear') == lens)
+                        for lens in ('front', 'rear')
+                    }
+            write_json(inputs_json_path, saved_inputs)
+        except Exception:
+            pass
+    write_json(directory / 'front_natural_selection.json', selection)
+    return updated_request, updated_tuple
 
 
 def _track_features(inputs: VioTaskInput, prepared_arms: list[_PreparedArm], tracking) -> list:
@@ -467,14 +731,17 @@ def _track_features(inputs: VioTaskInput, prepared_arms: list[_PreparedArm], tra
 
     def track_arm(item: _PreparedArm):
         frontend_diagnostics = {}
-        tracks_by_camera = assets.track_cameras(
-            inputs.videos[item.arm], item.streams, masks={'front': item.recording.camera.files['mask']},
+        masks = ({'front': item.recording.camera.files['mask']}
+                 if any(stream.camera == 'front' for stream in item.streams) else None)
+        raw_tracks = assets.track_cameras(
+            inputs.videos[item.arm], item.streams, masks=masks,
             max_features=frontend.maximum_features,
             maximum_tracks=frontend.maximum_tracks,
             minimum_track_length=frontend.minimum_track_length,
             maximum_track_length=frontend.maximum_track_length,
             maximum_observations_per_track=frontend.maximum_observations_per_track,
             parameters=tracking, diagnostics=frontend_diagnostics)
+        tracks_by_camera = {'front': (), 'rear': (), **raw_tracks}
         return tracks_by_camera, frontend_diagnostics
 
     tracking_started = time.monotonic()
@@ -516,7 +783,7 @@ def _assemble(inputs: VioTaskInput, prepared_arms: list[_PreparedArm], tracked: 
             initialization=item.initial.evidence, frontend=frontend_diagnostics,
             single_tag_factors=int(tags.single_tag.sum()),
             feature_tracks=len(natural_tracks), tag_frames=len(np.unique(tags.times)),
-            base_tag_observations=len(item.base.times), base_tag_self_evidence=None,
+            base_tag_observations=len(item.base.times), base_tag_mount_evidence=None,
             initialization_tag_frames=len(item.initial.training_times),
             holdout_tag_frames=len(np.unique(tags.times[tags.holdout])),
             feature_tracks_by_camera={lens: len(tracks) for lens, tracks in tracks_by_camera.items()})

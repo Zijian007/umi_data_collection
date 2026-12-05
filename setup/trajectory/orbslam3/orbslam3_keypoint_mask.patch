@@ -1,0 +1,421 @@
+diff --git a/include/Frame.h b/include/Frame.h
+--- a/include/Frame.h
++++ b/include/Frame.h
+@@ -58,6 +58,7 @@
+     int N = 0;
+     std::vector<cv::KeyPoint> mvKeys;
+     std::vector<cv::KeyPoint> mvKeysUn;
++    std::vector<bool> mvbKpMasked;
+     cv::Mat mDescriptors;
+     std::vector<std::size_t> mGrid[FRAME_GRID_COLS][FRAME_GRID_ROWS];
+     cv::Mat imGray;
+@@ -245,6 +246,8 @@
+     // In the RGB-D case, RGB images can be distorted.
+     std::vector<cv::KeyPoint> mvKeys, mvKeysRight;
+     std::vector<cv::KeyPoint> mvKeysUn;
++    // Keypoints inside the static/per-frame exclude mask; never matched to map points.
++    std::vector<bool> mvbKpMasked;
+ 
+     // ArUcO marker detection (for initialization)
+     std::vector<int> markerIds;
+diff --git a/src/Frame.cc b/src/Frame.cc
+--- a/src/Frame.cc
++++ b/src/Frame.cc
+@@ -51,7 +51,7 @@
+     :mpcpi(frame.mpcpi),mpORBvocabulary(frame.mpORBvocabulary), mpORBextractorLeft(frame.mpORBextractorLeft), mpORBextractorRight(frame.mpORBextractorRight),
+      mTimeStamp(frame.mTimeStamp), mK(frame.mK.clone()), mK_(Converter::toMatrix3f(frame.mK)), mDistCoef(frame.mDistCoef.clone()),
+      mbf(frame.mbf), mb(frame.mb), mThDepth(frame.mThDepth), N(frame.N), mvKeys(frame.mvKeys),
+-     mvKeysRight(frame.mvKeysRight), mvKeysUn(frame.mvKeysUn), mvuRight(frame.mvuRight),
++     mvKeysRight(frame.mvKeysRight), mvKeysUn(frame.mvKeysUn), mvbKpMasked(frame.mvbKpMasked), mvuRight(frame.mvuRight),
+      markerIds(frame.markerIds), markerCorners(frame.markerCorners), rejectedCandidates(frame.rejectedCandidates),
+      mvDepth(frame.mvDepth), mBowVec(frame.mBowVec), mFeatVec(frame.mFeatVec),
+      mDescriptors(frame.mDescriptors.clone()), mDescriptorsRight(frame.mDescriptorsRight.clone()),
+@@ -391,6 +391,7 @@
+     N = cached.N;
+     mvKeys = cached.mvKeys;
+     mvKeysUn = cached.mvKeysUn;
++    mvbKpMasked = cached.mvbKpMasked;
+     mDescriptors = cached.mDescriptors;
+     mpMutexImu = new std::mutex();
+ 
+@@ -430,6 +431,7 @@
+     out.N = N;
+     out.mvKeys = mvKeys;
+     out.mvKeysUn = mvKeysUn;
++    out.mvbKpMasked = mvbKpMasked;
+     out.mDescriptors = mDescriptors.clone();
+     for(int i=0;i<FRAME_GRID_COLS;i++)
+         for(int j=0;j<FRAME_GRID_ROWS;j++)
+@@ -756,6 +758,8 @@
+ 
+             for(size_t j=0, jend=vCell.size(); j<jend; j++)
+             {
++                if(!mvbKpMasked.empty() && mvbKpMasked[vCell[j]])
++                    continue;
+                 const cv::KeyPoint &kpUn = (Nleft == -1) ? mvKeysUn[vCell[j]]
+                                                          : (!bRight) ? mvKeys[vCell[j]]
+                                                                      : mvKeysRight[vCell[j]];
+diff --git a/include/KeyFrame.h b/include/KeyFrame.h
+--- a/include/KeyFrame.h
++++ b/include/KeyFrame.h
+@@ -380,6 +380,7 @@
+     // KeyPoints, stereo coordinate and descriptors (all associated by an index)
+     const std::vector<cv::KeyPoint> mvKeys;
+     const std::vector<cv::KeyPoint> mvKeysUn;
++    std::vector<bool> mvbKpMasked;
+     const std::vector<float> mvuRight; // negative value for monocular points
+     const std::vector<float> mvDepth; // negative value for monocular points
+     const cv::Mat mDescriptors;
+diff --git a/src/KeyFrame.cc b/src/KeyFrame.cc
+--- a/src/KeyFrame.cc
++++ b/src/KeyFrame.cc
+@@ -49,7 +49,7 @@
+     mnTrackReferenceForFrame(0), mnFuseTargetForKF(0), mnBALocalForKF(0), mnBAFixedForKF(0), mnBALocalForMerge(0),
+     mnLoopQuery(0), mnLoopWords(0), mnRelocQuery(0), mnRelocWords(0), mnBAGlobalForKF(0), mnPlaceRecognitionQuery(0), mnPlaceRecognitionWords(0), mPlaceRecognitionScore(0),
+     fx(F.fx), fy(F.fy), cx(F.cx), cy(F.cy), invfx(F.invfx), invfy(F.invfy),
+-    mbf(F.mbf), mb(F.mb), mThDepth(F.mThDepth), N(F.N), mvKeys(F.mvKeys), mvKeysUn(F.mvKeysUn),
++    mbf(F.mbf), mb(F.mb), mThDepth(F.mThDepth), N(F.N), mvKeys(F.mvKeys), mvKeysUn(F.mvKeysUn), mvbKpMasked(F.mvbKpMasked),
+     mvuRight(F.mvuRight), mvDepth(F.mvDepth), mDescriptors(F.mDescriptors.clone()),
+     mBowVec(F.mBowVec), mFeatVec(F.mFeatVec), mnScaleLevels(F.mnScaleLevels), mfScaleFactor(F.mfScaleFactor),
+     mfLogScaleFactor(F.mfLogScaleFactor), mvScaleFactors(F.mvScaleFactors), mvLevelSigma2(F.mvLevelSigma2),
+@@ -739,6 +739,8 @@
+             const vector<size_t> vCell = (!bRight) ? mGrid[ix][iy] : mGridRight[ix][iy];
+             for(size_t j=0, jend=vCell.size(); j<jend; j++)
+             {
++                if(!mvbKpMasked.empty() && mvbKpMasked[vCell[j]])
++                    continue;
+                 const cv::KeyPoint &kpUn = (NLeft == -1) ? mvKeysUn[vCell[j]]
+                                                          : (!bRight) ? mvKeys[vCell[j]]
+                                                                      : mvKeysRight[vCell[j]];
+diff --git a/include/ORBextractor.h b/include/ORBextractor.h
+--- a/include/ORBextractor.h
++++ b/include/ORBextractor.h
+@@ -53,11 +53,13 @@
+ 
+     // Compute the ORB features and descriptors on an image.
+     // ORB are dispersed on the image using an octree.
+-    // Mask is ignored in the current implementation.
++    // Keypoints where mask > 127 are excluded before octree distribution without altering image pixels.
+     int operator()( cv::InputArray _image, cv::InputArray _mask,
+                     std::vector<cv::KeyPoint>& _keypoints,
+                     cv::OutputArray _descriptors, std::vector<int> &vLappingArea);
+ 
++    void SetKpMask(const cv::Mat &mask);
++
+     int inline GetLevels(){
+         return nlevels;}
+ 
+@@ -85,7 +87,8 @@
+ protected:
+ 
+     void ComputePyramid(cv::Mat image);
+-    void ComputeKeyPointsOctTree(std::vector<std::vector<cv::KeyPoint> >& allKeypoints);    
++    void ComputeKeyPointsOctTree(std::vector<std::vector<cv::KeyPoint> >& allKeypoints,
++                                 const cv::Mat &mask = cv::Mat());    
+     std::vector<cv::KeyPoint> DistributeOctTree(const std::vector<cv::KeyPoint>& vToDistributeKeys, const int &minX,
+                                            const int &maxX, const int &minY, const int &maxY, const int &nFeatures, const int &level);
+ 
+@@ -106,6 +109,8 @@
+     std::vector<float> mvInvScaleFactor;    
+     std::vector<float> mvLevelSigma2;
+     std::vector<float> mvInvLevelSigma2;
++
++    cv::Mat mKpMask;
+ };
+ 
+ } //namespace ORB_SLAM
+diff --git a/src/ORBextractor.cc b/src/ORBextractor.cc
+--- a/src/ORBextractor.cc
++++ b/src/ORBextractor.cc
+@@ -779,7 +779,50 @@
+         return vResultKeys;
+     }
+ 
+-    void ORBextractor::ComputeKeyPointsOctTree(vector<vector<KeyPoint> >& allKeypoints)
++    static void filterMaskedCellKeys(vector<cv::KeyPoint> &vKeysCell, const cv::Mat &mask,
++                                     float iniX, float iniY, float scale)
++    {
++        if(mask.empty() || vKeysCell.empty())
++            return;
++        const int rows = mask.rows;
++        const int cols = mask.cols;
++        if(rows <= 0 || cols <= 0)
++            return;
++        size_t out = 0;
++        for(size_t k = 0; k < vKeysCell.size(); ++k)
++        {
++            const int mx = std::min(std::max(cvRound((iniX + vKeysCell[k].pt.x) * scale), 0), cols - 1);
++            const int my = std::min(std::max(cvRound((iniY + vKeysCell[k].pt.y) * scale), 0), rows - 1);
++            if(mask.at<uchar>(my, mx) <= 127)
++                vKeysCell[out++] = vKeysCell[k];
++        }
++        vKeysCell.resize(out);
++    }
++
++    static cv::Mat dilateKpMaskForPatch(const cv::Mat &mask)
++    {
++        if(mask.empty())
++            return cv::Mat();
++        CV_Assert(mask.type() == CV_8UC1);
++        cv::Mat binary, dilated;
++        cv::threshold(mask, binary, 127, 255, cv::THRESH_BINARY);
++        const cv::Mat kernel = cv::getStructuringElement(
++            cv::MORPH_ELLIPSE, cv::Size(2 * HALF_PATCH_SIZE + 1, 2 * HALF_PATCH_SIZE + 1));
++        cv::dilate(binary, dilated, kernel);
++        return dilated;
++    }
++
++    void ORBextractor::SetKpMask(const cv::Mat &mask)
++    {
++        if(mask.empty())
++        {
++            mKpMask.release();
++            return;
++        }
++        mKpMask = dilateKpMaskForPatch(mask);
++    }
++
++    void ORBextractor::ComputeKeyPointsOctTree(vector<vector<KeyPoint> >& allKeypoints, const cv::Mat &mask)
+     {
+         allKeypoints.resize(nlevels);
+ 
+@@ -789,6 +832,7 @@
+         #pragma omp parallel for num_threads(4) schedule(static,1)
+         for (int level = 0; level < nlevels; ++level)
+         {
++            const float levelScale = mvScaleFactor[level];
+             const int minBorderX = EDGE_THRESHOLD-3;
+             const int minBorderY = minBorderX;
+             const int maxBorderX = mvImagePyramid[level].cols-EDGE_THRESHOLD+3;
+@@ -828,6 +872,7 @@
+ 
+                     FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                          vKeysCell,iniThFAST,true);
++                    filterMaskedCellKeys(vKeysCell, mask, iniX, iniY, levelScale);
+ 
+                     /*if(bRight && j <= 13){
+                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+@@ -847,6 +892,7 @@
+                     {
+                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                              vKeysCell,minThFAST,true);
++                        filterMaskedCellKeys(vKeysCell, mask, iniX, iniY, levelScale);
+                         /*if(bRight && j <= 13){
+                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                  vKeysCell,5,true);
+@@ -1096,12 +1142,13 @@
+ 
+         Mat image = _image.getMat();
+         assert(image.type() == CV_8UC1 );
++        Mat activeMask = !_mask.empty() ? dilateKpMaskForPatch(_mask.getMat()) : mKpMask;
+ 
+         // Pre-compute the scale pyramid
+         ComputePyramid(image);
+ 
+         vector < vector<KeyPoint> > allKeypoints;
+-        ComputeKeyPointsOctTree(allKeypoints);
++        ComputeKeyPointsOctTree(allKeypoints, activeMask);
+         //ComputeKeyPointsOld(allKeypoints);
+ 
+         Mat descriptors;
+diff --git a/src/ORBmatcher.cc b/src/ORBmatcher.cc
+--- a/src/ORBmatcher.cc
++++ b/src/ORBmatcher.cc
+@@ -257,6 +257,9 @@
+                 {
+                     const unsigned int realIdxKF = vIndicesKF[iKF];
+ 
++                    if(!pKF->mvbKpMasked.empty() && pKF->mvbKpMasked[realIdxKF])
++                        continue;
++
+                     MapPoint* pMP = vpMapPointsKF[realIdxKF];
+ 
+                     if(!pMP)
+@@ -277,6 +280,8 @@
+ 
+                     for(size_t iF=0; iF<vIndicesF.size(); iF++)
+                     {
++                        if(!F.mvbKpMasked.empty() && F.mvbKpMasked[vIndicesF[iF]])
++                            continue;
+                         if(F.Nleft == -1){
+                             const unsigned int realIdxF = vIndicesF[iF];
+ 
+@@ -665,6 +670,8 @@
+ 
+         for(size_t i1=0, iend1=F1.mvKeysUn.size(); i1<iend1; i1++)
+         {
++            if(!F1.mvbKpMasked.empty() && F1.mvbKpMasked[i1])
++                continue;
+             cv::KeyPoint kp1 = F1.mvKeysUn[i1];
+             int level1 = kp1.octave;
+             if(level1>0)
+@@ -802,6 +809,8 @@
+                 for(size_t i1=0, iend1=f1it->second.size(); i1<iend1; i1++)
+                 {
+                     const size_t idx1 = f1it->second[i1];
++                    if(!pKF1->mvbKpMasked.empty() && pKF1->mvbKpMasked[idx1])
++                        continue;
+                     if(pKF1 -> NLeft != -1 && idx1 >= pKF1 -> mvKeysUn.size()){
+                         continue;
+                     }
+@@ -822,6 +831,9 @@
+                     {
+                         const size_t idx2 = f2it->second[i2];
+ 
++                        if(!pKF2->mvbKpMasked.empty() && pKF2->mvbKpMasked[idx2])
++                            continue;
++
+                         if(pKF2 -> NLeft != -1 && idx2 >= pKF2 -> mvKeysUn.size()){
+                             continue;
+                         }
+@@ -973,6 +985,9 @@
+                 {
+                     const size_t idx1 = f1it->second[i1];
+ 
++                    if(!pKF1->mvbKpMasked.empty() && pKF1->mvbKpMasked[idx1])
++                        continue;
++
+                     MapPoint* pMP1 = pKF1->GetMapPoint(idx1);
+ 
+                     // If there is already a MapPoint skip
+@@ -1003,6 +1018,9 @@
+                     {
+                         size_t idx2 = f2it->second[i2];
+ 
++                        if(!pKF2->mvbKpMasked.empty() && pKF2->mvbKpMasked[idx2])
++                            continue;
++
+                         MapPoint* pMP2 = pKF2->GetMapPoint(idx2);
+ 
+                         // If we have already matched or there is a MapPoint skip
+diff --git a/include/System.h b/include/System.h
+--- a/include/System.h
++++ b/include/System.h
+@@ -152,6 +152,9 @@
+     void SetMappingGyroRotation(const Sophus::SO3f& rotation, int segment);
+     void ReportMappingGyroTracking() const;
+ 
++    // Persistent 8-bit keypoint exclude mask (>127 excludes keypoints without altering image pixels).
++    void SetKpMask(const cv::Mat &mask);
++
+     // Returns true if there have been a big map change (loop closure, global BA)
+     // since last call to this function
+     bool MapChanged();
+diff --git a/src/System.cc b/src/System.cc
+--- a/src/System.cc
++++ b/src/System.cc
+@@ -577,6 +577,11 @@
+     mpTracker->ReportMappingGyroTracking();
+ }
+ 
++void System::SetKpMask(const cv::Mat &mask)
++{
++    mpTracker->SetKpMask(mask);
++}
++
+ void System::DeactivateLocalizationMode()
+ {
+     unique_lock<mutex> lock(mMutexMode);
+diff --git a/include/Tracking.h b/include/Tracking.h
+--- a/include/Tracking.h
++++ b/include/Tracking.h
+@@ -133,6 +133,8 @@
+     bool MappingGyroRejected() const { return mbGyroRejected; }
+     void ReportMappingGyroTracking() const;
+ 
++    void SetKpMask(const cv::Mat &mask);
++
+ public:
+ 
+     // Tracking states
+@@ -397,6 +399,9 @@
+     bool mbCacheMonoFeatures = false;
+     std::vector<CachedMonoFeatures> mvCachedMonoFeatures;
+ 
++    void ApplyKpMask(Frame &frame) const;
++    cv::Mat mKpMask;
++
+ public:
+     cv::Mat mImRight;
+ };
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1200,6 +1200,8 @@
+         }
+     }
+ 
++    ApplyKpMask(mCurrentFrame);
++
+     if (mState==NO_IMAGES_YET)
+         t0=timestamp;
+ 
+@@ -3978,6 +3980,7 @@
+         mCurrentFrame = Frame(cached.imGray, cached.timestamp, extractor, mpORBVocabulary, mpCamera,
+                               mDistCoef, mbf, mThDepth, nullptr, IMU::Calib(),
+                               cv::Ptr<cv::aruco::Dictionary>());
++        ApplyKpMask(mCurrentFrame);
+         if(!want_ini)
+         {
+             mCurrentFrame.CaptureCachedFeatures(cached, false, cv::Mat());
+@@ -4129,4 +4132,60 @@
+     return mImageScale;
+ }
+ 
++void Tracking::SetKpMask(const cv::Mat &mask)
++{
++    if(mask.empty())
++    {
++        mKpMask.release();
++    }
++    else
++    {
++        CV_Assert(mask.type() == CV_8UC1);
++        mKpMask = mask.clone();
++    }
++    if(mpORBextractorLeft) mpORBextractorLeft->SetKpMask(mKpMask);
++    if(mpORBextractorRight) mpORBextractorRight->SetKpMask(mKpMask);
++    if(mpIniORBextractor) mpIniORBextractor->SetKpMask(mKpMask);
++}
++
++void Tracking::ApplyKpMask(Frame &frame) const
++{
++    if(mKpMask.empty())
++        return;
++    const int rows = mKpMask.rows;
++    const int cols = mKpMask.cols;
++    if(rows <= 0 || cols <= 0)
++        return;
++    if(frame.N > 0)
++    {
++        frame.mvbKpMasked.assign(frame.N, false);
++        for(int i = 0; i < frame.N; ++i)
++        {
++            const cv::Point2f &pt = frame.mvKeys[i].pt;
++            const int x = std::min(std::max(cvRound(pt.x), 0), cols - 1);
++            const int y = std::min(std::max(cvRound(pt.y), 0), rows - 1);
++            frame.mvbKpMasked[i] = (mKpMask.at<uchar>(y, x) > 127);
++        }
++    }
++    for(int i = static_cast<int>(frame.markerIds.size()) - 1; i >= 0; --i)
++    {
++        bool masked = false;
++        for(const auto &pt : frame.markerCorners[i])
++        {
++            const int x = std::min(std::max(cvRound(pt.x), 0), cols - 1);
++            const int y = std::min(std::max(cvRound(pt.y), 0), rows - 1);
++            if(mKpMask.at<uchar>(y, x) > 127)
++            {
++                masked = true;
++                break;
++            }
++        }
++        if(masked)
++        {
++            frame.markerIds.erase(frame.markerIds.begin() + i);
++            frame.markerCorners.erase(frame.markerCorners.begin() + i);
++        }
++    }
++}
++
+ } //namespace ORB_SLAM

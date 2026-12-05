@@ -57,9 +57,8 @@ from umi.store.task_results import scene_reference
 
 
 def _write_scene_episode(root: Path) -> tuple[Path, Path]:
-    data = root / 'data'
-    arm = data / 'left'
-    evidence = arm / 'details'
+    arm = root / 'left'
+    evidence = root / 'evidence/left/details'
     arm.mkdir(parents=True, exist_ok=True)
     evidence.mkdir(parents=True, exist_ok=True)
     tcp = arm / 'trajectory.csv'
@@ -95,7 +94,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
             'cad_status': 'ok', 'T_camera_tcp': {'R_rows': np.eye(3).tolist(), 't_m': [0, 0, 0]}, 'frame_geometry': {},
         }},
     )
-    write_json(data / 'episode.json', manifest)
+    write_json(root / 'episode.json', manifest)
     return root, video
 
 
@@ -118,41 +117,31 @@ class ViewerDataTests(unittest.TestCase):
         self.assertEqual(data['tracks']['tcp']['speed'], [0, 1, 1])
         self.assertEqual([f['constraint'] for f in data['frames']], ['full', 'rot', 'imu'])
         self.assertEqual(catalog.video_path(key), video)
-        self.assertEqual(episode / 'data/left/front.mp4', video)
+        self.assertEqual(episode / 'left/front.mp4', video)
 
     def test_read_coordinates_requires_modern_poster_axes_and_transform(self):
         from umi.store.task_results import read_coordinates
 
         episode, _ = _write_scene_episode(self.root / 'results')
-        manifest = json.loads((episode / 'data/episode.json').read_text(encoding='utf-8'))
-        manifest['coordinates']['axes'] = 'board_layout'
-        manifest['coordinates'].pop('T_output_board', None)
-        with self.assertRaisesRegex(ValueError, '坐标声明无效'):
-            read_coordinates(manifest)
-        # Modern z_up and poster_plane both require valid T_output_board
-        for axes_name in ('z_up', 'poster_plane'):
-            manifest['coordinates']['axes'] = axes_name
-            manifest['coordinates'].pop('T_output_board', None)
+        manifest = json.loads((episode / 'episode.json').read_text(encoding='utf-8'))
+        for axes in ('board_layout', 'z_up'):
+            manifest['coordinates']['axes'] = axes
             with self.assertRaisesRegex(ValueError, '坐标声明无效'):
                 read_coordinates(manifest)
-            manifest['coordinates']['T_output_board'] = np.eye(4).tolist()
-            modern = read_coordinates(manifest)
-            self.assertEqual(modern.axes, axes_name)
-            self.assertEqual(modern.T_output_board, np.eye(4).tolist())
+        manifest['coordinates']['axes'] = 'poster_plane'
+        manifest['coordinates'].pop('T_output_board')
+        with self.assertRaisesRegex(ValueError, '坐标声明无效'):
+            read_coordinates(manifest)
+        manifest['coordinates']['T_output_board'] = np.eye(4).tolist()
+        coordinates = read_coordinates(manifest)
+        self.assertEqual(coordinates.axes, 'poster_plane')
+        self.assertEqual(coordinates.T_output_board, np.eye(4).tolist())
 
     def test_playback_exposes_poster_board_geometry_and_poster_quality_summary(self):
         from umi.core.geometry import poster_plane_frame_transform
 
-        episode, _ = _write_scene_episode(self.root / 'legacy/results')
-        catalog = RecordingCatalog(self.root)
-        listing = catalog.scan()['recordings']
-        legacy_data = catalog.playback(listing[0]['id'])
-        self.assertEqual(legacy_data['poster_board']['size_m'], [1.0, 1.5])
-        np.testing.assert_allclose(legacy_data['poster_board']['center'], [0.5, 0.75, 0.0], atol=1e-12)
-        np.testing.assert_allclose(legacy_data['poster_board']['normal'], [0.0, 0.0, -1.0], atol=1e-12)
-
         modern_ep, _ = _write_scene_episode(self.root / 'modern/results')
-        manifest_path = modern_ep / 'data/episode.json'
+        manifest_path = modern_ep / 'episode.json'
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         T_output_board = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([-9.81, 0.0, 0.0]))
         manifest['coordinates']['axes'] = 'poster_plane'
@@ -179,7 +168,7 @@ class ViewerDataTests(unittest.TestCase):
         self.assertEqual(modern_data['summary']['position_support']['fractions']['position_supported'], 0.75)
 
         local_ep, _ = _write_scene_episode(self.root / 'local/results')
-        local_path = local_ep / 'data/episode.json'
+        local_path = local_ep / 'episode.json'
         local_manifest = json.loads(local_path.read_text(encoding='utf-8'))
         local_manifest['status'] = 'local_ok'
         local_manifest['coordinates'] = {
@@ -228,7 +217,7 @@ class ViewerDataTests(unittest.TestCase):
     def test_missing_video_and_unaligned_optional_track(self):
         episode, video = _write_scene_episode(self.root / 'results')
         video.unlink()
-        manifest_path = episode / 'data/episode.json'
+        manifest_path = episode / 'episode.json'
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         manifest['arm_results']['left']['measurements'] = {}
         manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
@@ -244,13 +233,13 @@ class ViewerDataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp) / 'private.json'
             outside.write_text('{"secret":true}')
-            (episode / 'data/episode.json').unlink()
-            (episode / 'data/episode.json').symlink_to(outside)
+            (episode / 'episode.json').unlink()
+            (episode / 'episode.json').symlink_to(outside)
             self.assertEqual(RecordingCatalog(self.root).scan()['recordings'], [])
 
     def test_frame_reader_retains_poster_support_and_native_source_frame(self):
         episode, _ = _write_scene_episode(self.root / 'results')
-        (episode / 'data/left/details/frames.csv').write_text(
+        (episode / 'evidence/left/details/frames.csv').write_text(
             'row,video_frame,source_video_frame,t_video_s,constraint,front_lens_tracked,position_source\n'
             '0,0,120,0,imu,0,poster\n1,1,122,0.5,full,1,visual_and_poster\n2,2,124,1,imu,0,imu\n')
         catalog = RecordingCatalog(self.root)
@@ -264,9 +253,9 @@ class ViewerDataTests(unittest.TestCase):
 
         take = self.root / 'take_001'
         run = self.root / '.pipeline/tasks' / take.name / 'runs/completed'
-        arm = run / 'published/data/left'
+        arm = run / 'published/left'
         arm.mkdir(parents=True)
-        frames = run / 'left/details/frames.csv'
+        frames = run / 'evidence/left/details/frames.csv'
         frames.parent.mkdir(parents=True)
         frames.write_text('video_frame,source_video_frame\n0,12\n1,14\n2,16\n')
         raw = take / 'left/camera.insv'
@@ -297,9 +286,9 @@ class ViewerDataTests(unittest.TestCase):
 
         take = self.root / 'take_001'
         run = self.root / '.pipeline' / 'tasks' / take.name / 'runs' / 'completed'
-        arm = run / 'published/data/left'
+        arm = run / 'published/left'
         arm.mkdir(parents=True)
-        frames = run / 'left/details/frames.csv'
+        frames = run / 'evidence/left/details/frames.csv'
         frames.parent.mkdir(parents=True)
         frames.write_text('video_frame,source_video_frame\n0,0\n1,2\n')
         raw = take / 'left' / 'camera.insv'
@@ -329,7 +318,7 @@ class ViewerDataTests(unittest.TestCase):
 
     def test_bad_frame_times_are_unknown_instead_of_misleading(self):
         episode, _ = _write_scene_episode(self.root / 'results')
-        path = episode / 'data/left/details/frames.csv'
+        path = episode / 'evidence/left/details/frames.csv'
         path.write_text(path.read_text().replace('1,2,0.5', '1,2,0.9'))
         catalog = RecordingCatalog(self.root)
         data = catalog.load(catalog.scan()['recordings'][0]['id'])

@@ -39,7 +39,8 @@ def read(output: Path) -> dict:
         if doc['execution']['status'] not in ('running', 'complete', 'failed', 'interrupted'):
             raise ValueError('执行状态无效')
         for name, entry in doc['measurements'].items():
-            Step(name)
+            if name != 'sample_trajectory':
+                Step(name)
             if not isinstance(entry['data'], dict) or artifact_identity.canonical_hash(entry['data']) != entry['sha256']:
                 raise ValueError(f'测量记录校验失败：{name}')
         if not isinstance(doc['execution']['steps'], dict):

@@ -34,7 +34,7 @@ class OutputCoordinates:
         scope = record.get('scope')
         if scope not in ('local', 'task_poster'):
             scope = 'shared_scene'
-        output_map = record.get('T_output_map', record.get('T_board_scene'))
+        output_map = record.get('T_output_map')
         reference = None
         if scope == 'shared_scene' or (scope == 'task_poster' and output_map is not None):
             source = source_map if source_map is not None else record
@@ -62,7 +62,6 @@ class OutputCoordinates:
             'version',
             'axes',
             'units',
-            'T_board_scene',
             'T_output_map',
             'T_output_board',
         }

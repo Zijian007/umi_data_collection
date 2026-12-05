@@ -246,8 +246,6 @@ class _AutoRoute:
 
     def _record_failure(self, backend, error, *, category, next_backend=None) -> None:
         details = fallback_record(error, category=category)
-        if isinstance(error, PosterVioQualityError) and error.retry_preparation:
-            details['retry_preparation'] = True
         self._record_details(backend, details, status='failed')
         if next_backend is None:
             self.message(f'后端失败：{backend} · {category} · {details["reason"]}', state='失败')

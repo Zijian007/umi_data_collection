@@ -1,0 +1,44 @@
+{
+  "kind": "umi_base_tag_camera_extrinsic",
+  "schema_version": 1,
+  "status": "CALIBRATED",
+  "units": "metres",
+  "camera_serial": "IAQEB2609JPAR3",
+  "tag_id": 3,
+  "tag_size_mm": 22.0,
+  "dictionary": "DICT_4X4_100",
+  "T_camera_base_tag": {
+    "R_rows": [
+      [
+        0.99913390206082,
+        -0.01871106083784764,
+        0.0371664089608116
+      ],
+      [
+        0.0298388537745057,
+        -0.3003556733916205,
+        -0.9533604314564823
+      ],
+      [
+        0.029001526824351843,
+        0.9536437309938071,
+        -0.2995372193535687
+      ]
+    ],
+    "t_m": [
+      0.00024453522471059436,
+      0.03868721725317773,
+      0.01652838225359035
+    ]
+  },
+  "provenance": {
+    "target_calibration_id": "front_measured_05b9133ab4e93a34",
+    "observer_serial": "IAQEB26097M4CP",
+    "observer_calibration_id": "front_measured_8d85feedcb94729f",
+    "inlier_frames": 154,
+    "reprojection_rms_px": 1.5947,
+    "reprojection_rms_mm": 0.4115,
+    "translation_mad_mm": 0.3199,
+    "rotation_mad_deg": 0.1305
+  }
+}

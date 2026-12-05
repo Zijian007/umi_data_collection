@@ -17,17 +17,31 @@ def validate_close_threshold_mm(value) -> float:
     return float(value)
 
 
+def validate_tag_sizes(document: dict) -> dict:
+    """校验并归一化指尖测距标签配置（支持 YAML 整数键 0/1 或字符串键 "0"/"1"）。"""
+    if not isinstance(document, dict) or document.keys() != {'tag_sizes_mm', 'close_threshold_mm'}:
+        raise ValueError('标签间距配置需要且仅需 tag_sizes_mm（ID 0/1 黑框边长）与 close_threshold_mm（闭合阈值 mm）')
+    raw_sizes = document['tag_sizes_mm']
+    if not isinstance(raw_sizes, dict):
+        raise ValueError('tag_sizes_mm 必须包含键 "0" 和 "1"')
+    normalized: dict[str, float] = {}
+    for key, value in raw_sizes.items():
+        if key not in ('0', '1', 0, 1) or isinstance(key, bool):
+            raise ValueError('tag_sizes_mm 必须包含键 "0" 和 "1"')
+        if type(value) not in (int, float) or not np.isfinite(value) or value <= 0:
+            raise ValueError('标签边长必须是正的有限毫米数')
+        str_key = str(key)
+        if str_key in normalized:
+            raise ValueError('tag_sizes_mm 包含重复的标签 ID')
+        normalized[str_key] = float(value)
+    if normalized.keys() != {'0', '1'}:
+        raise ValueError('tag_sizes_mm 必须包含键 "0" 和 "1"')
+    threshold = validate_close_threshold_mm(document['close_threshold_mm'])
+    return dict(tag_sizes_mm=normalized, close_threshold_mm=threshold)
+
+
 def read_tag_sizes(path: Path) -> dict:
-    tag_size_document = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(tag_size_document, dict) or tag_size_document.keys() != {'tag_sizes_mm', 'close_threshold_mm'}:
-        raise ValueError('标签间距测量文件需要且仅需 tag_sizes_mm（ID 0/1 黑框边长）与 close_threshold_mm（闭合阈值 mm）')
-    sizes = tag_size_document['tag_sizes_mm']
-    if not isinstance(sizes, dict) or sizes.keys() != {'0', '1'}:
-        raise ValueError('tag_sizes_mm 必须包含字符串键 "0" 和 "1"')
-    if any(type(v) not in (int, float) or not np.isfinite(v) or v <= 0 for v in sizes.values()):
-        raise ValueError('标签边长必须是正的有限毫米数')
-    threshold = validate_close_threshold_mm(tag_size_document['close_threshold_mm'])
-    return dict(tag_sizes_mm={key: float(value) for key, value in sizes.items()}, close_threshold_mm=threshold)
+    return validate_tag_sizes(json.loads(path.read_text(encoding='utf-8')))
 
 
 def read_tcp_geometry(path: Path) -> dict:
@@ -37,3 +51,36 @@ def read_tcp_geometry(path: Path) -> dict:
         raise ValueError("TCP 变换的 units 必须为 metres")
     validate_transform(camera_from_tcp(geometry))
     return geometry
+
+
+def camera_from_base_tag(geometry: dict) -> np.ndarray:
+    block = geometry.get('T_camera_base_tag')
+    if not isinstance(block, dict) or set(block) != {'R_rows', 't_m'}:
+        raise ValueError('base_tag 外参文件需要 T_camera_base_tag.{R_rows, t_m}')
+    try:
+        rotation = np.asarray(block['R_rows'], dtype=float)
+        translation = np.asarray(block['t_m'], dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'base_tag 外参矩阵数值无效：{error}') from error
+    if rotation.shape != (3, 3) or translation.shape != (3,):
+        raise ValueError('base_tag 外参需要 3×3 的 R_rows 和长度为 3 的 t_m')
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = translation
+    return validate_transform(transform)
+
+
+def read_base_tag_extrinsic(path: Path) -> dict:
+    document = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(document, dict) or document.get('units') != 'metres':
+        raise ValueError('base_tag 外参变换的 units 必须为 metres')
+    if 'tag_id' in document and (type(document['tag_id']) is not int or not 0 <= document['tag_id'] < 100):
+        raise ValueError('base_tag 外参文件的 tag_id 必须为 0–99 整数')
+    if 'tag_size_mm' in document and (
+        type(document['tag_size_mm']) not in (int, float)
+        or not np.isfinite(document['tag_size_mm'])
+        or document['tag_size_mm'] <= 0
+    ):
+        raise ValueError('base_tag 外参文件的 tag_size_mm 必须为正数')
+    matrix = camera_from_base_tag(document)
+    return dict(document, T_camera_base_tag_matrix=matrix.tolist())

@@ -1,7 +1,8 @@
-"""Select calibration results without overwriting another run's evidence."""
+"""Manage a single calibration_result directory with safe locking and checkpoint reuse."""
 
 from contextlib import contextmanager
 from pathlib import Path
+import shutil
 
 from umi.calibration import result_io
 from umi.calibration.models import Decision, RunPaths, Step
@@ -9,22 +10,7 @@ from umi.calibration.pipeline import runtime
 from umi.infra import provenance
 from umi.infra.files import locked
 
-
-def _directories(base: Path) -> tuple[Path | None, Path]:
-    prefix = f'{base.name}_v'
-    existing = {}
-    if base.exists() or base.is_symlink():
-        existing[1] = base
-    for path in base.parent.iterdir() if base.parent.is_dir() else ():
-        suffix = path.name[len(prefix):]
-        if path.name.startswith(prefix) and suffix.isascii() and suffix.isdecimal() and int(suffix) >= 2:
-            number = int(suffix)
-            if suffix == f'{number:03d}':
-                existing[number] = path
-    if not existing:
-        return None, base
-    last = max(existing)
-    return existing[last], base.with_name(f'{prefix}{last + 1:03d}')
+LOCK_FILENAME = '.lock'
 
 
 def _matching_record(directory: Path, identity: dict) -> dict:
@@ -36,8 +22,6 @@ def _matching_record(directory: Path, identity: dict) -> dict:
             return {}
         subject = doc['subject']
         computation = doc['computation']
-        if Step.SAMPLE in doc['measurements'] and 'compare_sample' not in computation:
-            computation = dict(computation, compare_sample=True)
         saved = dict(operation=doc['operation'], inputs=doc['inputs'], computation=computation,
                      subject={key: subject.get(key) for key in identity['subject']})
         if provenance.canonical_hash(saved) != provenance.canonical_hash(identity):
@@ -66,13 +50,38 @@ def _matching_record(directory: Path, identity: dict) -> dict:
         return {}
 
 
+def _clear_directory(directory: Path) -> None:
+    run_dir = directory / 'run'
+    for child in list(directory.iterdir()):
+        if child == run_dir and child.is_dir() and not child.is_symlink():
+            for run_child in list(run_dir.iterdir()):
+                if run_child.name == LOCK_FILENAME:
+                    continue
+                if run_child.is_dir() and not run_child.is_symlink():
+                    shutil.rmtree(run_child)
+                else:
+                    run_child.unlink()
+        elif child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+@contextmanager
+def lock_output(output: Path):
+    """Acquire the per-result lock inside ``output/run/.lock`` without littering parent or top-level result dirs."""
+    if output.is_symlink() or not output.is_dir():
+        raise ValueError(f'找不到标定结果目录：{output}')
+    with locked(output / 'run', name=LOCK_FILENAME):
+        yield
+
+
 def output_plan(base: Path, identity: dict, *, recompute: bool) -> dict:
-    latest, new = _directories(base)
-    if latest is not None and not recompute:
-        previous = _matching_record(latest, identity)
+    if base.is_dir() and not base.is_symlink() and not recompute:
+        previous = _matching_record(base, identity)
         if previous:
-            return dict(output=str(latest), action=_action(previous))
-    return dict(output=str(new), action='new')
+            return dict(output=str(base), action=_action(previous))
+    return dict(output=str(base), action='new')
 
 
 def _action(previous: dict) -> str:
@@ -87,22 +96,21 @@ def finished(doc: dict) -> bool:
 
 @contextmanager
 def open_run(base: Path, identity: dict, *, recompute: bool):
-    # Serialize allocation across a series and protect each result against recheck/install.
-    with locked(base.parent, name=f'.{base.name}.calibration-series.lock'):
-        latest, new = _directories(base)
-        if latest is not None and not recompute:
-            with locked(latest.parent, name=f'.{latest.name}.calibration.lock'):
-                previous = _matching_record(latest, identity)
-                if previous:
-                    runtime.console.write(f'结果目录：{latest}', state='复用' if _action(previous) == 'reuse' else '继续')
-                    paths = RunPaths(latest)
-                    if not finished(previous):
-                        paths.logs.mkdir(parents=True, exist_ok=True)
-                    yield paths, previous
-                    return
-        paths = RunPaths(new)
-        with locked(new.parent, name=f'.{new.name}.calibration.lock'):
-            new.mkdir()
-            paths.logs.mkdir(parents=True)
-            runtime.console.write(f'结果目录：{new}', state='新版本')
-            yield paths, {}
+    """Open the single output directory under ``base/run/.lock``; reuse/resume on match, else reset in place."""
+    if base.is_symlink() or (base.exists() and not base.is_dir()):
+        raise ValueError(f'标定结果路径不是有效目录：{base}')
+    with locked(base / 'run', name=LOCK_FILENAME):
+        if not recompute:
+            previous = _matching_record(base, identity)
+            if previous:
+                runtime.console.write(f'结果目录：{base}', state='复用' if _action(previous) == 'reuse' else '继续')
+                paths = RunPaths(base)
+                if not finished(previous):
+                    paths.logs.mkdir(parents=True, exist_ok=True)
+                yield paths, previous
+                return
+        _clear_directory(base)
+        paths = RunPaths(base)
+        paths.logs.mkdir(parents=True, exist_ok=True)
+        runtime.console.write(f'结果目录：{base}', state='新运行')
+        yield paths, {}

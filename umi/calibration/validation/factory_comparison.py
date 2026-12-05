@@ -4,7 +4,7 @@ Metadata lens1 is the working lens; lens0 is the environment lens. Both lenses
 get an optical KB4 surrogate. Board comparisons use the selected lens and label
 the current calibration as measured or factory. The workflow runs this for the
 working lens in both modes and for the environment lens in factory mode.
-1440 is the calibration crop; 1920 is labelled KB4 extrapolation. Native lens/IMU extrinsics
+1920 is the calibrated full half-frame; 1440 is the centred subcrop view. Native lens/IMU extrinsics
 are preserved as metadata and are not used for this optical comparison.
 """
 
@@ -18,7 +18,6 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
-from umi.calibration.pipeline.board_detection import GridDetector, detect_up
 from umi.calibration.pipeline.recordings import LUMA_FORMATS
 from umi.calibration.solve import board_pnp
 from umi.core.frame import SRC_H, SRC_W
@@ -34,7 +33,7 @@ from umi.devices.x3.factory_geometry import (
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import atomic_file, write_json
 
-METHOD_VERSION = 4
+METHOD_VERSION = 5
 MAX_BOARD_FRAMES = 24
 GRID_SIDE = 65
 
@@ -188,7 +187,6 @@ def _observations(video, found, board, lens='front'):
     selected = [eligible[i] for i in np.unique(np.linspace(0, len(eligible)-1, min(MAX_BOARD_FRAMES, len(eligible))).astype(int))] if eligible else []
     observations = {1440: {}, 1920: {}}
     images, times, skipped = {}, {}, []
-    detector = GridDetector()
     with av.open(str(video)) as container:
         stream = container.streams.video[0]
         if (stream.width, stream.height) != (SRC_W, SRC_H):
@@ -204,8 +202,12 @@ def _observations(video, found, board, lens='front'):
                 raise ValueError('工厂对照需要与标定提取一致的 8-bit Y 平面')
             plane = frame.planes[0]
             full = np.frombuffer(plane, np.uint8).reshape(plane.height, plane.line_size)[:1920, (1920 if lens == 'front' else 0):(3840 if lens == 'front' else 1920)].copy()
-            observations[1440][index] = found['dets'][index]
-            observations[1920][index] = detect_up(full, detector, board.detection_upscale)
+            observations[1920][index] = found['dets'][index]
+            observations[1440][index] = {
+                tag_id: corners - 240.0
+                for tag_id, corners in found['dets'][index].items()
+                if np.all((corners >= 240.0) & (corners < 1680.0))
+            }
             if len(images) < 4:
                 images[index] = full
             times[index] = target
@@ -250,13 +252,11 @@ def _fit_lenses(native, output, artifacts):
     for lens in source['lenses']:
         name = f"lens{lens['index']}"
         try:
-            fit = factory_kb4.fit(lens_model(lens, 1440))
+            fit = factory_kb4.fit(lens_model(lens, 1920))
             fitted = Kb4Model(**fit['kb4'])
-            fit['views']['1920'] = factory_kb4.validate(lens_model(lens, 1920), fitted.full_view(), 1920)
-            fit['views']['1920']['role'] = 'extrapolation_only_not_fitted'
             for size in (1440, 1920):
                 path = output/'factory'/f'{size}_{name}_kb4_fit_pixels.png'
-                _fit_heatmap(path, lens_model(lens, size), fitted if size == 1440 else fitted.full_view(), size)
+                _fit_heatmap(path, lens_model(lens, size), fitted if size == 1920 else fitted.cropped_view(1440), size)
                 artifacts[str(path.relative_to(output))] = artifact_identity.file_hash(path)
         except (ValueError, RuntimeError, np.linalg.LinAlgError, cv2.error) as error:
             fit = dict(status='failed', reason=str(error), diagnostic_only=True, acceptance='not_evaluated')
@@ -270,7 +270,7 @@ def _fit_lenses(native, output, artifacts):
     write_json(path, dict(kind='umi_factory_kb4_fits', method_version=METHOD_VERSION,
         fit_version=factory_kb4.FIT_VERSION, native=source,
         recordings_consistent=native['consistent'], parameters_source_recording='C',
-        coordinate_mapping='factory continuous scale to 1920, then centred 1440 crop; no optical-frame rotation',
+        coordinate_mapping='factory continuous scale to 1920; no optical-frame rotation',
         acceptance='not_evaluated', diagnostic_only=True, fits=fits))
     artifacts[str(path.relative_to(output))] = artifact_identity.file_hash(path)
     return fits
@@ -301,13 +301,13 @@ def compare(video, native, calibration, found, grid, board, output, *, lens='fro
         mapping_status='fixed', lens_assignment=dict(LENS_ASSIGNMENT), compared_lens=lens_role, intrinsics_source=intrinsics_source,
         assignment_basis=factory['assignment_basis'],
         scope='optical diagnostics only; no acceptance or camera-IMU calibration',
-        mapping=f'factory continuous scaling to 1920; centred 1440 crop; lens{lens_index} {lens_role}',
+        mapping=f'factory continuous scaling to 1920; lens{lens_index} {lens_role}',
         board_sample_limit=MAX_BOARD_FRAMES, sampled_video_times_s={str(k): v for k, v in times.items()}, skipped_frames=skipped,
         fits=fits, board_decode_error=decode_error, views={}, artifacts=artifacts)
     for size in (1440, 1920):
-        measured = kb4 if size == 1440 else kb4.full_view()
+        measured = kb4 if size == 1920 else kb4.cropped_view(1440)
         models = {('kb4' if intrinsics_source == 'measured' else 'selected_factory_kb4'): measured}
-        view = dict(role='measured_crop' if size == 1440 else 'exploratory_with_kb4_extrapolation',
+        view = dict(role='measured_full_view' if size == 1920 else 'centred_1440_subcrop',
                     kb4=asdict(measured), candidates={})
         name = f'mei_lens{lens_index}'
         model = lens_model(working_lens, size)
@@ -315,7 +315,7 @@ def compare(video, native, calibration, found, grid, board, output, *, lens='fro
         working_fit = fits[f'lens{lens_index}']
         if working_fit['status'] == 'ok':
             fitted = Kb4Model(**working_fit['kb4'])
-            models['factory_fitted_kb4'] = fitted if size == 1440 else fitted.full_view()
+            models['factory_fitted_kb4'] = fitted if size == 1920 else fitted.cropped_view(1440)
         path = directory/f'{size}_{name}_rays.png'
         view['candidates'][name] = dict(lens_index=lens_index, lens_role=lens_role,
             parameters=asdict(model), rays=ray_comparison(measured, model, size, path))

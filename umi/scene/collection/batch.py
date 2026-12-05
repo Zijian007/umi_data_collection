@@ -83,7 +83,7 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
         read_arms(list(source))
         refs, devices = {}, {}
         for arm, item in source.items():
-            require_keys(item, {'serial', 'path', 'sha256', 'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source'},
+            require_keys(item, {'serial', 'path', 'sha256', 'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
                          {'serial', 'path', 'sha256'}, '批次建图录像')
             refs[arm] = {key: item[key] for key in ('serial', 'path', 'sha256')}
             binding = {key: value for key, value in item.items() if key not in ('serial', 'path', 'sha256')}
@@ -281,8 +281,28 @@ def read_inputs(batch: Path, *, require_mapping: bool = True, include_mapping: b
                        selected_kit.intrinsics_source, declaration_path, document)
 
 
+def _kit_map_identity(kit_record: dict | None) -> dict | None:
+    """Compare only camera & mask bindings that affect scene map building (ignore tcp / tag_distance / base_tag)."""
+    if not isinstance(kit_record, dict):
+        return None
+    out = {k: v for k, v in kit_record.items() if k not in ('description', 'arms')}
+    arms = kit_record.get('arms')
+    if isinstance(arms, dict):
+        out['arms'] = {
+            arm: {
+                k: ({gk: gv for gk, gv in v.items() if gk == 'mask'} if k == 'gripper' and isinstance(v, dict) else v)
+                for k, v in binding.items()
+                if k != 'base_tag_calibration'
+            }
+            for arm, binding in arms.items()
+            if isinstance(binding, dict)
+        }
+    return out
+
+
 def make_record(batch: BatchInputs) -> dict:
     kit_snapshot = {field: value for field, value in batch.kit.items() if field != 'description'}
+    same_map_kit = _kit_map_identity(batch.previous_record.get('kit')) == _kit_map_identity(kit_snapshot)
     record = dict(schema_version=5, kit=kit_snapshot)
     # The collection owns both the batch declaration and the scene block.
     record['scene'] = os.path.relpath(batch.declaration_path, batch.root)
@@ -295,7 +315,7 @@ def make_record(batch: BatchInputs) -> dict:
         reference_arm = batch.scene.reference_arm
         if len(mapping_refs) > 1 and reference_arm != next(iter(mapping_refs)):
             record['mapping_reference_arm'] = reference_arm
-        if (batch.previous_record.get('map') and batch.previous_record.get('kit') == kit_snapshot
+        if (batch.previous_record.get('map') and same_map_kit
                 and mapping_records(batch.previous_record.get('mapping', {}))
                 == mapping_refs):
             record['map'] = batch.previous_record['map']
@@ -312,7 +332,7 @@ def make_record(batch: BatchInputs) -> dict:
         if batch.previous_record.get('map'):
             record['map'] = batch.previous_record['map']
     if (batch.scene.reconstruction_mode != 'scene_map' and not batch.mapping_records
-            and batch.previous_record.get('map') and batch.previous_record.get('kit') == kit_snapshot):
+            and batch.previous_record.get('map') and same_map_kit):
         record['map'] = batch.previous_record['map']
     record['expected_arms'] = list(batch.expected_arms)
     return record

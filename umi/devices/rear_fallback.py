@@ -12,6 +12,7 @@ from pathlib import Path
 from scipy.spatial.transform import Rotation
 
 from umi.config import loader as config
+from umi.core.frame import CROP
 from umi.core.geometry import imu_from_camera, validate_transform
 from umi.devices import calibration_assets
 from umi.devices.calibration_assets import parse_basalt
@@ -59,7 +60,7 @@ def derive(video: Path, *, front_path: Path, serial: str, front_source: str) -> 
     imu_from_rear = validate_transform(imu_from_camera(front) @ front_from_rear)
     limits = config.load('calibration').values.factory
     environment_lens = next(lens for lens in native['lenses'] if lens['index'] == factory.ENVIRONMENT_LENS_INDEX)
-    forward = factory_kb4.fit_forward(factory.lens_model(environment_lens, 1440), limits)
+    forward = factory_kb4.fit_forward(factory.lens_model(environment_lens, CROP), limits)
     translation = imu_from_rear[:3, 3].tolist()
     quaternion = Rotation.from_matrix(imu_from_rear[:3, :3]).as_quat().tolist()
     origin = dict(intrinsics_source='factory', extrinsics_source='front_b_composed_with_insv_offset_v3',
@@ -67,7 +68,7 @@ def derive(video: Path, *, front_path: Path, serial: str, front_source: str) -> 
         T_front_rear=front_from_rear.tolist(), native=native,
         time_offset_source='front_b_shared_video_frame_clock',
         timing_assumption='Both lens halves share the packed INSV frame timestamp; rear latency was not measured.',
-        geometry=dict(kind='kb4_forward', maximum_ray_angle_degrees=85., crop_px=1440),
+        geometry=dict(kind='kb4_forward', maximum_ray_angle_degrees=85., crop_px=CROP),
         optical_conversion=dict(fit_version=factory_kb4.FIT_VERSION,
                                 limits=dict(maximum_fit_rms_px=limits.maximum_fit_rms_px,
                                             maximum_fit_p99_px=limits.maximum_fit_p99_px),
@@ -77,7 +78,7 @@ def derive(video: Path, *, front_path: Path, serial: str, front_source: str) -> 
         validation=dict(verdict='NOT_EVALUATED', rear_b_measured=False), provenance=origin,
         value0=dict(T_imu_cam=[dict(zip(('px', 'py', 'pz', 'qx', 'qy', 'qz', 'qw'), translation+quaternion))],
             intrinsics=[dict(camera_type='kb4', intrinsics=forward.fit['kb4'])],
-            resolution=[[1440, 1440]], cam_time_offset_ns=front['cam_time_offset_ns']))
+            resolution=[[CROP, CROP]], cam_time_offset_ns=front['cam_time_offset_ns']))
     derived = FactoryRearCalibration(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)+'\n')
     Console('环境镜头').write('未绑定 rear 标定：使用 INSV 工厂内参/双镜头外参 + front B；'
                              '沿用 front 时差，rear 精度未经独立验收', recording=video.name, state='兜底')

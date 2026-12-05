@@ -1,168 +1,119 @@
-"""同一视频时间轴上的轨迹验收、标定板参考比较和重建诊断。"""
+"""共用的单镜头 C 轨迹验证和标定板参考比较。"""
 
 from __future__ import annotations
 
-import csv
-import json
 import shutil
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from umi.calibration.pipeline import runtime
+from umi.calibration.pipeline.inputs import c_validation_parameters
 from umi.calibration.solve import board_pnp
 from umi.calibration.validation import trajectory_metrics
+from umi.calibration.validation.joint_trajectory import save_visual_observations, visual_cache_identity
 from umi.core.geometry import imu_from_camera
+from umi.core.timing import video_to_imu_seconds
 from umi.devices import calibration_assets as assets
 from umi.devices import camera_selection as selection
 from umi.devices import registry
-from umi.devices.camera_selection import DEFAULT_FRONT_MASK, CalibratedCamera
 from umi.infra import provenance as artifact_identity
 from umi.infra.execution import ProcessingError
-from umi.reconstruction.local_orb import reconstruct as local_orb
+from umi.perception.video.lens import BARE_RING_RADIUS_PX, write_bare_ring_mask
+from umi.reconstruction import orb_mapping as mapping
+from umi.reconstruction.estimation.fixed_map import fusion
 from umi.reconstruction.prepare_recording import prepare_recording
 from umi.store.tum import write_tum
 
 
-def trajectory_assets() -> dict:
-    """相机验收只依赖相机测量和通用遮罩，无夹爪安装依赖。"""
-    return dict(front_mask_sha256=artifact_identity.file_hash(DEFAULT_FRONT_MASK))
+def prepare_backend(*, lens: str, serial: str, intrinsics_source: str = 'measured',
+                    use_gripper_mask: bool = False):
+    options = c_validation_parameters()
+    mask = (dict(front_mask_sha256=artifact_identity.file_hash(selection.DEFAULT_FRONT_MASK))
+            if use_gripper_mask else dict(mask_policy='bare_ring_mask_v1', ring_radius_px=BARE_RING_RADIUS_PX))
+    generator = partial(generate_trajectory, lens=lens, serial=serial, intrinsics_source=intrinsics_source,
+                        options=options, use_gripper_mask=use_gripper_mask)
+    return generator, dict(kind=lens, engine='fixed_map', scene_parameters=options.record(), **mask)
 
 
-def _read_attempts_summary(output: Path) -> dict:
-    path = output / 'attempts.json'
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def generate_trajectory(video: Path, execution, *, trajectory_configuration,
-                        calibration_json: Path, bundle: str, tag: str) -> tuple[np.ndarray, np.ndarray, dict]:
-    """在当前进程准备原片并运行前摄 ORB-IMU 重建，返回相机位置与各轮诊断。"""
-    front_json = Path(calibration_json)
-    measured = assets.read_basalt(front_json)
-    serial = registry.read_insv_serial(video)
-    calib_assets = selection.CalibrationAssets(front_json, None, DEFAULT_FRONT_MASK)
+def generate_trajectory(video: Path, execution, *, trajectory_configuration, calibration_json: Path,
+                        bundle: str, tag: str, lens: str = 'front', serial: str | None = None,
+                        intrinsics_source: str = 'measured', options=None, use_gripper_mask: bool = False
+                        ) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Build the same visual observations as paired C replay, then fuse in metric coordinates."""
+    if lens not in ('front', 'rear') or (use_gripper_mask and lens != 'front'):
+        raise ValueError('C 轨迹验证仅支持 front/rear，夹爪遮罩仅支持 front')
+    calibration_json = Path(calibration_json).expanduser().resolve()
+    measured = assets.read_basalt(calibration_json)
+    options = options if options is not None else c_validation_parameters()
+    serial = serial if serial is not None else registry.read_insv_serial(video)
+    paths = execution.paths
+    work = paths.work / f'C_{lens}_{tag}'
+    shutil.rmtree(work, ignore_errors=True)
+    mask_path = (selection.DEFAULT_FRONT_MASK if use_gripper_mask
+                 else write_bare_ring_mask(measured, work / 'ring_mask.png'))
+    front_mask = mask_path if lens == 'front' else None
     chosen = selection.SelectedCalibration(
-        calib_assets,
-        front_json.parent,
-        artifact_identity.file_hash(front_json)[:12],
-        serial,
-        'user',
-        bundle or 'calibration',
-        tag,
-        measured['cam_time_offset_ns'],
+        selection.CalibrationAssets(calibration_json, None, front_mask),
+        calibration_json.parent, artifact_identity.file_hash(calibration_json)[:12], serial,
+        'user', bundle or 'calibration', tag, measured['cam_time_offset_ns'],
+        intrinsics_source=intrinsics_source,
     )
-    camera = CalibratedCamera(
-        serial=serial,
-        selected=chosen,
-        measurements={'front': measured},
-        files={'front': front_json, 'mask': DEFAULT_FRONT_MASK},
+    mask_key = 'mask' if lens == 'front' else 'rear_mask'
+    camera = selection.CalibratedCamera(
+        serial=serial, selected=chosen, measurements={lens: measured},
+        files={lens: calibration_json, mask_key: mask_path},
     )
-    prep_dir = execution.paths.work / f'C_prep_{tag}'
-    output = execution.paths.work / f'C_traj_{tag}'
-    shutil.rmtree(prep_dir, ignore_errors=True)
-    shutil.rmtree(output, ignore_errors=True)
-    prepared = prepare_recording(
-        video, camera, trajectory_configuration.values, prep_dir, cores=execution.cores or ''
-    )
-    calibration_used = dict(source=chosen.source, id=chosen.calibration_id, intrinsics_source=chosen.intrinsics_source)
+    values = trajectory_configuration.values
+    metadata = dict(calibration_used=dict(source=chosen.source, id=chosen.calibration_id,
+                                          intrinsics_source=chosen.intrinsics_source))
     try:
-        result, _ = local_orb.reconstruct_prepared(video, prepared, output, trajectory_configuration.values)
-    except (local_orb.LocalReconstructionFailed, ProcessingError) as error:
-        summary = _read_attempts_summary(output)
-        return np.array([]), np.empty((0, 3)), dict(
-            map_position_fraction=None,
-            calibration_used=calibration_used,
-            diagnostic_output=output,
-            engine_summary=summary,
-            engine_failure=str(error),
-        )
-    summary = _read_attempts_summary(output)
-    poses = result.T_reference_imu @ imu_from_camera(measured)
-    camera_file = execution.paths.output / ('C_sample_camera.txt' if tag == 'sample' else 'C_camera.txt')
-    write_tum(
-        camera_file,
-        prepared.video_times_s,
-        poses[:, :3, 3],
-        Rotation.from_matrix(poses[:, :3, :3]).as_quat(),
-        'front camera, calibration C validation; metric world, t_video in seconds',
-    )
-    fraction = (result.evidence.get('independent', {}).get('constraint_fraction', {}).get('full'))
-    if fraction is None:
-        fraction = result.evidence.get('localization_fraction')
-    metadata = dict(
-        map_position_fraction=fraction,
-        calibration_used=calibration_used,
-        diagnostic_output=output,
-        engine_summary=summary,
-    )
-    return prepared.video_times_s, poses[:, :3, 3], metadata
+        prepared = prepare_recording(video, camera, values, work / 'recording',
+                                     cores=execution.cores or '', defer_lens_videos=True)
+        atlas = mapping.build(prepared, lens, work / 'map')
+        selected, raw = mapping.choose_map(prepared, lens, atlas.archive, work / 'localize', options)
+        metadata['map_selection'] = dict(index=selected['index'], rejected=selected['rejected'])
+        identity = visual_cache_identity(artifact_identity.file_hash(video), lens, measured, values, options,
+                                         mask_sha256=artifact_identity.file_hash(mask_path))
+        try:
+            save_visual_observations(paths.run_directory, identity, video_times_s=prepared.video_times_s,
+                                     imu=prepared.imu, raw=raw)
+        except OSError as error:
+            runtime.console.write(f'{lens} C 纯视觉地图缓存写入失败：{error}', state='诊断')
+        observations = raw.placed(selected['placement'], reference_frame='scene')
+        T_imu_cam = imu_from_camera(measured)
+        imu_times = video_to_imu_seconds(prepared.video_times_s, measured['cam_time_offset_ns'])
+        solved = fusion.fuse(imu_times, prepared.imu, {lens: observations}, {lens: np.linalg.inv(T_imu_cam)},
+                             values.fusion, values.shared.zupt, options)
+    except mapping.MapAcceptanceError as error:
+        metadata['map_selection'] = dict(index=None, rejected=error.rejected_maps)
+        return np.empty(0), np.empty((0, 3)), dict(metadata, engine_failure=str(error))
+    except (ProcessingError, fusion.SceneFusionQualityError) as error:
+        return np.empty(0), np.empty((0, 3)), dict(metadata, engine_failure=str(error))
+
+    poses = solved.T_reference_imu @ T_imu_cam
+    output = paths.output / 'C_camera.txt'
+    write_tum(output, prepared.video_times_s, poses[:, :3, 3],
+              Rotation.from_matrix(poses[:, :3, :3]).as_quat(),
+              f'{lens} camera, C validation; metric world, t_video in seconds')
+    return prepared.video_times_s, poses[:, :3, 3], dict(
+        metadata, map_position_fraction=solved.evidence['localization_fraction'])
 
 
 def trajectory_check(video, detections, execution, *, grid, board, trajectory_configuration,
                      calibration_json, bundle, tag, generator=None):
-    """Both lens backends return video-clock positions; board comparison is shared."""
-    label = '样例' if tag == 'sample' else 'C'
-    with runtime.timed(execution.timings, tag + '.trajectory', label=f'{label} 轨迹重建'):
+    """Compare either lens with a board reference on the original video clock."""
+    with runtime.timed(execution.timings, tag + '.trajectory', label='C 轨迹重建'):
         times, positions, metadata = (generator or generate_trajectory)(
             video, execution, trajectory_configuration=trajectory_configuration,
             calibration_json=calibration_json, bundle=bundle, tag=tag,
         )
-    with runtime.timed(execution.timings, tag + '.reference', label=f'{label} 标定板参考计算'):
+    with runtime.timed(execution.timings, tag + '.reference', label='C 标定板参考计算'):
         reference = board_pnp.board_reference(detections, board_pnp.read_kb4(calibration_json),
                                               grid, parameters=board)
-    output = metadata.pop('diagnostic_output', None)
-    if output is not None:
-        with runtime.timed(execution.timings, tag + '.diagnostics'):
-            metadata['diagnostics'] = read_attempts(output, metadata.pop('engine_summary'), reference, board)
     if 'engine_failure' in metadata:
         return dict(metadata, status='trajectory_failed', validity='invalid', reason=metadata.pop('engine_failure'))
     return dict(metadata, frames=reference['n_frames'],
                 **trajectory_metrics.compare(reference, times, positions, parameters=board))
-
-
-def visual_comparisons(path, reference, parameters):
-    """Different maps have independent coordinates; compare them separately."""
-    with Path(path).open() as stream:
-        rows = [row for row in csv.DictReader(stream) if row['ok'] == '1']
-    groups = {}
-    for row in rows:
-        groups.setdefault(row['map'], []).append(row)
-    return {name: trajectory_metrics.compare_visual(reference, np.array([float(r['t']) for r in group]),
-                                                    np.array([[float(r[k]) for k in ('tx', 'ty', 'tz')] for r in group]),
-                                                    parameters=parameters)
-            for name, group in groups.items()}
-
-
-def read_attempts(output, summary, reference, parameters):
-    """Return durable numeric diagnostics, including rejected attempts; never persist debug paths."""
-    output = Path(output)
-    attempts = []
-    chosen = summary.get('chosen')
-    records = summary.get('attempts') or [{'try': chosen or 1}]
-    for record in records:
-        number = record['try']
-        selected = number == chosen
-        directory = output / 'debug/reconstruction' / f'try_{number}'
-        info_path = directory / 'fuse/fuse_info.json'
-        visual_path = directory / 'front/loc/frames.csv'
-        evidence = dict(attempt=number, selected=selected, quality=record)
-        try:
-            attempt_diagnostics = json.loads(info_path.read_text())
-            evidence['alignment'] = attempt_diagnostics.get('stage1', {})
-            evidence['scale_consistency'] = attempt_diagnostics.get('scale_consistency')
-            evidence['final_scale_range'] = attempt_diagnostics.get('seg_scale_range', {})
-        except (OSError, ValueError, TypeError, AttributeError) as error:
-            evidence['fusion_unavailable'] = str(error)
-        try:
-            evidence['visual_by_map'] = visual_comparisons(visual_path, reference, parameters)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            evidence['visual_unavailable'] = str(error)
-        attempts.append(evidence)
-    return attempts

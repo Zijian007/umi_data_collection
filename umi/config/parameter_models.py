@@ -91,6 +91,7 @@ class ZuptParameters:
 
 @dataclass(frozen=True)
 class BoardParameters:
+    tag_size_mm: float
     intrinsics_step: int
     validation_step: int
     detection_upscale: float
@@ -132,17 +133,18 @@ class CheckParameters:
     intrinsics_minimum_corners: int
     intrinsics_minimum_reach: float
     intrinsics_mean_reprojection_px: float
-    focal_warn_fraction: float
-    focal_fail_fraction: float
-    principal_point_warn_px: float
     camera_imu_minimum_corners: int
     minimum_gyro_p95_rad_s: float
+    minimum_accel_std_m_s2: float
+    maximum_board_gap_s: float
     camera_imu_mean_reprojection_px: float
-    translation_warn_mm: float
-    translation_fail_mm: float
-    rotation_warn_deg: float
-    rotation_fail_deg: float
-    time_offset_warn_ms: float
+    cross_lens_axial_baseline_min_mm: float
+    cross_lens_axial_baseline_max_mm: float
+    cross_lens_lateral_offset_max_mm: float
+    cross_lens_optical_tilt_max_deg: float
+    cross_lens_total_rotation_max_deg: float
+    cross_lens_time_offset_diff_max_ms: float
+    cross_lens_time_offset_diff_fail_ms: float
     gravity_residual_m_s2: float
     minimum_gravity_directions: int
 
@@ -157,10 +159,43 @@ class FactoryParameters:
 
 
 @dataclass(frozen=True)
+class IntrinsicsSelectionParameters:
+    enabled: bool
+    screen_step: int
+    min_tags: int
+    blur_sharpness_ratio: float
+    target_frames: int
+    center_radius: float
+    outer_radius: float
+    max_center_frames: int
+    max_mid_frames_per_quadrant: int
+    max_outer_frames_per_sector: int
+    outlier_refinement_enabled: bool
+    outlier_frame_rms_px: float
+    minimum_frames_after_prune: int
+
+
+@dataclass(frozen=True)
+class CameraImuSelectionParameters:
+    enabled: bool
+    min_tags: int
+    max_pnp_reproj_deg: float
+    blur_sharpness_ratio: float
+    max_blur_drop_gap_s: float
+    imu_margin_s: float
+    minimum_kept_frames: int
+    coarse_toff_prealign_enabled: bool
+    coarse_toff_min_corr: float
+    coarse_toff_min_apply_ms: float
+
+
+@dataclass(frozen=True)
 class CalibrationParameters:
     schema_version: int
     imu: ImuParameters
     board: BoardParameters
+    intrinsics_selection: IntrinsicsSelectionParameters
+    camera_imu_selection: CameraImuSelectionParameters
     gravity: GravityParameters
     trajectory_validation: TrajectoryValidationParameters
     checks: CheckParameters
@@ -282,6 +317,8 @@ class SharedSolverParameters:
 class PosterDetectionParameters:
     minimum_side_px: float
     minimum_pose_observation_times: int
+    max_radius_half_px: float = 880.0
+    minimum_decision_margin: float = 8.0
 
 
 @dataclass(frozen=True)
@@ -454,6 +491,8 @@ class SceneMapLocalizationOptions:
 @dataclass(frozen=True)
 class SceneMapFusionOptions:
     front_position_sigma_m: float
+    visual_factor_period_s: float = 0.0
+    base_tag_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -466,11 +505,21 @@ class MapPosterPolicy:
 
 @dataclass(frozen=True)
 class PosterVioBaseTagOptions:
-    prior_rotation_sigma_rad: float
-    prior_translation_sigma_m: float
-    maximum_rotation_correction_deg: float
-    maximum_translation_correction_m: float
-    minimum_self_frames: int
+    minimum_cross_frames: int = 5
+    cross_reproj_sigma_px: float = 3.5
+    cross_prior_rotation_sigma_rad: float = 0.5
+    cross_prior_translation_sigma_m: float = 0.15
+    cross_maximum_rotation_correction_deg: float = 35.0
+    cross_maximum_translation_correction_m: float = 0.08
+    anchor_support_max_dt_s: float = 0.25
+    cross_maximum_dt_s: float = 0.0
+    calibrated_prior_rotation_sigma_rad: float = 0.0175
+    calibrated_prior_translation_sigma_m: float = 0.002
+    calibrated_maximum_rotation_correction_deg: float = 5.0
+    calibrated_maximum_translation_correction_m: float = 0.01
+    maximum_single_tag_rms_px: float = 4.0
+    cross_maximum_grazing_deg: float = 80.0
+    cross_gyro_sigma_px_per_rad_s: float = 1.2
 
 
 @dataclass(frozen=True)
@@ -503,6 +552,18 @@ class PosterVioFrontendOptions:
     maximum_observations_per_track: int
     geometric_threshold_px: float
     revisit: PosterVioRevisitOptions
+    use_front_natural: bool = False
+    front_natural_fallback: bool = True
+    front_bridge_margin_s: float = 1.5
+    front_bridge_minimum_gap_s: float = 0.8
+    front_minimum_track_length: int = 3
+    front_cauchy_scale: float = 4.0
+    front_sigma_px: float = 2.0
+    front_base_tag_mask_scale: float = 3.5
+    feature_max_half_angle_deg: float = 75.0
+    minimum_parallax_deg: float = 0.5
+    minimum_landmark_depth_m: float = 0.15
+    maximum_landmark_depth_m: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -511,13 +572,6 @@ class PosterVioCullingOptions:
     precull_iterations: int
     maximum_natural_fraction: float
     natural_threshold_px: float
-
-
-@dataclass(frozen=True)
-class PosterVioFrontMapOptions:
-    cauchy_scale: float
-    enabled: bool
-    minimum_cull_rounds: int
 
 
 @dataclass(frozen=True)
@@ -741,5 +795,4 @@ class PosterVioOptions:
     keyframes: PosterVioKeyframeOptions
     frontend: PosterVioFrontendOptions
     culling: PosterVioCullingOptions
-    front_map: PosterVioFrontMapOptions
     holdout: PosterVioHoldoutOptions

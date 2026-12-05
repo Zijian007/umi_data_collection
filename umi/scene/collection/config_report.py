@@ -38,23 +38,15 @@ DEFAULT_SOURCES = tuple(map(str, reconstruction.DEFAULT_PATHS))
 
 def _backend_report(scene) -> dict:
     parameters = scene.parameters
-    setting_values = parameters.record()
     map_uses_poster = scene.scene_map_poster_constraint_enabled
     trim = scene.recording_trim
     default_trim = edge_trim_defaults()
-
-    def option(path):
-        value = setting_values
-        for part in path.split('.'):
-            value = value[part]
-        return dict(value=value, source=scene.processing_option_sources.get(path, 'project'))
 
     return dict(
         mode=scene.reconstruction_mode,
         **(dict(auto_order=list(scene.auto_order)) if scene.reconstruction_mode == 'auto' else {}),
         scene_map=dict(poster_constraint=parameters.backends.scene_map.poster.tag_fusion_method if map_uses_poster else 'off'),
         poster_vio=dict(base_tag=scene.poster_vio_base_tag_enabled,
-                        front_map=dict(enabled=option('backends.poster_vio.front_map.enabled')),
                         maximum_observation_gap_s=parameters.backends.poster_vio.maximum_observation_gap_s),
         poster_independent=dict(maximum_position_support_gap_s=parameters.backends.poster_independent.maximum_position_support_gap_s,
                                 maximum_gravity_difference_deg=parameters.backends.poster_independent.maximum_gravity_difference_deg),
@@ -183,7 +175,7 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
         batch_record_path = layout.metadata(directory, 'manifest.yaml')
         if map_version is None and batch_record_path.is_file():
             map_version = (read_yaml(batch_record_path).get('map') or {}).get('version')
-        declarations = [str(declaration_path), str(kit_inputs.KITS/collection['kit']/'kit.yaml')]
+        declarations = [str(declaration_path), *(str(p) for p in kit_inputs.kit_declaration_paths(collection['kit']))]
     elif layout.manifest(directory, 'manifest.yaml').is_file():
         manifest = read_yaml(layout.manifest(directory, 'manifest.yaml'))
         frozen_mapping = mapping_records(manifest.get('mapping', {}))

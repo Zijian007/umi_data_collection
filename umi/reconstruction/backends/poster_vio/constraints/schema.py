@@ -5,7 +5,6 @@
 - `p`：稀疏自然特征点 `Point3`（按 `arm_index * 2 + camera_idx` 百万级偏移隔离）；
 - `l0`：共享环境海报板位姿 `Pose3`；
 - `t<arm>`：跨手基座标签刚性安装 `Pose3`；
-- `m<k> / s<k>`：工作镜头局部前图放置 `Pose3` 与对数尺度。
 """
 
 from __future__ import annotations
@@ -34,33 +33,30 @@ class VioKeySpace:
     def base_tag(arm_index: int) -> int:
         return gtsam.symbol('t', arm_index)
 
-    @staticmethod
-    def front_map(arm_index: int, map_index: int) -> tuple[int, int]:
-        # The joint solver supports up to two arms.
-        index = 2 * map_index + arm_index
-        return gtsam.symbol('m', index), gtsam.symbol('s', index)
-
     @classmethod
-    def elimination_ordering(cls, values, arms, keys_by_arm, board_key, base_tag_keys) -> gtsam.Ordering:
-        """Eliminate landmarks first, then interleaved arm states, then global separators."""
+    def elimination_ordering(cls, values, arms, keys_by_arm, board_key, base_tag_keys,
+                             *, clock_offsets=None) -> gtsam.Ordering:
+        """Eliminate landmarks first, then time-interleaved arm states, then global separators."""
         ordering = gtsam.Ordering()
         for key in list(values.keys()):
             if chr(gtsam.Symbol(key).chr()) == 'p':
                 ordering.push_back(key)
-        # Preserve temporal locality after landmark elimination. Sorting all B
-        # then all V then all X can create a dense state clique across the IMU chain.
-        for item in arms:
-            keys = keys_by_arm[item.arm]
-            for index in range(len(item.times_s)):
-                for key in (keys.pose(index), keys.velocity(index), keys.bias(index)):
-                    ordering.push_back(key)
-        # Global separators (board pose, base-tag mounts, front-map placements)
+        # Preserve temporal locality across both arms so cross-arm base_tag factors
+        # stay banded instead of inducing a dense fill-in clique across the second arm.
+        offsets = clock_offsets or {}
+        timeline = [
+            (float(item.times_s[index]) + float(offsets.get(item.arm, 0.0)), arm_order, index, item.arm)
+            for arm_order, item in enumerate(arms)
+            for index in range(len(item.times_s))
+        ]
+        timeline.sort()
+        for _, _, index, arm in timeline:
+            keys = keys_by_arm[arm]
+            for key in (keys.pose(index), keys.velocity(index), keys.bias(index)):
+                ordering.push_back(key)
+        # Global separators (board pose and base-tag mounts)
         # stay last so sparse elimination does not couple both arms densely.
         ordering.push_back(board_key)
         for key in base_tag_keys.values():
             ordering.push_back(key)
-        for arm_index, item in enumerate(arms):
-            for index in range(len(item.front_maps)):
-                for key in cls.front_map(arm_index, index):
-                    ordering.push_back(key)
         return ordering

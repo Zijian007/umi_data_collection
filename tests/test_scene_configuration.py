@@ -62,14 +62,100 @@ class SceneConfigurationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             kits = root / 'hardware/kits'
+            grippers = root / 'hardware/grippers'
             frozen = dict(tcp=str(root / 'kits/tcp_camera.json'),
                           tag_distance=str(root / 'kits/kit_001/tag_distance.json'),
                           mask=str(root / 'kits/rig/hand.png'))
-            with patch.object(scene_inputs_kit, 'PROJECT_ROOT', root), patch.object(scene_inputs_kit, 'KITS', kits):
+            with (
+                patch.object(scene_inputs_kit, 'PROJECT_ROOT', root),
+                patch.object(scene_inputs_kit, 'KITS', kits),
+                patch.object(scene_inputs_kit, 'GRIPPERS', grippers),
+            ):
                 current = scene_inputs_kit.gripper_paths(frozen)
-            self.assertEqual(current, dict(tcp=str(kits / 'shared/tcp_camera.json'),
+            self.assertEqual(current, dict(tcp=str(grippers / 'tcp_camera.json'),
                                            tag_distance=str(kits / 'shared/tag_distance.json'),
                                            mask=str(kits / 'rig/hand.png')))
+
+    def test_kit_inherits_shared_gripper_profile_and_allows_arm_overrides(self):
+        from umi.calibration.pipeline import inputs as calib_inputs
+        from umi.devices import camera_selection
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            grippers = root / 'hardware/grippers'
+            kits = root / 'hardware/kits'
+            (grippers / 'masks').mkdir(parents=True)
+            (kits / 'shared_rig').mkdir(parents=True)
+            tcp_file = grippers / 'tcp_camera.json'
+            tcp_file.write_text(json.dumps(dict(
+                units='metres',
+                T_camera_tcp=dict(R_rows=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], t_m=[0., 0., 0.16]),
+            )), encoding='utf-8')
+            mask_file = grippers / 'masks/front_hand_mask.png'
+            mask_file.write_bytes(b'png')
+            profile = grippers / 'gripper.yaml'
+            write_yaml(profile, dict(
+                tcp='tcp_camera.json',
+                mask='masks/front_hand_mask.png',
+                tag_distance=dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0),
+                base_tag=dict(size_mm=22.0, dictionary='DICT_4X4_100', ids=dict(right=2, left=3)),
+            ))
+            write_yaml(kits / 'shared_rig/kit.yaml', dict(
+                arms=dict(
+                    right=dict(serial='CAM_R', gripper=dict(base_tag=dict(size_mm=21.5))),
+                    left=dict(serial='CAM_L', gripper=dict(tag_distance=None)),
+                ),
+            ))
+            with (
+                patch.object(scene_inputs_kit, 'GRIPPERS', grippers),
+                patch.object(scene_inputs_kit, 'DEFAULT_GRIPPER', profile),
+                patch.object(scene_inputs_kit, 'KITS', kits),
+                patch.object(calib_inputs, 'DEFAULT_GRIPPER_CONFIG', profile),
+            ):
+                right_g = scene_inputs_kit.resolve_arm_gripper(
+                    read_yaml(kits / 'shared_rig/kit.yaml'), 'right', kits / 'shared_rig'
+                )
+                left_g = scene_inputs_kit.resolve_arm_gripper(
+                    read_yaml(kits / 'shared_rig/kit.yaml'), 'left', kits / 'shared_rig'
+                )
+                self.assertEqual(right_g['tcp'], str(tcp_file.resolve()))
+                self.assertEqual(right_g['mask'], str(mask_file.resolve()))
+                self.assertEqual(right_g['base_tag'], dict(id=2, size_mm=21.5, dictionary='DICT_4X4_100'))
+                self.assertEqual(
+                    right_g['tag_distance'],
+                    dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0),
+                )
+                self.assertEqual(left_g['base_tag'], dict(id=3, size_mm=22.0, dictionary='DICT_4X4_100'))
+                self.assertNotIn('tag_distance', left_g)
+                self.assertEqual(calib_inputs.load_default_base_tag_config(), ((2, 3), 22.0))
+                self.assertEqual(
+                    scene_inputs_kit.kit_declaration_paths('shared_rig'),
+                    [kits / 'shared_rig/kit.yaml', profile.resolve()],
+                )
+                # Materialize inline tag_distance to evidence/devices/<serial>/tag_distance.json during snapshot.
+                front_json = root / 'front.json'
+                front_json.write_text('{}', encoding='utf-8')
+                selected = camera_selection.SelectedCalibration(
+                    assets=camera_selection.CalibrationAssets(front_json, tcp_file, mask_file),
+                    directory=root,
+                    calibration_id='c1',
+                    camera_serial='CAM_R',
+                    source='measured',
+                    selection='test',
+                    status='active',
+                    time_offset_ns=0,
+                )
+                cam = camera_selection.CalibratedCamera(
+                    serial='CAM_R',
+                    selected=selected,
+                    measurements={},
+                    files=dict(front=front_json, tcp=tcp_file, mask=mask_file),
+                    tag_distance_measurement=right_g['tag_distance'],
+                )
+                snapped = camera_selection.snapshot_cameras({'right': cam}, root / 'evidence')
+                frozen_td = snapped['right'].files['tag_distance']
+                self.assertTrue(frozen_td.is_file())
+                self.assertEqual(json.loads(frozen_td.read_text(encoding='utf-8'))['close_threshold_mm'], 20.0)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -304,6 +390,58 @@ class KitTests(unittest.TestCase):
         self.assertEqual(set(both), {'id', 'arms'})
         with self.assertRaisesRegex(ValueError, '不同相机'):
             write_kit('bad', {arm: dict(serial=serial, calibration='001', gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A', 'right': 'CAMERA_A'}).items()})
+
+    def test_kit_base_tag_extrinsic_validation_and_snapshot_identity(self):
+        from umi.devices import camera_selection
+
+        kit_dir = kit_inputs.KITS / 'ext_rig'
+        kit_dir.mkdir(parents=True, exist_ok=True)
+        ext_file = kit_dir / 'left_base_tag.json'
+        write_json(ext_file, dict(
+            kind='umi_base_tag_camera_extrinsic',
+            schema_version=1,
+            status='CALIBRATED',
+            units='metres',
+            camera_serial='CAMERA_A',
+            tag_id=3,
+            tag_size_mm=13.0,
+            dictionary='DICT_4X4_100',
+            T_camera_base_tag=dict(R_rows=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], t_m=[0.01, -0.02, 0.12]),
+        ))
+        kit = write_kit('ext_rig', {
+            'left': dict(serial='CAMERA_A', gripper=dict(
+                tcp='tcp_camera.json',
+                base_tag=dict(id=3, size_mm=13.0, extrinsic='left_base_tag.json'),
+            )),
+        })
+        self.assertEqual(kit['arms']['left']['gripper']['base_tag']['extrinsic'], str(ext_file.resolve()))
+
+        video = self.root / 'left.insv'
+        video.write_bytes(b'raw')
+        devices = {kit['arms']['left']['serial']: kit['arms']['left']}
+        with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
+            selected = camera_selection.select_calibrated_camera(video, devices, check_forward_kb4=lambda: None)
+        self.assertIn('base_tag_extrinsic', selected.files)
+        self.assertIn('T_camera_base_tag_matrix', selected.base_tag)
+        before_identity = selected.trajectory_identity()
+        frozen = camera_selection.snapshot_cameras({'left': selected}, self.root / 'snap')['left']
+        self.assertTrue((self.root / 'snap/devices/CAMERA_A/base_tag_extrinsic.json').is_file())
+        self.assertEqual(frozen.trajectory_identity(), before_identity)
+
+        # Mismatched tag_id is immediately rejected when loading kit.yaml.
+        with self.assertRaisesRegex(ValueError, 'tag_id'):
+            kit_inputs.gripper_paths(
+                dict(tcp='tcp_camera.json', base_tag=dict(id=5, size_mm=13.0, extrinsic='left_base_tag.json')),
+                kit_dir,
+            )
+        with patch.object(registry, 'current_base_tag_version', return_value='base_tag_id3'), \
+                patch.object(registry, 'base_tag_path', return_value=ext_file), \
+                self.assertRaisesRegex(ValueError, 'tag_id=3.*left.*id=5'):
+            write_kit('mismatched_mount', {
+                'left': dict(serial='CAMERA_A', gripper=dict(
+                    tcp='tcp_camera.json', base_tag=dict(id=5, size_mm=13.0),
+                )),
+            })
 
     def test_global_kit_is_reusable_and_batches_keep_their_snapshots(self):
         shelf, counter = self.scene('shelf'), self.scene('counter')
@@ -633,6 +771,39 @@ class TaskConfigurationTests(unittest.TestCase):
                     self.assertEqual(report['batch_audio_sync_algorithm'], algorithm)
                     self.assertIs(report['poster_vio_base_tag_enabled'], base_tag)
 
+    def test_single_arm_kit_and_task_default_base_tag_off_when_global_default_is_true(self):
+        user_values = defaults_document()
+        user_values['backend']['poster_vio']['base_tag'] = True
+        with patched_defaults(self.helper.root, user_values):
+            # Dual-arm kit & batch inherits global base_tag=True.
+            document = self.configure(backend='auto', poster=True)
+            document['backend'].pop('poster_vio', None)
+            write_yaml(self.collection, document)
+            self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.poster_vio_base_tag_enabled)
+            self.assertTrue(self.preview()['effective']['poster_vio_base_tag_enabled'])
+
+            # Single-arm task inside a dual-arm batch defaults base_tag=False unless explicitly set.
+            document['tasks']['take_001']['arms'] = ['right']
+            document['tasks']['take_001']['sync'] = 'assumed_simultaneous'
+            write_yaml(self.collection, document)
+            self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.poster_vio_base_tag_enabled)
+            self.assertFalse(self.preview()['effective']['poster_vio_base_tag_enabled'])
+
+            # Single-arm kit defaults base_tag=False at both batch and task levels.
+            base_kit = read_yaml(kit_inputs.KITS / document['kit'] / 'kit.yaml')
+            single_kit_dir = kit_inputs.KITS / 'kit_single'
+            single_kit_dir.mkdir(parents=True, exist_ok=True)
+            write_yaml(single_kit_dir / 'kit.yaml', dict(arms={'right': base_kit['arms']['right']}))
+            document['kit'] = 'kit_single'
+            document['arms'] = ['right']
+            document['tasks']['take_001'].pop('arms', None)
+            write_yaml(self.collection, document)
+            batch_report = effective_report([self.helper.batch_root])[0]['effective']
+            task_report = self.preview()['effective']
+            self.assertFalse(batch_report['poster_vio_base_tag_enabled'])
+            self.assertFalse(task_report['poster_vio_base_tag_enabled'])
+            self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.poster_vio_base_tag_enabled)
+
     def test_invalid_epoch_selection_is_reported_and_execution_rejects_it(self):
         self.configure(task={'map': {'epoch': 'missing'}})
         self.epoch_plan()
@@ -741,6 +912,23 @@ class TaskConfigurationTests(unittest.TestCase):
 
 class EffectiveConfigurationTests(unittest.TestCase):
     def setUp(self):
+        self.fixture = scene_tests.RegistryVersionTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        registry.register('CAMERA_B', self.fixture.bundle)
+        write_kit(
+            'kit_001',
+            {
+                'left': dict(
+                    serial='CAMERA_A',
+                    gripper=dict(tcp='tcp_camera.json', base_tag=dict(id=3, size_mm=13.0)),
+                ),
+                'right': dict(
+                    serial='CAMERA_B',
+                    gripper=dict(tcp='tcp_camera.json', base_tag=dict(id=2, size_mm=13.0)),
+                ),
+            },
+        )
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -798,13 +986,12 @@ class EffectiveConfigurationTests(unittest.TestCase):
         )
         expert_path = self.root / 'expert.yaml'
         write_yaml(expert_path, dict(backends=dict(poster_vio=dict(
-            front_map=dict(enabled=True), culling=dict(maximum_rounds=5)))))
+            culling=dict(maximum_rounds=5)))))
         composed = SceneOverrides.compose(expert_path, backend='poster_vio')
         self.assertIsNotNone(composed)
         restored = SceneOverrides.from_snapshot(composed.snapshot())
         self.assertEqual(restored.backend, 'poster_vio')
         self.assertEqual(restored.values['backends']['poster_vio']['culling']['maximum_rounds'], 5)
-        self.assertTrue(restored.values['backends']['poster_vio']['front_map']['enabled'])
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -822,9 +1009,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         report = json.loads(stdout.getvalue())['configuration'][0]
         self.assertEqual(report['effective']['reconstruction_mode'], 'poster_vio')
         self.assertEqual(report['effective']['task_reconstruction_modes']['take_001'], 'poster_vio')
-        self.assertTrue(report['effective']['backend']['poster_vio']['front_map']['enabled']['value'])
         self.assertEqual(report['effective']['changed_from_defaults']['backends']['poster_vio']['culling']['maximum_rounds'], 5)
-        self.assertEqual(report['effective']['backend']['poster_vio']['front_map']['enabled']['source'], 'expert')
         self.assertTrue(effective_report([collection], overrides=composed)[0]['effective']['tag_layout'])
 
     def test_scene_precedence_and_immutable_loaded_overlay(self):
@@ -994,25 +1179,20 @@ class EffectiveConfigurationTests(unittest.TestCase):
             self.assertEqual(batch_report['effective']['reconstruction_mode'], 'scene_map')
         self.assertEqual(before, {p: p.read_bytes() for p in batch.rglob('*') if p.is_file()})
 
-    def test_calibration_show_config_without_recordings_or_environment(self):
+    def test_calibration_trajectory_validation_overlay_without_recordings(self):
+        from umi.config import loader as config_loader
+
         overlay = self.root/'calibration.yaml'
         write_yaml(overlay, dict(trajectory_validation=dict(config='trajectory.yaml')))
         write_yaml(self.root/'trajectory.yaml', dict(recording=dict(video=dict(frame_step=3))))
-        with patch.object(calibration_cli.inputs, 'prepare_inputs') as parse_recordings, \
-             patch.object(calibration_cli.runtime, 'use_calibration_environment') as environment:
-            for command in (['run', 'missing/front'], ['verify', 'missing.insv'], ['run', 'missing/rear']):
-                with self.subTest(command=command), redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(calibration_cli.main(command + ['--expert-config', str(overlay),
-                        '--show-config', '--tag-size-mm', '36'], prepare_environment=True), 0)
-                effective = json.loads(output.getvalue())['effective']
-                trajectory = effective['trajectory_validation']['values']
-                self.assertEqual(trajectory['shared']['orb']['initial_tag']['size_m'], .036)
-                self.assertEqual(trajectory['recording']['video']['frame_step'], 3)
-                self.assertFalse(trajectory['backends']['scene_map']['poster']['tag_fusion_enabled'])
-                if command[-1] == 'missing/rear':
-                    self.assertFalse(effective['reconstruction_parameters']['backends']['scene_map']['poster']['tag_mapping_enabled'])
-            parse_recordings.assert_not_called()
-            environment.assert_not_called()
+        loaded = config_loader.load('calibration', overlay)
+        trajectory = loaded.load_trajectory_validation(tag_size_m=.036).snapshot()['values']
+        self.assertEqual(trajectory['shared']['orb']['initial_tag']['size_m'], .036)
+        self.assertEqual(trajectory['recording']['video']['frame_step'], 3)
+        self.assertFalse(trajectory['backends']['scene_map']['poster']['tag_fusion_enabled'])
+        self.assertFalse(
+            calibration_cli.inputs.c_validation_parameters().backends.scene_map.poster.tag_mapping_enabled
+        )
 
     def test_viewer_show_config_does_not_scan_or_listen(self):
         with patch.object(server, 'RecordingCatalog') as catalog, \

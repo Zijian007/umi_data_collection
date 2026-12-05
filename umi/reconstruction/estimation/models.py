@@ -32,11 +32,11 @@ class ReconstructionSettings:
     lens: LensSettings
     engine: OrbEngine
     time_offset_ns: str
-    rear_q_ic: str
-    rear_lever: str
     camera_json: Path
     parameters_file: Path
     poster_manifest: Path | None = None
+    rear_q_ic: tuple[float, ...] | None = None
+    rear_lever: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)

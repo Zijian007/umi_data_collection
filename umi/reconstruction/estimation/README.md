@@ -19,7 +19,7 @@ umi/reconstruction/estimation/
 ├── inertial.py                IMU 静止零偏初值、分段预积分与 GTSAM 惯性因子链
 ├── conditional_inertial.py    固定关键帧端点间的条件惯性恢复（局部 ImuFactor + 随机游走）
 ├── metric_initialization.py   已知米制位姿的陀螺/重力/零偏拟合（含 Huber-IRLS 鲁棒分支）
-├── poster_factors.py          海报角点、自然特征、深度屏障、基座标签与前图因子（C++/Python 双轨）
+├── poster_factors.py          海报角点、自然特征、深度屏障与跨手基座标签因子（C++/Python 双轨）
 ├── map_information.py         ORB 像素信息矩阵向地图因子位姿坐标的协方差传输
 ├── constraint_quality.py      融合尺度一致性、位置支持与缺口检验
 ├── fusion/                    单目分段尺度/重力对齐（alignment.py）、分段融合图（graph.py / solver.py）与海报联合对齐

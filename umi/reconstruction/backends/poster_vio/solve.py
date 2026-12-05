@@ -20,7 +20,6 @@ from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import validate_transform
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
-from umi.reconstruction.backends.poster_vio.constraints import front_map
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.constraints.graph import (
     _JointGraph,
@@ -88,13 +87,11 @@ def _evaluate_arm_nodes(arm_index, item, nodes, keys, optimized, board_pose, *,
     gravity = (np.array([0., 0., -item.fusion_parameters.gravity_m_s2])
                if item.gravity_m_s2 is None else item.gravity_m_s2)
     evidence = dict(
-        front_maps=[dict(map=segment.label, observations=len(segment.times_s), initial_scale=segment.initial_scale,
-                         final_scale=float(np.exp(optimized.atVector(front_map.placement_keys(arm_index, i)[1])[0])))
-                    for i, segment in enumerate(item.front_maps)],
         keyframes=recovery, warm_started=warm_started, optimizer_iterations=optimizer.iterations(),
         initial_error=initial_error, final_error=final_error, factor_count=graph.graph.size(),
         tag_metrics=tag.metrics, natural_reprojection_rms_px=natural.rms_px,
         tag_depth=tag.depth, tag_observation_rms_px=tag.observation_rms_px,
+        tag_observation_whitened_rms_px=tag.observation_whitened_rms_px,
         natural_residuals=natural.residuals,
         natural_tracks=len(item.natural_tracks), natural_observations=natural.observations,
         natural_by_camera=natural.by_camera,
@@ -104,7 +101,7 @@ def _evaluate_arm_nodes(arm_index, item, nodes, keys, optimized, board_pose, *,
         gravity_output_m_s2=(board_pose[:3, :3].T @ gravity).tolist(),
         extrinsics_fixed=True, base_tag_extrinsics_optimized=item.arm in graph.base_tag_keys,
         actual_error='not_measured', base_tag=base_record)
-    arm_rms = [tag.metrics['rms_px'], *natural.camera_rms_values]
+    arm_rms = [tag.metrics['whitened_rms_px'], *natural.camera_rms_values]
     return trajectory, evidence, observation_count, support_fraction, arm_rms, rejected
 
 
@@ -116,9 +113,9 @@ def _evaluate_solve_nodes(arms, graph_nodes, graph, optimized, optimizer, *,
     base_evidence, base_rejected = base_tag.evaluate(arms, graph.base_tag_keys, graph.base_records, optimized)
     rejected = base_rejected or not np.isfinite(final_error) or final_error > initial_error + 1e-5
     for record in base_evidence.values():
-        for kind in ('self', 'cross'):
-            if record[kind]['rms_px'] is not None:
-                rms_values.append(record[kind]['rms_px'])
+        rms = record['cross']['whitened_rms_px']
+        if rms is not None:
+            rms_values.append(rms)
     for arm_index, item in enumerate(arms):
         trajectory, arm_evidence, count, fraction, arm_rms, arm_rejected = _evaluate_arm_nodes(
             arm_index, item, graph_nodes[item.arm], graph.keys_by_arm[item.arm], optimized, board_pose,
@@ -183,11 +180,6 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
     gravity = arms[0].gravity_m_s2 if arms[0].gravity_m_s2 is not None else np.array([0., 0., -1.])
     board_prior = _board_pose_prior(board_seed, gravity, refine_tilt)
     max_rounds = min(item.parameters.backends.poster_vio.culling.maximum_rounds for item in arms)
-    if max_rounds > 0 and any(item.front_maps for item in arms):
-        # Front-map constraints can shift marginal poster tags in decaying waves;
-        # allow additional rounds while keeping the exact same cumulative budget.
-        front_map_rounds = max(item.parameters.backends.poster_vio.front_map.minimum_cull_rounds for item in arms)
-        max_rounds = max(max_rounds, front_map_rounds)
     if progress is not None:
         progress('solve')
     refinement = _refine(
@@ -204,7 +196,7 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
 
 def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementResult,
                            solved: PosterVioResult, *, gravity, gaps, refine_tilt, max_rounds) -> PosterVioResult:
-    """Evaluate untouched observations and qualify front-map support on the recovered solution."""
+    """Evaluate held-out observations on the recovered solution."""
     world_from_board = refinement.optimized.atPose3(refinement.graph.board_key).matrix()
     vertical_before = board_seed[:3, :3].T @ gravity
     vertical_after = world_from_board[:3, :3].T @ gravity
@@ -227,9 +219,6 @@ def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementRes
         rejected |= failed
         if rms is not None:
             rms_values.append(rms)
-    if not rejected and any(item.front_maps for item in arms):
-        front_map.evaluate_support(refinement.graph, refinement.optimized, solved)
-        rejected |= front_map.validate_posterior_support(arms, solved)
     result = replace(solved, quality=replace(solved.quality, status='rejected' if rejected else 'solved',
                                             reprojection_rms_px=float(max(rms_values))))
     validate_result(result, request.arms)
@@ -251,9 +240,12 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
         for arm_index, item in enumerate(arms)}
     warm, damping = None, None
     full_iterations = arms[0].fusion_parameters.lm_iterations
-    # A recovered seed can be far from the pixel optimum. Judge culling budgets
-    # after fitting the original joint graph with the usual full iteration limit.
-    initial_iterations = (full_iterations if any(item.recovered_inertial_seed for item in arms)
+    # A recovered inertial seed or any active cross-hand base-tag graph can start
+    # far from the joint pixel optimum. Judge culling budgets after a full initial LM solve.
+    needs_full_initial = any(
+        item.recovered_inertial_seed or item.T_imu_base_tag is not None
+        for item in arms)
+    initial_iterations = (full_iterations if needs_full_initial
                           else min(full_iterations, arms[0].parameters.backends.poster_vio.culling.precull_iterations))
     if progress is not None:
         progress('graph_size', arms={item.arm: (len(graph_nodes[item.arm]), len(item.pixels), len(item.natural_tracks))
@@ -313,13 +305,13 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
                          and max(int(evidence['optimizer_iterations'])
                                  for evidence in solved.arm_evidence.values()) >= limit)
             rejected_decisions = [decision for decision in decisions.values() if decision['status'] == 'rejected']
-            natural_budget_only = (
+            count_budget_only = (
                 budget_rejected
                 and any(decision.get('reasons') for decision in rejected_decisions)
-                and all(reason.endswith('_natural_count_budget')
+                and all(reason.endswith(('_natural_count_budget', '_base_tag_count_budget'))
                         for decision in rejected_decisions
                         for reason in (decision.get('reasons') or ())))
-            if hit_limit and ((not budget_rejected and not changed) or natural_budget_only):
+            if hit_limit and ((not budget_rejected and not changed) or count_budget_only):
                 limit = full_iterations
                 continue
             break
@@ -444,7 +436,7 @@ def recover_states(item, indices, values, keys):
             poses[start + 1:end] = initial_poses[1:-1]
             velocities[start + 1:end] = initial_velocities[1:-1]
             biases[start + 1:end] = [bias] * (end - start - 1)
-            recovered += end - start - 1
+            recovered += int(end - start - 1)
             zero_residual_intervals += 1
             continue
         # Initial V/B priors belong to the global graph. The local conditional

@@ -1,5 +1,19 @@
 # 夹爪硬件资产
 
-`masks/front_hand_mask.png` 是跨 kit 复用的工作镜头通用遮手图。它属于夹爪/镜头硬件资产，不属于轨迹算法包。
+本目录统一存放跨套件复用的夹爪硬件资产与默认配置：
 
-如果某个 kit 的相机安装或夹爪形状需要不同遮罩，在对应 `hardware/kits/<kit>/` 下保存 PNG，并在该手的 `kit.yaml` 中填写 `gripper.mask` 覆盖默认图。运行会把实际选中的遮罩复制到任务快照并记录哈希。
+```text
+hardware/grippers/
+├── gripper.yaml                 # 默认共享夹爪配置：tcp、mask、指尖测距标签、基座 base_tag
+├── tcp_camera.json              # 相机–TCP 刚体变换（米制）
+└── masks/
+    └── front_hand_mask.png      # 工作镜头通用遮手图（1920×1920 灰度 PNG，非零像素为遮挡）
+```
+
+- **所有套件默认继承 `hardware/grippers/gripper.yaml`**，因此在 `hardware/kits/<套件>/kit.yaml` 中通常只需写左右手相机 `serial` 与镜头 `intrinsics` 来源，无需重复填写夹爪路径或贴纸尺寸。
+- **单套件或单手特例**：可在 `kit.yaml` 顶层写 `gripper: ../../grippers/<型号>/gripper.yaml` 切换整套夹爪配置，或在对应手的 `arms.<side>.gripper` 下局部覆盖任意字段（如仅改 `base_tag.size_mm`、`mask` 或设某可选项为 `null` 关闭）。
+- **重画 1920×1920 遮手图**：可先从原片截取工作镜头半幅作为底图，覆盖夹爪最大张开与闭合的整个行程并留 15–25 px 余量涂白，同时保留 `r > 880 px` 鱼眼黑边遮罩：
+  ```bash
+  ffmpeg -ss 5 -i 你的录像.insv -vf "crop=1920:1920:1920:0" -frames:v 1 front_1920.png
+  ```
+- 运行入口会把实际解析的资产复制到批次/任务快照并记录哈希，保证历史结果可追溯。

@@ -155,61 +155,148 @@ Matrix3 right_jacobian_inverse(const Vector3& phi) {
   return Matrix3::Identity() + 0.5 * K + coeff * (K * K);
 }
 
-class FrontMapFactor final : public NoiseModelFactor {
+class CrossBaseTagFactor final : public NoiseModelFactor {
  public:
-  FrontMapFactor(const SharedNoiseModel& noise, const KeyVector& keys, const Matrix3& measured_rotation,
-                 const Vector3& measured_position, const Vector3& lever)
+  CrossBaseTagFactor(const SharedNoiseModel& noise, const KeyVector& keys, const Matrix4& extrinsic,
+                     const Intrinsics& intrinsics, const Matrix& corners, const Matrix& pixels,
+                     double min_depth = 1e-3)
       : NoiseModelFactor(noise, keys),
-        measured_rotation_(measured_rotation),
-        measured_position_(measured_position),
-        lever_(lever) {
-    if (keys.size() != 3 || !noise || noise->dim() != 6)
-      throw std::invalid_argument("Invalid front map factor dimensions");
+        extrinsic_(extrinsic),
+        intrinsics_(intrinsics),
+        corners_(corners),
+        pixels_(pixels),
+        min_depth_(min_depth) {
+    if (keys.size() != 3 || corners.rows() != 4 || corners.cols() != 3 ||
+        pixels.rows() != 4 || pixels.cols() != 2 || !noise || noise->dim() != 8)
+      throw std::invalid_argument("Invalid cross base tag factor dimensions");
   }
 
   NonlinearFactor::shared_ptr clone() const override {
-    return std::make_shared<FrontMapFactor>(*this);
+    return std::make_shared<CrossBaseTagFactor>(*this);
   }
 
   Vector unwhitenedError(const Values& state, OptionalMatrixVecType H = nullptr) const override {
-    const Pose3 body = state.at<Pose3>(keys()[0]);
-    const Pose3 placement = state.at<Pose3>(keys()[1]);
-    const Vector scale_vec = state.at<Vector>(keys()[2]);
-    if (scale_vec.size() != 1) throw std::invalid_argument("FrontMapFactor scale must be 1D");
-    const double scale = std::exp(scale_vec[0]);
-    const Matrix3 R_map = placement.rotation().matrix();
-    const Matrix3 R_body = body.rotation().matrix();
-    const Matrix3 relative = (R_map * measured_rotation_).transpose() * R_body;
-    const Vector3 angle = Rot3::Logmap(Rot3(relative));
-    const Vector3 center = body.translation() + R_body * lever_;
-    const Vector3 position = (R_map.transpose() * (center - placement.translation())) / scale;
-    Vector residual(6);
-    residual.head<3>() = angle;
-    residual.tail<3>() = position - measured_position_;
+    const Pose3 observer = state.at<Pose3>(keys()[0]);
+    const Pose3 owner = state.at<Pose3>(keys()[1]);
+    const Pose3 tag = state.at<Pose3>(keys()[2]);
+    const Pose3 rel = observer.between(owner);
+    const Matrix3 R_cam = extrinsic_.topLeftCorner<3, 3>();
+    const Vector3 t_cam = extrinsic_.topRightCorner<3, 1>();
+    Vector3 in_owner[4], in_body[4], in_camera[4];
+    for (int i = 0; i < 4; ++i) {
+      const Vector3 corner = corners_.row(i).transpose();
+      in_owner[i] = tag.transformFrom(corner);
+      in_body[i] = rel.transformFrom(in_owner[i]);
+      in_camera[i] = R_cam * in_body[i] + t_cam;
+      if (!in_camera[i].allFinite() || in_camera[i].z() <= min_depth_) {
+        if (H) {
+          (*H)[0].setZero(8, 6);
+          (*H)[1].setZero(8, 6);
+          (*H)[2].setZero(8, 6);
+        }
+        return Vector::Zero(8);
+      }
+    }
+    Vector residual(8);
+    Matrix23 projections[4];
+    for (int i = 0; i < 4; ++i) {
+      const Vector2 pred = umi::project(in_camera[i], intrinsics_, H ? &projections[i] : nullptr);
+      residual.segment<2>(2 * i) = pred - pixels_.row(i).transpose();
+      if (!residual.segment<2>(2 * i).allFinite() || (H && !projections[i].allFinite())) {
+        if (H) {
+          (*H)[0].setZero(8, 6);
+          (*H)[1].setZero(8, 6);
+          (*H)[2].setZero(8, 6);
+        }
+        return Vector::Zero(8);
+      }
+    }
     if (H) {
-      const Matrix3 angular = right_jacobian_inverse(angle);
-      const Matrix3 linear = (R_map.transpose() * R_body) / scale;
-      Matrix& body_jac = (*H)[0];
-      body_jac.setZero(6, 6);
-      body_jac.topLeftCorner<3, 3>() = angular;
-      body_jac.bottomLeftCorner<3, 3>() = -linear * skewSymmetric(lever_);
-      body_jac.bottomRightCorner<3, 3>() = linear;
-      Matrix& map_jac = (*H)[1];
-      map_jac.setZero(6, 6);
-      map_jac.topLeftCorner<3, 3>() = -angular * relative.transpose() * measured_rotation_.transpose();
-      map_jac.bottomLeftCorner<3, 3>() = skewSymmetric(position);
-      map_jac.bottomRightCorner<3, 3>() = -Matrix3::Identity() / scale;
-      Matrix& scale_jac = (*H)[2];
-      scale_jac.setZero(6, 1);
-      scale_jac.bottomRows<3>() = -position;
+      (*H)[0].resize(8, 6);
+      (*H)[1].resize(8, 6);
+      const Matrix3 rel_R = rel.rotation().matrix();
+      for (int i = 0; i < 4; ++i) {
+        const Matrix23 J = projections[i] * R_cam;
+        const Matrix23 owner_J = J * rel_R;
+        (*H)[0].block<2, 3>(2 * i, 0) = J * skewSymmetric(in_body[i]);
+        (*H)[0].block<2, 3>(2 * i, 3) = -J;
+        (*H)[1].block<2, 3>(2 * i, 0) = -owner_J * skewSymmetric(in_owner[i]);
+        (*H)[1].block<2, 3>(2 * i, 3) = owner_J;
+      }
+      (*H)[2] = (*H)[1] * tag.AdjointMap();
     }
     return residual;
   }
 
  private:
-  Matrix3 measured_rotation_;
-  Vector3 measured_position_;
-  Vector3 lever_;
+  Matrix4 extrinsic_;
+  Intrinsics intrinsics_;
+  Matrix corners_, pixels_;
+  double min_depth_;
+};
+
+class CrossBaseTagDepthFactor final : public NoiseModelFactor {
+ public:
+  CrossBaseTagDepthFactor(const SharedNoiseModel& noise, const KeyVector& keys,
+                          const Matrix4& extrinsic, const Matrix& corners,
+                          double min_depth, double tau, double sigma)
+      : NoiseModelFactor(noise, keys),
+        depth_axis_(extrinsic.block<1, 3>(2, 0)),
+        offset_(extrinsic(2, 3)),
+        corners_(corners),
+        min_depth_(min_depth),
+        tau_(tau),
+        sigma_(sigma) {
+    if (keys.size() != 3 || corners.cols() != 3 || !noise ||
+        noise->dim() != size_t(corners.rows()) || !(tau > 0 && sigma > 0))
+      throw std::invalid_argument("Invalid cross base tag depth factor dimensions");
+  }
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return std::make_shared<CrossBaseTagDepthFactor>(*this);
+  }
+
+  Vector unwhitenedError(const Values& state, OptionalMatrixVecType H = nullptr) const override {
+    const Pose3 observer = state.at<Pose3>(keys()[0]);
+    const Pose3 owner = state.at<Pose3>(keys()[1]);
+    const Pose3 tag = state.at<Pose3>(keys()[2]);
+    const Pose3 rel = observer.between(owner);
+    Vector residual = Vector::Zero(corners_.rows());
+    if (H) {
+      (*H)[0].setZero(corners_.rows(), 6);
+      (*H)[1].setZero(corners_.rows(), 6);
+    }
+    const Matrix3 rel_R = rel.rotation().matrix();
+    for (Eigen::Index i = 0; i < corners_.rows(); ++i) {
+      const Vector3 corner = corners_.row(i).transpose();
+      const Vector3 in_owner = tag.transformFrom(corner);
+      const Vector3 in_body = rel.transformFrom(in_owner);
+      const double depth = depth_axis_.dot(in_body) + offset_;
+      const double deficit = (min_depth_ - depth) / tau_;
+      if (!(deficit > -8.0)) continue;
+      const double softplus = std::max(deficit, 0.0) + std::log1p(std::exp(-std::abs(deficit)));
+      residual[i] = (tau_ / sigma_) * softplus;
+      if (H) {
+        const double derivative = -1.0 / ((1.0 + std::exp(-deficit)) * sigma_);
+        const Eigen::RowVector3d J = derivative * depth_axis_;
+        const Eigen::RowVector3d owner_J = J * rel_R;
+        (*H)[0].block<1, 3>(i, 0) = J * skewSymmetric(in_body);
+        (*H)[0].block<1, 3>(i, 3) = -J;
+        (*H)[1].block<1, 3>(i, 0) = -owner_J * skewSymmetric(in_owner);
+        (*H)[1].block<1, 3>(i, 3) = owner_J;
+      }
+    }
+    if (H) {
+      (*H)[2] = (*H)[1] * tag.AdjointMap();
+    }
+    return residual;
+  }
+
+ private:
+  Eigen::RowVector3d depth_axis_;
+  double offset_;
+  Matrix corners_;
+  double min_depth_, tau_, sigma_;
 };
 }  // namespace
 
@@ -229,8 +316,15 @@ void bind_poster_factors(pybind11::module_& m) {
       m, "PosterDepthFactor")
       .def(pybind11::init<const gtsam::SharedNoiseModel&, const gtsam::KeyVector&, const gtsam::Matrix4&,
                           const gtsam::Matrix&, double, double, double>());
-  pybind11::class_<FrontMapFactor, gtsam::NoiseModelFactor, std::shared_ptr<FrontMapFactor>>(
-      m, "FrontMapFactor")
-      .def(pybind11::init<const gtsam::SharedNoiseModel&, const gtsam::KeyVector&, const gtsam::Matrix3&,
-                          const gtsam::Vector3&, const gtsam::Vector3&>());
+  pybind11::class_<CrossBaseTagFactor, gtsam::NoiseModelFactor, std::shared_ptr<CrossBaseTagFactor>>(
+      m, "CrossBaseTagFactor")
+      .def(pybind11::init<const gtsam::SharedNoiseModel&, const gtsam::KeyVector&, const gtsam::Matrix4&,
+                          const Intrinsics&, const gtsam::Matrix&, const gtsam::Matrix&, double>(),
+           pybind11::arg("noise"), pybind11::arg("keys"), pybind11::arg("extrinsic"),
+           pybind11::arg("intrinsics"), pybind11::arg("corners"), pybind11::arg("pixels"),
+           pybind11::arg("min_depth") = 1e-3);
+  pybind11::class_<CrossBaseTagDepthFactor, gtsam::NoiseModelFactor, std::shared_ptr<CrossBaseTagDepthFactor>>(
+      m, "CrossBaseTagDepthFactor")
+      .def(pybind11::init<const gtsam::SharedNoiseModel&, const gtsam::KeyVector&, const gtsam::Matrix4&,
+                          const gtsam::Matrix&, double, double, double>());
 }

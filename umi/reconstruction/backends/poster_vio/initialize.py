@@ -13,18 +13,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import gtsam
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import resample_pose_series
 from umi.core.timing import video_to_imu_seconds
+from umi.perception.poster.geometry import skew_batch, transform_points
 from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
-from umi.perception.poster.quality import cull_decision, cull_threshold
+from umi.perception.poster.quality import (
+    corner_sigma_px, cull_decision, cull_threshold, whitened_tag_rms_px,
+)
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.observations.selection import (
     sample_tag_frames, select_holdout_frames, select_keyframes, select_tag_observations,
 )
+from umi.reconstruction.estimation.poster_factors import base_tag_corners_m
 from umi.reconstruction.estimation.inertial import build_inertial_graph, integrate_gyro_rotation, preintegrate_samples
 from umi.reconstruction.estimation.metric_initialization import (
     INERTIAL_KEYFRAME_S,
@@ -76,7 +81,8 @@ def seed_arm(arm, detections, board, imu, output_times, rear, parameters, fusion
             or imu[0, 0] > output_times[0] or imu[-1, 0] < output_times[-1]):
         raise ValueError(f'{arm} poster_vio IMU 未完整覆盖工作镜头曝光时刻')
     ids, points, pixels, times = select_tag_observations(
-        detections, board, rear_offset_ns, parameters, start_s=output_times[0], end_s=output_times[-1])
+        detections, board, rear_offset_ns, parameters,
+        start_s=output_times[0], end_s=output_times[-1], model=rear.model)
     times = np.round(times, 9)
     if len(np.unique(times)) < 3:
         raise PosterVioQualityError('poster_vio 标签时刻至少需要三个')
@@ -211,9 +217,8 @@ def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable
     if not np.any(finite_cand):
         return [], raw_poses, raw_group_lens
 
-    diff = predicted - local_pixels[None]
     with np.errstate(over='ignore', invalid='ignore'):
-        errors = np.sqrt(np.mean(np.sum(diff * diff, axis=3), axis=2))
+        errors, _ = whitened_tag_rms_px(predicted, local_pixels, model, parameters.shared.poster)
     inlier_masks = (usable[None] & np.isfinite(errors) & (errors <= cull_limit)
                     & (camera_points[:, :, :, 2] > 0).all(axis=2))
     inlier_counts = inlier_masks.sum(axis=1)
@@ -253,7 +258,8 @@ def _select_frame_consensus(candidates, errors, max_rotation_step_deg,
         predicted = model.project(camera_points.reshape(-1, 3)).reshape(-1, 4, 2)
         residual = predicted - local_pixels[inliers]
         rms = float(np.sqrt(np.mean(np.sum(residual ** 2, axis=2))))
-        if not np.isfinite(rms) or rms > parameters.shared.poster.acceptance.maximum_reprojection_rms_px:
+        _, whitened_rms = whitened_tag_rms_px(predicted, local_pixels[inliers], model, parameters.shared.poster)
+        if not np.isfinite(whitened_rms) or whitened_rms > parameters.shared.poster.acceptance.maximum_reprojection_rms_px:
             raise ValueError('PnP 共识内点重投影误差超限')
     except ValueError:
         return None, empty_inliers, None, 'ambiguous_or_high_residual'
@@ -308,6 +314,7 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         raise ValueError('poster_vio 初始化 IMU 时间轴无效')
     previous_pose = None
     previous_time = None
+    discontinuity_times = []
 
     def continuity_errors(candidates, time):
         if imu is None or previous_pose is None:
@@ -371,185 +378,206 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         for local_index in np.flatnonzero(~keep[indices]):
             removed.append(dict(observation=int(indices[local_index]), time_s=float(time), reason=reason,
                                 single_tag_candidate=bool(reason == 'insufficient_tags' and usable[local_index])))
-        if reason != 'board_consensus_outlier':
+        if reason == 'imu_discontinuity':
+            discontinuity_times.append(float(time))
+        elif reason != 'board_consensus_outlier':
             rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
 
     retained_times = np.asarray(seed_times)
+    # Reject a sustained PnP/IMU disagreement. A lone bad frame bracketed
+    # closely by continuous poses can be dropped under the normal cull budget.
+    brackets, counts = np.unique(np.searchsorted(retained_times, discontinuity_times), return_counts=True)
+    resolved = sum(count == 1 and 0 < stop < len(retained_times)
+                   and retained_times[stop] - retained_times[stop - 1] <= .5
+                   for stop, count in zip(brackets, counts))
+    rejection_counts['imu_discontinuity'] = len(discontinuity_times) - int(resolved)
     decision = _validate_initialization_budget(
         keep, tag_indices, times, retained_times, rejection_counts, minimum_seed_tags, parameters)
     return retained_times, np.asarray(seeds), np.asarray(rms_values), keep, dict(
         status='culled' if np.any(~keep) else 'clean',
-        budget=decision, removed=removed, retained_observations=int(keep.sum()))
+        budget=decision, removed=removed, retained_observations=int(keep.sum()),
+        isolated_imu_discontinuity_frames=int(resolved))
 
 
-def _refine_static_mount(seed_matrix, corners, camera_from_imu, model, tag_points, *,
-                         maximum_rms_px: float):
-    """用全部自身四角点及解析 Jacobian 精化单个静态安装候选。"""
-    import gtsam
-    from umi.perception.poster.geometry import skew_batch, transform_points
-
-    cam_rot = camera_from_imu[:3, :3]
-    twist = np.concatenate((-skew_batch(tag_points), np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
-    penalty = np.full(len(corners) * 8, 1e4, dtype=float)
-    zero_jac = np.zeros((len(corners) * 8, 6), dtype=float)
-    seed = gtsam.Pose3(seed_matrix)
-
-    def fun(delta):
-        pose = seed.retract(delta)
-        in_camera = transform_points(camera_from_imu @ pose.matrix(), tag_points)
-        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
-            return penalty
-        predicted = model.project(in_camera)
-        if not np.isfinite(predicted).all():
-            return penalty
-        return (predicted[None] - corners).ravel()
-
-    def jac(delta):
-        pose = seed.retract(delta)
-        in_camera = transform_points(camera_from_imu @ pose.matrix(), tag_points)
-        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
-            return zero_jac
-        projection = model.project_jacobian(in_camera)
-        if not np.isfinite(projection).all():
-            return zero_jac
-        jac_one = np.einsum('nij,jk,nkl->nil', projection,
-                            cam_rot @ pose.rotation().matrix(), twist).reshape(8, 6)
-        return np.tile(jac_one, (len(corners), 1))
-
-    fit = least_squares(fun, np.zeros(6), jac=jac, loss='huber', f_scale=maximum_rms_px, max_nfev=100)
-    if not fit.success or not np.isfinite(fit.x).all():
-        return None
-    mount = seed.retract(fit.x).matrix()
-    in_camera = transform_points(camera_from_imu @ mount, tag_points)
-    if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
-        return None
-    predicted = model.project(in_camera)
-    if not np.isfinite(predicted).all():
-        return None
-    rms = np.sqrt(np.mean(np.sum((predicted[None] - corners) ** 2, axis=2), axis=1))
-    return mount, rms
-
-
-def _cross_branch_median_rms(mount, tag_points, cross_observations) -> tuple[float, int]:
-    """计算静态安装分支在跨手多视角观测上的有效中位重投影 RMS。"""
-    from umi.perception.poster.geometry import transform_points
-
-    if not cross_observations:
-        return float('inf'), 0
-    errors = []
-    for observer_pose, owner_pose, obs_T_cam_imu, obs_model, pixels in cross_observations:
-        camera_tag = obs_T_cam_imu @ np.linalg.inv(observer_pose) @ owner_pose @ mount
-        in_camera = transform_points(camera_tag, tag_points)
-        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
+def _mount_seed_consensus(candidates, *, max_rotation_deg: float = 25., max_translation_m: float = .05):
+    """Rank mount hypotheses by distinct exposures agreeing in SE(3) and average each cluster."""
+    rows, matrices = zip(*candidates)
+    matrices = np.stack(matrices)
+    rotations, translations = matrices[:, :3, :3], matrices[:, :3, 3]
+    # trace(R_i.T @ R_j) gives the geodesic rotation distance without a matrix log.
+    rotation_cos = (np.einsum('aij,bij->ab', rotations, rotations) - 1.) / 2.
+    distance = np.linalg.norm(translations[:, None] - translations[None, :], axis=-1)
+    neighbors = (rotation_cos >= np.cos(np.deg2rad(max_rotation_deg))) & (distance <= max_translation_m)
+    rows = np.asarray(rows)
+    votes = np.array([len(np.unique(rows[near])) for near in neighbors], dtype=int)
+    seeds = []
+    chosen_indices = []
+    for index in np.argsort(-votes, kind='stable'):
+        if any(rotation_cos[index, prev] >= np.cos(np.deg2rad(5.))
+               and distance[index, prev] <= .02 for prev in chosen_indices):
             continue
-        predicted = obs_model.project(in_camera)
-        if not np.isfinite(predicted).all():
-            continue
-        errors.append(float(np.sqrt(np.mean(np.sum((predicted - pixels) ** 2, axis=1)))))
-    if not errors:
-        return float('inf'), 0
-    return float(np.median(errors)), len(errors)
+        chosen_indices.append(index)
+        near = np.flatnonzero(neighbors[index])
+        # Keep one best-matching candidate per exposure before averaging in SE(3).
+        by_row = {}
+        for item_idx in near:
+            row_id = int(rows[item_idx])
+            score = (1. - float(rotation_cos[index, item_idx])) + float(distance[index, item_idx])
+            if row_id not in by_row or score < by_row[row_id][0]:
+                by_row[row_id] = (score, item_idx)
+        cluster_idx = np.array([entry[1] for entry in by_row.values()], dtype=int)
+        averaged = np.eye(4, dtype=float)
+        averaged[:3, :3] = Rotation.from_matrix(rotations[cluster_idx]).mean().as_matrix()
+        averaged[:3, 3] = np.median(translations[cluster_idx], axis=0)
+        seeds.append((averaged, int(votes[index]), np.array(sorted(by_row), dtype=int)))
+        if len(seeds) == 3:
+            break
+    return seeds
 
 
-def estimate_static_tag_extrinsic(corners, camera_from_imu, model, size_m, *,
-                                  maximum_rms_px=5., maximum_cull_fraction=.15,
-                                  minimum_frames=3, cross_observations=()):
-    """Fit one rigid mount to all self observations; never average world poses.
+def estimate_cross_tag_extrinsic(
+        cross_observations, size_m: float, *, poster_parameters=None, maximum_rms_px: float = 5.,
+        maximum_cull_fraction: float = .15, minimum_frames: int = 5,
+        cross_sigma_px: float | None = None) -> tuple[np.ndarray, dict]:
+    """Fit a single owner-IMU mount seed using cross sightings with two poster-anchored seed poses.
 
-    PnP chooses deterministic planar branch seeds only; each branch is refined
-    against all self pixels with positive-depth checks, and planar ambiguity can
-    be broken by cross-hand observations when available.
+    Fixed pre-BA poster seed poses have centimetre-level jitter that amplifies at close gripper
+    range. We therefore validate physical rigidity via SE(3) consensus clustering across viewpoints
+    and refine with Huber-weighted KB4 reprojection under the cross-camera noise scale, leaving
+    final millimetre-level convergence to the joint factor graph.
     """
-    from umi.perception.poster.geometry import transform_points
-    from umi.reconstruction.estimation.poster_factors import base_tag_corners_m
+    count = len(cross_observations)
+    if count < minimum_frames:
+        raise ValueError(f'跨手锚点观测时刻不足（仅有 {count} 个，要求 {minimum_frames} 个）')
 
-    corners = np.asarray(corners, dtype=float)
-    if (corners.ndim != 3 or corners.shape[1:] != (4, 2)
-            or len(corners) < minimum_frames or not np.isfinite(corners).all()):
-        raise ValueError('base tag 自身观测数量不足或四角点无效')
     tag_points = base_tag_corners_m(float(size_m))
-    cam_inv = np.linalg.inv(camera_from_imu)
-
-    raw_seeds = []
-    try:
-        for _, camera_tag in solve_frame_candidates(tag_points, np.median(corners, axis=0), model):
-            raw_seeds.append(cam_inv @ camera_tag)
-    except ValueError:
-        sample_indices = np.unique(np.linspace(0, len(corners) - 1, min(16, len(corners))).astype(int))
-        for pixels in corners[sample_indices]:
-            try:
-                for _, camera_tag in solve_frame_candidates(tag_points, pixels, model):
-                    raw_seeds.append(cam_inv @ camera_tag)
-            except ValueError:
-                continue
-
-    unique_seeds = []
-    for candidate in raw_seeds:
-        if not any(Rotation.from_matrix(candidate[:3, :3].T @ kept[:3, :3]).magnitude() <= np.deg2rad(5)
-                   and np.linalg.norm(candidate[:3, 3] - kept[:3, 3]) <= 0.05
-                   for kept in unique_seeds):
-            unique_seeds.append(candidate)
-
-    if not unique_seeds:
-        raise ValueError(f'base tag 没有有效的自身位姿 PnP 候选：原始帧={len(corners)}')
-
-    refined = []
-    for seed_matrix in unique_seeds:
-        solved = _refine_static_mount(seed_matrix, corners, camera_from_imu, model, tag_points,
-                                      maximum_rms_px=maximum_rms_px)
-        if solved is None:
+    twist = np.concatenate((-skew_batch(tag_points), np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
+    camera_from_owner = np.stack([ext @ np.linalg.inv(observer) @ owner
+                                  for observer, owner, ext, _, _, _, _ in cross_observations])
+    observed = np.stack([entry[4] for entry in cross_observations])
+    base_sigma = float(poster_parameters.corners.sigma_px) if poster_parameters is not None else 1.0
+    cross_scale = (1.0 if cross_sigma_px is None else float(cross_sigma_px) / max(base_sigma, 1e-12))
+    candidates, camera_groups = [], {}
+    scale = np.full((count, 4), 1.0 / max(cross_scale, 1e-12), dtype=float)
+    for row, (_, _, _, model, pixels, _, _) in enumerate(cross_observations):
+        camera_groups.setdefault(id(model), (model, []))[1].append(row)
+        if poster_parameters is not None:
+            scale[row] = (base_sigma / corner_sigma_px(pixels, model, poster_parameters)) / max(cross_scale, 1e-12)
+        try:
+            camera_tags = solve_frame_candidates(tag_points, pixels, model)
+        except ValueError:
             continue
-        mount_candidate, rms_candidate = solved
-        if not any(Rotation.from_matrix(mount_candidate[:3, :3].T @ kept_m[:3, :3]).magnitude() <= np.deg2rad(5)
-                   and np.linalg.norm(mount_candidate[:3, 3] - kept_m[:3, 3]) <= 0.05
-                   for kept_m, _ in refined):
-            refined.append((mount_candidate, rms_candidate))
+        owner_from_camera = np.linalg.inv(camera_from_owner[row])
+        candidates.extend((row, owner_from_camera @ camera_tag) for _, camera_tag in camera_tags)
+    if not candidates:
+        raise ValueError('base tag 没有有效的跨手位姿 PnP 候选')
+    camera_groups = [(model, np.asarray(rows)) for model, rows in camera_groups.values()]
 
-    if not refined:
-        raise ValueError('base tag 安装初值未收敛或深度无效')
+    consensus_seeds = _mount_seed_consensus(candidates)
+    required_votes = max(minimum_frames, int(np.ceil(0.5 * count)))
+    best_votes = max((votes for _, votes, _ in consensus_seeds), default=0)
+    if best_votes < required_votes:
+        raise ValueError(f'base tag 跨手锚点位姿缺乏一致 SE(3) 共识：观测={count}，'
+                         f'最大共识={best_votes}，要求={required_votes}')
 
-    refined.sort(key=lambda item: float(np.median(item[1])))
-    if len(refined) == 1:
-        mount, rms = refined[0]
-        disambiguated_by = 'unique_branch'
-    else:
-        best_self = float(np.median(refined[0][1]))
-        second_self = float(np.median(refined[1][1]))
-        if second_self > best_self + 0.1:
-            mount, rms = refined[0]
-            disambiguated_by = 'self_reprojection'
-        elif cross_observations:
-            ambiguous = [item for item in refined if float(np.median(item[1])) <= best_self + 0.1]
-            scored = sorted(
-                ((_cross_branch_median_rms(item[0], tag_points, cross_observations), item) for item in ambiguous),
-                key=lambda row: (row[0][0], float(np.median(row[1][1]))))
-            (best_cross, best_count), (mount, rms) = scored[0]
-            second_cross = scored[1][0][0]
-            separable = (best_count > 0 and np.isfinite(best_cross)
-                         and (not np.isfinite(second_cross)
-                              or best_cross < second_cross * 0.5
-                              or (best_cross + 2.0 < second_cross and best_cross < 50.0)))
-            if not separable:
-                raise ValueError('base tag 自身观测存在无法区分的平面多解')
-            disambiguated_by = 'cross_observations'
+    def project(mount, *, jacobian=False):
+        camera_tags = camera_from_owner @ mount
+        points = tag_points @ camera_tags[:, :3, :3].transpose(0, 2, 1) + camera_tags[:, None, :3, 3]
+        valid = np.isfinite(points).all(axis=(1, 2)) & (points[..., 2] > 1e-3).all(axis=1)
+        residuals = np.full_like(observed, 1e4)
+        jac = np.zeros((count, 4, 2, 6)) if jacobian else None
+        for model, rows in camera_groups:
+            rows = rows[valid[rows]]
+            if not len(rows):
+                continue
+            local_points = points[rows].reshape(-1, 3)
+            prediction = model.project(local_points).reshape(-1, 4, 2)
+            finite = np.isfinite(prediction).all(axis=(1, 2))
+            valid[rows[~finite]] = False
+            rows = rows[finite]
+            residuals[rows] = prediction[finite] - observed[rows]
+            if jacobian and len(rows):
+                projection = model.project_jacobian(points[rows].reshape(-1, 3)).reshape(-1, 4, 2, 3)
+                jac[rows] = projection @ camera_tags[rows, None, :3, :3] @ twist
+        return residuals, valid, jac
+
+    def refine(seed_matrix, keep):
+        seed = gtsam.Pose3(seed_matrix)
+
+        def fun(delta):
+            residuals, _, _ = project(seed.retract(delta).matrix())
+            return (residuals[keep] * scale[keep, :, None]).ravel()
+
+        def jac(delta):
+            _, _, derivatives = project(seed.retract(delta).matrix(), jacobian=True)
+            local = derivatives[keep] * scale[keep, :, None, None]
+            return local.reshape(-1, 6) @ gtsam.Pose3.ExpmapDerivative(delta)
+
+        fit = least_squares(fun, np.zeros(6), jac=jac, loss='huber', f_scale=maximum_rms_px, max_nfev=100)
+        return seed.retract(fit.x).matrix() if fit.success and np.isfinite(fit.x).all() else None
+
+    seed_rms_limit = max(40.0, 8.0 * maximum_rms_px)
+    maximum_removed = int(np.floor(count * maximum_cull_fraction + 1e-12))
+
+    def measure(mount):
+        residuals, valid, _ = project(mount)
+        raw_squared = np.sum(residuals ** 2, axis=-1)
+        whitened_squared = raw_squared * scale ** 2
+        per_obs_whitened = np.sqrt(np.mean(whitened_squared, axis=1))
+        return raw_squared, whitened_squared, valid, per_obs_whitened
+
+    best, best_rank = None, None
+    best_median_rms = float('inf')
+    min_valid = max(minimum_frames, count - maximum_removed)
+    for seed_matrix, votes, cluster_rows in consensus_seeds:
+        if votes < required_votes:
+            continue
+        cluster_mask = np.zeros(count, dtype=bool)
+        cluster_mask[cluster_rows] = True
+        seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs = measure(seed_matrix)
+        seed_med = float(np.median(seed_per_obs[seed_valid])) if int(seed_valid.sum()) >= minimum_frames else float('inf')
+        # Only run fixed-pose LM refinement when the consensus seed already projects
+        # cleanly (e.g. tight poster seeds). With noisy pre-BA seeds, fixed-pose LM
+        # would push T_imu_base_tag into empty space to absorb inter-arm seed error.
+        mount = refine(seed_matrix, cluster_mask) if seed_med <= 2. * maximum_rms_px else None
+        if mount is not None:
+            rot_drift = Rotation.from_matrix(seed_matrix[:3, :3].T @ mount[:3, :3]).magnitude()
+            trans_drift = float(np.linalg.norm(mount[:3, 3] - seed_matrix[:3, 3]))
+            raw_squared, whitened_squared, valid, per_obs_whitened = measure(mount)
+            refined_med = float(np.median(per_obs_whitened[valid])) if int(valid.sum()) >= min_valid else float('inf')
+            if not (rot_drift <= np.deg2rad(15.0) and trans_drift <= 0.03
+                    and int(valid.sum()) >= min_valid and refined_med <= seed_med + 1e-6):
+                mount = seed_matrix
+                raw_squared, whitened_squared, valid, per_obs_whitened = (
+                    seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs)
         else:
-            raise ValueError('base tag 自身观测存在无法区分的平面多解')
-
-    in_camera = transform_points(camera_from_imu @ mount, tag_points)
-    if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= 1e-3):
-        raise ValueError('base tag 安装外参在自身相机下存在非正深度')
-
-    rejected = int(np.count_nonzero(rms > maximum_rms_px))
-    budget = int(np.floor(len(rms) * maximum_cull_fraction + 1e-12))
-    if rejected > budget or len(rms) - rejected < minimum_frames:
-        raise ValueError(
-            f'base tag 自身观测不符合刚性安装或残差超预算：观测帧={len(rms)}，'
-            f'超阈值帧={rejected}，允许={budget}，阈值={maximum_rms_px:.3f}px，'
-            f'RMS中位数={np.median(rms):.3f}px，RMS最大值={np.max(rms):.3f}px')
-    return mount, dict(observations=len(corners), pnp_candidates=len(refined),
-                       per_observation_rms_px=rms.tolist(),
-                       disambiguated_by=disambiguated_by,
-                       seed_only=True, observations_discarded=0)
+            mount = seed_matrix
+            raw_squared, whitened_squared, valid, per_obs_whitened = (
+                seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs)
+        if int(valid.sum()) < min_valid:
+            continue
+        median_rms = float(np.median(per_obs_whitened[valid]))
+        best_median_rms = min(best_median_rms, median_rms)
+        if not np.isfinite(median_rms) or median_rms > seed_rms_limit:
+            continue
+        inliers = valid & (per_obs_whitened <= max(2. * maximum_rms_px, 2. * median_rms))
+        if int(inliers.sum()) < minimum_frames:
+            inliers = valid
+        rank = (-votes, median_rms)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best = mount, dict(
+                status='fitted', prior_source='cross_observation_seed', observations=count,
+                consensus_votes=votes, retained_observations=int(inliers.sum()),
+                reprojection_rms_px=float(np.sqrt(np.mean(raw_squared[inliers]))),
+                whitened_reprojection_rms_px=float(np.sqrt(np.mean(whitened_squared[inliers]))),
+                median_whitened_rms_px=median_rms)
+    if best is None:
+        residual_detail = (f'，最佳候选等效 RMS 中位数={best_median_rms:.2f}px'
+                           if np.isfinite(best_median_rms) else '')
+        raise ValueError(f'base tag 跨手安装拟合未通过共识或种子重投影门限：观测={count}，'
+                         f'最大共识={best_votes}，允许种子中位阈值={seed_rms_limit:.1f}px{residual_detail}')
+    return best
 
 
 class InertialAlignmentLimitError(PosterInitializationQualityError):

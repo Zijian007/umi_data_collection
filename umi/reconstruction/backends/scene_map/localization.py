@@ -62,13 +62,27 @@ def _compute_localization(recording, lens, map_archive, map_index, *, cache_dir:
     return observations
 
 
+def _localization_camera_identity(camera, lens: str) -> dict:
+    """Restrict ORB localization cache identity to optical assets that actually affect visual SLAM,
+    so installing or updating base_tag / TCP extrinsics never invalidates cached ORB localizations."""
+    full = camera.trajectory_identity()
+    if not isinstance(full, dict) or not isinstance(full.get('assets'), dict):
+        return full
+    irrelevant = {'base_tag', 'base_tag_extrinsic', 'tcp'}
+    if lens == 'front':
+        irrelevant.add('rear')
+    filtered_assets = {k: v for k, v in full['assets'].items() if k not in irrelevant}
+    return dict(full, assets=filtered_assets)
+
+
 def localize_with_cache(inputs, arm, recording, lens, map_archive, map_index, map_manifest,
                         *, diagnostic_path=None, localize_fn=None):
     """按输入与策略哈希复用或重算单镜头在固定地图上的定位结果。"""
     localization_parameters = inputs.options.localization.reverse_fill
     metric_scale = map_manifest['maps'][inputs.roles[arm][lens]]['placement']['scale']
+    scoped_cam = _localization_camera_identity(recording.camera, lens)
     identity = dict(recording=inputs.recording_hashes[arm], lens=lens,
-        camera=recording.camera.trajectory_identity(), map_version=map_manifest['version'], index=map_index,
+        camera=scoped_cam, map_version=map_manifest['version'], index=map_index,
         video=asdict(inputs.parameters.recording.video), orb=asdict(inputs.parameters.shared.orb),
         policy=relocalization.policy(localization_parameters), metric_scale=metric_scale)
     if localization_parameters.enabled:
@@ -79,6 +93,16 @@ def localize_with_cache(inputs, arm, recording, lens, map_archive, map_index, ma
     cache_dir = inputs.localization_cache / key
     cache_audit = inputs.cache_audit
     observations = _restore_localization(cache_dir, key, cache_audit)
+    if observations is None:
+        legacy_cam = recording.camera.trajectory_identity()
+        if legacy_cam != scoped_cam:
+            legacy_identity = dict(identity, camera=legacy_cam)
+            legacy_key = artifact_identity.canonical_hash(legacy_identity)[:20]
+            legacy_dir = inputs.localization_cache / legacy_key
+            if ready_assets(legacy_dir) is not None:
+                observations = _restore_localization(legacy_dir, legacy_key, cache_audit)
+                if observations is not None:
+                    cache_dir = legacy_dir
     if observations is None:
         observations = _compute_localization(recording, lens, map_archive, map_index,
             cache_dir=cache_dir, key=key, metric_scale=metric_scale,

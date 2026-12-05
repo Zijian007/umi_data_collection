@@ -24,6 +24,8 @@ from collection_defaults_fakes import defaults_document, patched_defaults
 from registry_fakes import legacy_bundle
 from trajectory_fakes import fusion_output
 
+from registry_fakes import SAMPLE_CAMERA_JSON
+
 from umi.viewer import cache
 from umi.viewer import maps
 from umi.viewer import server
@@ -116,6 +118,13 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 reconstruction_config.load_reconstruction(self.overlay(text), trajectory_only=True)
         for text in ["checks:\n  scale_warn: 0.2", "checks:\n  ate_warn_mm: 31",
+                     "checks:\n  cross_lens_axial_baseline_min_mm: 35.0",
+                     "checks:\n  cross_lens_optical_tilt_max_deg: 3.0",
+                     "checks:\n  cross_lens_time_offset_diff_max_ms: 4.0",
+                     "intrinsics_selection:\n  min_tags: 3",
+                     "intrinsics_selection:\n  center_radius: 0.8\n  outer_radius: 0.7",
+                     "camera_imu_selection:\n  min_tags: 2",
+                     "camera_imu_selection:\n  coarse_toff_min_corr: 1.0",
                      "gravity:\n  distinct_direction_cosine: 1", "board:\n  minimum_bearing_z: 2",
                      "board:\n  minimum_pnp_tags: 2", "gravity:\n  minimum_window_span_fraction: 1.1"]:
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -243,7 +252,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_slam_generation_uses_both_measurement_and_algorithm_config(self):
         p = reconstruction_config.load_reconstruction(self.overlay("shared:\n  orb:\n    features: 777\n    initial_fast: 21"))
-        camera = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
+        camera = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
         yaml = orb_settings.slam_settings_text(camera, p)
         self.assertIn('ORBextractor.nFeatures: 777', yaml)
         self.assertIn('ORBextractor.iniThFAST: 21', yaml)
@@ -255,7 +264,7 @@ class ConfigTests(unittest.TestCase):
 
         from umi.core.frame import scale_intrinsics
 
-        camera = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
+        camera = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
         for rear in (False, True):
             baseline = cv2.FileStorage(orb_settings.slam_settings_text(
                 camera, reconstruction_config.load_reconstruction(), rear=rear), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
@@ -296,7 +305,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_child_physical_check_uses_explicit_values_without_reloading_defaults(self):
         from umi.calibration import imu_physical_check as physical
-        argv = ['--calib', str(calibration_assets.SAMPLE_CAMERA_JSON), '--euroc', str(self.root/'dataset'),
+        argv = ['--calib', str(SAMPLE_CAMERA_JSON), '--euroc', str(self.root/'dataset'),
                 '--out', str(self.root/'check'), '--window-s', '.7', '--gyro-max-dps', '3',
                 '--acc-std-max', '.06', '--min-window-samples', '25', '--gravity', '9.81',
                 '--distinct-dir-cos', '.9', '--min-window-span-fraction', '.85']
@@ -328,7 +337,7 @@ class ConfigTests(unittest.TestCase):
         bundle = legacy_bundle(self.root / 'bundle')
         description = calibration_assets.describe(bundle, 'user')
         self.assertEqual(description['bundle_schema_version'], 2)
-        self.assertEqual(description['measurement'], calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON))
+        self.assertEqual(description['measurement'], calibration_assets.read_basalt(SAMPLE_CAMERA_JSON))
         camera = bundle / 'calibration_r1440.json'
         camera.write_text(camera.read_text()+' ')
         with self.assertRaises(calibration_assets.CalibrationError):
@@ -467,7 +476,7 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['pose_target'], 'g2_flange')
-        self.assertIsNone(export_defaults.values['image_size'])
+        self.assertEqual(export_defaults.values['image_size'], 384)
         overridden_export = settings.load('export', environment={'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'})
         self.assertEqual(overridden_export.values['python'], '/opt/lerobot/bin/python')
         self.assertEqual(overridden_export.origins['python'], 'environment:UMI_EXPORT_PYTHON')

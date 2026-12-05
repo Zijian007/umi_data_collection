@@ -15,6 +15,7 @@ class SegmentPaths:
     b: Path
     c: Path
     d: Path
+    e: tuple[Path, Path] | None = None
 
     def items(self) -> Iterator[tuple[str, Path]]:
         return zip('ABCD', (self.a, self.b, self.c, self.d))
@@ -27,7 +28,6 @@ class CalibrationRequest:
     output: Path | None
     tag_size_mm: float
     cores: str | None = None
-    keep_work: bool = False
     force: bool = False
     install: bool = False
     config: Path | None = None
@@ -51,11 +51,11 @@ class VerificationRequest:
     output: Path | None
     tag_size_mm: float
     cores: str | None = None
-    keep_work: bool = False
     force: bool = False
     config: Path | None = None
     dry_run: bool = False
     workers: int | None = None
+    use_gripper_mask: bool = False
 
 
 @dataclass(frozen=True)
@@ -99,16 +99,25 @@ class RunPaths:
     def manifest(self) -> Path:
         return self.output / 'manifest.json'
 
+    @property
+    def base_tag_extrinsic(self) -> Path:
+        return self.output / 'base_tag_extrinsic.json'
+
+    @property
+    def base_tag_report(self) -> Path:
+        return self.output / 'base_tag_report.json'
+
 
 @dataclass(frozen=True)
 class CalibrationInputs:
     recordings: SegmentPaths
     camera_serial: str
     grid: dict
+    base_tag: dict | None = None
 
 
 class Kb4(NamedTuple):
-    """KB4 intrinsics (measured or factory-fitted), in 1440×1440 crop pixels."""
+    """KB4 intrinsics (measured or factory-fitted), in 1920×1920 full half-frame pixels."""
     fx: float
     fy: float
     cx: float
@@ -154,7 +163,6 @@ class GravityResult:
 @dataclass(frozen=True)
 class TrajectoryValidation:
     candidate: dict
-    reference: dict | None = None
 
 
 class Decision(StrEnum):
@@ -183,7 +191,7 @@ class Step(StrEnum):
     FACTORY = 'compare_insv_factory'
     GRAVITY = 'measure_gravity'
     TRAJECTORY = 'validate_trajectory'
-    SAMPLE = 'sample_trajectory'
+    BASE_TAG = 'calibrate_base_tag'
 
     @property
     def label(self):
@@ -191,7 +199,8 @@ class Step(StrEnum):
                 self.PREPARE_VALIDATION: '准备 C 段图像与 IMU', self.PREPARE_GRAVITY: '准备 D 段 IMU',
                 self.INTRINSICS: '内参生成与 A 图像验证', self.CAMERA_IMU: 'B 相机–IMU 标定',
                 self.GRAVITY: 'D 重力诊断', self.TRAJECTORY: 'C 轨迹验证',
-                self.SAMPLE: '样例轨迹对照', self.FACTORY: 'INSV 工厂镜头参数对照'}[self]
+                self.BASE_TAG: 'E 基座标签外参标定',
+                self.FACTORY: 'INSV 工厂镜头参数对照'}[self]
 
 
 ROLE_STEPS = dict(A=Step.PREPARE_INTRINSICS, B=Step.PREPARE_CAMERA_IMU,

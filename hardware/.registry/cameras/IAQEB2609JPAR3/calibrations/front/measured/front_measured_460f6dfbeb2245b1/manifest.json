@@ -1,0 +1,20 @@
+{
+  "version": "front_measured_460f6dfbeb2245b1",
+  "assets": {
+    "bundle/calibration.json": "1e6ce1a3906f9da1aebbd96d554edb0748a6dd0bf201d5972f7d389bd1c1ce78",
+    "bundle/manifest.json": "fb109cb830c1fe6de1dd8b5ac7ef600b2f0461ea628c5998f62c8018db71cf23"
+  },
+  "kind": "umi_camera_calibration",
+  "serial": "IAQEB2609JPAR3",
+  "lens": "front",
+  "intrinsics_source": "measured",
+  "note": "umi-calib install from /mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB2609JPAR3/20261203/dual/calibration_result/front",
+  "summary": {
+    "a_reproj_px": 0.79,
+    "b_reproj_px": 1.005,
+    "toff_ms": 5.161,
+    "c_ate_mm": 3.03,
+    "extrinsics_source": "dual_aprilgrid_joint"
+  },
+  "installed_at": "2026-12-04T17:13:58+08:00"
+}

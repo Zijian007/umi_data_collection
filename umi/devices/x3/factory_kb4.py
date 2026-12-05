@@ -8,7 +8,7 @@ forward-domain, recording-consistency, and independent A-image requirements.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import cv2
 import numpy as np
@@ -16,7 +16,9 @@ from scipy.optimize import least_squares
 
 from umi.devices.x3.factory_geometry import Kb4Model
 
-FIT_VERSION = 1
+FIT_VERSION = 2
+FIT_VIEW_PX = 1920
+FIT_RADIUS_PX = 880.
 FIT_SIDE = 65
 VALIDATION_SIDE = 193
 SENSOR_RADIUS = 960.
@@ -34,11 +36,11 @@ def fit_forward(mei, parameters) -> ForwardFit:
     """Fit and check the common <=85° domain used by calibration and fallback."""
     fitted = fit(mei)
     model = Kb4Model(**fitted['kb4'])
-    pixels = grid(1440, 129, .37)
+    pixels = grid(FIT_VIEW_PX, 129, .37)
     rays = mei.unproject(pixels)
-    domain = (in_disc(pixels, 1440) & np.isfinite(rays).all(axis=1)
+    domain = (in_disc(pixels, FIT_VIEW_PX, radius=FIT_RADIUS_PX) & np.isfinite(rays).all(axis=1)
               & (rays[:, 2] >= np.cos(np.deg2rad(85.))))
-    if np.count_nonzero(domain) < 200 or fitted['views']['1440']['minimum_radial_derivative'] <= 0:
+    if np.count_nonzero(domain) < 200 or fitted['views'][str(FIT_VIEW_PX)]['minimum_radial_derivative'] <= 0:
         raise ValueError('工厂 KB4 缺少单调、有效的前向视野')
     residual = np.linalg.norm(model.project(rays[domain])-pixels[domain], axis=1)
     conversion = {key: value for key, value in stats(residual).items() if key not in ('total', 'invalid')}
@@ -65,20 +67,20 @@ def grid(size, side, phase):
     return np.column_stack((x.ravel(), y.ravel()))
 
 
-def in_disc(pixels, size):
-    return np.linalg.norm(pixels-(size-1)/2, axis=1) <= SENSOR_RADIUS+1e-8
+def in_disc(pixels, size, radius: float = SENSOR_RADIUS):
+    return np.linalg.norm(pixels-(size-1)/2, axis=1) <= radius+1e-8
 
 
-def boundary(size):
+def boundary(size, radius: float = SENSOR_RADIUS):
     axis = np.linspace(0., size-1., 1025)
     zero = np.zeros_like(axis)
     last = zero+size-1
     edges = np.concatenate([np.column_stack(pair) for pair in
                             ((axis, zero), (axis, last), (zero, axis), (last, axis))])
     angle = np.arange(4096)*2*np.pi/4096
-    circle = (size-1)/2 + SENSOR_RADIUS*np.column_stack((np.cos(angle), np.sin(angle)))
+    circle = (size-1)/2 + radius*np.column_stack((np.cos(angle), np.sin(angle)))
     points = np.concatenate((edges, circle))
-    inside = in_disc(points, size) & (points >= 0).all(axis=1) & (points <= size-1).all(axis=1)
+    inside = in_disc(points, size, radius=radius) & (points >= 0).all(axis=1) & (points <= size-1).all(axis=1)
     return np.unique(points[inside], axis=0)
 
 
@@ -103,12 +105,12 @@ def errors(mei, kb4, pixels):
                 roundtrip=np.linalg.norm(kb4.project(recovered)-pixels, axis=1))
 
 
-def validate(mei, kb4, size):
+def validate(mei, kb4, size, *, radius: float = SENSOR_RADIUS):
     """Independent shifted grid, plus separately reported exact boundary probes."""
     all_pixels = grid(size, VALIDATION_SIDE, .37)
-    pixels = all_pixels[in_disc(all_pixels, size)]
+    pixels = all_pixels[in_disc(all_pixels, size, radius=radius)]
     evidence = errors(mei, kb4, pixels)
-    border = boundary(size)
+    border = boundary(size, radius=radius)
     edge_evidence = errors(mei, kb4, border)
     # The 1440 crop is centred in either view. These regions deliberately overlap.
     xy = np.abs(pixels-(size-1)/2)
@@ -160,10 +162,11 @@ def validate(mei, kb4, size):
 
 def fit(mei):
     """Return a diagnostic candidate; success does not grant calibration acceptance."""
-    all_pixels = grid(1440, FIT_SIDE, .5)
-    pixels = all_pixels[in_disc(all_pixels, 1440)]
+    all_pixels = grid(FIT_VIEW_PX, FIT_SIDE, .5)
+    disc_mask = in_disc(all_pixels, FIT_VIEW_PX, radius=FIT_RADIUS_PX)
+    pixels = all_pixels[disc_mask]
     rays = mei.unproject(pixels)
-    valid = np.isfinite(rays).all(axis=1)
+    valid = np.isfinite(rays).all(axis=1) & (rays[:, 2] >= np.cos(np.deg2rad(85.)))
     if valid.sum() < 64:
         raise ValueError('工厂 MEI 有效射线不足，无法拟合 KB4')
     pixels, rays = pixels[valid], rays[valid]
@@ -189,8 +192,8 @@ def fit(mei):
     target_radius = np.sum((pixels-seed[2:4])/seed[:2]*direction, axis=1)
     radial_seed = seed.copy()
     radial_seed[4:] = np.linalg.lstsq(powers, target_radius-theta, rcond=None)[0]
-    lower = [1e-3, 1e-3, -1440., -1440., *([-np.inf]*4)]
-    upper = [1e6, 1e6, 2880., 2880., *([np.inf]*4)]
+    lower = [1e-3, 1e-3, -float(FIT_VIEW_PX), -float(FIT_VIEW_PX), *([-np.inf]*4)]
+    upper = [1e6, 1e6, float(2*FIT_VIEW_PX), float(2*FIT_VIEW_PX), *([np.inf]*4)]
     attempts, solutions = [], []
     for name, start in (('equidistant', seed), ('radial_linear', radial_seed)):
         solved = least_squares(residual, start, jac=jacobian, x_scale='jac', bounds=(lower, upper),
@@ -206,19 +209,25 @@ def fit(mei):
     if not solutions:
         raise ValueError('工厂 MEI → KB4 未收敛到单调、有限的模型')
     _, selected, model = min(solutions, key=lambda item: item[0])
-    views = {'1440': validate(mei, model, 1440)}
-    validation = views['1440']
+    mei_1440 = replace(mei, cx=mei.cx - 240., cy=mei.cy - 240.)
+    views = {
+        '1920': validate(mei, model, 1920, radius=FIT_RADIUS_PX),
+        '1440': validate(mei_1440, model.cropped_view(1440), 1440, radius=FIT_RADIUS_PX),
+    }
+    views['1920']['role'] = 'fitted_full_view'
+    views['1440']['role'] = 'centred_1440_subcrop'
+    validation = views['1920']
     domain_complete = (not validation['invalid_mei']
         and not validation['regions']['all']['degrees']['invalid']
         and not validation['boundary']['degrees']['invalid']
         and validation['minimum_radial_derivative'] > 0)
     return dict(kind='factory_mei_kb4_optical_fit', fit_version=FIT_VERSION,
         status='ok' if domain_complete else 'partial', source='insv_factory_mei',
-        diagnostic_only=True, acceptance='not_evaluated', resolution=[1440, 1440],
-        domain=dict(shape='centred crop intersect nominal sensor disc', sensor_radius_px=SENSOR_RADIUS,
-                    centre_px=[719.5, 719.5], production_mask_verified=False),
+        diagnostic_only=True, acceptance='not_evaluated', resolution=[FIT_VIEW_PX, FIT_VIEW_PX],
+        domain=dict(shape='1920 view intersect valid fisheye disc (<=85 deg)', sensor_radius_px=FIT_RADIUS_PX,
+                    centre_px=[(FIT_VIEW_PX - 1) / 2, (FIT_VIEW_PX - 1) / 2], production_mask_verified=False),
         objective='unweighted pixel L2; all 8 KB4 intrinsics; fixed optical coordinate frame',
         selection='lowest training RMS among converged monotonic starts; validation is held out',
         sampling=dict(fit_side=FIT_SIDE, phase=.5, total=len(all_pixels), used=len(pixels),
-                      outside_nominal_disc=int((~in_disc(all_pixels, 1440)).sum()), invalid_mei=int((~valid).sum())),
+                      outside_nominal_disc=int((~disc_mask).sum()), invalid_mei=int((~valid).sum())),
         attempts=attempts, selected_start=selected, mei=asdict(mei), kb4=asdict(model), views=views)

@@ -24,6 +24,13 @@ def scene_map_input(inputs: TaskInputs):
         parameters=scene.parameters,
         directory=inputs.directory, localization_cache=layout.metadata(episode.root, 'cache/localization'),
         console=inputs.console, cache_audit=inputs.cache_audit,
+        offsets_s=dict(getattr(inputs, 'offsets_s', None) or {}),
+        base_tag_enabled=bool(
+            getattr(scene, 'poster_vio_base_tag_enabled', False)
+            and scene.parameters.backends.scene_map.fusion.base_tag_enabled
+        ),
+        frame_step=scene.parameters.recording.video.frame_step,
+        base_tag_cache=layout.metadata(episode.root, 'cache/base_tags'),
     )
 
 
@@ -61,6 +68,7 @@ def vio_input(inputs: TaskInputs):
         parameters=scene.parameters,
         fusion=scene.parameters.fusion, frame_step=scene.parameters.recording.video.frame_step,
         directory=inputs.directory, base_tag_cache=layout.metadata(episode.root, 'cache/base_tags'),
+        gripper_tag_cache=layout.metadata(episode.root, 'cache'),
         console=inputs.console, parallel_arms=bool(inputs.arm_cpu_sets), cache_audit=inputs.cache_audit,
         poster_pnp_candidates=inputs.poster_pnp_candidates, detections=inputs.detections,
     )

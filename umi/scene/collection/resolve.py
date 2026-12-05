@@ -16,7 +16,7 @@ from umi.config.collection_schema import (
     apply_task_backend,
     normalize_collection,
 )
-from umi.config.parameter_models import ReconstructionParameters, has_reconstruction_path
+from umi.config.parameter_models import ReconstructionParameters
 from umi.config.reconstruction import apply_overlay, load_reconstruction, validate_fusion_method
 from umi.core.arms import ARMS, resolve_arms
 from umi.devices import registry
@@ -155,12 +155,11 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
     # 用途开关来自 collection，--expert-config / --backend 覆盖算法与后端参数。
     gap_sources: dict[str, str] = {}
     parameters = load_reconstruction(gap_sources=gap_sources)
-    sources = dict.fromkeys(reconstruction.FRONT_MAP_FIELDS, 'project')
     tag_layout = None
     environment_tags_enabled = False
     if 'tags' in scene_document:
         parameters, tag_layout, environment_tags_enabled = _read_tags(scene_document['tags'], base, parameters)
-    parameters = apply_overrides(parameters, overrides, gap_sources=gap_sources, processing_sources=sources)
+    parameters = apply_overrides(parameters, overrides, gap_sources=gap_sources)
     if parameters.backends.scene_map.poster.tag_fusion_enabled or parameters.backends.scene_map.poster.tag_mapping_enabled:
         if tag_layout is None:
             raise ValueError('启用环境标签需要 collection.yaml 的 scene.tags.layout')
@@ -173,7 +172,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
                   recordings={}, rear_calibrations={}, parameters=parameters,
                   tag_layout=tag_layout, overrides=overrides, parameter_sources=parameter_sources,
                   environment_tags_enabled=environment_tags_enabled,
-                  position_support_gap_sources=gap_sources, processing_option_sources=sources)
+                  position_support_gap_sources=gap_sources)
     scene = apply_backend_options(scene, collection['reconstruction'], source=f'{path}:backend')
     if overrides is not None and overrides.backend is not None:
         if overrides.backend in POSTER_BACKENDS and scene.tag_layout is None:
@@ -264,15 +263,10 @@ class SceneOverrides:
 
 
 def apply_overrides(parameters: ReconstructionParameters, overrides: SceneOverrides | None, *,
-                    gap_sources: dict[str, str] | None = None,
-                    processing_sources: dict[str, str] | None = None) -> ReconstructionParameters:
+                    gap_sources: dict[str, str] | None = None) -> ReconstructionParameters:
     if overrides is None:
         return parameters
-    overlay = overrides.overlay(gap_sources=gap_sources)
-    if processing_sources is not None:
-        updated = [name for name in processing_sources if has_reconstruction_path(overlay, name)]
-        processing_sources.update(dict.fromkeys(updated, 'expert'))
-    return apply_overlay(parameters, overlay)
+    return apply_overlay(parameters, overrides.overlay(gap_sources=gap_sources))
 
 
 def default_audio_sync_enabled(batch_setting: bool | None) -> bool:
@@ -381,6 +375,8 @@ def resolve_task_configuration(root: Path, scene: Scene, batch_arms: tuple[str, 
     mode = scene.reconstruction_mode
     scene = apply_task_backend(scene, collection.get('disabled_poster_switches', ()))
     arms = resolve_arms(declaration, batch_arms)
+    if len(arms) < 2 and 'base_tag' not in (declaration.get('reconstruction') or {}):
+        scene = replace(scene, poster_vio_base_tag_enabled=False)
     synchronization = read_synchronization(declaration.get('synchronization'), arms,
         audio_sync_enabled=collection.get('audio_sync_enabled'),
         audio_sync_algorithm=collection['audio_sync_algorithm'])
@@ -439,5 +435,9 @@ def configuration_identity(batch_root: Path, *, collection: dict | None = None) 
         if not path.is_file():
             return None
         collection = normalize_collection(read_yaml(path))
-    kit = read_yaml(kit_inputs.KITS / validate_name(collection['kit']) / 'kit.yaml')
-    return artifact_identity.canonical_hash(dict(batch=collection, kit=kit))
+    kit_paths = kit_inputs.kit_declaration_paths(collection['kit'])
+    kit = read_yaml(kit_paths[0])
+    payload = dict(batch=collection, kit=kit)
+    if len(kit_paths) > 1:
+        payload['gripper'] = read_yaml(kit_paths[1])
+    return artifact_identity.canonical_hash(payload)

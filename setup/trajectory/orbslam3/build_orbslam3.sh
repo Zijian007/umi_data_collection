@@ -17,6 +17,8 @@
 #      + orbslam3_inprocess_localize.patch（建图结束后单进程缓存特征复用定位）
 #      + orbslam3_pose_prior.patch（固定图重定位时用位姿初值投影匹配）
 #      + orbslam3_gyro_tracking.patch（单目建图时用陀螺仪辅助旋转预测和跟踪验收）
+#      + orbslam3_keypoint_mask.patch（非破坏性关键点级遮罩过滤，消除像素涂黑的伪边缘角点）
+#      + orbslam3_aprilgrid_v2.patch（标定 AprilGrid v2 双格黑边检测与带尺度基线门控初始化）
 #      + x3_mono_slam.cc（纯视觉单目驱动，逐帧写位姿）
 #   产物：<deps>/src/ORB_SLAM3/lib/libORB_SLAM3.so、Examples/Monocular-Inertial/x3_mono_slam、Vocabulary/ORBvoc.txt
 #
@@ -127,10 +129,16 @@ if ! grep -q 'add_executable(umi_stable_check' "$O/CMakeLists.txt"; then
   printf '\nadd_executable(umi_stable_check Examples/Monocular/stable_order_check.cc)\ntarget_link_libraries(umi_stable_check ${PROJECT_NAME})\n' >> "$O/CMakeLists.txt"
 fi
 
+APRILGRID_V2_PATCH="$HERE/orbslam3_aprilgrid_v2.patch"
+APRILGRID_V2_APPLIED=0
+if git -C "$O" apply --reverse --check "$APRILGRID_V2_PATCH" 2>/dev/null; then
+  APRILGRID_V2_APPLIED=1
+fi
+
 # Both forward and legacy optics need a zero distortion vector for rectified tags.
 if git -C "$O" apply --check "$HERE/orbslam3_tag_init.patch" 2>/dev/null; then
   git -C "$O" apply "$HERE/orbslam3_tag_init.patch"
-elif ! git -C "$O" apply --reverse --check "$HERE/orbslam3_tag_init.patch"; then
+elif [ "$APRILGRID_V2_APPLIED" -eq 0 ] && ! git -C "$O" apply --reverse --check "$HERE/orbslam3_tag_init.patch"; then
   echo 'Tag initialization patch conflicts with this source; inspect changes before rebuilding.' >&2
   exit 1
 fi
@@ -138,9 +146,9 @@ fi
 KB4_TARGETS=()
 FORWARD=${UMI_ORB_KB4_FORWARD:-1}
 if [ "$FORWARD" = 1 ]; then
-  if git -C "$O" apply --check "$HERE/orbslam3_kb4_forward.patch"; then
+  if git -C "$O" apply --check "$HERE/orbslam3_kb4_forward.patch" 2>/dev/null; then
     git -C "$O" apply "$HERE/orbslam3_kb4_forward.patch"
-  elif ! git -C "$O" apply --reverse --check "$HERE/orbslam3_kb4_forward.patch"; then
+  elif [ "$APRILGRID_V2_APPLIED" -eq 0 ] && ! git -C "$O" apply --reverse --check "$HERE/orbslam3_kb4_forward.patch"; then
     echo 'KB4 forward patch conflicts with this source; inspect changes before rebuilding.' >&2
     exit 1
   fi
@@ -159,10 +167,16 @@ if ! grep -q 'UMI_KB4_FORWARD_ENABLED' "$O/CMakeLists.txt"; then
   printf '\ntarget_compile_definitions(x3_mono_slam PRIVATE UMI_KB4_FORWARD=$<BOOL:${UMI_KB4_FORWARD_ENABLED}>)\n' >> "$O/CMakeLists.txt"
 fi
 
+KEYPOINT_MASK_PATCH="$HERE/orbslam3_keypoint_mask.patch"
+KEYPOINT_MASK_APPLIED=0
+if [ "$APRILGRID_V2_APPLIED" -eq 1 ] || git -C "$O" apply --reverse --check "$KEYPOINT_MASK_PATCH" 2>/dev/null; then
+  KEYPOINT_MASK_APPLIED=1
+fi
+
 PERFORMANCE_PATCH="$HERE/orbslam3_feature_parallel.patch"
 if git -C "$O" apply --check "$PERFORMANCE_PATCH" 2>/dev/null; then
   git -C "$O" apply "$PERFORMANCE_PATCH"
-elif ! git -C "$O" apply --reverse --check "$PERFORMANCE_PATCH"; then
+elif [ "$KEYPOINT_MASK_APPLIED" -eq 0 ] && ! git -C "$O" apply --reverse --check "$PERFORMANCE_PATCH"; then
   echo 'Feature extraction patch conflicts with this source; inspect changes before rebuilding.' >&2
   exit 1
 fi
@@ -174,7 +188,7 @@ fi
 INPROCESS_PATCH="$HERE/orbslam3_inprocess_localize.patch"
 if git -C "$O" apply --check "$INPROCESS_PATCH" 2>/dev/null; then
   git -C "$O" apply "$INPROCESS_PATCH"
-elif ! git -C "$O" apply --reverse --check "$INPROCESS_PATCH"; then
+elif [ "$KEYPOINT_MASK_APPLIED" -eq 0 ] && ! git -C "$O" apply --reverse --check "$INPROCESS_PATCH"; then
   echo 'In-process localization patch conflicts with this source; inspect changes before rebuilding.' >&2
   exit 1
 fi
@@ -190,9 +204,27 @@ fi
 GYRO_TRACKING_PATCH="$HERE/orbslam3_gyro_tracking.patch"
 if git -C "$O" apply --check "$GYRO_TRACKING_PATCH" 2>/dev/null; then
   git -C "$O" apply "$GYRO_TRACKING_PATCH"
-elif ! git -C "$O" apply --reverse --check "$GYRO_TRACKING_PATCH"; then
+elif [ "$KEYPOINT_MASK_APPLIED" -eq 0 ] && ! git -C "$O" apply --reverse --check "$GYRO_TRACKING_PATCH"; then
   echo 'Gyro-aided mapping patch conflicts with this source; inspect changes before rebuilding.' >&2
   exit 1
+fi
+
+if [ "$KEYPOINT_MASK_APPLIED" -eq 0 ]; then
+  if git -C "$O" apply --check "$KEYPOINT_MASK_PATCH" 2>/dev/null; then
+    git -C "$O" apply "$KEYPOINT_MASK_PATCH"
+  elif ! git -C "$O" apply --reverse --check "$KEYPOINT_MASK_PATCH"; then
+    echo 'Keypoint mask patch conflicts with this source; inspect changes before rebuilding.' >&2
+    exit 1
+  fi
+fi
+
+if [ "$APRILGRID_V2_APPLIED" -eq 0 ]; then
+  if git -C "$O" apply --check "$APRILGRID_V2_PATCH" 2>/dev/null; then
+    git -C "$O" apply "$APRILGRID_V2_PATCH"
+  elif ! git -C "$O" apply --reverse --check "$APRILGRID_V2_PATCH"; then
+    echo 'AprilGrid v2 patch conflicts with this source; inspect changes before rebuilding.' >&2
+    exit 1
+  fi
 fi
 
 if [ ! -f "$O/Thirdparty/DBoW2/lib/libDBoW2.so" ]; then

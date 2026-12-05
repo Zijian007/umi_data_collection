@@ -100,7 +100,11 @@ def seed_states(times, observations, T_cam_imu, parameters: ReconstructionParame
     if 'front' in sampled:
         front_tracked[sampled['front'].indices] = True
     seeds = {}
-    for lens, observations_for_lens in sampled.items():
+    ordered_lenses = [lens for lens in ('front', 'rear') if lens in sampled] + [
+        lens for lens in sampled if lens not in ('front', 'rear')
+    ]
+    for lens in ordered_lenses:
+        observations_for_lens = sampled[lens]
         body = observations_for_lens.T_reference_camera @ T_cam_imu[lens]
         for index, pose in zip(observations_for_lens.indices, body):
             seeds.setdefault(int(index), pose)
@@ -131,16 +135,57 @@ def seed_states(times, observations, T_cam_imu, parameters: ReconstructionParame
     )
 
 
+def thin_visual_observations(
+    observations_for_lens: VisualObservations,
+    period_s: float,
+    maximum_gap_s: float,
+) -> VisualObservations:
+    """Thin temporally correlated per-frame SLAM pose priors while keeping every contiguous run's endpoints."""
+    n = len(observations_for_lens.indices)
+    if period_s <= 0.0 or n <= 2:
+        return observations_for_lens
+    times = observations_for_lens.imu_times_s
+    indices = observations_for_lens.indices
+    runs: list[list[int]] = [[0]]
+    for k in range(1, n):
+        if indices[k] != indices[k - 1] + 1 or (times[k] - times[k - 1]) > maximum_gap_s:
+            runs.append([])
+        runs[-1].append(k)
+    keep: list[int] = []
+    for run in runs:
+        keep.append(run[0])
+        last_t = float(times[run[0]])
+        for k in run[1:-1]:
+            if float(times[k]) - last_t >= period_s - 1e-9:
+                keep.append(k)
+                last_t = float(times[k])
+        if run[-1] != keep[-1]:
+            keep.append(run[-1])
+    sel = np.asarray(keep, dtype=int)
+    return VisualObservations(
+        times[sel],
+        observations_for_lens.T_reference_camera[sel],
+        indices[sel],
+        observations_for_lens.reference_frame,
+    )
+
+
 def add_map_pose_priors(graph, sampled, T_cam_imu, parameters: ReconstructionParameters, *, pose_key_fn=None) -> None:
-    """固定地图的米制位姿先验；噪声与插入顺序保持不变。"""
+    """固定地图的米制位姿先验；支持连续段内按周期节流以消除帧间时间自相关过信。"""
     import gtsam
     from gtsam.symbol_shorthand import X
 
     pose_key_fn = pose_key_fn or X
     front_sigma = parameters.backends.scene_map.fusion.front_position_sigma_m
+    period_s = float(getattr(parameters.backends.scene_map.fusion, 'visual_factor_period_s', 0.0))
+    max_gap_s = float(parameters.backends.scene_map.mapping.alignment.maximum_gap_s)
     map_pose = parameters.shared.visual.map_pose
 
-    for lens, observations_for_lens in sampled.items():
+    ordered_lenses = [lens for lens in ('front', 'rear') if lens in sampled] + [
+        lens for lens in sampled if lens not in ('front', 'rear')
+    ]
+    for lens in ordered_lenses:
+        observations_for_lens = thin_visual_observations(sampled[lens], period_s, max_gap_s)
         position_sigma_m = front_sigma if lens == 'front' else map_pose.rear_position_sigma_m
         visual_noise_model = gtsam.noiseModel.Diagonal.Sigmas(np.r_[np.repeat(np.radians(map_pose.rotation_sigma_deg), 3), np.repeat(position_sigma_m, 3)])
         robust_visual_noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(map_pose.huber), visual_noise_model)

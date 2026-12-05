@@ -41,8 +41,8 @@ from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.errors import ITEM_FAILURES
 from umi.scene.models import SceneExecutionOptions
 
-BACKEND_CHOICES = ('poster_vio', 'poster_independent', 'poster_vio_front_map', 'auto', 'all')
-ALL_BACKENDS = ('poster_vio', 'poster_independent', 'poster_vio_front_map')
+BACKEND_CHOICES = ('poster_vio', 'poster_independent', 'auto', 'all')
+ALL_BACKENDS = ('poster_vio', 'poster_independent')
 _MINIMUM_REFERENCE_FRAMES = 12
 
 
@@ -55,7 +55,6 @@ def build_parser() -> argparse.ArgumentParser:
             '示例：\n'
             '  ./umi-eval.sh VID_20261128_160534_00_005.insv\n'
             '  ./umi-eval.sh VID_20261128_160534_00_005.insv --backend all\n'
-            '  ./umi-eval.sh VID_20261128_160534_00_005.insv --front-map\n'
         ),
     )
     parser.add_argument('video', type=Path, help='双板 X3 3840×1920 INSV 原片（工作镜头看 AprilGrid，环境镜头看海报）')
@@ -66,11 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=['poster_vio'],
         help='待评测后端（可多选或传 all），默认 poster_vio',
     )
-    parser.add_argument('--front-map', action='store_true', help='将待测列表中的 poster_vio 切换为开启前图融合')
     parser.add_argument('--kit', help='指定 hardware/kits/ 下的套件名称；省略时按相机序列号自动匹配')
     parser.add_argument('--arm', choices=ARMS, help='指定使用手（left/right）；省略时按相机序列号自动匹配')
     parser.add_argument('--poster-layout', type=Path, help='环境海报布局 JSON 路径，默认项目海报')
-    parser.add_argument('--tag-size-mm', type=float, default=24.0, help='AprilGrid 单个标签黑框边长（mm），默认 %(default)g')
+    parser.add_argument('--tag-size-mm', type=float, help='AprilGrid 单个标签黑框边长（mm）；省略时读取 config/algorithms/calibration.yaml 的 board.tag_size_mm')
     parser.add_argument('--reference', type=Path, help='已有前镜头 AprilGrid PnP 参考文件（.npz / .jsonl），跳过提取')
     parser.add_argument('--ref-hz', type=float, default=10.0, help='自动提取参考真值的采样频率（Hz），默认 %(default)g')
     parser.add_argument('--align-window-s', type=float, default=5.0, help='前段刚体对齐窗口（秒），默认 %(default)g')
@@ -85,17 +83,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_variants(backends: list[str], front_map: bool) -> tuple[str, ...]:
+def _resolve_variants(backends: list[str]) -> tuple[str, ...]:
     expanded: list[str] = []
     for name in backends:
         if name == 'all':
             expanded.extend(ALL_BACKENDS)
-        elif front_map and name == 'poster_vio':
-            expanded.append('poster_vio_front_map')
         else:
             expanded.append(name)
-    if front_map:
-        expanded = ['poster_vio_front_map' if name == 'poster_vio' else name for name in expanded]
     return tuple(dict.fromkeys(expanded))
 
 
@@ -148,7 +142,7 @@ def _resolve_kit_and_arm(
     chosen_kit, chosen_arm, _ = candidates[0]
     kit_data = collection_kit.read_kit(chosen_kit)
     arm_binding = kit_data['arms'][chosen_arm]
-    front_record = registry.get(serial, calibration=arm_binding['calibration'], allow_retired=True)
+    front_record = registry.get(serial, calibration=arm_binding['calibration'])
     return dict(
         serial=serial,
         kit=chosen_kit,
@@ -240,7 +234,7 @@ def _extract_board_reference(
     cache_path = out_dir / 'board_reference.npz'
     marker_path = out_dir / 'board_reference.json'
     identity = dict(
-        version=1,
+        version=2,
         video_sha256=provenance.file_hash(video),
         front_kb4=list(kb4),
         grid=grid,
@@ -333,12 +327,11 @@ def _prepare_variant_batch(
     variant_dir = out_dir / 'runs' / variant
     batch_dir = variant_dir / 'eval_batch'
     batch_dir.mkdir(parents=True, exist_ok=True)
-    backend_mode = 'poster_vio' if variant == 'poster_vio_front_map' else variant
     collection = dict(
         schema_version=2,
         capture=dict(kit=kit_name, arms=[arm]),
         processing=dict(
-            backend=dict(mode=backend_mode, poster_vio=dict(base_tag=False)),
+            backend=dict(mode=variant, poster_vio=dict(base_tag=False)),
             poster=dict(layout=str(layout_path), detection=True),
         ),
     )
@@ -346,12 +339,8 @@ def _prepare_variant_batch(
     _link_or_copy_recording(video, batch_dir / 'take_001' / arm / video.name)
 
     overrides: SceneOverrides | None = None
-    if variant == 'poster_vio_front_map' or expert_config is not None:
-        overlay = read_yaml(expert_config) if expert_config is not None else {}
-        if variant == 'poster_vio_front_map':
-            overlay = config_loader.merge_dict_trees(
-                overlay, {'backends': {'poster_vio': {'front_map': {'enabled': True}}}}
-            )
+    if expert_config is not None:
+        overlay = read_yaml(expert_config)
         override_path = variant_dir / 'expert_config.yaml'
         write_yaml(override_path, overlay)
         overrides = SceneOverrides.load(override_path)
@@ -461,6 +450,8 @@ def _validate_inputs(args: argparse.Namespace) -> dict:
     video = args.video.expanduser().resolve()
     if not video.is_file():
         raise ValueError(f'找不到录像文件：{video}')
+    if args.tag_size_mm is None:
+        args.tag_size_mm = calibration_inputs.default_tag_size_mm()
     for value, flag in (
         (args.tag_size_mm, '--tag-size-mm'),
         (args.ref_hz, '--ref-hz'),
@@ -489,7 +480,7 @@ def _validate_inputs(args: argparse.Namespace) -> dict:
             raise ValueError(f'找不到专家配置文件：{expert_config}')
         read_yaml(expert_config)
 
-    variants = _resolve_variants(args.backend, args.front_map)
+    variants = _resolve_variants(args.backend)
     serial = registry.read_insv_serial(video)
     selection = _resolve_kit_and_arm(serial, kit_name=args.kit, arm_name=args.arm)
     out_dir = (args.out or (PROJECT_ROOT / 'umi_traj_out' / f'dualboard_eval_{video.stem}')).expanduser().resolve()

@@ -245,7 +245,7 @@ def acceptance_report(valid: np.ndarray, request: TagDistanceRequest) -> dict:
 class TagPoseEstimator:
     def __init__(self, camera: dict, measurement: dict, *, quality: TagPoseQuality) -> None:
         if camera.get('camera_type') != 'kb4' or camera.get('resolution') != [CROP, CROP]:
-            raise ValueError('标签三维间距需要已标定的 1440×1440 KB4 工作镜头参数')
+            raise ValueError(f'标签三维间距需要已标定的 {CROP}×{CROP} KB4 工作镜头参数')
         self.camera_matrix = np.array([[camera['fx'], 0., camera['cx']],
                            [0., camera['fy'], camera['cy']], [0., 0., 1.]])
         self.distortion_coefficients = np.asarray(camera['k'], dtype=float)

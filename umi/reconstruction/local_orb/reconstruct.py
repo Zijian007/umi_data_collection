@@ -19,7 +19,7 @@ from umi.reconstruction.backend_result import FusedTrajectory
 from umi.reconstruction.estimation.models import ReconstructionContext
 from umi.reconstruction.estimation.models import OrbRecordingPaths
 from umi.reconstruction.local_orb import attempts
-from umi.reconstruction.prepare_recording import PreparedRecording
+from umi.reconstruction.prepare_recording import PreparedRecording, lock_measured_rear_rotation
 
 
 class LocalReconstructionFailed(ValueError):
@@ -36,6 +36,7 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
                          progress_console: Console | None = None) -> tuple[FusedTrajectory, dict]:
     """重建已准备的单手录像，并检查输出覆盖原片时间轴。"""
     active = progress_console or attempts.console
+    parameters = lock_measured_rear_rotation(parameters, recording.camera)
     paths = OrbRecordingPaths(directory)
     paths.logs.mkdir(parents=True, exist_ok=True)
     settings = attempts.reconstruction_settings(dict(os.environ), camera_json=recording.camera.files['front'],

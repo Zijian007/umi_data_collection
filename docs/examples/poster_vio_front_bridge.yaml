@@ -1,0 +1,15 @@
+# 示例专家覆盖配置：./umi-scene.sh run scenes/<场景>/<批次> --expert-config docs/examples/poster_vio_front_bridge.yaml
+# 用于调优 poster_vio 盲区工作镜头（front）局部自然特征桥接窗口与夹爪测距验收门槛。
+backends:
+  poster_vio:
+    maximum_position_support_gap_s: 2.0
+    frontend:
+      use_front_natural: false
+      front_natural_fallback: true
+      front_bridge_margin_s: 1.5
+      front_bridge_minimum_gap_s: 0.8
+      front_cauchy_scale: 4.0
+measurements:
+  gripper_tags:
+    minimum_valid_fraction: 0.5
+    maximum_missing_frames: 15

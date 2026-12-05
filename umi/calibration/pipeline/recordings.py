@@ -20,7 +20,7 @@ import numpy as np
 
 from umi.calibration.pipeline import runtime
 from umi.config import operational_settings as settings
-from umi.core.frame import SRC_H, SRC_W, STEP, T0_S, crop_xywh
+from umi.core.frame import CROP, SRC_H, SRC_W, STEP, T0_S, crop_xywh
 from umi.devices.x3 import extraction
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import write_json
@@ -45,7 +45,7 @@ def n_workers(requested: int | None = None) -> int:
 
 def preparation_identity(insv: Path, with_images: bool, lens: str) -> str:
     return artifact_identity.canonical_hash(dict(path=str(insv.resolve()), sha256=artifact_identity.file_hash(insv),
-        images=with_images, lens=lens))
+        images=with_images, lens=lens, crop_px=CROP))
 
 
 def _reuse(out: Path, identity: str) -> bool:

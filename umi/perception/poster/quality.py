@@ -13,6 +13,19 @@ def corner_sigma_px(pixels, model, parameters):
     return np.hypot(corners.sigma_px, corners.sigma_per_radius_px * np.maximum(0., radius / 720. - 1.))
 
 
+def whitened_corner_errors_px(predicted, observed, model, parameters) -> np.ndarray:
+    """按图因子的径向噪声模型换算为图像中心的等效像素误差。"""
+    observed = np.asarray(observed)
+    errors = np.linalg.norm(predicted - observed, axis=-1)
+    sigma = corner_sigma_px(observed, model, parameters)
+    return errors * (parameters.corners.sigma_px / np.maximum(sigma, 1e-12))
+
+
+def whitened_tag_rms_px(predicted, observed, model, parameters) -> tuple[np.ndarray, float]:
+    squared = whitened_corner_errors_px(predicted, observed, model, parameters) ** 2
+    return np.sqrt(np.mean(squared, axis=-1)), float(np.sqrt(np.mean(squared))) if squared.size else 0.0
+
+
 def cull_threshold(parameters):
     """逐标签 RMS 的宽松剔除门槛；整体像素验收仍使用原门槛。"""
     return max(3. * parameters.corners.sigma_px, 2. * parameters.acceptance.maximum_reprojection_rms_px)
@@ -80,7 +93,7 @@ def cumulative_culling_record(stages, selected, frame_ids, tag_ids, times, param
 
 
 def position_support_metrics(bodies, board, camera_from_imu, points, pixels,
-                             model, times, parameters, *, projected=None):
+                             model, times, parameters, *, projected=None, whiten_reprojection=False):
     """固定海报、标定下的局部线性化诊断；不是含标定误差的轨迹协方差。
 
     复用因子 Jacobian 和逐标签 Huber 权重。奇异方向不能用伪逆当作零方差；
@@ -119,6 +132,7 @@ def position_support_metrics(bodies, board, camera_from_imu, points, pixels,
         weighted_jacobians = jacobians_all / sigma[:, :, None] * sqrt_weight[:, None, None]
         weighted_residuals = whitened * sqrt_weight[:, None]
         corner_err2 = np.sum(diff * diff, axis=2)
+        equivalent_err2 = corner_err2 * (parameters.corners.sigma_px / sigma[:, ::2]) ** 2
 
         acceptance = parameters.acceptance
         order = np.argsort(times, kind='mergesort')
@@ -136,12 +150,16 @@ def position_support_metrics(bodies, board, camera_from_imu, points, pixels,
                 position_std = float(np.sqrt(max(0., np.linalg.eigvalsh(covariance[3:, 3:])[-1])))
                 rotation_std = float(np.degrees(np.sqrt(max(0., np.linalg.eigvalsh(covariance[:3, :3])[-1]))))
             rms = float(np.sqrt(np.mean(corner_err2[idx])))
+            gate_rms = float(np.sqrt(np.mean(equivalent_err2[idx]))) if whiten_reprojection else rms
             supported = (rank == 6 and position_std <= acceptance.maximum_position_std_m
                          and rotation_std <= acceptance.maximum_rotation_std_deg
-                         and rms <= acceptance.maximum_reprojection_rms_px)
-            frames.append(dict(video_time_s=float(time), observations=int(length), rank=rank,
-                               position_std_m=position_std, rotation_std_deg=rotation_std,
-                               rms_px=rms, position_supported=bool(supported)))
+                         and gate_rms <= acceptance.maximum_reprojection_rms_px)
+            frame = dict(video_time_s=float(time), observations=int(length), rank=rank,
+                         position_std_m=position_std, rotation_std_deg=rotation_std,
+                         rms_px=rms, position_supported=bool(supported))
+            if whiten_reprojection:
+                frame['whitened_rms_px'] = gate_rms
+            frames.append(frame)
     return dict(model='conditional_linearized_fixed_board_and_calibration',
                 actual_error='not_measured',
                 maximum_position_std_m=parameters.acceptance.maximum_position_std_m,

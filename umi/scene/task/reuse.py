@@ -40,7 +40,6 @@ _VIO_FUSION_FIELDS = frozenset({
     'split_rotation_deg', 'minimum_alignment_pairs', 'position_sigma_m', 'visual_rotation_sigma_deg',
     'lm_iterations',
 })
-_VIO_FRONT_MAP_FUSION_FIELDS = frozenset({'node_stride', 'maximum_relative_scale_std'})
 
 
 def map_input_fields(episode, map_manifest, *, auto_map_attempted=False, requested_map_version=None) -> dict:
@@ -78,7 +77,7 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
     from umi.perception.poster.layout import load as load_tag_board
 
     tag_distance_assets = {arm: dict(sha256=camera.asset_hashes['tag_distance'])
-                 for arm, camera in cameras.items() if 'tag_distance' in camera.files}
+                 for arm, camera in cameras.items() if camera.tag_distance_measurement is not None}
     document = read_yaml(episode.scene.path)
     collection = normalize_collection(document)
     current_configuration = configuration_identity(episode.session.root, collection=collection)
@@ -119,10 +118,7 @@ def _backend_inputs(backend, scene, identity):
     fusion_dict = asdict(options.fusion)
     if backend == 'poster_vio':
         vio_options = options.backends.poster_vio
-        front_map = vio_options.front_map.enabled
         vio_dict = asdict(vio_options)
-        if not front_map:
-            vio_dict['front_map'] = {'enabled': False}
         poster_dict = asdict(options.shared.poster)
         poster_dict.pop('rear_rotation_refinement', None)
         parameters = dict(
@@ -132,10 +128,8 @@ def _backend_inputs(backend, scene, identity):
         )
         if vio_options.culling.maximum_rounds > 0:
             parameters['poster_vio_culling_policy'] = 'single_natural_track_extension_v1'
-        fusion_fields = _VIO_FUSION_FIELDS | _VIO_FRONT_MAP_FUSION_FIELDS if front_map else _VIO_FUSION_FIELDS
-        scoped = dict(video=video_dict, fusion={name: value for name, value in fusion_dict.items() if name in fusion_fields})
-        if front_map:
-            scoped['orb'] = asdict(options.shared.orb)
+        scoped = dict(video=video_dict, fusion={name: value for name, value in fusion_dict.items()
+                                              if name in _VIO_FUSION_FIELDS})
         return dict(parameters=parameters, trajectory=scoped, base_tag=scene.poster_vio_base_tag_enabled)
 
     scoped = dict(
@@ -164,11 +158,20 @@ def _backend_inputs(backend, scene, identity):
             policy=asdict(eff.backends.scene_map.poster),
             shared=asdict(eff.shared.poster),
         )
+    scene_base_tag = bool(getattr(scene, 'poster_vio_base_tag_enabled', False) and scene_map.fusion.base_tag_enabled)
+    if scene_base_tag:
+        poster_shared = asdict(options.shared.poster)
+        poster_shared.pop('rear_rotation_refinement', None)
+        parameters['base_tag'] = dict(
+            vio_base_tag=asdict(options.backends.poster_vio.base_tag),
+            poster=poster_shared,
+        )
     return dict(parameters=parameters, trajectory=scoped, poster_constraint=scene.scene_map_poster_constraint_enabled,
-                tag_detection=scene.scene_map_tag_detection_enabled, edge_trim=scene.scene_map_edge_trim)
+                tag_detection=scene.scene_map_tag_detection_enabled, edge_trim=scene.scene_map_edge_trim,
+                base_tag=scene_base_tag)
 
 
-def result_reuse_identity(episode, identity, backends, *, retry_preparation=False) -> dict:
+def result_reuse_identity(episode, identity, backends) -> dict:
     scene = episode.scene
     common = {name: identity[name] for name in (
         'recordings', 'synchronization_sha256', 'tag_distance', 'environment_tags',
@@ -189,7 +192,7 @@ def result_reuse_identity(episode, identity, backends, *, retry_preparation=Fals
     return dict(version=RESULT_IDENTITY_VERSION, mode=scene.reconstruction_mode,
                 common=common, backends=list(backends),
                 parameters={name: _backend_inputs(name, scene, identity) for name in backends},
-                maps=maps, retry_preparation=retry_preparation)
+                maps=maps)
 
 
 def publication_inputs(resolved: ResolvedInputs, candidate: SelectedCandidate) -> PublicationInputs:
@@ -200,10 +203,7 @@ def publication_inputs(resolved: ResolvedInputs, candidate: SelectedCandidate) -
     if attempt is not None and selected.selection.manifest is not None:
         identity = dict(identity, base_cameras=identity['cameras'], cameras=identity['auto_map_cameras'])
     backends = [item['backend'] for item in candidate.attempts] + [candidate.backend]
-    retry = (candidate.result.evidence.get('front_map_selection', {}).get('retry_preparation', False)
-             or any(item.get('retry_preparation') for item in candidate.attempts))
-    identity = dict(identity, reuse_identity=result_reuse_identity(resolved.episode, identity, backends,
-                                                                  retry_preparation=retry))
+    identity = dict(identity, reuse_identity=result_reuse_identity(resolved.episode, identity, backends))
     is_auto = resolved.episode.scene.reconstruction_mode == 'auto'
     return PublicationInputs(
         selected.task.episode, identity, selected.task.offsets_s, selected.selection,
@@ -252,7 +252,7 @@ def reuse_episode(episode: Episode, input_identity: dict, *, force: bool, identi
             continue
         stored = stored_reuse_identity(old.get('inputs') or {})
         current = identify_previous(old) if identify_previous is not None else input_identity.get('reuse_identity')
-        if not stored or stored.get('retry_preparation') or stored != current:
+        if not stored or stored != current:
             continue
         if 'runtime_overrides' in old:
             try:

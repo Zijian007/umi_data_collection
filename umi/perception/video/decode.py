@@ -99,36 +99,42 @@ class VideoDecode:
             return []
         import av
 
-        with av.open(str(self.video)) as container:
-            for consumer, _, _ in self._consumers:
-                consumer.validate(container.streams.video)
-            stream = container.streams.video[0]
-            configure_decoder(stream)
-            frames = enumerate(container.decode(stream))
-            foreground = [consumer for consumer, _, background in self._consumers if not background]
-            background = [consumer for consumer, _, background in self._consumers if background]
-            threads = _reformat_threads()
-            if foreground and background:
-                foreground_reformatter = av.video.reformatter.VideoReformatter()
-                background_reformatter = av.video.reformatter.VideoReformatter()
-                with ThreadPoolExecutor(max_workers=1) as worker:
-                    pending = deque()
+        try:
+            with av.open(str(self.video)) as container:
+                for consumer, _, _ in self._consumers:
+                    consumer.validate(container.streams.video)
+                stream = container.streams.video[0]
+                configure_decoder(stream)
+                frames = enumerate(container.decode(stream))
+                foreground = [consumer for consumer, _, background in self._consumers if not background]
+                background = [consumer for consumer, _, background in self._consumers if background]
+                threads = _reformat_threads()
+                if foreground and background:
+                    foreground_reformatter = av.video.reformatter.VideoReformatter()
+                    background_reformatter = av.video.reformatter.VideoReformatter()
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        pending = deque()
+                        for index, frame in frames:
+                            if len(pending) == 4:
+                                pending.popleft().result()
+                            pending.append(worker.submit(
+                                _deliver, background, index, frame,
+                                reformatter=background_reformatter, reformat_threads=threads))
+                            _deliver(foreground, index, frame,
+                                     reformatter=foreground_reformatter, reformat_threads=threads)
+                        for future in pending:
+                            future.result()
+                else:
+                    consumers = foreground or background
+                    reformatter = av.video.reformatter.VideoReformatter()
                     for index, frame in frames:
-                        if len(pending) == 4:
-                            pending.popleft().result()
-                        pending.append(worker.submit(
-                            _deliver, background, index, frame,
-                            reformatter=background_reformatter, reformat_threads=threads))
-                        _deliver(foreground, index, frame,
-                                 reformatter=foreground_reformatter, reformat_threads=threads)
-                    for future in pending:
-                        future.result()
-            else:
-                consumers = foreground or background
-                reformatter = av.video.reformatter.VideoReformatter()
-                for index, frame in frames:
-                    _deliver(consumers, index, frame, reformatter=reformatter, reformat_threads=threads)
-        results = [consumer.finish() for consumer, _, _ in self._consumers]
+                        _deliver(consumers, index, frame, reformatter=reformatter, reformat_threads=threads)
+            results = [consumer.finish() for consumer, _, _ in self._consumers]
+        finally:
+            for consumer, _, _ in self._consumers:
+                close = getattr(consumer, 'close', None)
+                if close is not None:
+                    close()
         for (_, save, _), result in zip(self._consumers, results):
             if save is not None:
                 save(result)

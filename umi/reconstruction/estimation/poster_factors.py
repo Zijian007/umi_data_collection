@@ -4,7 +4,7 @@
 1. `add_natural_track_factors()` / `natural_track_error()`：稀疏自然特征点批量重投影因子与解析雅可比。
 2. `add_tag_factors()`：海报角点批量重投影因子，支持可选环境镜头旋转微调。
 3. `add_tag_depth_barrier_factors()` / `depth_barrier_and_jacobians()`：训练帧平滑单侧深度屏障，防穿面且不泄露留出像素。
-4. `add_base_tag_self_factor()` / `add_cross_base_tag_factor()`：基座标签自身安装约束与跨手耦合因子（伴随矩阵搬运）。
+4. `add_cross_base_tag_factor()`：基座标签跨手耦合因子（伴随矩阵搬运）。
 
 注：KB4 模型下优先调用原生 C++ 扩展 `_umi_gtsam_factors`（`setup/trajectory/gtsam/`），缺失时透明回退至本文件 Python `CustomFactor`。
 """
@@ -83,9 +83,19 @@ def _kb4_intrinsics(model):
     return (model.fx, model.fy, model.cx, model.cy, model.k1, model.k2, model.k3, model.k4)
 
 
+def natural_corner_sigma_px(pixels, model, *, sigma_px: float = 1.5, sigma_per_radius_px: float = 0.0) -> np.ndarray:
+    """Radially growing pixel noise for natural landmarks (matches specialist & poster corner_sigma_px)."""
+    pixels = np.asarray(pixels, dtype=float)
+    if not sigma_per_radius_px or not hasattr(model, 'cx') or not hasattr(model, 'cy'):
+        return np.full(len(pixels), float(sigma_px), dtype=float)
+    radius = np.linalg.norm(pixels - [float(model.cx), float(model.cy)], axis=-1)
+    return np.hypot(float(sigma_px), float(sigma_per_radius_px) * np.maximum(0.0, radius / 720.0 - 1.0))
+
+
 def add_natural_track_factors(graph, values, *, pose_key_fn, point_key_fn,
                               T_camera_imu, model, tracks, sigma_px=1.5,
-                              huber=2.0):
+                              huber=2.0, sigma_per_radius_px: float = 0.0,
+                              cauchy: float | None = None):
     """Insert robust reprojection factors for task-local natural tracks.
 
     Each track dictionary contains ``track_id``, ``node_indices``, ``pixels``
@@ -96,6 +106,9 @@ def add_natural_track_factors(graph, values, *, pose_key_fn, point_key_fn,
 
     native = native_factors() if type(model) is Kb4Model else None
     intrinsics = _kb4_intrinsics(model) if native is not None else None
+    m_estimator = (gtsam.noiseModel.mEstimator.Cauchy.Create(float(cauchy))
+                   if cauchy is not None and cauchy > 0.0
+                   else gtsam.noiseModel.mEstimator.Huber.Create(float(huber)))
 
     for track in tracks:
         point_key = point_key_fn(int(track['track_id']))
@@ -107,9 +120,15 @@ def add_natural_track_factors(graph, values, *, pose_key_fn, point_key_fn,
             batch_nodes = nodes[start:start + 4]
             batch_pixels = pixels[start:start + 4]
             pose_keys = [pose_key_fn(int(node)) for node in batch_nodes]
-            noise = gtsam.noiseModel.Robust.Create(
-                gtsam.noiseModel.mEstimator.Huber.Create(float(huber)),
-                gtsam.noiseModel.Isotropic.Sigma(2 * len(batch_nodes), float(sigma_px)))
+            if sigma_per_radius_px > 0.0:
+                sigmas = np.repeat(
+                    natural_corner_sigma_px(batch_pixels, model, sigma_px=sigma_px, sigma_per_radius_px=sigma_per_radius_px),
+                    2,
+                )
+                base_noise = gtsam.noiseModel.Diagonal.Sigmas(sigmas)
+            else:
+                base_noise = gtsam.noiseModel.Isotropic.Sigma(2 * len(batch_nodes), float(sigma_px))
+            noise = gtsam.noiseModel.Robust.Create(m_estimator, base_noise)
 
             if intrinsics is not None:
                 graph.add(native.NaturalTrackFactor(noise, pose_keys + [point_key],
@@ -289,35 +308,12 @@ def base_tag_corners_m(size_m):
 def _base_tag_noise(pixels, model, parameters):
     import gtsam
     sigma = corner_sigma_px(np.asarray(pixels, dtype=float), model, parameters['scene'])
+    scale = float(parameters.get('sigma_scale', 1.0))
+    if scale != 1.0:
+        sigma = sigma * scale
     return gtsam.noiseModel.Robust.Create(
         gtsam.noiseModel.mEstimator.Huber.Create(float(parameters['scene'].corners.huber)),
         gtsam.noiseModel.Diagonal.Sigmas(np.repeat(sigma, 2)))
-
-
-def base_tag_self_error(tag_pose, T_cam_imu, model, pixels, size_m, *,
-                        corners=None, compute_jacobians=True):
-    """Eight corner residuals and the analytic right-Pose3 mount Jacobian."""
-    corners = base_tag_corners_m(size_m) if corners is None else corners
-    in_imu = transform_points(tag_pose.matrix(), corners)
-    in_camera = transform_points(T_cam_imu, in_imu)
-    if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= _MIN_BASE_TAG_DEPTH_M):
-        return (np.zeros(8, dtype=float),
-                np.zeros((8, 6), dtype=float) if compute_jacobians else None)
-    predicted = model.project(in_camera)
-    residual = (predicted - pixels).ravel()
-    if not np.isfinite(residual).all():
-        return (np.zeros(8, dtype=float),
-                np.zeros((8, 6), dtype=float) if compute_jacobians else None)
-    if not compute_jacobians:
-        return residual, None
-    projection = model.project_jacobian(in_camera)
-    if not np.isfinite(projection).all():
-        return np.zeros(8, dtype=float), np.zeros((8, 6), dtype=float)
-    twist = np.concatenate((-skew_batch(corners),
-                            np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
-    jac = np.einsum('nij,jk,nkl->nil', projection,
-                    T_cam_imu[:3, :3] @ tag_pose.rotation().matrix(), twist)
-    return residual, jac.reshape(8, 6)
 
 
 def cross_base_tag_error(observer_pose, owner_pose, tag_pose, T_cam_imu,
@@ -351,75 +347,21 @@ def cross_base_tag_error(observer_pose, owner_pose, tag_pose, T_cam_imu,
     return residual, observer_jac, owner_jac, tag_jac
 
 
-def add_base_tag_self_factor(graph, *, tag_key, T_cam_imu, model, pixels, parameters):
-    """Self sightings measure the mount, never the world trajectory."""
-    import gtsam
-
-    corners = base_tag_corners_m(parameters['size_m'])
-
-    def error(factor, state, jacobians):
-        residual, jac = base_tag_self_error(
-            state.atPose3(tag_key), T_cam_imu, model, pixels, parameters['size_m'],
-            corners=corners, compute_jacobians=jacobians is not None)
-        if jacobians is not None:
-            jacobians[0] = jac
-        return residual
-
-    graph.add(gtsam.CustomFactor(_base_tag_noise(pixels, model, parameters), [tag_key], error))
-
-
-def add_base_tag_self_batch_factor(graph, *, tag_key, T_cam_imu, model, pixels_batch, parameters):
-    """Batch up to several self sightings of one rigid mount into a single CustomFactor."""
-    import gtsam
-
-    pixels_batch = np.asarray(pixels_batch, dtype=float).reshape(-1, 4, 2)
-    count = len(pixels_batch)
-    if count == 0:
-        return
-    if count == 1:
-        add_base_tag_self_factor(graph, tag_key=tag_key, T_cam_imu=T_cam_imu,
-                                 model=model, pixels=pixels_batch[0], parameters=parameters)
-        return
-    corners = base_tag_corners_m(parameters['size_m'])
-    sigmas = np.repeat(corner_sigma_px(pixels_batch.reshape(-1, 2), model, parameters['scene']), 2)
-    noise = gtsam.noiseModel.Robust.Create(
-        gtsam.noiseModel.mEstimator.Huber.Create(float(parameters['scene'].corners.huber)),
-        gtsam.noiseModel.Diagonal.Sigmas(sigmas))
-    twist = np.concatenate((-skew_batch(corners),
-                            np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
-
-    def error(factor, state, jacobians):
-        tag_pose = state.atPose3(tag_key)
-        in_camera = transform_points(T_cam_imu, transform_points(tag_pose.matrix(), corners))
-        if not np.isfinite(in_camera).all() or np.any(in_camera[:, 2] <= _MIN_BASE_TAG_DEPTH_M):
-            if jacobians is not None:
-                jacobians[0] = np.zeros((count * 8, 6), dtype=float)
-            return np.zeros(count * 8, dtype=float)
-        predicted = model.project(in_camera)
-        residuals = (predicted[None] - pixels_batch).ravel()
-        if not np.isfinite(residuals).all():
-            if jacobians is not None:
-                jacobians[0] = np.zeros((count * 8, 6), dtype=float)
-            return np.zeros(count * 8, dtype=float)
-        if jacobians is not None:
-            projection = model.project_jacobian(in_camera)
-            if not np.isfinite(projection).all():
-                jacobians[0] = np.zeros((count * 8, 6), dtype=float)
-                return np.zeros(count * 8, dtype=float)
-            jac_one = np.einsum('nij,jk,nkl->nil', projection,
-                                T_cam_imu[:3, :3] @ tag_pose.rotation().matrix(), twist).reshape(8, 6)
-            jacobians[0] = np.tile(jac_one, (count, 1))
-        return residuals
-
-    graph.add(gtsam.CustomFactor(noise, [tag_key], error))
-
-
 def add_cross_base_tag_factor(graph, *, observer_key, owner_key, tag_key,
                               T_cam_imu, model, pixels, parameters):
     """One coupled factor for two moving IMUs and their rigid owner tag mount."""
     import gtsam
 
     corners = base_tag_corners_m(parameters['size_m'])
+    noise = _base_tag_noise(pixels, model, parameters)
+    native = native_factors() if type(model) is Kb4Model else None
+    native_factor = getattr(native, 'CrossBaseTagFactor', None)
+    if native_factor is not None:
+        graph.add(native_factor(
+            noise, [observer_key, owner_key, tag_key], T_cam_imu,
+            _kb4_intrinsics(model), corners,
+            np.asarray(pixels, dtype=float).reshape(4, 2), _MIN_BASE_TAG_DEPTH_M))
+        return
 
     def error(factor, state, jacobians):
         residual, *derivatives = cross_base_tag_error(
@@ -431,21 +373,7 @@ def add_cross_base_tag_factor(graph, *, observer_key, owner_key, tag_key,
                 jacobians[index] = jac
         return residual
 
-    graph.add(gtsam.CustomFactor(_base_tag_noise(pixels, model, parameters),
-                                [observer_key, owner_key, tag_key], error))
-
-
-def base_tag_self_depth_barrier(tag_pose, T_cam_imu, size_m, *, corners=None, compute_jacobians=True):
-    """Depth-only barrier for a self-observed rigid base tag mount."""
-    corners = base_tag_corners_m(size_m) if corners is None else corners
-    in_camera = transform_points(T_cam_imu @ tag_pose.matrix(), corners)
-    residual, derivative = _depth_barrier(in_camera[:, 2])
-    if not compute_jacobians:
-        return residual, None
-    twist = np.concatenate((-skew_batch(corners), np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
-    z_row = (T_cam_imu[:3, :3] @ tag_pose.rotation().matrix())[2, :]
-    jac = derivative[:, None] * np.einsum('j,njk->nk', z_row, twist)
-    return residual, jac
+    graph.add(gtsam.CustomFactor(noise, [observer_key, owner_key, tag_key], error))
 
 
 def cross_base_tag_depth_barrier(observer_pose, owner_pose, tag_pose, T_cam_imu, size_m, *,
@@ -461,28 +389,17 @@ def cross_base_tag_depth_barrier(observer_pose, owner_pose, tag_pose, T_cam_imu,
     return residual, observer_jac, owner_jac, owner_jac @ tag_pose.AdjointMap()
 
 
-def add_base_tag_self_depth_barrier(graph, *, tag_key, T_cam_imu, size_m):
-    import gtsam
-
-    corners = base_tag_corners_m(size_m)
-    noise = gtsam.noiseModel.Isotropic.Sigma(4, 1.0)
-
-    def error(factor, state, jacobians):
-        residual, jac = base_tag_self_depth_barrier(
-            state.atPose3(tag_key), T_cam_imu, size_m,
-            corners=corners, compute_jacobians=jacobians is not None)
-        if jacobians is not None:
-            jacobians[0] = jac
-        return residual
-
-    graph.add(gtsam.CustomFactor(noise, [tag_key], error))
-
-
 def add_cross_base_tag_depth_barrier(graph, *, observer_key, owner_key, tag_key, T_cam_imu, size_m):
     import gtsam
 
     corners = base_tag_corners_m(size_m)
     noise = gtsam.noiseModel.Isotropic.Sigma(4, 1.0)
+    depth_factor = getattr(native_factors(), 'CrossBaseTagDepthFactor', None)
+    if depth_factor is not None:
+        graph.add(depth_factor(
+            noise, [observer_key, owner_key, tag_key], T_cam_imu, corners,
+            _TAG_DEPTH_BARRIER_Z_MIN_M, _TAG_DEPTH_BARRIER_TAU_M, _TAG_DEPTH_BARRIER_SIGMA_M))
+        return
 
     def error(factor, state, jacobians):
         residual, *derivatives = cross_base_tag_depth_barrier(

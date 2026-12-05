@@ -4,8 +4,8 @@
 1. `_JointGraph.build()`：固定或半自由（倾角释放）挂载共享海报板位姿先验（`_board_pose_prior()`），
    按手调用 `_add_arm()` 加入预积分 IMU 链、海报角点、深度屏障、可选前图、留出先验与自然点因子，
    最后由 `base_tag.add_graph()` 连接跨手刚性基座标签。
-2. 稀疏消元顺序（`_lm_parameters()`）：按 `自然点 p → 按时间交错的手状态 x/v/b → 分隔子 l/t/m/s` 排列，
-   防止过早消去全局海报或安装节点造成稠密团。
+2. 稀疏消元顺序（`_lm_parameters()`）：使用 GTSAM 内置 `METIS` 嵌套剖分，
+   自动在双手惯性链、自然点与跨手 `base_tag` 约束间最小化 Cholesky 填充。
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
-from umi.reconstruction.backends.poster_vio.constraints import front_map
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.observations.selection import select_keyframes
 from umi.reconstruction.backends.poster_vio.models import SolverProgress
@@ -70,6 +69,7 @@ class _JointGraph:
     arms: tuple  # graph-node views of the arms
     base_tag_keys: dict
     base_records: Any
+    clock_offsets: dict[str, float]
 
     @classmethod
     def build(cls, request, arms, board_seed, graph_nodes, board_prior,
@@ -87,7 +87,8 @@ class _JointGraph:
             _add_arm(graph, values, item, arm_index, keys, board_key, inertial_cache=inertial_cache)
         base_tag_keys, base_records = base_tag.add_graph(
             request, arms, graph, values, keys_by_arm, natural_camera)
-        return cls(graph, values, board_key, keys_by_arm, arms, base_tag_keys, base_records)
+        return cls(graph, values, board_key, keys_by_arm, arms, base_tag_keys, base_records,
+                   dict(getattr(request, 'clock_offsets_s', {}) or {}))
 
 
 def _build_arm_inertial(item, keys: InertialGraphKeys):
@@ -130,19 +131,30 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
         factors.add_tag_depth_barrier_factors(
             graph, pose_key=keys.pose, board_key=board_key, base_ext=item.T_cam_imu,
             points=barrier_points, tag_indices=barrier_indices, native=native)
-    if item.front_maps:
-        front_map.add_factors(graph, values, item, arm_index, keys)
     _add_holdout_pose_priors(graph, keys, item)
+    frontend_cfg = item.parameters.backends.poster_vio.frontend
     for camera_name in ('rear', 'front'):
         tracks = tuple(track for track in item.natural_tracks if track.get('camera', 'rear') == camera_name)
         if not tracks:
             continue
         camera = natural_camera(item, camera_name)
-        factors.add_natural_track_factors(
-            graph, values, pose_key_fn=keys.pose,
-            point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
-                _point_key(arm_index, camera_name, track_id),
-            T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks)
+        if camera_name == 'front':
+            cauchy_scale = float(getattr(frontend_cfg, 'front_cauchy_scale', 4.0))
+            factors.add_natural_track_factors(
+                graph, values, pose_key_fn=keys.pose,
+                point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
+                    _point_key(arm_index, camera_name, track_id),
+                T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
+                sigma_px=float(getattr(frontend_cfg, 'front_sigma_px', 2.0)),
+                cauchy=cauchy_scale if cauchy_scale > 0.0 else None,
+                sigma_per_radius_px=poster.corners.sigma_per_radius_px)
+        else:
+            factors.add_natural_track_factors(
+                graph, values, pose_key_fn=keys.pose,
+                point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
+                    _point_key(arm_index, camera_name, track_id),
+                T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
+                sigma_per_radius_px=poster.corners.sigma_per_radius_px)
 
 
 def _lm_parameters(joint: _JointGraph, *, warm, initial_lambda, maximum_iterations):
@@ -163,8 +175,7 @@ def _lm_parameters(joint: _JointGraph, *, warm, initial_lambda, maximum_iteratio
                 value = (warm.atPose3(key) if kind in ('x', 'l', 't', 'm') else warm.atConstantBias(key) if kind == 'b'
                          else warm.atPoint3(key) if kind == 'p' else warm.atVector(key))
                 values.update(key, value)
-    solver.setOrdering(VioKeySpace.elimination_ordering(
-        values, joint.arms, joint.keys_by_arm, joint.board_key, joint.base_tag_keys))
+    solver.setOrderingType('METIS')
     return solver
 
 
@@ -202,7 +213,6 @@ def graph_indices(item):
     # through every warm-started solve, even when observations are removed.
     nodes = [select_keyframes(item.times_s, item.seed_poses, item.parameters),
              item.tag_indices, item.base_tag_indices]
-    nodes += [segment.nodes(item.times_s) for segment in item.front_maps]
     nodes += [np.asarray(track['node_indices']) for track in item.natural_tracks]
     return np.unique(np.concatenate(nodes)).astype(int)
 

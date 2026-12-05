@@ -14,8 +14,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
+import types
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -35,7 +39,9 @@ from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.reconstruction.backends.scene_map import localization as _localization
 from umi.reconstruction.backends.scene_map.diagnostics import save_no_visual_slices, visual_gaps
-from umi.reconstruction.estimation.fixed_map import fusion
+from umi.reconstruction.estimation.fixed_map import base_tag_fusion, fusion
+from umi.reconstruction.estimation.fixed_map.base_tag_fusion import FixedMapArmContext
+from umi.reconstruction.prepare_recording import lock_measured_rear_rotation
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.estimation.fixed_map.poster import FixedMapPosterInputs
 from umi.reconstruction.local_orb import reconstruct as local_orb
@@ -88,6 +94,10 @@ class SceneMapInput:
     localization_cache: Path
     console: Console
     cache_audit: CacheAudit | None = None
+    offsets_s: dict[str, float] = field(default_factory=dict)
+    base_tag_enabled: bool = False
+    frame_step: int = 2
+    base_tag_cache: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +105,7 @@ class ArmSolveResult:
     trajectory: FusedTrajectory
     coordinate_record: dict
     poster_inputs: FixedMapPosterInputs | None
+    fixed_map_context: FixedMapArmContext | None = None
 
 
 def execute_task(
@@ -116,6 +127,26 @@ def execute_task(
     )
     arms = tuple(inputs.recordings)
     solved: dict[str, ArmSolveResult] = {}
+    bg_pool: ThreadPoolExecutor | None = None
+    bg_base_future = None
+
+    if len(arms) > 1 and inputs.base_tag_enabled and inputs.tag_layout is None:
+        specs = base_tag_fusion.base_tag_specifications(inputs.recordings, arms, enabled=True)
+        if specs and all(arm in inputs.videos and Path(inputs.videos[arm]).is_file() for arm in arms):
+            bg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='scene-bt')
+            bg_base_future = bg_pool.submit(
+                base_tag_fusion.detect_scene_base_tags,
+                videos=inputs.videos,
+                arms=arms,
+                base_tag_specs=specs,
+                cache_root=inputs.base_tag_cache or (inputs.directory / 'base_tag_cache'),
+                frame_step=inputs.frame_step,
+                parameters=inputs.parameters,
+                board_ids=(),
+                console=inputs.console,
+                recording_name=inputs.name,
+                cache_audit=inputs.cache_audit,
+            )
 
     def solve(arm: str) -> None:
         snapshot = prepare_detection(arm)
@@ -137,6 +168,8 @@ def execute_task(
             for arm in arms:
                 solve(arm)
     except Exception as error:
+        if bg_pool is not None:
+            bg_pool.shutdown(wait=False, cancel_futures=True)
         # Either arm may finish before its peer fails in detection, localization or fusion.
         if solved and not inputs.options.poster.tag_fusion_enabled and on_partial is not None:
             trajectories = {arm: solved[arm].trajectory for arm in arms if arm in solved}
@@ -145,7 +178,12 @@ def execute_task(
             )
             on_partial(partial, error)
         raise
-    return finish_task(inputs, solved, map_manifest)
+    try:
+        precomputed_bt = bg_base_future.result()[1] if bg_base_future is not None else None
+    finally:
+        if bg_pool is not None:
+            bg_pool.shutdown(wait=True)
+    return finish_task(inputs, solved, map_manifest, precomputed_base_detections=precomputed_bt)
 
 
 def _share_poster(inputs: SceneMapInput) -> bool:
@@ -161,12 +199,15 @@ def solve_arm(inputs: SceneMapInput, arm: str, *, map_dir: Path, map_manifest: d
     arm_coordinate_record = coordinate_record
     console.write(f'{arm_label(arm)} 已有场景地图定位 → 固定场景系融合', recording=inputs.name, step=(2, 3))
     poster_inputs = None
+    fixed_map_context = None
     try:
         solved = reconstruct_arm_in_scene(
             inputs, arm, recording, map_dir, map_manifest, diagnostic_dir=run_dir / arm,
             defer_poster_fusion=_share_poster(inputs),
             poster_detection=snapshot)
-        fusion_result, poster_inputs = solved.trajectory, solved.poster_inputs
+        fusion_result, poster_inputs, fixed_map_context = (
+            solved.trajectory, solved.poster_inputs, solved.fixed_map_context
+        )
     except SceneFusionQualityError as shared_error:
         if not allow_local_fallback or len(inputs.arms) != 1 or len(inputs.recordings) != 1:
             raise
@@ -193,14 +234,54 @@ def solve_arm(inputs: SceneMapInput, arm: str, *, map_dir: Path, map_manifest: d
             ),
         )
 
-    return ArmSolveResult(fusion_result, arm_coordinate_record, poster_inputs)
+    return ArmSolveResult(fusion_result, arm_coordinate_record, poster_inputs, fixed_map_context)
 
 
-def finish_task(inputs: SceneMapInput, solved_arms: dict[str, ArmSolveResult], map_manifest: dict) -> BackendResult:
+def _augment_context_with_poster(
+    ctx: FixedMapArmContext,
+    poster_trajectory: FusedTrajectory,
+) -> FixedMapArmContext:
+    """Preserve environment-poster evidence and inject poster-supported gap poses into observations."""
+    updated_obs = dict(ctx.observations)
+    env_poster = poster_trajectory.evidence.get('environment_poster')
+    if isinstance(env_poster, dict) and env_poster.get('status') == 'fused':
+        support_video_times = np.asarray(env_poster.get('position_support_video_times_s', ()), dtype=float)
+        if len(support_video_times):
+            support_imu_times = support_video_times + ctx.front_offset_ns * 1e-9
+            idx = np.searchsorted(ctx.times, support_imu_times)
+            idx = np.clip(idx, 0, len(ctx.times) - 1)
+            matched = idx[np.abs(ctx.times[idx] - support_imu_times) <= 1e-3]
+            gap_nodes = np.unique(matched[~poster_trajectory.tracked[matched]])
+            if len(gap_nodes) and 'rear' in ctx.T_cam_imu:
+                from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
+
+                cam_key = 'rear_poster'
+                rear_cam_imu = validate_transform(
+                    env_poster.get('T_rear_camera_imu_optimized', ctx.T_cam_imu['rear'])
+                )
+                cam_poses = poster_trajectory.T_reference_imu[gap_nodes] @ np.linalg.inv(rear_cam_imu)
+                updated_obs[cam_key] = VisualObservations(
+                    ctx.times[gap_nodes], cam_poses, gap_nodes, 'scene'
+                )
+                ctx = replace(ctx, T_cam_imu={**ctx.T_cam_imu, cam_key: rear_cam_imu})
+    return replace(ctx, baseline=poster_trajectory, observations=updated_obs)
+
+
+def finish_task(
+    inputs: SceneMapInput,
+    solved_arms: dict[str, ArmSolveResult],
+    map_manifest: dict,
+    *,
+    precomputed_base_detections: dict | None = None,
+) -> BackendResult:
     arms = tuple(inputs.recordings)
     coordinate_record = solved_arms[arms[0]].coordinate_record
     trajectories = {arm: solved_arms[arm].trajectory for arm in arms}
-    if inputs.options.poster.tag_fusion_enabled and coordinate_record.get('scope') != 'local':
+    poster_active = bool(inputs.options.poster.tag_fusion_enabled and coordinate_record.get('scope') != 'local')
+    T_output_board = None
+    to_output = None
+
+    if poster_active:
         if _share_poster(inputs):
             from umi.reconstruction.estimation.fixed_map import poster
 
@@ -231,6 +312,40 @@ def finish_task(inputs: SceneMapInput, solved_arms: dict[str, ArmSolveResult], m
             reconstruction_backend='scene_map',
             T_output_map=to_output.tolist(),
         )
+
+    if (len(arms) > 1 and inputs.base_tag_enabled and coordinate_record.get('scope') != 'local'
+            and all(solved_arms[arm].fixed_map_context is not None for arm in arms)):
+        specs = base_tag_fusion.base_tag_specifications(inputs.recordings, arms, enabled=True)
+        if specs:
+            board_ids = load_board(inputs.tag_layout).ids if inputs.tag_layout is not None else ()
+            if precomputed_base_detections is not None:
+                raw_base_detections = precomputed_base_detections
+            else:
+                _, raw_base_detections = base_tag_fusion.detect_scene_base_tags(
+                    videos=inputs.videos,
+                    arms=arms,
+                    base_tag_specs=specs,
+                    cache_root=inputs.base_tag_cache or (inputs.directory / 'base_tag_cache'),
+                    frame_step=inputs.frame_step,
+                    parameters=inputs.parameters,
+                    board_ids=board_ids,
+                    console=inputs.console,
+                    recording_name=inputs.name,
+                    cache_audit=inputs.cache_audit,
+                )
+            contexts = {
+                arm: _augment_context_with_poster(solved_arms[arm].fixed_map_context, trajectories[arm])
+                for arm in arms
+            }
+            trajectories = base_tag_fusion.fuse_bimanual_with_base_tags(
+                contexts,
+                raw_detections=raw_base_detections,
+                base_tag_specs=specs,
+                offsets_s=inputs.offsets_s,
+                parameters=inputs.parameters,
+            )
+
+    if poster_active and to_output is not None and T_output_board is not None:
         rotated = {}
         for arm, result in trajectories.items():
             evidence = dict(result.evidence)
@@ -288,6 +403,7 @@ class ArmReconstruction:
     trajectory: FusedTrajectory
     # 仅 defer_poster_fusion=True 且本手可做海报融合时提供，由调用方联合求解后替换 trajectory。
     poster_inputs: FixedMapPosterInputs | None = None
+    fixed_map_context: FixedMapArmContext | None = None
 
 
 def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: PreparedRecording,
@@ -303,22 +419,56 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
     PosterInputs，由调用方联合求解。
     """
     camera = recording.camera
+    parameters = lock_measured_rear_rotation(inputs.parameters, camera)
+    lenses = tuple(inputs.roles[arm])
     observations = {}
-    for lens in inputs.roles[arm]:
+
+    def _localize_one(lens: str):
         item = map_manifest['maps'][inputs.roles[arm][lens]]
-        visual = localize_with_cache(inputs, arm, recording, lens, map_dir / item['archive'], item['index'], map_manifest,
-                                 diagnostic_path=diagnostic_dir / f'localization_{lens}.json' if diagnostic_dir else None)
-        observations[lens] = visual.placed(item['placement'], reference_frame='scene')
+        visual = localize_with_cache(
+            inputs, arm, recording, lens, map_dir / item['archive'], item['index'], map_manifest,
+            diagnostic_path=diagnostic_dir / f'localization_{lens}.json' if diagnostic_dir else None,
+        )
+        return lens, visual.placed(item['placement'], reference_frame='scene')
+
+    if (len(lenses) > 1
+            and isinstance(localize_with_cache, types.FunctionType)
+            and (os.cpu_count() or 1) >= 4):
+        if getattr(recording, 'render_lens', None) is not None and callable(getattr(recording, 'lens_video', None)):
+            for lens in lenses:
+                recording.lens_video(lens)
+        with ThreadPoolExecutor(max_workers=len(lenses), thread_name_prefix=f'loc-{arm}') as loc_pool:
+            jobs = [loc_pool.submit(copy_context().run, _localize_one, lens) for lens in lenses]
+            for job in jobs:
+                lens, placed_obs = job.result()
+                observations[lens] = placed_obs
+    else:
+        for lens in lenses:
+            _, observations[lens] = _localize_one(lens)
     T_cam_imu = {lens: np.linalg.inv(imu_from_camera(measured)) for lens, measured in camera.measurements.items()}
     imu_times = video_to_imu_seconds(recording.video_times_s, camera.measurements['front']['cam_time_offset_ns'])
     try:
         baseline = fusion.fuse(imu_times, recording.imu, observations, T_cam_imu,
-                               inputs.parameters.fusion, inputs.parameters.shared.zupt,
-                               inputs.parameters)
+                               parameters.fusion, parameters.shared.zupt, parameters)
         baseline = replace(baseline, evidence=dict(baseline.evidence, frame_provenance=_frame_provenance(
             inputs, arm, observations, imu_times, map_manifest)))
+        front_measured = camera.measurements.get('front')
+        fixed_ctx = (
+            FixedMapArmContext(
+                arm=arm,
+                baseline=baseline,
+                times=imu_times,
+                imu=recording.imu,
+                observations=observations,
+                T_cam_imu=T_cam_imu,
+                front_measured=front_measured,
+                front_offset_ns=int(front_measured['cam_time_offset_ns']),
+            )
+            if front_measured is not None
+            else None
+        )
         if inputs.tag_layout is None:
-            return ArmReconstruction(baseline)
+            return ArmReconstruction(baseline, fixed_map_context=fixed_ctx)
         from umi.reconstruction.estimation.fixed_map import poster
         if poster_detection is None:
             raise ValueError('场景地图后端缺少已准备的海报观测')
@@ -330,15 +480,19 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
                 raise poster.PosterGeometryError('环境海报融合需要 rear 标定')
             return ArmReconstruction(replace(baseline, evidence=dict(baseline.evidence,
                 environment_poster=dict(status='missing_rear_calibration', enabled=False,
-                                        layout=board.record(), actual_error='not_measured'))))
+                                        layout=board.record(), actual_error='not_measured'))),
+                fixed_map_context=fixed_ctx)
         posterior = FixedMapPosterInputs(arm, baseline, imu_times, recording.imu, observations, T_cam_imu,
-                              inputs.parameters.fusion, inputs.parameters.shared.zupt,
-                              inputs.parameters, poster_detection.observations, board,
+                              parameters.fusion, parameters.shared.zupt,
+                              parameters, poster_detection.observations, board,
                               camera.measurements['rear'],
                               front_time_offset_ns=camera.measurements['front']['cam_time_offset_ns'])
         if defer_poster_fusion:
-            return ArmReconstruction(baseline, posterior)
-        return ArmReconstruction(poster.fuse_poster(posterior))
+            return ArmReconstruction(baseline, posterior, fixed_map_context=fixed_ctx)
+        fused_poster = poster.fuse_poster(posterior)
+        if fixed_ctx is not None:
+            fixed_ctx = replace(fixed_ctx, baseline=fused_poster)
+        return ArmReconstruction(fused_poster, fixed_map_context=fixed_ctx)
     except Exception:
         if diagnostic_dir is not None:
             try:

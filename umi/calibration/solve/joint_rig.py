@@ -125,11 +125,14 @@ def motion_noise_report(inertial, measured):
     )
 
 
+_SUBMS_INTERP_SKIP_S = 5e-4
+
+
 def aligned_pairs(dual, offsets):
     """Two exposure times at each source frame. Never extrapolate or bridge a board dropout."""
     t = dual['t']
     dt = (int(offsets['front']) - int(offsets['rear'])) * 1e-9
-    if dt == 0:
+    if abs(dt) <= _SUBMS_INTERP_SKIP_S:
         return np.arange(len(t)), dual['rear'], dual['poses']
     mask = np.ones(len(t), bool)
     for query in (t + dt, t - dt):
@@ -156,6 +159,13 @@ def _seed_registration(F, P):
     return transform(r, np.median(F[:, :3, 3] - P[:, :3, 3] @ r.T, axis=0))
 
 
+def _soft_l1_weighted(values: np.ndarray, scale: float, *, c: float = 2.5) -> np.ndarray:
+    """Apply unit-sigma soft_l1 loss before equalizing block weight by 1/sqrt(N)."""
+    u = np.asarray(values, dtype=float).ravel() / scale
+    robust = u * np.sqrt(2.0 / (np.sqrt(1.0 + (u / c) ** 2) + 1.0))
+    return robust / np.sqrt(u.size)
+
+
 def fit(initial, inertial, front, rear, *, optimize=True):
     """Both B recordings and the optical closure contribute separate residual blocks."""
     if len(front) < 12:
@@ -180,20 +190,34 @@ def fit(initial, inertial, front, rear, *, optimize=True):
         ]
 
     zero = np.zeros(18)
-    # Freeze per-block scales at the measured solution. One recording with more
-    # frames must not implicitly outweigh the other recording or the optical closure.
-    scales = [max(_rms(v), 1e-8) * np.sqrt(v.size) for v in blocks(zero)]
+    # Bounded physical scales keep optical closure sharp even when initial monocular
+    # lever arms are off by 5-10 mm, while preventing divide-by-zero if already exact.
+    initial_blocks = blocks(zero)
+    block_bounds = (
+        (1e-4, None),   # front_gyro_rad_s
+        (1e-4, None),   # front_acc_m_s2
+        (1e-4, None),   # rear_gyro_rad_s
+        (1e-4, None),   # rear_acc_m_s2
+        (5e-4, 3e-3),   # closure_rad
+        (5e-4, 2e-3),   # closure_m
+    )
+    scales = [
+        float(np.clip(_rms(v), lo, hi) if hi is not None else max(_rms(v), lo))
+        for v, (lo, hi) in zip(initial_blocks, block_bounds)
+    ]
 
     def residual(x):
-        return np.concatenate([v.ravel() / s for v, s in zip(blocks(x), scales)])
+        return np.concatenate([_soft_l1_weighted(v, s) for v, s in zip(blocks(x), scales)])
 
     start = 0 if optimize else 12
-    result = least_squares(lambda p: residual(np.r_[zero[:start], p]), zero[start:], x_scale='jac', max_nfev=100)
+    result = least_squares(lambda p: residual(np.r_[zero[:start], p]), zero[start:], x_scale='jac', max_nfev=150)
     if not result.success or not np.isfinite(result.fun).all():
         raise ValueError('联合外参求解未收敛')
     singular = _check_excitation(result.jac, '联合外参')
     solution = np.r_[zero[:start], result.x]
     cams, board = unpack(solution)
+    before = [_rms(v) for v in initial_blocks]
+    after = [_rms(v) for v in blocks(solution)]
     return (
         cams,
         board,
@@ -208,8 +232,13 @@ def fit(initial, inertial, front, rear, *, optimize=True):
                 'closure_rad',
                 'closure_m',
             ],
-            before=[_rms(v) for v in blocks(zero)],
-            after=[_rms(v) for v in blocks(solution)],
+            scales=scales,
+            before=before,
+            after=after,
+            closure_rms_deg_before=float(np.degrees(before[4])),
+            closure_rms_deg_after=float(np.degrees(after[4])),
+            closure_rms_mm_before=float(1000.0 * before[5]),
+            closure_rms_mm_after=float(1000.0 * after[5]),
         ),
     )
 

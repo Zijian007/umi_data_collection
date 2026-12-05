@@ -1,71 +1,57 @@
 # 设备套件
 
-每个套件的 `kit.yaml` 指定左右相机序列号、前后镜头的内参来源和当前安装的夹爪文件，可跨场景复用。仅需手动维护，不需要安装或登记夹爪。
+每个套件的 `kit.yaml` 指定左右相机序列号与前后镜头的内参来源，默认自动继承共享夹爪配置 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)，可跨场景复用。仅需手动维护，不需要安装或登记夹爪。
 
 ```yaml
 arms:
-  left:
-    serial: LEFT_CAMERA_SERIAL
-    intrinsics:
-      front: measured
-      rear: factory
-    gripper:
-      tcp: left_tcp_camera.json
-      tag_distance: ../shared/tag_distance.json
-      base_tag:
-        id: 2
-        size_mm: 10.0
-        dictionary: DICT_4X4_100
   right:
     serial: RIGHT_CAMERA_SERIAL
     intrinsics:
       front: measured
-      rear: factory
-    gripper:
-      tcp: right_tcp_camera.json
-      tag_distance: ../shared/tag_distance.json
-      base_tag:
-        id: 3
-        size_mm: 10.0
-        dictionary: DICT_4X4_100
+      rear: measured
+  left:
+    serial: LEFT_CAMERA_SERIAL
+    intrinsics:
+      front: measured
+      rear: measured
 ```
 
-只保留实际使用的手。工作镜头参数须已按相机序列号登记，kit 只填写来源。夹爪文件路径相对 `kit.yaml`，可引用当前套件目录，也可用 `../shared/` 引用共享资产。
+只保留实际使用的手。工作镜头参数须已按相机序列号登记，kit 只填写来源。所有夹爪共享资产（`tcp_camera.json`、`masks/front_hand_mask.png`、指尖测距 `tag_distance`、基座 `base_tag` 默认规格与左右手 ID）统一维护在 [hardware/grippers/](../grippers/README.md)；如果某个套件或某只手有特例，可在 `kit.yaml` 顶层用 `gripper: ../../grippers/<型号>/gripper.yaml` 切换整套夹爪，或在单手 `arms.<side>.gripper` 下局部覆盖任意字段（支持把可选字段设为 `null` 关闭）。
 
 | 字段 | 要求 |
 |---|---|
-| `gripper.tcp` | 必填；相机与 TCP 的安装变换 JSON，平移单位为米 |
-| `gripper.tag_distance` | 可选；ID 0/1 黑色外框边长 JSON，用于鱼眼三维标签中心间距 |
-| `gripper.mask` | 可选；自定义遮手 PNG，省略时使用硬件通用遮手图（hardware/grippers/masks/front_hand_mask.png） |
-| `gripper.base_tag` | 可选；poster_vio 用于跨相机约束的固定夹爪基座标签，ID 必须在两手间唯一，尺寸单位为 mm |
+| `gripper.tcp` | 必填（默认继承 `hardware/grippers/tcp_camera.json`）；相机与 TCP 的安装变换 JSON，平移单位为米 |
+| `gripper.tag_distance` | 可选（默认继承 `hardware/grippers/gripper.yaml`）；ID 0/1 黑色外框边长与 `close_threshold_mm`，支持内联配置或 `.json` 路径 |
+| `gripper.mask` | 可选（默认继承 `hardware/grippers/masks/front_hand_mask.png`）；自定义遮手 PNG，路径相对 `kit.yaml` |
+| `gripper.base_tag` | 可选（默认继承 `hardware/grippers/gripper.yaml` 的 `size_mm` 与 `ids[arm]`）；poster_vio 用于跨相机约束的固定夹爪基座标签，ID 必须在两手间唯一，尺寸单位为 mm |
 | `intrinsics.front` | 工作镜头来源：`measured`（默认）或 `factory`；选择该设备此来源的当前完整参数 |
 | `intrinsics.rear` | 环境镜头来源：`factory`（默认）或 `measured`；与 front 独立选择 |
 
-base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内，不是文件路径。
-当前只对 poster_vio 的双手任务生效；单手跳过 base tag 检测和安装估计。双手的
-自身和跨相机观测均来自工作镜头 front；仅为在双方共同时间范围内被对方看到的
-标签估计并优化安装外参，该标签至少需要 3 个有效自身观测时刻提供安装初值。
-只看到自己的标签时不拟合安装；只看到对方而对方看不到自身时，无法仅凭 ID 和
-尺寸确定所需安装外参。没有有效跨手观测时不创建安装变量。
+base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（支持可选的 `extrinsic:` 外参路径覆盖）。
+当前只对 poster_vio 的双手任务生效；单手跳过 base tag 检测和安装估计。
+若对应相机已通过标定 E 段或 `./umi-calib.sh base-tag --install` 在 `hardware/.registry` 登记了离线 `base_tag` 外参，且 `tag_id` 与 `size_mm` 与 kit 声明一致，套件解析会自动绑定该外参并在 `poster_vio` 中作为紧先验（±1° / ±2 mm，最大允许修正 5° / 1 cm）直接生效，无需等待自身观测冷启动；若在 kit 中显式填写 `extrinsic: <json路径>`，则优先使用显式文件。
+尚未登记离线外参时回退到在线自校准：双手的自身和跨相机观测均来自工作镜头 front；仅为在双方共同时间范围内被对方看到的标签估计并优化安装外参，该标签至少需要 3 个有效自身观测时刻提供安装初值。只看到自己的标签时不拟合安装；只看到对方而对方看不到自身时，无法仅凭 ID 和尺寸确定所需安装外参。没有有效跨手观测时不创建安装变量。
 
 同一套件的 base tag ID 必须唯一，且不能与场景海报 ID 冲突；默认海报为 12–88，
 示例使用 2/3。已配置测距时也不能占用 0/1。尺寸为黑框实测边长，白边不计。
 安装变换会在任务图内带先验联合细化，修正量和自身/跨相机残差保存在质量证据中。
 参数与验收边界见 [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)。
 
-左右安装几何相同时，可以共同引用 `../shared/tcp_camera.json`；不同时分别填写。TCP 格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
+左右安装几何相同时，默认共享 `hardware/grippers/tcp_camera.json`；不同时在对应手下用 `gripper.tcp` 单独指定。TCP 格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
-需要测量两枚夹爪标签中心的实际距离时，配置 `gripper.tag_distance: ../shared/tag_distance.json`。JSON 格式为 `{"tag_sizes_mm": {"0": 6.0, "1": 6.0}, "close_threshold_mm": 20.0}`；`tag_sizes_mm` 是每枚标签黑色外框实测边长，单位 mm，不包括外侧白边，两枚可以不同；`close_threshold_mm` 是导出 LeRobot 时将 `tag_distance_mm` 判定为闭合（`<= 阈值` → `1.0`，`> 阈值` → `0.0`）的毫米阈值（必须显式填写正数）。`kit_001` 和 `kit_002` 当前按用户给定尺寸使用各 6 mm、默认阈值 20.0 mm；其他套件须填写各自尺寸与阈值。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
+需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 6.0, "1": 6.0}` 与 `close_threshold_mm: 20.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`close_threshold_mm` 是导出 LeRobot 时将 `tag_distance_mm` 判定为闭合（`<= 阈值` → `1.0`，`> 阈值` → `0.0`）的毫米阈值（必须显式填写正数）。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 
-运行使用该相机已选定的工作镜头 KB4 内参，输出 `tag_distance_mm`。尺寸文件随运行快照保存并校验哈希，修改尺寸后重跑会重算三维值、复用原始角点缓存。标签中心间距与夹爪内侧开口区分输出。
+运行使用该相机已选定的工作镜头 KB4 内参，输出 `tag_distance_mm`。配置随运行快照冻结为 `evidence/devices/<序列号>/tag_distance.json` 并校验哈希，修改尺寸后重跑会重算三维值、复用原始角点缓存。标签中心间距与夹爪内侧开口区分输出。
 
 ```text
-hardware/kits/
-├── shared/
+hardware/
+├── grippers/
+│   ├── gripper.yaml
 │   ├── tcp_camera.json
-│   └── tag_distance.json
-└── kit_001/
-    └── kit.yaml
+│   └── masks/front_hand_mask.png
+└── kits/
+    ├── kit_001/kit.yaml
+    └── kit_002/kit.yaml
 ```
 
 批次在 `collection.yaml` 中声明 `kit: kit_001`。每次 `run` 读取当前套件，在开始计算前解析测量并复制到运行目录 `devices/<序列号>/`，结果记录实际文件的哈希。修改文件后重跑即可，历史运行保留自己的副本。配置变更适用于下一次运行，无需编辑 `.pipeline/manifest.yaml`。
@@ -85,7 +71,7 @@ hardware/kits/
 
 rear 工厂推导沿用 front 时差，标记 `NOT_EVALUATED`；它不等于通过 rear A/B/C/D。当前选择存在但损坏、身份或来源不符时直接报错，不会改用推导。只有实际需要环境镜头时才执行原片推导；`shared_front` 不因此增加环境镜头地图定位。
 
-前后镜头分别选来源。正式 factory 标定须使用与其配套的 B。详见[标定指南](../../docs/02-相机与夹爪标定.md#选择实测或工厂内参)。
+前后镜头分别选来源。正式 factory 标定须使用与其配套的 B。详见[标定指南](../../docs/02-相机标定.md#选择实测或工厂内参)。
 
 ## 更新当前参数与历史结果
 
@@ -102,12 +88,12 @@ kit 使用 `intrinsics.front/rear` 选择参数来源，运行时读取各镜头
 ```bash
 ./umi-calib.sh devices
 ./umi-calib.sh devices --kit kit_002
-./umi-calib.sh devices --kit kit_002 --require-rear --json
+./umi-calib.sh devices --kit kit_002 --json
 ./umi-scene.sh run scenes/test_shelf/20261120_002 --show-config
 ```
 
-`devices` 默认展示每个镜头、每种来源的当前参数，不展开历史版本。`--require-rear` 要求已独立验收的 rear，工厂推导不会使该检查通过；普通查询会标明“需原片推导、未独立验收”。JSON 保留实际参数身份供排障。检查只覆盖相机参数和选择，不代表夹爪安装资产或双镜头组合实测已验收。
+`devices` 默认展示每个镜头、每种来源的当前参数，不展开历史版本。按 `kit.yaml` 中配置的镜头来源核对绑定（`rear: measured` 缺少已独立验收资产时直接失败；`rear: factory` 未独立标定时标明“需原片推导、未独立验收”）。JSON 保留实际参数身份供排障。检查只覆盖相机参数和选择，不代表夹爪安装资产或双镜头组合实测已验收。
 
 ## 海报采集
 
-需要独立验收的环境镜头时，按[双镜头标定](../../docs/02-相机与夹爪标定.md#双镜头标定与海报接入)完成 rear 求解与登记，再将 `intrinsics.rear` 设为对应来源。布局填写在 `poster.layout`，任务的海报开关写在批次的 `backend` 下。[场景后端配置](../../docs/03-场景配置与运行.md#选择轨迹估计后端)
+需要独立验收的环境镜头时，按[双镜头标定](../../docs/02-相机标定.md#双镜头标定与海报接入)完成 rear 求解与登记，再将 `intrinsics.rear` 设为对应来源。布局填写在 `poster.layout`，任务的海报开关写在批次的 `backend` 下。[场景后端配置](../../docs/03-场景配置与运行.md#选择轨迹估计后端)

@@ -25,11 +25,13 @@ from registry_fakes import legacy_bundle, write_batch, write_task
 from scipy.spatial.transform import Rotation
 from trajectory_fakes import FakeEngines
 
+from registry_fakes import SAMPLE_CAMERA_JSON
+
 from umi.apps import calib as calib_cli
 from umi.apps import scene as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.calibration import devices as inventory
-from umi.calibration import rear_workflow as rear_calibration
+from umi.calibration.validation import trajectory as calibration_trajectory
 from umi.calibration import result_io
 from umi.calibration import workflow as calibration_workflow
 from umi.calibration.models import (
@@ -253,7 +255,7 @@ class SceneWorkflowTests(unittest.TestCase):
         for arm in ARMS:
             asset_dir = self.source / arm
             asset_dir.mkdir()
-            front = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
+            front = json.loads(SAMPLE_CAMERA_JSON.read_text())
             data = front.get('value0') or front
             data['T_imu_cam'] = [dict(px=0., py=0., pz=0., qx=0., qy=0., qz=0., qw=1.)]
             data['cam_time_offset_ns'] = 0
@@ -1275,19 +1277,19 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertRegex(report, r'场景地图定位 +覆盖 左 [\d.]+%/右 [\d.]+%')
         self.assertNotIn('\x1b', report)
 
-    def test_batch_report_groups_localization_by_published_backend_and_map_selection(self):
+    def test_batch_report_groups_localization_by_published_backend(self):
         summary_module = workflow.batch_summary
         report = summary_module.build_batch_summary(self.batch_root)
         cases = (
-            ('poster_vio', 'without_front_maps', .302, .404, 1.57, 1.60, True),
-            ('poster_vio', 'with_front_maps', .70, .80, .20, .18, True),
-            ('poster_independent', None, 1., 1., 0., .03, True),
-            ('scene_map', None, .10, .10, 9., 9., False),
+            ('poster_vio', .302, .404, 1.57, 1.60, True),
+            ('poster_vio', .70, .80, .20, .18, True),
+            ('poster_independent', 1., 1., 0., .03, True),
+            ('scene_map', .10, .10, 9., 9., False),
         )
         tasks = []
-        for index, (backend, selection, visual, combined, visual_gap, combined_gap, fused) in enumerate(cases, 1):
+        for index, (backend, visual, combined, visual_gap, combined_gap, fused) in enumerate(cases, 1):
             name = f'take_{index:03}'
-            routing = {'front_map_selection': {'selected': selection}} if selection else {}
+            routing = {}
             if backend == 'poster_independent':
                 routing['fallback'] = {'backend': 'poster_vio'}
             metadata = dict(
@@ -1311,7 +1313,7 @@ class SceneWorkflowTests(unittest.TestCase):
         for line in (
             '位置观测覆盖率（含海报）', '最低 40.4%（take_001）',
             '最长位置观测缺口（含海报）', '最大 1.60 秒（take_001）',
-            '自然特征定位覆盖率   中位 30.2%', '自然特征与工作镜头地图定位覆盖率   中位 70.0%',
+            '自然特征定位覆盖率   中位 50.1%',
             '本段 ORB 地图定位覆盖率   中位 100.0%', '最长 ORB 地图定位缺口   中位 0.00 秒',
             '场景地图定位覆盖率   中位 10.0%',
             'take_003 · 成功 · poster_independent（回退） · 有效时长 9.14 秒',
@@ -1435,19 +1437,21 @@ class RegistryVersionTests(unittest.TestCase):
         with self.assertRaisesRegex(registry.RegistryError, '序列号不一致'):
             registry.load_index()
 
-    def test_tampered_assets_and_retired_devices_are_rejected(self):
+    def test_tampered_assets_and_invalid_status_are_rejected(self):
         pinned = registry.pin('CAMERA_A')
         selected = registry.get('CAMERA_A', **pinned)
         Path(selected['json']).write_text('{}')
         with self.assertRaisesRegex(registry.RegistryError, '哈希'):
             registry.get('CAMERA_A', **pinned)
-        registry.retire('CAMERA_A')
         self.assertFalse(inventory.device_inventory()[0]['ok'])
-        with self.assertRaisesRegex(registry.RegistryError, '停用'):
+        stored = registry.load_index()
+        stored['devices']['CAMERA_A']['status'] = 'invalid'
+        registry.save_index(stored)
+        with self.assertRaisesRegex(registry.RegistryError, '状态无效'):
             registry.get('CAMERA_A', **pinned)
 
     def test_rear_calibration_is_versioned_and_owned_by_device(self):
-        rear = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
+        rear = json.loads(SAMPLE_CAMERA_JSON.read_text())
         rear.update(kind='umi_rear_calibration', camera_serial='CAMERA_A', lens='rear', validation=dict(verdict='PASS'))
         source = self.root / 'rear.json'
         write_json(source, rear)
@@ -1701,7 +1705,7 @@ class RearCalibrationTests(unittest.TestCase):
         self.inputs = CalibrationInputs(recordings, self.front.serial, dict(tagCols=6, tagRows=6, tagSize=.024, tagSpacing=.3))
         self.poses = scene_motion()[1]
 
-    def solve_b(self, dataset, grid, a, parameters, context, *, prepared_bag=None):
+    def solve_b(self, dataset, grid, a, parameters, context, *, prepared_bag=None, **_):
         write_json(context.paths.calibration, json.loads(self.front.files['front'].read_text()))
         return CameraImuResult(context.paths.calibration, self.front.measurements['front'], self.metrics())
 
@@ -1715,7 +1719,7 @@ class RearCalibrationTests(unittest.TestCase):
                     board_pose_fraction=1., board_distance_m=[.2, .5])
 
     def prepare(self, video, camera, *args, **kwargs):
-        self.assertEqual(set(camera.measurements), {'front', 'rear'})
+        self.assertEqual(set(camera.measurements), {'rear'})
         self.assertAlmostEqual(args[0].shared.orb.initial_tag.size_m, self.inputs.grid['tagSize'])
         rec = self.fixture.prepared_recordings[video]
         return replace(rec, camera=camera, lens_videos=(LensVideo('rear', rec.lens_videos[0].path, rec.lens_videos[0].settings, None),))
@@ -1727,9 +1731,7 @@ class RearCalibrationTests(unittest.TestCase):
             target.mkdir(parents=True)
         a = IntrinsicsResult(self.front.files['front'], [350., 350., 720., 720., 0., 0., 0., 0.], self.metrics(), self.coverage())
         reference = dict(video_time_s=self.fixture.prepared_recordings[self.video].video_times_s, idx=np.arange(len(self.poses)), p=scale*self.poses[:, :3, 3], n_frames=len(self.poses), reproj_deg_med=[])
-        with patch.object(rear_calibration.registry, 'pin', return_value=self.fixture.device_pins[self.front.serial]), \
-             patch.object(calibration_workflow.inputs, 'prepare_inputs', return_value=self.inputs) as prepare_inputs, \
-             patch.object(rear_calibration.camera_selection, 'select_calibrated_camera', return_value=self.front), \
+        with patch.object(calibration_workflow.inputs, 'prepare_inputs', return_value=self.inputs) as prepare_inputs, \
              patch.object(calibration_workflow.runtime, 'prepare', return_value=True), \
              patch.object(calibration_recordings, 'build', side_effect=dataset) as build, \
              patch.object(calibration_recordings, 'imu_stats', return_value=dict(gyro_norm_p95_rad_s=1.)), \
@@ -1737,7 +1739,7 @@ class RearCalibrationTests(unittest.TestCase):
              patch.object(basalt, 'prepare_bag', return_value=(output/'run/work/camera_imu.bag', dict(elapsed_s=0.))), \
              patch.object(basalt, 'estimate_camera_imu', side_effect=self.solve_b), \
              patch.object(gravity, 'validate_gravity', return_value=GravityResult('REPORT_ONLY', 6, 6, .01)), \
-             patch.object(rear_calibration, 'prepare_recording', side_effect=self.prepare), \
+             patch.object(calibration_trajectory, 'prepare_recording', side_effect=self.prepare), \
              patch.object(board_detection, 'detect_cached', return_value={}), \
              patch.object(calibration_workflow, '_coverage', return_value=self.coverage()), \
              patch.object(board_pnp, 'board_reference', return_value=reference):
@@ -1791,7 +1793,7 @@ class RearCalibrationTests(unittest.TestCase):
              patch.object(calibration_workflow.devices, 'install_bundle') as install_front:
             result, output = self.run_rear(1., install=True)
         self.assertEqual(result['exit_code'], 0)
-        install.assert_called_once_with(output, force=False, camera_serial=self.front.serial)
+        install.assert_called_once_with(output, camera_serial=self.front.serial)
         install_front.assert_not_called()
 
     def test_failed_rear_validation_does_not_install(self):
@@ -1825,7 +1827,7 @@ class RearPixelsTests(unittest.TestCase):
                 calibration_recordings.build(video, root / 'rear', lens='rear')
             front = cv2.imread(str(root / 'front/mav0/cam0/data/1000000000.png'), cv2.IMREAD_GRAYSCALE)
             rear = cv2.imread(str(root / 'rear/mav0/cam0/data/1000000000.png'), cv2.IMREAD_GRAYSCALE)
-            self.assertEqual(front.shape, (1440, 1440))
+            self.assertEqual(front.shape, (1920, 1920))
             self.assertGreater(float(front.mean()), 220.)
             self.assertLess(float(rear.mean()), 30.)
 
@@ -1845,7 +1847,7 @@ class SceneFallbackAdapterTests(unittest.TestCase):
         self.video = self.root / 'prepared-front.mp4'
         self.video.write_bytes(b'prepared video')
         self.camera = self.root / 'frozen-front.json'
-        self.camera.write_bytes(calibration_assets.SAMPLE_CAMERA_JSON.read_bytes())
+        self.camera.write_bytes(SAMPLE_CAMERA_JSON.read_bytes())
         from umi.config.reconstruction import load_reconstruction
 
         configuration = load_reconstruction()
@@ -1854,7 +1856,8 @@ class SceneFallbackAdapterTests(unittest.TestCase):
                                                              environment_tag_detection=False))
         times = np.loadtxt(self.paths.dataset / 'mav0/cam0/data.csv', delimiter=',', usecols=0) / 1e9 - 1
         self.recording = PreparedRecording(
-            SimpleNamespace(files={'front': self.camera, 'mask': selection.DEFAULT_FRONT_MASK}),
+            SimpleNamespace(files={'front': self.camera, 'mask': selection.DEFAULT_FRONT_MASK},
+                            measurements={'rear': {'intrinsics_source': 'measured'}}, factory_rear=None),
             self.paths, LensSettings(self.engines.environment, self.root / 'scene-settings.yaml',
                                      selection.DEFAULT_FRONT_MASK, self.root / 'scene-settings.yaml'),
             configuration, len(times),
@@ -1897,6 +1900,7 @@ class SceneFallbackAdapterTests(unittest.TestCase):
                 self.assertFalse(command.correct_poster_clock)
                 self.assertFalse(command.refine_initialization)
                 decoded = decode_reconstruction(json.loads(command.parameters.read_text()))
+                self.assertFalse(decoded.shared.poster.rear_rotation_refinement.enabled)
                 shared = self.episode.scene.parameters.fusion
                 for field in ('node_stride', 'acc_noise', 'gyro_noise', 'gravity_tolerance_m_s2'):
                     self.assertEqual(getattr(decoded.fusion, field), getattr(shared, field))

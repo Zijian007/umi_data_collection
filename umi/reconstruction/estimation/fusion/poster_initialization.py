@@ -131,52 +131,111 @@ def fit_front_placement(centers, rotations, reference, camera_rotation, lever, p
 
 
 def front_map_placements(aligned, seed, parameters):
-    """Fit one metric placement per ORB map on the locally bracketed common support."""
+    """Fit per-chain metric placements first, then merge scale- and pose-consistent same-map chains."""
     front = aligned.lenses['front']
     times = seed.trajectory.video_times_s
     usable = seed.supported_frames()
-    candidates, placements, groups, gates = {}, {}, {}, []
+    placements, groups, gates_by_chain = {}, {}, {}
+
+    def fit_chains(chain_frames: dict[int, np.ndarray]):
+        ordered_chains = sorted(chain_frames)
+        combined = np.concatenate([chain_frames[c] for c in ordered_chains])
+        centers, rotations = map(np.stack, zip(*(front['obs'][k] for k in combined)))
+        placement, rel_std, angles, errors = fit_front_placement(
+            centers, rotations, seed.trajectory.T_world_imu[combined], front['R_CI'], front['lever'], parameters)
+        local_stats = {}
+        offset = 0
+        for c in ordered_chains:
+            count = len(chain_frames[c])
+            sl = slice(offset, offset + count)
+            offset += count
+            local_stats[c] = (
+                float(np.median(angles[sl])),
+                float(np.sqrt(np.mean(errors[sl] ** 2))),
+            )
+        return placement, rel_std, len(combined), local_stats
+
+    full_candidates: dict[tuple, dict[int, tuple]] = {}
     for i, (start, end) in enumerate(front['chains']):
         frames = np.flatnonzero(usable[start:end + 1]) + start
         map_id = front['mapid'].get(start)
         first_node = start + (-start % parameters.node_stride)
         has_graph_node = first_node <= end or end == len(times) - 1
-        if len(frames) >= 3 and has_graph_node:
-            identity = ('map', map_id) if map_id is not None and parameters.group_scale_ratio > 1 else ('chain', i)
-            candidates.setdefault(identity, {})[i] = frames
-        else:
-            gates.append(dict(lens='front', chain=[start, end], kind='dropped', n_common=len(frames),
-                              why='insufficient_poster_overlap' if has_graph_node else 'no_graph_node'))
-    for by_chain in candidates.values():
-        frames = np.concatenate(list(by_chain.values()))
-        if len(frames) < parameters.minimum_common_frames:
-            gates.extend(dict(lens='front', chain=list(front['chains'][chain]), kind='dropped',
-                              n_common=len(local), why='insufficient_poster_overlap')
-                         for chain, local in by_chain.items())
+        if len(frames) < 3 or not has_graph_node:
+            gates_by_chain[i] = dict(
+                lens='front', chain=[start, end], kind='dropped', n_common=len(frames),
+                why='insufficient_poster_overlap' if has_graph_node else 'no_graph_node')
             continue
-        centers, rotations = map(np.stack, zip(*(front['obs'][k] for k in frames)))
-        placement, rel_std, angles, errors = fit_front_placement(
-            centers, rotations, seed.trajectory.T_world_imu[frames], front['R_CI'], front['lever'], parameters)
-        metric = rel_std is not None and rel_std <= parameters.maximum_relative_scale_std
-        offset, full = 0, []
-        for chain, frames in by_chain.items():
-            local = slice(offset, offset + len(frames))
-            offset += len(frames)
-            angle = float(np.median(angles[local]))
-            rms = float(np.sqrt(np.mean(errors[local]**2)))
-            kind = 'dropped'
-            if angle <= parameters.other_lens_rotation_deg:
-                if metric and rms <= parameters.other_lens_rms_m:
-                    placements[chain] = placement
-                    full.append(chain)
+        placement, rel_std, _, local_stats = fit_chains({i: frames})
+        angle, rms = local_stats[i]
+        enough_frames = len(frames) >= parameters.minimum_common_frames
+        scale_ok = (placement['s'] > 0. and (
+            not enough_frames or (rel_std is not None and rel_std <= parameters.maximum_relative_scale_std)))
+        if angle <= parameters.other_lens_rotation_deg and scale_ok and rms <= parameters.other_lens_rms_m:
+            identity = ('map', map_id) if map_id is not None and parameters.group_scale_ratio > 1 else ('chain', i)
+            full_candidates.setdefault(identity, {})[i] = (frames, placement, rel_std, local_stats)
+        elif not enough_frames:
+            gates_by_chain[i] = dict(
+                lens='front', chain=[start, end], kind='dropped', n_common=len(frames),
+                why='insufficient_poster_overlap')
+        else:
+            kind = 'rot' if angle <= parameters.other_lens_rotation_deg else 'dropped'
+            if kind == 'rot':
+                placements[i] = {'R': placement['R'], 'kind': 'rot'}
+            gates_by_chain[i] = dict(
+                lens='front', chain=[start, end], kind=kind, n_common=len(frames),
+                ls_scale=placement['s'], scale_rel_std=rel_std, ls_rms_mm=1000 * rms, rot_med_deg=angle)
+
+    log_ratio_limit = float(np.log(parameters.group_scale_ratio)) if parameters.group_scale_ratio > 1 else 0.
+    for bucket in full_candidates.values():
+        ordered = sorted(bucket, key=lambda c: (-len(bucket[c][0]), c))
+        clusters: list[tuple[dict[int, np.ndarray], dict, float | None, int, dict[int, tuple[float, float]]]] = []
+        for c in ordered:
+            c_frames, c_placement, c_rel_std, c_stats = bucket[c]
+            merged = False
+            for idx, (cl_frames, _, _, _, _) in enumerate(clusters):
+                leader = max(cl_frames, key=lambda m: (len(cl_frames[m]), -m))
+                leader_scale = bucket[leader][1]['s']
+                if abs(np.log(c_placement['s'] / leader_scale)) >= log_ratio_limit:
+                    continue
+                trial_frames = {**cl_frames, c: c_frames}
+                j_placement, j_rel_std, j_total, j_stats = fit_chains(trial_frames)
+                j_enough = j_total >= parameters.minimum_common_frames
+                j_scale_ok = j_placement['s'] > 0. and (
+                    not j_enough or (j_rel_std is not None and j_rel_std <= parameters.maximum_relative_scale_std))
+                if j_scale_ok and all(
+                    ang <= parameters.other_lens_rotation_deg and r <= parameters.other_lens_rms_m
+                    for ang, r in j_stats.values()
+                ):
+                    clusters[idx] = (trial_frames, j_placement, j_rel_std, j_total, j_stats)
+                    merged = True
+                    break
+            if not merged:
+                clusters.append(({c: c_frames}, c_placement, c_rel_std, len(c_frames), c_stats))
+
+        for cl_frames, cl_placement, cl_rel_std, cl_total, cl_stats in clusters:
+            if cl_total < parameters.minimum_common_frames:
+                for m, m_frames in cl_frames.items():
+                    gates_by_chain[m] = dict(
+                        lens='front', chain=list(front['chains'][m]), kind='dropped',
+                        n_common=len(m_frames), why='insufficient_poster_overlap')
+                continue
+            metric = cl_rel_std is not None and cl_rel_std <= parameters.maximum_relative_scale_std
+            leader = max(cl_frames, key=lambda m: (len(cl_frames[m]), -m))
+            for m, m_frames in sorted(cl_frames.items()):
+                angle, rms = cl_stats[m]
+                if metric:
+                    placements[m] = cl_placement
+                    if m != leader:
+                        groups[m] = leader
                     kind = 'full'
                 else:
-                    placements[chain] = {'R': placement['R'], 'kind': 'rot'}
+                    placements[m] = {'R': cl_placement['R'], 'kind': 'rot'}
                     kind = 'rot'
-            gates.append(dict(lens='front', chain=list(front['chains'][chain]), kind=kind, n_common=len(frames),
-                              ls_scale=placement['s'], scale_rel_std=rel_std, ls_rms_mm=1000 * rms,
-                              rot_med_deg=angle))
-        if full:
-            leader = max(full, key=lambda i: len(by_chain[i]))
-            groups.update({i: leader for i in full if i != leader})
+                gates_by_chain[m] = dict(
+                    lens='front', chain=list(front['chains'][m]), kind=kind, n_common=len(m_frames),
+                    ls_scale=cl_placement['s'], scale_rel_std=cl_rel_std,
+                    ls_rms_mm=1000 * rms, rot_med_deg=angle)
+
+    gates = [gates_by_chain[i] for i in sorted(gates_by_chain)]
     return placements, groups, gates

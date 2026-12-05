@@ -1198,6 +1198,25 @@ class PosterScaleIdentityTests(unittest.TestCase):
             board_path.write_text(json.dumps(doc))
             self.assertNotEqual(map_repository.definition(scene), enabled)
 
+            # Installing or updating base_tag_calibration must NOT alter map_reuse_key or comparable definition.
+            dev_before = {'SN1': {'calibration': 'front_v1', 'gripper': {'tcp': '/tmp/tcp.json', 'mask': '/tmp/mask.png'}}}
+            dev_with_bt = {
+                'SN1': {
+                    'calibration': 'front_v1',
+                    'base_tag_calibration': 'base_tag_id3_abcdef0123456789',
+                    'gripper': {'tcp': '/tmp/tcp2.json', 'mask': '/tmp/mask.png', 'base_tag': {'id': 3, 'size_mm': 22.0}},
+                }
+            }
+            scene_base = replace(scene, devices=dev_before)
+            scene_with_bt = replace(scene, devices=dev_with_bt)
+            id_before = dict(definition=map_repository.definition(scene_base), recordings={}, cameras={})
+            id_after = dict(definition=map_repository.definition(scene_with_bt), recordings={}, cameras={})
+            self.assertEqual(map_repository.map_reuse_key(id_before), map_repository.map_reuse_key(id_after))
+            self.assertEqual(
+                map_repository._comparable_definition(id_before['definition']),
+                map_repository._comparable_definition(id_after['definition']),
+            )
+
     def test_scale_requires_diagnostics_and_layout(self):
         with self.assertRaisesRegex(ValueError, 'tag_mapping_enabled'):
             validate_reconstruction(
@@ -1251,7 +1270,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
         if shifted:
             pixels[len(pixels)//2:] += [80., 0.]
         sides = np.linalg.norm(pixels-np.roll(pixels,-1,axis=1),axis=2).min(axis=1)
-        return environment_tags.TagObservations(frame_indices, times[frame_indices], samples, ids, pixels+240., sides,
+        return environment_tags.TagObservations(frame_indices, times[frame_indices], samples, ids, pixels, sides,
             np.ones(len(ids),bool), np.full(len(ids),not empty,bool), np.zeros(len(frame_indices),int), np.zeros(len(frame_indices),int))
 
     def fake_cache(self, detections):

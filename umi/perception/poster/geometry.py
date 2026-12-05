@@ -6,6 +6,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from umi.core.frame import CROP
 from umi.devices.x3.factory_geometry import Kb4Model
 
 
@@ -18,8 +19,8 @@ class PosterGeometryError(ValueError):
 
 
 def camera_model(measured):
-    if measured['camera_type'] != 'kb4' or list(measured['resolution']) != [1440, 1440]:
-        raise ValueError('海报几何需要 rear 的 1440×1440 KB4 标定')
+    if measured['camera_type'] != 'kb4' or list(measured['resolution']) != [CROP, CROP]:
+        raise ValueError(f'海报几何需要 rear 的 {CROP}×{CROP} KB4 标定')
     return Kb4Model(*(measured[k] for k in ('fx', 'fy', 'cx', 'cy')), *measured['k'])
 
 

@@ -205,10 +205,7 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
         backend = f'{backend}（回退）'
     scope = ('本录像局部米制坐标' if local else
              '任务海报米制坐标' if poster_frame else '共享场景米制坐标')
-    if coordinates.axes == 'poster_plane':
-        scope += '（海报平面 +Z 垂直长边）'
-    elif coordinates.axes == 'z_up':
-        scope += '（+Z 朝上）'
+    scope += '（海报平面 +Z 垂直长边）' if poster_frame else '（+Z 朝上）'
     start, end = common_interval_s
     lines = [
         f'任务：{episode.session.name}/{episode.root.name}',
@@ -464,7 +461,7 @@ def _arm_metadata(directory, recording, result, times, tcp_poses, support, tag_d
         rear['used_for_localization'] = 'rear' in localization_lenses
         rear['used_for_poster_fusion'] = poster['status'] == 'fused'
         rear['used'] = rear['used_for_localization'] or rear['used_for_poster_fusion']
-        rear['poster_coordinates'] = 'calibrated_crop_1440'
+        rear['poster_coordinates'] = 'calibrated_1920'
     # Failed runs keep per-lens diagnostics; successful runs fold them into episode.json.
     localization = {}
     for lens in camera.measurements:

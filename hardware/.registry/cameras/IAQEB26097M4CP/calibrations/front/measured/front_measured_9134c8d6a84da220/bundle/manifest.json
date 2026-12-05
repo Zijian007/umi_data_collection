@@ -1,0 +1,48 @@
+{
+  "kind": "umi_camera_calibration_result",
+  "schema_version": 3,
+  "camera_serial": "IAQEB26097M4CP",
+  "lens": "front",
+  "camera_model": "kb4",
+  "resolution": [
+    1920,
+    1920
+  ],
+  "provenance": {
+    "created_by": "umi-calib",
+    "board": {
+      "tagCols": 6,
+      "tagRows": 6,
+      "tagSpacing": 0.3,
+      "tagSize": 0.024
+    },
+    "recordings": {
+      "A": {
+        "path": "/mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/front/A/VID_20261203_162444_00_016.insv",
+        "sha256": "43c60b2ca0000b18bf582be966479246522b294ee110a32a56b4961c07795f4f"
+      },
+      "B": {
+        "path": "/mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/front/B/VID_20261203_154359_00_011.insv",
+        "sha256": "0ecb1c09d2ee6eabbcf138c8c3ad05cfb69128c0bcfb85eed858f506095d17d3"
+      },
+      "C": {
+        "path": "/mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/front/C/VID_20261203_173455_00_018.insv",
+        "sha256": "27c5ee792aa4b22145f33a27d37c32806995b1e4e034c0fcddb25ed11431ccaa"
+      },
+      "D": {
+        "path": "/mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/front/D/VID_20261203_163047_00_017.insv",
+        "sha256": "719396850050ca7801e0f1e2cbc48f63681dd42c88b5fd447d68d757f42076f3"
+      }
+    },
+    "intrinsics_source": "measured",
+    "b_intrinsics_sha256": "2ece3a2ae1c9186d982a97263306cf452d6a455d534e13ce0f8ce487c3c8d9b7",
+    "extrinsics_source": "dual_aprilgrid_joint",
+    "dual_recording": {
+      "path": "/mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/dual/VID_20261203_203247_00_025.insv",
+      "sha256": "2b0c339dd2d5fb5427df8dc65ba212260d9b9d0462732b5da6f1cfe02ffdfd7d"
+    }
+  },
+  "files": {
+    "calibration.json": "fbd2cf08d3ba206f149eb0acbff2f3ee55b35c607c19a805beeb80e7188415b8"
+  }
+}

@@ -20,6 +20,8 @@ import numpy as np
 from test_calibration_workflow import native
 from trajectory_fakes import FakeEngines, fusion_output
 
+from registry_fakes import SAMPLE_CAMERA_JSON
+
 from umi.config import loader as config
 from umi.config.reconstruction import load_reconstruction
 from umi.core import frame
@@ -27,7 +29,7 @@ from umi.core.geometry import imu_from_camera
 from umi.devices import calibration_assets, rear_fallback, registry
 from umi.devices import camera_selection
 from umi.devices import camera_selection as trajectory_calibration
-from umi.devices.calibration_assets import SAMPLE_CAMERA_JSON, read_basalt
+from umi.devices.calibration_assets import read_basalt
 from umi.devices.camera_selection import CalibrationAssets, SelectedCalibration
 from umi.devices.x3 import extraction, factory_kb4
 from umi.devices.x3 import factory_geometry as factory
@@ -37,7 +39,7 @@ from umi.perception.orb import settings as orb_settings
 from umi.perception.orb import slam as visual_slam
 from umi.perception.poster import layout as tag_board
 from umi.perception.video import lens as make_lens_video
-from umi.perception.video.lens import prepare_lens_settings, prepare_lens_videos, prepare_mask
+from umi.perception.video.lens import LensVideo, prepare_lens_settings, prepare_lens_videos, prepare_mask
 from umi.perception.video.recording import RecordingData
 from umi.reconstruction.estimation.fusion import solver as fusion_solver
 from umi.reconstruction.estimation.models import FusionArtifacts, OrbRecordingPaths as RecordingPaths, ReconstructionContext
@@ -61,7 +63,7 @@ class ReconstructionTests(unittest.TestCase):
         defaults = load_reconstruction()
         self.settings = runtime.reconstruction_settings(
             environment,
-            camera_json=calibration_assets.SAMPLE_CAMERA_JSON,
+            camera_json=SAMPLE_CAMERA_JSON,
             front_mask=trajectory_calibration.DEFAULT_FRONT_MASK,
             output=self.paths.debug / 'settings',
             parameters=defaults,
@@ -207,7 +209,7 @@ class ReconstructionTests(unittest.TestCase):
                 self.assertLess(result.attempts[1]['maximum_position_support_gap_s'], 2.)
 
     def test_measured_lens_settings_are_preserved_without_sample_rear_fallback(self):
-        front = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
+        front = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
         rear = dict(front, fx=front['fx'] + 40., p=[.01, .02, .03])
         texts = {
             lens: orb_settings.slam_settings_text(camera, self.context.parameters)
@@ -233,7 +235,7 @@ class ReconstructionTests(unittest.TestCase):
         parameters = load_reconstruction(overrides={'recording': {'video': {'size_px': 960}}})
         settings = runtime.reconstruction_settings(
             dict(os.environ, **self.engines.environment),
-            camera_json=calibration_assets.SAMPLE_CAMERA_JSON,
+            camera_json=SAMPLE_CAMERA_JSON,
             front_mask=trajectory_calibration.DEFAULT_FRONT_MASK,
             output=self.paths.debug / 'settings-960',
             parameters=parameters,
@@ -247,6 +249,16 @@ class ReconstructionTests(unittest.TestCase):
         self.assertEqual(videos[0].settings, settings.lens.front_settings)
 
     def test_dual_lenses_visit_every_map_and_use_mapping_mask_only(self):
+        rear_video = LensVideo('rear', Path('rear.mp4'), Path('rear.yaml'), None)
+        with self.assertRaisesRegex(ValueError, '双镜头 ORB 重建需要环境镜头标定'):
+            reconstruction.run_attempts((rear_video,), self.data, self.context, recording_name=self.video.name)
+        rear = read_basalt(SAMPLE_CAMERA_JSON)
+        settings = runtime.reconstruction_settings(
+            self.settings.lens.environment, camera_json=SAMPLE_CAMERA_JSON,
+            front_mask=trajectory_calibration.DEFAULT_FRONT_MASK, output=self.paths.debug / 'dual_settings',
+            parameters=self.context.parameters, rear_measurement=rear)
+        self.settings = settings
+        self.context = replace(self.context, settings=settings)
         self.engines.map_count = 2
         result = self.run_stages(use_rear=True)
         kinds = [kind for kind, *_ in self.engines.calls]
@@ -329,7 +341,7 @@ class ReconstructionTests(unittest.TestCase):
             self.assertIn(f'诊断：{relative}', message)
             self.assertNotIn(str(self.root), message)
 
-    def test_changed_visual_input_is_not_treated_as_identical_failure(self):
+    def test_same_poster_seed_failure_stops_when_visual_input_changes(self):
         self.engines.failures['fuse'] = 2
 
         def execute(command, **options):
@@ -344,9 +356,9 @@ class ReconstructionTests(unittest.TestCase):
             fusion_runner, 'execute', side_effect=self.failing_alignment
         ):
             result = self.run_stages()
-        self.assertEqual(len(result.attempts), 3)
-        self.assertEqual([kind for kind, *_ in self.engines.calls].count('fuse'), 3)
-        self.assertTrue(all('stop_reason' not in a for a in result.attempts))
+        self.assertEqual(len(result.attempts), 2)
+        self.assertEqual([kind for kind, *_ in self.engines.calls].count('fuse'), 2)
+        self.assertEqual(result.attempts[-1]['stop_reason'], 'identical_poster_failure')
 
     def test_scale_divergence_retries_despite_full_tracking_and_retains_rejection(self):
         self.engines.scale_changes = {1: 3.27}
@@ -560,19 +572,23 @@ class VideoParametersTests(unittest.TestCase):
             overrides={'recording': {'video': {'crop': dict(size_px=1200, offset_x_px=-37, offset_y_px=51), 'size_px': 600, 'frame_step': 4}}},
         )
         native_pixel = [875., 413.]
+        default_parameters = load_reconstruction()
+        base_x, base_y, base_size, _ = frame.calibrated_crop_xywh(default_parameters.recording.video.crop)
         x, y, size, _ = frame.calibrated_crop_xywh(video.crop)
         for rear in (False, True):
             base = cv2.FileStorage(
-                orb_settings.slam_settings_text(camera, load_reconstruction(), rear=rear),
+                orb_settings.slam_settings_text(camera, default_parameters, rear=rear),
                 cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY,
             )
             generated = cv2.FileStorage(
                 orb_settings.slam_settings_text(camera, parameters, rear=rear),
                 cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY,
             )
-            for pixel, offset, focal, centre in zip(native_pixel, (x, y), ('fx', 'fy'), ('cx', 'cy')):
+            for pixel, base_offset, offset, focal, centre in zip(
+                native_pixel, (base_x, base_y), (x, y), ('fx', 'fy'), ('cx', 'cy')
+            ):
                 output_pixel = (pixel - offset + .5) * video.size_px / size - .5
-                old_pixel = (pixel + .5) * 720 / 1440 - .5
+                old_pixel = (pixel - base_offset + .5) * 720 / base_size - .5
                 expected_ray = (old_pixel - base.getNode('Camera1.' + centre).real()) / base.getNode('Camera1.' + focal).real()
                 actual_ray = (output_pixel - generated.getNode('Camera1.' + centre).real()) / generated.getNode('Camera1.' + focal).real()
                 self.assertAlmostEqual(actual_ray, expected_ray, places=10)
@@ -604,7 +620,7 @@ class VideoParametersTests(unittest.TestCase):
         import cv2
 
         source = self.root / 'mask.png'
-        mask = np.zeros((1440, 1440), dtype=np.uint8)
+        mask = np.zeros((1920, 1920), dtype=np.uint8)
         mask[600:, 700:] = 255
         cv2.imwrite(str(source), mask)
         before = source.read_bytes()
@@ -617,8 +633,8 @@ class VideoParametersTests(unittest.TestCase):
 
     def test_invalid_combinations_are_rejected_before_processing(self):
         cases = [
-            dict(frame_step=0), dict(frame_step=True), dict(crop=dict(size_px=1500)),
-            dict(crop=dict(offset_x_px=1)), dict(crop=dict(size_px=1200, offset_y_px=-121)),
+            dict(frame_step=0), dict(frame_step=True), dict(crop=dict(size_px=1922)),
+            dict(crop=dict(size_px=1920, offset_x_px=1)), dict(crop=dict(size_px=1200, offset_y_px=-361)),
             dict(crop=dict(size_px=600), size_px=720), dict(codec='shell-command'),
             dict(pixel_format='rgb'), dict(resize_filter='unknown'), dict(keep_audio='yes'),
             dict(audio_bitrate_kbps=0),
@@ -740,7 +756,7 @@ class RearFallbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.forward = factory_kb4.fit_forward(
-            factory.lens_model(native()['lenses'][0], 1440), config.load('calibration').values.factory
+            factory.lens_model(native()['lenses'][0], 1920), config.load('calibration').values.factory
         )
 
     def setUp(self):

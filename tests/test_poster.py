@@ -27,6 +27,7 @@ from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as tag_board
 from umi.perception.poster.layout import DEFAULT_LAYOUT, load
+from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
 from umi.reconstruction.backends.poster_independent import task as poster_independent
@@ -183,6 +184,44 @@ class PosterDetectionTests(unittest.TestCase):
         self.assertEqual((duplicate, unknown), (1, 1))
         np.testing.assert_allclose(found[0][1], [[400, 400], [519, 400], [519, 519], [400, 519]], atol=1)
 
+    def test_decision_margin_rejects_bad_cells_before_duplicate_counting(self):
+        settings = poster_detection.DetectionSettings(border_bits=1, ids=(12,))
+        detector = poster_detection.PosterDetector(settings)
+        image = poster_layout_fixture([(12, 400, 400), (12, 650, 400),
+                                       (12, 830, 400), (12, 1010, 400), (12, 1190, 400)])
+        image[400:520, 400:520] = np.rot90(image[400:520, 400:520]).copy()
+        found, _, _ = detector.detect(image, roi=(300, 300, 550, 550))
+        self.assertEqual([tag for tag, _ in found], [12])
+        self.assertGreater(poster_detection._marker_decision_margin(
+            image, found[0][1], detector.expected_grids[12]), 100.)
+
+        image[400:520, 830:950] = 120 + image[400:520, 830:950] // 25
+        image[420:440, 1030:1050] = 255 - image[420:440, 1030:1050]
+        checkerboard = np.indices((6, 6)).sum(axis=0) % 2 * 255
+        image[400:520, 1190:1310] = checkerboard.repeat(20, axis=0).repeat(20, axis=1)
+        # Pin the IDs so the margin check sees patches OpenCV may already reject.
+        roi = (600, 300, 1350, 550)
+        candidates = [np.array([[[x, 100], [x + 119, 100], [x + 119, 219], [x, 219]]], np.float32)
+                      for x in (50, 230, 410, 590)]
+        detector.detector = SimpleNamespace(detectMarkers=lambda _: (candidates, np.full((4, 1), 12), []))
+        found, duplicates, unknowns = detector.detect(image, roi=roi)
+        self.assertEqual((len(found), duplicates, unknowns, detector.last_low_margin_rejected), (1, 0, 0, 3))
+        np.testing.assert_array_equal(found[0][1][0], [650, 400])
+        detector.detect(image, roi=(0, 0, 0, 0))
+        self.assertEqual(detector.last_low_margin_rejected, 0)
+
+    def test_circular_domain_accepts_axial_periphery_and_rejects_diagonal_corner(self):
+        image = poster_layout_fixture([(12, 900, 1680), (88, 260, 260)])
+        packed = np.concatenate((image, np.full_like(image, 255)), axis=1)
+        consumer = poster_detection.PosterDetection(poster_detection.DetectionSettings(border_bits=1))
+        frame = SimpleNamespace(pts=1, time_base=.01, to_ndarray=lambda **_: packed)
+        consumer.consume(0, frame)
+        result = consumer.finish()
+        np.testing.assert_array_equal(result.tag_ids, [12, 88])
+        np.testing.assert_array_equal(result.in_calibrated_crop, [True, False])
+        np.testing.assert_array_equal(result.usable, [True, False])
+        np.testing.assert_array_equal(result.corners_px, result.corners_half_px)
+
     def test_real_video_left_half_pts_partial_visibility_and_crop(self):
         with tempfile.TemporaryDirectory() as temporary:
             video = Path(temporary) / 'packed.mkv'
@@ -193,7 +232,7 @@ class PosterDetectionTests(unittest.TestCase):
             self.assertGreater(result.video_times_s[0], 1.)
             self.assertEqual(result.tag_ids.tolist(), [12, 88, 12, 88])
             self.assertEqual(result.usable.tolist(), [True, False, True, False])
-            np.testing.assert_allclose(result.corners_px[0, 0], [160, 160], atol=1)
+            np.testing.assert_allclose(result.corners_px[0, 0], [400, 400], atol=1)
             np.testing.assert_allclose(result.imu_times_s(12000000), result.video_times_s[result.sample_indices]+.012)
             report = poster_detection.report(result, settings)
             self.assertEqual(report['sampled_frames'], 2)
@@ -263,6 +302,45 @@ class PosterDetectionTests(unittest.TestCase):
         self.assertIsNotNone(detect.call_args_list[1].kwargs['roi'])
         self.assertEqual(detect.call_args_list[2].kwargs['roi'], None)
 
+    def test_parallel_full_frame_detection_matches_serial_bit_for_bit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            video = Path(temporary) / 'front_base_tags.mkv'
+            poster_recording(
+                video,
+                poster_layout_fixture([]),
+                front=poster_layout_fixture([(2, 700, 700), (3, 1100, 700)]),
+            )
+            settings = poster_detection.DetectionSettings(
+                border_bits=1,
+                frame_step=1,
+                full_frame_every=1,
+                ids=(2, 3),
+                lens='front',
+                thin_border_fallback=True,
+            )
+            serial = poster_detection.detect(video, settings, workers=1)
+            parallel = poster_detection.detect(video, settings, workers=4)
+            for field in serial.__dataclass_fields__:
+                np.testing.assert_array_equal(getattr(parallel, field), getattr(serial, field))
+            self.assertEqual(parallel.tag_ids.tolist(), [2, 3] * 4)
+
+    def test_edge_ippe_centering_is_nonsingular_at_top_and_bottom_fisheye_poles(self):
+        from umi.devices.x3.factory_geometry import Kb4Model
+        from umi.perception.poster.pnp import solve_frame_candidates
+
+        model = Kb4Model(fx=500., fy=500., cx=960., cy=960., k1=0.05, k2=0.0, k3=0.0, k4=0.0)
+        tag = np.array([[-0.05, 0.05, 0.], [0.05, 0.05, 0.], [0.05, -0.05, 0.], [-0.05, -0.05, 0.]])
+        # Place planar tag near bottom fisheye pole (y >> z > 0, x ~ 0) so mean ray z ~ [0, 0.98, 0.2].
+        R_true = np.eye(3)
+        t_true = np.array([0.0, 0.85, 0.18])
+        cam_pts = tag @ R_true.T + t_true
+        pixels = model.project(cam_pts)
+        cands = solve_frame_candidates(tag, pixels, model)
+        self.assertTrue(cands)
+        best_rms, best_pose = cands[0]
+        self.assertLess(best_rms, 0.5)
+        np.testing.assert_allclose(best_pose[:3, 3], t_true, atol=5e-3)
+
 
 class FusionBeforeTagsTests(unittest.TestCase):
     def test_refactoring_preserves_saved_prechange_solution(self):
@@ -304,7 +382,7 @@ def poster_fusion_fixture():
     visual[:, 1, 3] += .018*np.sin(times*4)
     obs = {'front': VisualObservations(times, visual, np.arange(len(times)), 'scene')}
     extrinsics = {'front': np.eye(4), 'rear': pose((.12, -.08, .05), (.04, -.03, .02))}
-    measured = dict(camera_type='kb4', resolution=[1440,1440], fx=520., fy=525., cx=720., cy=720.,
+    measured = dict(camera_type='kb4', resolution=[1920,1920], fx=520., fy=525., cx=960., cy=960.,
                     k=[.01, -.001, .0001, -.00001], cam_time_offset_ns=13000000)
     model = poster_pose.camera_model(measured)
     board = tag_board.load()
@@ -316,7 +394,7 @@ def poster_fusion_fixture():
     cameras = resample_pose_series(times, truth, rear_times[samples]) @ np.linalg.inv(extrinsics['rear'])
     pixels, _ = poster_pose.project_observations(board_pose, cameras, points, model)
     sides = np.linalg.norm(pixels-np.roll(pixels, -1, axis=1), axis=2).min(axis=1)
-    detections = poster_detection.TagObservations(np.arange(len(rear_times))*2, rear_times-.013, samples, ids, pixels+240.,
+    detections = poster_detection.TagObservations(np.arange(len(rear_times))*2, rear_times-.013, samples, ids, pixels,
         sides, np.ones(len(ids), bool), np.ones(len(ids), bool), np.zeros(len(rear_times), int), np.zeros(len(rear_times), int))
     parameters = load_reconstruction(None).with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True})
     trajectory = load_reconstruction(None).with_overrides({'shared.zupt.enabled': False})
@@ -325,6 +403,22 @@ def poster_fusion_fixture():
 
 
 class PosterGeometryTests(unittest.TestCase):
+    def test_whitened_corner_errors_match_raw_errors_at_center_and_radial_noise_at_edge(self):
+        parameters = load_reconstruction().shared.poster
+        model = SimpleNamespace(cx=721., cy=725.)
+        observed = np.array([[[721., 725.], [1441., 725.], [1481., 725.], [1601., 725.]]])
+        predicted = observed + [6., -8.]
+        raw = np.linalg.norm(predicted - observed, axis=-1)
+        errors = whitened_corner_errors_px(predicted, observed, model, parameters)
+        np.testing.assert_array_equal(errors[:, :2], raw[:, :2])
+        np.testing.assert_allclose(errors, raw * parameters.corners.sigma_px /
+                                   corner_sigma_px(observed, model, parameters))
+        self.assertTrue(np.all(np.diff(errors[0, 1:]) < 0.))
+        per_tag, overall = whitened_tag_rms_px(predicted, observed, model, parameters)
+        np.testing.assert_allclose(per_tag, [np.sqrt(np.mean(errors ** 2))])
+        self.assertEqual(overall, per_tag[0])
+        self.assertEqual(whitened_tag_rms_px(predicted[:0], observed[:0], model, parameters)[1], 0.0)
+
     def test_kb4_jacobian_optical_axis_and_fisheye(self):
         model = poster_pose.camera_model(poster_fusion_fixture()[9])
         points = np.array([[0.,0.,2.], [1e-10,0.,2.], [.4,-.7,1.2], [1.,.2,-.1]])
@@ -693,7 +787,7 @@ class PosterFusionTests(unittest.TestCase):
         moved = data[-1].copy(); moved[:3,3] += [.2, .1, .1]
         cameras = resample_pose_series(data[1], data[10], detections.imu_times_s(measured['cam_time_offset_ns'])) @ np.linalg.inv(data[4]['rear'])
         pixels, _ = poster_pose.project_observations(moved, cameras, np.array([board.corners_m[i] for i in detections.tag_ids]), poster_pose.camera_model(measured))
-        data[7] = replace(detections, corners_half_px=pixels+240.)
+        data[7] = replace(detections, corners_half_px=pixels)
         refined = poster.fuse_poster(make_poster_inputs('left', *data[:10]))
         self.assertEqual(refined.evidence['environment_poster']['status'], 'fused')
         np.testing.assert_allclose(np.array(refined.evidence['environment_poster']['T_scene_board'])[:3,3], moved[:3,3], atol=.03)
@@ -729,7 +823,7 @@ class PosterFusionTests(unittest.TestCase):
         cameras = resample_pose_series(left.times, data[10], times) @ np.linalg.inv(left.T_cam_imu['rear'])
         points = np.array([left.board.corners_m[int(tag)] for tag in ids])
         pixels, _ = poster_pose.project_observations(data[11], cameras, points, poster_pose.camera_model(measured))
-        partial = replace(detections, sample_indices=samples, tag_ids=ids, corners_half_px=pixels+240.,
+        partial = replace(detections, sample_indices=samples, tag_ids=ids, corners_half_px=pixels,
             side_px=np.linalg.norm(pixels-np.roll(pixels, -1, axis=1), axis=2).min(axis=1),
             in_calibrated_crop=detections.in_calibrated_crop[selected], usable=detections.usable[selected])
         right = replace(left, arm='right', measured=measured, detections=partial)
@@ -974,7 +1068,7 @@ def independent_poster_fixture(tag_ids=(12, 48, 88)):
     from test_scene import scene_motion as motion
     times,truth,imu = motion()
     parameters = load_reconstruction(None).with_overrides({'shared.solver.node_stride': 3})
-    camera = dict(camera_type='kb4',resolution=[1440,1440],fx=520.,fy=525.,cx=720.,cy=720.,k=[.01,-.001,.0001,-.00001],
+    camera = dict(camera_type='kb4',resolution=[1920,1920],fx=520.,fy=525.,cx=960.,cy=960.,k=[.01,-.001,.0001,-.00001],
                   q_xyzw=[0.,0.,0.,1.],p=[0.,0.,0.],cam_time_offset_ns=17000000)
     T_imu_rear = pose((.12,-.08,.05),(.04,-.03,.02))
     rear = dict(camera,q_xyzw=Rotation.from_matrix(T_imu_rear[:3,:3]).as_quat().tolist(),p=T_imu_rear[:3,3].tolist(),cam_time_offset_ns=30000000)
@@ -989,7 +1083,7 @@ def independent_poster_fixture(tag_ids=(12, 48, 88)):
     cameras = resample_pose_series(times,truth,rear_times[sample]) @ T_imu_rear
     pixels,_ = poster_pose.project_observations(board_pose,cameras,points,poster_pose.camera_model(rear))
     side = np.linalg.norm(pixels-np.roll(pixels,-1,axis=1),axis=2).min(axis=1)
-    detection = poster_detection.TagObservations(np.arange(len(rear_times))*6,rear_times-.013,sample,ids,pixels+240.,side,
+    detection = poster_detection.TagObservations(np.arange(len(rear_times))*6,rear_times-.013,sample,ids,pixels,side,
         np.ones(len(ids),bool),np.ones(len(ids),bool),np.zeros(len(rear_times),int),np.zeros(len(rear_times),int))
     inputs = FusionInputs(dict(front=observations,rear={}),dict(front={},rear={}),imu,times,camera,
         T_imu_rear[:3,:3],np.linalg.inv(T_imu_rear)[:3,3],fusion_poster.FusionPosterInputs(board,detection,rear))
@@ -1021,6 +1115,27 @@ class IndependentPosterTests(unittest.TestCase):
         self.assertAlmostEqual(result.evidence['seg_scale_range']['front'][1], 2.3, delta=.03)
         np.testing.assert_array_equal(result.video_times_s, inputs.video_times_s)
         self.assertTrue(np.isfinite(result.T_world_imu).all())
+
+    def test_poster_initialization_drops_drifted_same_map_chain_without_polluting_scale_initial(self):
+        from scipy.spatial.transform import Rotation
+
+        inputs, parameters = self.fragmented_front()
+        front = {
+            k: ((pos * (1.0 + 0.4 * k) + np.array([.03 * k, -.02 * k, .01 * k]),
+                 Rotation.from_euler('xyz', [0.8 * k, -0.5 * k, 0.4 * k], degrees=True).as_matrix() @ rot)
+                if k < 15 else (pos, rot))
+            for k, (pos, rot) in inputs.observations['front'].items()
+        }
+        corrupted = replace(inputs, observations=dict(front=front, rear={}))
+        result = self.solve(corrupted, parameters)
+        self.assertEqual(result.evidence['init_lens'], 'poster')
+        self.assertEqual(result.evidence['segments']['front'], 1)
+        self.assertAlmostEqual(result.evidence['seg_scale_range']['front'][1], 2.3, delta=.05)
+        scale_check = result.evidence['scale_consistency']
+        self.assertEqual(scale_check['status'], 'valid')
+        self.assertLess(scale_check['maximum_change_ratio'], 1.1)
+        gates = {tuple(g['chain']): g['kind'] for g in result.evidence['gates']}
+        self.assertEqual(gates[(0, 14)], 'dropped')
 
     def test_poster_initialization_rejects_short_coverage_and_conflicting_imu(self):
         from umi.reconstruction.estimation.fusion.alignment import AlignmentError
@@ -1276,7 +1391,7 @@ def write_camera(path, measured, *, serial='test-camera', rear=False):
     import json
     document = dict(value0=dict(T_imu_cam=[dict(zip(('px','py','pz','qx','qy','qz','qw'),[*measured['p'],*measured['q_xyzw']]))],
         intrinsics=[dict(camera_type='kb4',intrinsics={**{k:measured[k] for k in ('fx','fy','cx','cy')},**dict(zip(('k1','k2','k3','k4'),measured['k']))})],
-        resolution=[[1440,1440]],cam_time_offset_ns=measured['cam_time_offset_ns']))
+        resolution=[[1920,1920]],cam_time_offset_ns=measured['cam_time_offset_ns']))
     if rear: document.update(kind='umi_rear_calibration',camera_serial=serial,lens='rear',validation=dict(verdict='PASS'))
     path.write_text(json.dumps(document))
 
@@ -1982,3 +2097,87 @@ class PosterIndependentAdapterTests(unittest.TestCase):
     def test_missing_natural_and_poster_support_rejects_long_gap(self):
         with self.assertRaisesRegex(ValueError, '共同约束缺口过长'):
             self.execute(sparse_visual=True, sparse_tags=True)
+
+
+class LocalizationPolishTests(unittest.TestCase):
+    def test_principal_disc_re_evaluates_shifted_principal_point_preserving_explicit_culls(self):
+        # Marker 12 near x=40..100 (left edge), marker 13 near x=930..990 (center), marker 14 near x=1790..1850 (right edge).
+        corners = np.array([
+            [[40., 930.], [100., 930.], [100., 990.], [40., 990.]],
+            [[930., 930.], [990., 930.], [990., 990.], [930., 990.]],
+            [[1790., 930.], [1850., 930.], [1850., 990.], [1790., 990.]],
+        ], dtype=np.float64)
+        obs = poster_detection.TagObservations(
+            source_frame_indices=np.array([0], dtype=np.int64),
+            video_times_s=np.array([0.0], dtype=np.float64),
+            sample_indices=np.zeros(3, dtype=np.int64),
+            tag_ids=np.array([12, 13, 14], dtype=np.int32),
+            corners_half_px=corners,
+            side_px=np.full(3, 60.0, dtype=np.float64),
+            in_calibrated_crop=np.array([False, True, False]),
+            usable=np.array([False, False, False]),  # marker 13 was explicitly culled earlier!
+            duplicate_ids=np.array([0], dtype=np.int32),
+            unknown_detections=np.array([0], dtype=np.int32),
+        )
+        # Shift principal point left to cx=890: left marker (max dx=850 <= 880) enters disc;
+        # right marker (max dx=960 > 880) stays outside; explicitly culled center marker stays usable=False.
+        shifted = obs.with_principal_disc(890.0, 960.0, max_radius_px=880.0, minimum_side_px=20.0)
+        np.testing.assert_array_equal(shifted.in_calibrated_crop, [True, True, False])
+        np.testing.assert_array_equal(shifted.usable, [True, False, False])
+
+    def test_parallel_roi_following_matches_single_worker_bit_for_bit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            video = Path(temporary) / 'moving_poster.mkv'
+            dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+            marker_12 = cv2.aruco.generateImageMarker(dictionary, 12, 120)
+            marker_25 = cv2.aruco.generateImageMarker(dictionary, 25, 120)
+            with av.open(str(video), 'w') as container:
+                stream = container.add_stream('ffv1', rate=Fraction(60000, 1001))
+                stream.width, stream.height, stream.pix_fmt = 3840, 1920, 'gray'
+                for i in range(11):
+                    rear = np.full((1920, 1920), 255, np.uint8)
+                    front = np.full((1920, 1920), 255, np.uint8)
+                    rear[500 + i * 8:620 + i * 8, 600 + i * 10:720 + i * 10] = marker_12
+                    rear[700 + i * 6:820 + i * 6, 900 - i * 5:1020 - i * 5] = marker_25
+                    packed = np.concatenate([rear, front], axis=1)
+                    frame = av.VideoFrame.from_ndarray(packed, format='gray')
+                    frame.pts, frame.time_base = i + 60, Fraction(1001, 60000)
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                for packet in stream.encode():
+                    container.mux(packet)
+
+            settings = poster_detection.DetectionSettings(border_bits=1, frame_step=1, full_frame_every=3)
+            serial = poster_detection.detect(video, settings, workers=1)
+            parallel = poster_detection.detect(video, settings, workers=3)
+            self.assertEqual(len(serial.tag_ids), 22)
+            for field in serial.__dataclass_fields__:
+                np.testing.assert_array_equal(getattr(serial, field), getattr(parallel, field), err_msg=field)
+
+    def test_visual_factor_thinning_preserves_segment_endpoints_and_front_seed_priority(self):
+        # Two contiguous tracking segments: [0,1,2,3,4] at 30 Hz (dt=1/30s) and [10,11,12].
+        indices = np.array([0, 1, 2, 3, 4, 10, 11, 12], dtype=np.int64)
+        times = indices.astype(np.float64) / 30.0
+        transforms = np.tile(np.eye(4), (len(indices), 1, 1))
+        obs = VisualObservations(imu_times_s=times, T_reference_camera=transforms, indices=indices, reference_frame='scene')
+        thinned = fusion.thin_visual_observations(obs, 0.08, 0.5)
+        # Segment 1 (0.00, 0.033, 0.067, 0.100, 0.133): keeps 0 (start), 3 (0.100 >= 0.08), 4 (end).
+        # Segment 2 (0.333, 0.367, 0.400): keeps 10 (start) and 12 (end).
+        np.testing.assert_array_equal(thinned.indices, [0, 3, 4, 10, 12])
+
+        # Seed priority: even if dict inserts 'rear' before 'front', 'front' pose must win on shared states.
+        t_grid = np.array([0.0, 0.1, 0.2], dtype=np.float64)
+        rear_tf = np.tile(np.eye(4), (3, 1, 1))
+        rear_tf[:, 0, 3] = [9.0, 9.5, 10.0]
+        front_tf = np.tile(np.eye(4), (3, 1, 1))
+        front_tf[:, 0, 3] = [1.0, 1.5, 2.0]
+        rear_obs = VisualObservations(t_grid, rear_tf, np.array([0, 1, 2]), 'scene')
+        front_obs = VisualObservations(t_grid, front_tf, np.array([0, 1, 2]), 'scene')
+        params = load_reconstruction(None)
+        seed = fusion.seed_states(
+            t_grid,
+            {'rear': rear_obs, 'front': front_obs},
+            {'front': np.eye(4), 'rear': np.eye(4)},
+            params,
+        )
+        np.testing.assert_allclose(seed.positions[:, 0], [1.0, 1.5, 2.0], atol=1e-9)

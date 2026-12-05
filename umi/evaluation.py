@@ -75,7 +75,7 @@ def evaluate_rigid_pair(run_dir: Path, reference_path: Path) -> dict:
         raise ValueError('夹具区间和误差/插值上限必须为有效的有限数值')
     trajectories = {}
     for arm in ('left', 'right'):
-        path = paths.data / arm / 'trajectory.csv'
+        path = paths.published / arm / 'trajectory.csv'
         asset_name = path.relative_to(paths.published).as_posix()
         if asset_name not in manifest['assets']:
             raise ValueError('被评估的 TCP 轨迹未登记在资产哈希中')
@@ -218,7 +218,7 @@ def load_published_camera_trajectory(task_or_results_dir: Path, arm: str) -> tup
     arm_results = manifest.get('arm_results') or {}
     if arm not in arm_results:
         raise ValueError(f'发布结果中缺少 {arm} 手的标定几何：{paths.manifest}')
-    csv_path = paths.data / arm / 'trajectory.csv'
+    csv_path = paths.published / arm / 'trajectory.csv'
     times, positions, quaternions = _read_named_trajectory_csv(csv_path)
     tcp = np.broadcast_to(np.eye(4), (len(times), 4, 4)).copy()
     tcp[:, :3, :3] = Rotation.from_quat(quaternions).as_matrix()

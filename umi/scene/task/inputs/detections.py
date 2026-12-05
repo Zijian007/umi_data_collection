@@ -148,20 +148,46 @@ def prepare_detection_group(inputs: TaskInputs, arms: tuple[str, ...], *, parall
 
 
 
+def _episode_base_tag_ids(inputs: TaskInputs) -> tuple[int, ...]:
+    """Return unique bimanual base_tag IDs eligible to piggyback on the shared VideoDecode pass."""
+    scene = inputs.episode.scene
+    if len(inputs.recordings) <= 1 or not getattr(scene, 'poster_vio_base_tag_enabled', False):
+        return ()
+    ids: list[int] = []
+    for rec in inputs.recordings.values():
+        camera = getattr(rec, 'camera', None)
+        spec = getattr(camera, 'base_tag', None) if camera is not None else None
+        if isinstance(spec, dict) and 'id' in spec:
+            ids.append(int(spec['id']))
+    if len(ids) != len(set(ids)) or not ids:
+        return ()
+    if getattr(scene, 'tag_layout', None) is not None:
+        from umi.perception.poster import layout as tag_board
+
+        if set(ids) & set(int(i) for i in tag_board.load(scene.tag_layout).ids):
+            return ()
+    return tuple(sorted(ids))
+
+
 def prepare_task_detections(inputs: TaskInputs, arm: str, *, summary: DetectionSummary | None = None):
     """Reuse each arm's completed detection across attempts and trimming."""
     if arm not in inputs.detections or (inputs.detections[arm] is None
                                         and inputs.episode.scene.environment_tag_detection):
+        extra = {}
+        bt_ids = _episode_base_tag_ids(inputs)
+        if bt_ids:
+            extra['base_tag_ids'] = bt_ids
         return prepare_detections(inputs.episode, arm, inputs.recordings[arm],
                                   cache_audit=inputs.cache_audit, summary=summary,
-                                  console=inputs.console)
+                                  console=inputs.console, **extra)
     return inputs.detections[arm]
 
 
 
 def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording, *, cache_audit=None,
-                       summary: DetectionSummary | None = None, console: Console | None = None):
-    """为后端准备海报观测，并在启用海报时与夹爪标签测距共用一次原片解码。"""
+                       summary: DetectionSummary | None = None, console: Console | None = None,
+                       base_tag_ids: tuple[int, ...] = ()):
+    """为后端准备海报观测，并在启用海报时与夹爪标签测距、基座标签检测共用一次原片解码。"""
     active = console or globals()['console']
     hand = arm_label(arm)
     camera, scene = recording.camera, episode.scene
@@ -206,9 +232,32 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
 
         environment_tags.cached(video, directory,
             environment_tags.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
-                                   minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px),
+                                   minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px,
+                                   max_radius_half_px=scene.parameters.shared.poster.detection.max_radius_half_px,
+                                   minimum_decision_margin=0.0),
             layout=board, progress=progress, decoder=decoder, cache_audit=cache_audit, on_ready=receive,
             on_progress=scan_progress('poster'))
+        if base_tag_ids:
+            det_cfg = scene.parameters.shared.poster.detection
+            environment_tags.cached(
+                video,
+                cache / 'base_tags' / arm,
+                environment_tags.DetectionSettings(
+                    border_bits=1,
+                    frame_step=scene.parameters.recording.video.frame_step,
+                    full_frame_every=1,
+                    ids=tuple(sorted(base_tag_ids)),
+                    lens='front',
+                    minimum_side_px=det_cfg.minimum_side_px,
+                    max_radius_half_px=det_cfg.max_radius_half_px,
+                    minimum_decision_margin=det_cfg.minimum_decision_margin,
+                    thin_border_fallback=True,
+                ),
+                decoder=decoder,
+                cache_audit=cache_audit,
+                stage='base_tags',
+                label='基座标签',
+            )
     elif cache_audit is not None:
         cache_audit.record(stage='environment_tags', key=f'{arm}:none', path='', status='not_applicable',
                            reason='环境标签检测开关未开启或场景未配置布局')

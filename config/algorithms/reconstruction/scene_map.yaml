@@ -39,3 +39,5 @@ localization:
     maximum_rotation_difference_deg: 3.0  # 正反向共同帧旋转差上限，单位 deg。
 fusion:
   front_position_sigma_m: 0.015  # 工作镜头位置观测标准差，单位 m。
+  visual_factor_period_s: 0.0  # 连续跟踪段内部一元视觉先验最小时间间隔（设为 0.08–0.10 s 可参照 KIWI 保留各段首尾端点并消除帧间自相关过信），单位 s；0 保持逐帧先验。
+  base_tag_enabled: true  # true=双手任务启用套件声明的夹爪基座标签跨手相对位姿耦合（受批次 base_tag 开关控制），false=仅按单手独立融合。

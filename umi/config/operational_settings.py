@@ -244,7 +244,8 @@ def summary(*, cores: str = '', workers=None, jobs: int = 1, calibration: bool =
     resources = report['resources']
     budget = (f'，标定线程预算 {resources["calibration_workers"]}' if calibration else
               f'，{dual_arm_mode_label(resources)}')
+    suffix = '' if calibration else '；完整来源见 --show-config'
     return ('配置：operations/runtime.yaml'
             + f'；可用 CPU {resources["cpu_count"]}，任务并发 {jobs}，'
             f'解码线程 {resources["decode_threads"]}，OpenCV {resources["opencv_threads"]}'
-            + budget + '；完整来源见 --show-config')
+            + budget + suffix)

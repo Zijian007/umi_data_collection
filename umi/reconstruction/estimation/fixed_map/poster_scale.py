@@ -42,6 +42,14 @@ def estimate_scale(observations, map_lens_measurement, rear_measurement, detecti
     maximum_gap_s = parameters.backends.scene_map.mapping.alignment.maximum_gap_s
     tags = parameters.shared.poster
     detections.validate()
+    if (isinstance(rear_measurement, dict) and 'cx' in rear_measurement and 'cy' in rear_measurement
+            and hasattr(detections, 'with_principal_disc')):
+        detections = detections.with_principal_disc(
+            rear_measurement['cx'],
+            rear_measurement['cy'],
+            max_radius_px=tags.detection.max_radius_half_px,
+            minimum_side_px=tags.detection.minimum_side_px,
+        )
     evidence = dict(status='insufficient_observations', layout=board.record(), actual_error='not_measured')
     all_times = detections.imu_times_s(rear_measurement['cam_time_offset_ns'])
     selected = np.flatnonzero(detections.usable & (detections.side_px >= tags.detection.minimum_side_px))

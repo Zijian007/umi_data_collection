@@ -1,0 +1,20 @@
+# hardware/grippers/gripper.yaml
+# 所有套件默认共享的夹爪硬件配置；单个套件或单只手可在 kit.yaml 中局部覆盖任意字段。
+
+tcp: tcp_camera.json  # 相机–TCP 安装变换（米制 JSON）
+mask: masks/front_hand_mask.png  # 工作镜头通用遮手图（1920×1920 灰度 PNG，非零像素为遮挡）
+
+# 指尖开合测距标签（ID 0/1，实测黑色外框边长 mm，不含白边）
+tag_distance:
+  tag_sizes_mm:
+    "0": 6.0  # 指尖标签 ID 0 黑框边长（mm）
+    "1": 6.0  # 指尖标签 ID 1 黑框边长（mm）
+  close_threshold_mm: 20.0  # 导出 LeRobot 判定夹爪闭合的毫米阈值（<= 阈值记 1.0，> 阈值记 0.0）
+
+# 夹爪基座标签（hands 互看，DICT_4X4_100，1 格黑边，实测黑框边长 mm，不含白边）
+base_tag:
+  size_mm: 22.0  # 基座标签黑框实测边长（mm，不含白边）
+  dictionary: DICT_4X4_100  # 当前唯一支持的基座标签字典
+  ids:
+    right: 2  # 右手基座标签 ID（0–99，左右唯一）
+    left: 3  # 左手基座标签 ID（0–99，左右唯一）

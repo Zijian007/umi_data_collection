@@ -154,13 +154,15 @@ def _resolve_close_threshold(arm: str, manifest: dict, paths: ResultPaths) -> tu
         if (threshold := _read_threshold_from_json(evidence_file)) is not None:
             return threshold, f'evidence:{serial}'
 
-    kit_path = (((((manifest.get('kit') or {}).get('arms') or {}).get(arm) or {}).get('gripper') or {}).get('tag_distance'))
-    if isinstance(kit_path, str) and kit_path:
-        path = Path(kit_path)
+    kit_td = (((((manifest.get('kit') or {}).get('arms') or {}).get(arm) or {}).get('gripper') or {}).get('tag_distance'))
+    if isinstance(kit_td, dict) and 'close_threshold_mm' in kit_td:
+        return validate_close_threshold_mm(kit_td['close_threshold_mm']), 'kit.tag_distance'
+    if isinstance(kit_td, str) and kit_td:
+        path = Path(kit_td)
         if (threshold := _read_threshold_from_json(path)) is not None:
             return threshold, f'kit:{path}'
 
-    raise ValueError(f'{paths.manifest} 缺少 {arm} 的 close_threshold_mm，请在套件 tag_distance.json 中显式配置')
+    raise ValueError(f'{paths.manifest} 缺少 {arm} 的 close_threshold_mm，请在夹爪 tag_distance 配置中显式填写')
 
 
 def load_episode(
@@ -177,7 +179,7 @@ def load_episode(
     )
     thresholds = {arm: _resolve_close_threshold(arm, manifest, paths) for arm in active_arms}
 
-    arms = {arm: read_recording(directories[arm], paths.data) for arm in active_arms}
+    arms = {arm: read_recording(directories[arm], paths.published) for arm in active_arms}
     interval = np.asarray(manifest['common_interval_s'], dtype=float)
     if interval.shape != (2,) or not np.isfinite(interval).all() or interval[0] > interval[1]:
         raise ValueError('共同有效时间区间无效')

@@ -35,4 +35,4 @@
 
 标定 C 段的 ORB 辅助初始化自动使用这个实测尺寸。日常场景建图或独立轨迹使用 `config/algorithms/reconstruction/common.yaml` 中的 `shared.orb.initial_tag.size_m`。
 
-A/B/C/D 的完整录制方法见 [标定指南](../../docs/02-相机与夹爪标定.md)。
+A/B/C/D 的完整录制方法见 [标定指南](../../docs/02-相机标定.md)。

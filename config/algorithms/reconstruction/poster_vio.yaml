@@ -7,11 +7,21 @@ maximum_observation_gap_s: 4.5  # 初始化标签时刻之间的最大间隔，�
 minimum_time_span_s: 1.0  # 每手标签观测的最小时间跨度，单位 s。
 maximum_gravity_difference_deg: 5.0  # 两手惯性初始化重力方向夹角上限，单位 deg。
 base_tag:
-  prior_rotation_sigma_rad: 0.2  # 安装变量旋转先验标准差，单位 rad。
-  prior_translation_sigma_m: 0.03  # 安装变量平移先验标准差，单位 m。
-  maximum_rotation_correction_deg: 10.0  # 相对种子允许的最大修正角，单位 deg，(0, 180]；超出拒绝任务。
-  maximum_translation_correction_m: 0.05  # 相对种子允许的最大平移修正，单位 m；超出拒绝任务。
-  minimum_self_frames: 3  # 跨手安装变量所需的不同自身观测时刻数；至少 3，单手不使用。
+  minimum_cross_frames: 5  # 无离线外参时，拟合所需的双端海报锚定跨手时刻数。
+  cross_reproj_sigma_px: 3.5  # 跨手基座标签角点基础噪声标准差，单位 px（近距景深放大，参照 specialist）。
+  cross_prior_rotation_sigma_rad: 0.5  # 跨手安装种子的旋转先验标准差，单位 rad（宽松先验，避免偏置联合优化）。
+  cross_prior_translation_sigma_m: 0.15  # 跨手安装种子的平移先验标准差，单位 m（宽松先验，避免偏置联合优化）。
+  cross_maximum_rotation_correction_deg: 35.0  # 跨手安装种子的最大旋转修正，单位 deg。
+  cross_maximum_translation_correction_m: 0.08  # 跨手安装种子的最大平移修正，单位 m。
+  anchor_support_max_dt_s: 0.25  # 每端到最近有效训练海报时刻的最大间距，单位 s。
+  cross_maximum_dt_s: 0.0  # 跨手基座标签约束采样最小间隔，单位 s；0 沿用 keyframes.maximum_dt_s。
+  calibrated_prior_rotation_sigma_rad: 0.0175  # 离线标定安装外参旋转先验标准差（约 1.0°），单位 rad。
+  calibrated_prior_translation_sigma_m: 0.002  # 离线标定安装外参平移先验标准差（2 mm），单位 m。
+  calibrated_maximum_rotation_correction_deg: 5.0  # 离线标定外参允许的最大旋转修正，单位 deg；超出提示贴纸松动/错配。
+  calibrated_maximum_translation_correction_m: 0.01  # 离线标定外参允许的最大平移修正（1 cm），单位 m。
+  maximum_single_tag_rms_px: 4.0  # 入图前单标签 IPPE 几何门控的最大 KB4 重投影 RMS，单位 px；0 关闭。
+  cross_maximum_grazing_deg: 80.0  # 跨手观测允许的最大法线掠射角，单位 deg，(0, 90)。
+  cross_gyro_sigma_px_per_rad_s: 1.2  # 跨手观测按双臂角速度之和放大的快门模糊标准差，单位 px/(rad/s)；0 关闭。
 initialization:
   maximum_hypotheses: 32  # 每帧整板/标签子集 PnP 假设的确定性上限；至少 3。
 keyframes:
@@ -25,6 +35,18 @@ frontend:
   maximum_track_length: 40  # 单条轨迹的观测数上限，达到后重新检测。
   maximum_observations_per_track: 8  # 联合图每条轨迹最多保留的观测数；保留首尾和均匀中间观测。
   geometric_threshold_px: 3.0  # KB4 视线极几何/旋转门槛的像素等效值，单位 px。
+  use_front_natural: false  # false=主路径仅用环境镜头 rear；true=始终全时段启用工作镜头自然特征。
+  front_natural_fallback: true  # true=当 rear 存在盲区缺口或局部弱约束时，在盲区窗口按需启用净化版 front 自然特征桥接。
+  front_bridge_margin_s: 1.5  # 激活工作镜头局部桥接时在盲区两端外扩的尺度锚定时间，单位 s。
+  front_bridge_minimum_gap_s: 0.8  # 求解后兜底激活 front 桥接的最小 rear 位置支持缺口门槛，单位 s。
+  front_minimum_track_length: 3  # 工作镜头自然特征所需最少训练观测帧数（配合分段三维静态一致性与零视差剔除）。
+  front_cauchy_scale: 4.0  # 工作镜头自然特征下降型 Cauchy 鲁棒核尺度；0 回退 Huber 核。
+  front_sigma_px: 2.0  # 工作镜头自然特征基础像素噪声标准差，单位 px。
+  front_base_tag_mask_scale: 3.5  # 工作镜头中对侧基座标签多边形向外膨胀遮罩倍数，>= 1.0。
+  feature_max_half_angle_deg: 75.0  # 自然特征极线/本质矩阵检验的最大半视场角，单位 deg（参照 specialist 抑制边缘畸变）。
+  minimum_parallax_deg: 0.5  # 自然特征三角化要求的最小视线视差角，单位 deg；0 不限制（参照 specialist）。
+  minimum_landmark_depth_m: 0.15  # 自然特征三角化保留的最小深度，单位 m；0 不限制（参照 specialist 过滤近景干扰）。
+  maximum_landmark_depth_m: 6.0  # 自然特征三角化保留的最大深度，单位 m；0 不限制（抑制病态远景三维点）。
   revisit:
     enabled: true  # true=用 ORB 描述子 + 米制重投影验证后续接轨迹。
     maximum_bank: 256  # 每镜头暂存可重关联轨迹数上限。
@@ -32,14 +54,10 @@ frontend:
     match_ratio: 0.75  # Hamming 最近/次近距离比上限，(0, 1)。
     maximum_reprojection_px: 4.0  # 重关联需通过的初值米制重投影门槛，单位 px。
 culling:
-  maximum_rounds: 3  # 常规剔除并重求解的轮数；满足预算且只剩一条自然轨迹时可追加一轮。0 关闭。
+  maximum_rounds: 6  # 常规剔除并重求解的轮数（吸收模糊段边缘衰减波，累计剔除预算不变）；只剩一条自然轨迹时可追加一轮。0 关闭。
   precull_iterations: 3  # 首轮先短求解判断异常；后续沿用已求解状态和阻尼。
   maximum_natural_fraction: 0.15  # 每手每镜头累计剔除自然点比例，[0, 1)。
   natural_threshold_px: 10.0  # 自然像素异常门槛，单位 px；标签沿用 shared.poster.culling。
-front_map:
-  cauchy_scale: 8.0  # 下降型 Cauchy 鲁棒核尺度（作用于原始 6D 白化残差）；正数。
-  enabled: false  # 在联合图加入工作镜头 ORB 地图观测。
-  minimum_cull_rounds: 6  # 启用剔除且含工作镜头地图时的最少剔除轮数上限；0 沿用 culling.maximum_rounds。
 holdout:
   stride: 5  # 初始化前按独立标签时刻留出内部帧；0 关闭，否则至少为 2。
   natural_stride: 5  # 按冻结图节点索引留出自然点像素；0 关闭，否则至少为 2。

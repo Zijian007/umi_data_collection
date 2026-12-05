@@ -1,0 +1,285 @@
+diff --git a/src/Frame.cc b/src/Frame.cc
+--- a/src/Frame.cc
++++ b/src/Frame.cc
+@@ -272,6 +272,9 @@
+     // A null dictionary disables tags when Tracking has no consumer for them.
+     if (aruco_dict) {
+         const auto parameters = cv::makePtr<cv::aruco::DetectorParameters>();
++        if (aruco_dict->bytesList.rows == 587) {
++            parameters->markerBorderBits = 2;
++        }
+         cv::aruco::detectMarkers(imGray, aruco_dict, markerCorners, markerIds, parameters, rejectedCandidates);
+     }
+ 
+diff --git a/src/Tracking.cc b/src/Tracking.cc
+--- a/src/Tracking.cc
++++ b/src/Tracking.cc
+@@ -1178,7 +1178,7 @@
+         const bool needsTags = mpViewer || mState==NO_IMAGES_YET || mState==NOT_INITIALIZED;
+         cv::Ptr<cv::aruco::Dictionary> frameDictionary;
+         if (needsTags)
+-            frameDictionary = cv::makePtr<cv::aruco::Dictionary>(
++            frameDictionary = maruco_dict ? maruco_dict : cv::makePtr<cv::aruco::Dictionary>(
+                 cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50));
+         // Preserve the existing MONOCULAR dictionary and IMU defaults.
+         if(mState==NOT_INITIALIZED || mState==NO_IMAGES_YET ||(lastID - initID) < mMaxFrames)
+@@ -2223,31 +2223,80 @@
+         Sophus::SE3f Tcw;
+         vector<bool> vbTriangulated; // Triangulated Correspondences (mvIniMatches)
+ 
+-        bool reconstruct_success = mpCamera->ReconstructWithTwoViews(
+-            mInitialFrame.mvKeysUn,
+-            mCurrentFrame.mvKeysUn,
+-            mvIniMatches,
+-            Tcw,
+-            mvIniP3D,
+-            vbTriangulated
+-        );
+-        std::cout << "init_success=" << reconstruct_success << endl;
+-        if (!reconstruct_success) {
+-            reconstruct_success = mpCamera->ReconstructWithTwoViewsAndTags(
+-                mInitialFrame.markerIds,
+-                mCurrentFrame.markerIds,
+-                mInitialFrame.markerCorners,
+-                mCurrentFrame.markerCorners,
++        auto countAprilGridTags = [](const std::vector<int>& ids) -> int {
++            int n = 0;
++            for (int id : ids) if (id >= 0 && id < 36) ++n;
++            return n;
++        };
++        const bool is_aprilgrid_calib = (maruco_dict && maruco_dict->bytesList.rows == 587);
++        const int init_grid_tags = is_aprilgrid_calib ? countAprilGridTags(mInitialFrame.markerIds) : 0;
++        const int curr_grid_tags = is_aprilgrid_calib ? countAprilGridTags(mCurrentFrame.markerIds) : 0;
++        if (is_aprilgrid_calib && init_grid_tags < 3 && curr_grid_tags >= 3) {
++            mInitialFrame = Frame(mCurrentFrame);
++            mLastFrame = Frame(mCurrentFrame);
++            mvbPrevMatched.resize(mCurrentFrame.mvKeysUn.size());
++            for (size_t i = 0; i < mCurrentFrame.mvKeysUn.size(); ++i)
++                mvbPrevMatched[i] = mCurrentFrame.mvKeysUn[i].pt;
++            fill(mvIniMatches.begin(), mvIniMatches.end(), -1);
++            return;
++        }
++
++        bool reconstruct_success = false;
++        if (is_aprilgrid_calib && init_grid_tags >= 3) {
++            if (curr_grid_tags >= 3) {
++                reconstruct_success = mpCamera->ReconstructWithTwoViewsAndTags(
++                    mInitialFrame.markerIds,
++                    mCurrentFrame.markerIds,
++                    mInitialFrame.markerCorners,
++                    mCurrentFrame.markerCorners,
++                    mInitialFrame.mvKeysUn,
++                    mCurrentFrame.mvKeysUn,
++                    mvIniMatches,
++                    minit_tag_id,
++                    minit_tag_size,
++                    Tcw,
++                    mvIniP3D,
++                    vbTriangulated
++                );
++                std::cout << " tag_init_success=" << reconstruct_success << endl;
++            }
++            if (!reconstruct_success && curr_grid_tags >= 3 &&
++                (mCurrentFrame.mTimeStamp - mInitialFrame.mTimeStamp) > 6.0) {
++                mInitialFrame = Frame(mCurrentFrame);
++                mLastFrame = Frame(mCurrentFrame);
++                mvbPrevMatched.resize(mCurrentFrame.mvKeysUn.size());
++                for (size_t i = 0; i < mCurrentFrame.mvKeysUn.size(); ++i)
++                    mvbPrevMatched[i] = mCurrentFrame.mvKeysUn[i].pt;
++                fill(mvIniMatches.begin(), mvIniMatches.end(), -1);
++                return;
++            }
++        } else {
++            reconstruct_success = mpCamera->ReconstructWithTwoViews(
+                 mInitialFrame.mvKeysUn,
+                 mCurrentFrame.mvKeysUn,
+                 mvIniMatches,
+-                minit_tag_id,
+-                minit_tag_size,
+                 Tcw,
+                 mvIniP3D,
+                 vbTriangulated
+             );
+-            std::cout << " tag_init_success=" << reconstruct_success << endl;
++            std::cout << "init_success=" << reconstruct_success << endl;
++            if (!reconstruct_success) {
++                reconstruct_success = mpCamera->ReconstructWithTwoViewsAndTags(
++                    mInitialFrame.markerIds,
++                    mCurrentFrame.markerIds,
++                    mInitialFrame.markerCorners,
++                    mCurrentFrame.markerCorners,
++                    mInitialFrame.mvKeysUn,
++                    mCurrentFrame.mvKeysUn,
++                    mvIniMatches,
++                    minit_tag_id,
++                    minit_tag_size,
++                    Tcw,
++                    mvIniP3D,
++                    vbTriangulated
++                );
++                std::cout << " tag_init_success=" << reconstruct_success << endl;
++            }
+         }
+ 
+         if (reconstruct_success) {
+diff --git a/src/CameraModels/KannalaBrandt8.cpp b/src/CameraModels/KannalaBrandt8.cpp
+--- a/src/CameraModels/KannalaBrandt8.cpp
++++ b/src/CameraModels/KannalaBrandt8.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <boost/serialization/export.hpp>
+ #include <opencv2/aruco.hpp>
++#include <opencv2/calib3d.hpp>
+ #include <opencv2/core/eigen.hpp>
+ #include "Converter.h"
+ 
+@@ -221,49 +222,94 @@
+         vP3D.clear();
+         vbTriangulated.clear();
+ 
+-        // Check if tags are avaliable
+-        auto tag_iter1 = std::find(markerIds1.begin(), markerIds1.end(), tag_id);
+-        auto tag_iter2 = std::find(markerIds2.begin(), markerIds2.end(), tag_id);
+-        if ((tag_iter1 == markerIds1.end()) || (tag_iter2 == markerIds2.end())){
+-            // tag not detected in both frames return false
+-            return false;
+-        }
+-        int tag_idx1 = tag_iter1 - markerIds1.begin();
+-        int tag_idx2 = tag_iter2 - markerIds2.begin();
+-
+-        // undistort corners
+-        cv::Mat Dc = (cv::Mat_<float>(4,1) << mvParameters[4], mvParameters[5], mvParameters[6], mvParameters[7]);
+-        cv::Mat Rc = cv::Mat::eye(3,3,CV_32F);
+         cv::Mat Kc = this->toK();
+-
+-        std::vector<std::vector<cv::Point2f>> tag1Corners(1, std::vector<cv::Point2f>(markerCorners1[tag_idx1].size()));
+-        std::vector<std::vector<cv::Point2f>> tag2Corners(1, std::vector<cv::Point2f>(markerCorners2[tag_idx2].size()));
+-        tag1Corners[0] = markerCorners1[tag_idx1];
+-        tag2Corners[0] = markerCorners2[tag_idx2];
+-        if (!rectifyForward(tag1Corners[0], this) || !rectifyForward(tag2Corners[0], this)) return false;
+-
+-        // localize tags
+         cv::Mat distCoeffs = cv::Mat::zeros(5, 1, CV_32F);
+-        std::vector<cv::Vec3d> rvecs1, tvecs1, rvecs2, tvecs2;
+-        cv::aruco::estimatePoseSingleMarkers(tag1Corners, tag_size, Kc, distCoeffs, rvecs1, tvecs1);
+-        cv::aruco::estimatePoseSingleMarkers(tag2Corners, tag_size, Kc, distCoeffs, rvecs2, tvecs2);
+-
+-        // if result contains Nan, pose estimation has failed.
+-        if (rvecs1[0][0] != rvecs1[0][0]) {return false;}
+-        if (rvecs2[0][0] != rvecs2[0][0]) {return false;}
+-
+-        // calculate relative pose
+-        cv::Mat R1w;
+-        cv::Rodrigues(rvecs1[0], R1w);
+-        R1w.convertTo(R1w, CV_32F); // convert double to float, required
+-        Sophus::SE3f T1w(Converter::toMatrix3f(R1w), Converter::toVector3f(tvecs1[0]));
+-
+-        cv::Mat R2w;
+-        cv::Rodrigues(rvecs2[0], R2w);
+-        R2w.convertTo(R2w, CV_32F);
+-        Sophus::SE3f T2w(Converter::toMatrix3f(R2w), Converter::toVector3f(tvecs2[0]));
+-
+-        T21 = T2w * T1w.inverse();
++        auto solveAprilGridPose = [&](const std::vector<int>& ids,
++                                      const std::vector<std::vector<cv::Point2f>>& corners,
++                                      Sophus::SE3f& Tcw_out) -> bool {
++            std::vector<cv::Point3f> objPts;
++            std::vector<cv::Point2f> imgPts;
++            const float s = tag_size;
++            const float pitch = s * 1.3f;
++            int valid_tags = 0;
++            for (size_t i = 0; i < ids.size(); ++i) {
++                const int cid = ids[i];
++                if (cid < 0 || cid >= 36 || corners[i].size() != 4) continue;
++                std::vector<cv::Point2f> rect = corners[i];
++                if (!rectifyForward(rect, this)) continue;
++                const int r = cid / 6, col = cid % 6;
++                const float x = col * pitch, y = r * pitch;
++                objPts.emplace_back(x + s, y, 0.f);
++                objPts.emplace_back(x, y, 0.f);
++                objPts.emplace_back(x, y + s, 0.f);
++                objPts.emplace_back(x + s, y + s, 0.f);
++                for (int k = 0; k < 4; ++k) imgPts.push_back(rect[k]);
++                ++valid_tags;
++            }
++            if (valid_tags < 3) return false;
++            cv::Vec3d rvec, tvec;
++            std::vector<int> inliers;
++            if (!cv::solvePnPRansac(objPts, imgPts, Kc, distCoeffs, rvec, tvec, false, 100, 4.0f, 0.99, inliers, cv::SOLVEPNP_SQPNP))
++                return false;
++            if (inliers.size() < 12) return false;
++            std::vector<cv::Point3f> inlierObj;
++            std::vector<cv::Point2f> inlierImg;
++            inlierObj.reserve(inliers.size());
++            inlierImg.reserve(inliers.size());
++            for (int idx : inliers) {
++                inlierObj.push_back(objPts[idx]);
++                inlierImg.push_back(imgPts[idx]);
++            }
++            cv::solvePnP(inlierObj, inlierImg, Kc, distCoeffs, rvec, tvec, true, cv::SOLVEPNP_ITERATIVE);
++            if (!std::isfinite(rvec[0]) || !std::isfinite(tvec[2]) || tvec[2] <= 0.05)
++                return false;
++            std::vector<cv::Point2f> proj;
++            cv::projectPoints(inlierObj, rvec, tvec, Kc, distCoeffs, proj);
++            double sq_sum = 0.0;
++            for (size_t k = 0; k < proj.size(); ++k) {
++                const double dx = proj[k].x - inlierImg[k].x;
++                const double dy = proj[k].y - inlierImg[k].y;
++                sq_sum += dx * dx + dy * dy;
++            }
++            if (std::sqrt(sq_sum / proj.size()) > 3.5) return false;
++            cv::Mat Rw;
++            cv::Rodrigues(rvec, Rw);
++            Rw.convertTo(Rw, CV_32F);
++            Tcw_out = Sophus::SE3f(Converter::toMatrix3f(Rw), Converter::toVector3f(tvec));
++            return true;
++        };
++
++        Sophus::SE3f T1w, T2w;
++        if (solveAprilGridPose(markerIds1, markerCorners1, T1w) &&
++            solveAprilGridPose(markerIds2, markerCorners2, T2w)) {
++            T21 = T2w * T1w.inverse();
++            if (T21.translation().norm() < 0.03f) {
++                return false;
++            }
++        } else {
++            auto tag_iter1 = std::find(markerIds1.begin(), markerIds1.end(), tag_id);
++            auto tag_iter2 = std::find(markerIds2.begin(), markerIds2.end(), tag_id);
++            if ((tag_iter1 == markerIds1.end()) || (tag_iter2 == markerIds2.end())){
++                return false;
++            }
++            int tag_idx1 = tag_iter1 - markerIds1.begin();
++            int tag_idx2 = tag_iter2 - markerIds2.begin();
++            std::vector<std::vector<cv::Point2f>> tag1Corners(1, markerCorners1[tag_idx1]);
++            std::vector<std::vector<cv::Point2f>> tag2Corners(1, markerCorners2[tag_idx2]);
++            if (!rectifyForward(tag1Corners[0], this) || !rectifyForward(tag2Corners[0], this)) return false;
++            std::vector<cv::Vec3d> rvecs1, tvecs1, rvecs2, tvecs2;
++            cv::aruco::estimatePoseSingleMarkers(tag1Corners, tag_size, Kc, distCoeffs, rvecs1, tvecs1);
++            cv::aruco::estimatePoseSingleMarkers(tag2Corners, tag_size, Kc, distCoeffs, rvecs2, tvecs2);
++            if (rvecs1[0][0] != rvecs1[0][0] || rvecs2[0][0] != rvecs2[0][0]) {return false;}
++            cv::Mat R1w, R2w;
++            cv::Rodrigues(rvecs1[0], R1w);
++            R1w.convertTo(R1w, CV_32F);
++            T1w = Sophus::SE3f(Converter::toMatrix3f(R1w), Converter::toVector3f(tvecs1[0]));
++            cv::Rodrigues(rvecs2[0], R2w);
++            R2w.convertTo(R2w, CV_32F);
++            T2w = Sophus::SE3f(Converter::toMatrix3f(R2w), Converter::toVector3f(tvecs2[0]));
++            T21 = T2w * T1w.inverse();
++        }
+         
+         // reconstruct
+         std::vector<cv::KeyPoint> vKeysUn1 = vKeys1, vKeysUn2 = vKeys2;
+diff --git a/src/TwoViewReconstruction.cc b/src/TwoViewReconstruction.cc
+--- a/src/TwoViewReconstruction.cc
++++ b/src/TwoViewReconstruction.cc
+@@ -206,6 +206,10 @@
+ 
+         int nGood = CheckRT(R,t,mvKeys1,mvKeys2,mvMatches12,vbMatchesInliers,mK,vP3D, 4.0*mSigma2,vbTriangulated, parallax);
+         if (nGood < 50) {
++            vector<bool> vbAllMatches(mvMatches12.size(), true);
++            nGood = CheckRT(R,t,mvKeys1,mvKeys2,mvMatches12,vbAllMatches,mK,vP3D, 4.0*mSigma2,vbTriangulated, parallax);
++        }
++        if (nGood < 50) {
+             std::cout << "Reconstruct failed line 209 nGood=" << nGood << std::endl;
+             return false;
+         }

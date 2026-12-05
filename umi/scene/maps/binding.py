@@ -114,7 +114,7 @@ class BatchMap:
         """Record every input and published asset that must stay immutable."""
         self._configuration = {
             session.scene.path,  # 批次根目录的 collection.yaml
-            kit_inputs.KITS / session.kit['id'] / 'kit.yaml',
+            *kit_inputs.kit_declaration_paths(session.kit['id']),
         }
         watched_paths = {
             session.path,

@@ -1,7 +1,6 @@
 """Prepare the recorded inputs used by Poster VIO."""
 from __future__ import annotations
 
-import csv
 import os
 import shutil
 from contextlib import contextmanager
@@ -11,23 +10,16 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from umi.config import operational_settings as settings
 from umi.core.frame import CROP, SRC_H, SRC_W
-from umi.core.geometry import imu_from_camera
-from umi.core.timing import video_to_imu_seconds
-from umi.infra.execution import OperationCancelled, cancellation_scope, daemon_map
+from umi.infra.execution import daemon_map
 from umi.infra.files import write_json
 from umi.infra.provenance import file_hash
-from umi.perception.orb import slam
 from umi.perception.poster import detection
 from umi.perception.video.decode import configure_decoder
-from umi.reconstruction import orb_mapping as mapping
-from umi.reconstruction.backends.poster_vio.constraints import front_map
 from umi.reconstruction.backends.poster_vio.models import natural_camera
 from umi.reconstruction.backends.poster_vio.track import track_frames
-from umi.reconstruction.estimation.map_information import camera_covariance
 
 
 if TYPE_CHECKING:
@@ -41,6 +33,128 @@ def _read_feature_mask(path):
     # X3 assets mark occlusion with nonzero pixels, the inverse of OpenCV's feature mask.
     return np.where(cv2.resize(mask, (CROP, CROP), interpolation=cv2.INTER_NEAREST) == 0,
                     255, 0).astype(np.uint8)
+
+
+def inflate_polygons(frame_polygons: dict, scale: float) -> dict[int, list[np.ndarray]]:
+    """按给定倍数围绕质心膨胀多边形（用于遮挡对侧手基座标签周围的手腕与夹爪壳体）。"""
+    if not frame_polygons:
+        return {}
+    scale = float(scale)
+    out: dict[int, list[np.ndarray]] = {}
+    for frame_idx, polygons in frame_polygons.items():
+        if not polygons:
+            continue
+        scaled = []
+        for poly in polygons:
+            pts = np.asarray(poly, dtype=float)
+            if scale > 1.0:
+                center = pts.mean(axis=0, keepdims=True)
+                pts = center + scale * (pts - center)
+            scaled.append(np.clip(pts, 0.0, float(CROP - 1)))
+        out[int(frame_idx)] = scaled
+    return out
+
+
+def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: int,
+                         front_selection: np.ndarray) -> dict[int, list[np.ndarray]]:
+    """复用已缓存的夹爪双指标签检测结果，构造逐帧双指间夹持腔及被夹持物包络多边形。"""
+    if not len(front_selection):
+        return {}
+    cache_root = getattr(inputs, 'gripper_tag_cache', None)
+    if cache_root is None and getattr(inputs, 'base_tag_cache', None) is not None:
+        cache_root = inputs.base_tag_cache.parent
+    camera_files = getattr(getattr(recording, 'camera', None), 'files', None) or {}
+    if (cache_root is None or 'tag_distance' not in camera_files
+            or arm not in getattr(inputs, 'videos', {})
+            or arm not in getattr(inputs, 'recording_hashes', {})):
+        return {}
+    try:
+        from umi.perception.gripper.sampling import SampledDetectionCache
+
+        full_times = getattr(recording, 'full_video_times_s', None)
+        query_times = np.asarray(recording.video_times_s if full_times is None else full_times, dtype=float)
+        if query_times.ndim != 1 or not len(query_times) or not np.all(np.diff(query_times) > 0):
+            return {}
+        roi_px = tuple(inputs.parameters.measurements.gripper_tags.roi_px)
+        sample_cache = SampledDetectionCache(
+            inputs.videos[arm], cache_root, inputs.recording_hashes[arm], query_times, None, roi_px=roi_px)
+        if not (sample_cache.directory / 'quick.json').is_file():
+            return {}
+        sample_cache.load()
+        corners = sample_cache.corners
+    except Exception:
+        return {}
+
+    valid_tags = np.isfinite(corners).all(axis=(2, 3))
+    both_valid = valid_tags[:, 0] & valid_tags[:, 1]
+    w_p90 = 0.0
+    if np.any(both_valid):
+        spans = np.linalg.norm(corners[both_valid, 1].mean(axis=1) - corners[both_valid, 0].mean(axis=1), axis=1)
+        w_p90 = float(np.percentile(spans, 90))
+
+    jaw_quads: list[np.ndarray | None] = [None] * len(query_times)
+    valid_indices = np.flatnonzero(both_valid)
+    for q_idx in valid_indices:
+        c0, c1 = corners[q_idx, 0].astype(float), corners[q_idx, 1].astype(float)
+        p0, p1 = c0.mean(axis=0), c1.mean(axis=0)
+        s0 = float(np.linalg.norm(np.roll(c0, -1, axis=0) - c0, axis=1).mean())
+        s1 = float(np.linalg.norm(np.roll(c1, -1, axis=0) - c1, axis=1).mean())
+        side = max(16.0, 0.5 * (s0 + s1))
+        if p0[0] > p1[0]:
+            p0, p1 = p1, p0
+        diff = p1 - p0
+        span = float(np.linalg.norm(diff))
+        u = diff / max(span, 1.0)
+        mid = 0.5 * (p0 + p1)
+        normal = np.array([u[1], -u[0]], dtype=float)
+        if float(normal @ (np.array([CROP * 0.5, CROP * 0.5], dtype=float) - mid)) < 0.0:
+            normal = -normal
+        holding = (w_p90 > 0.0) and (span < 0.90 * w_p90)
+        half_w = 0.5 * span + (1.4 if holding else 1.0) * side
+        d_back = 1.2 * side
+        d_fwd = (3.4 if holding else 2.6) * side
+        quad = np.array([
+            mid - half_w * u - d_back * normal,
+            mid + half_w * u - d_back * normal,
+            mid + half_w * u + d_fwd * normal,
+            mid - half_w * u + d_fwd * normal,
+        ], dtype=float)
+        jaw_quads[int(q_idx)] = np.clip(quad, 0.0, float(CROP - 1))
+
+    video_times = np.asarray(recording.video_times_s, dtype=float)
+    source_start = int(getattr(recording, 'source_frame_start', 0))
+    polygons_by_source: dict[int, list[np.ndarray]] = {}
+    for sel in np.asarray(front_selection, dtype=int):
+        t_vid = float(video_times[sel])
+        pos = int(np.searchsorted(query_times, t_vid))
+        q_idx = None
+        for cand in (pos - 1, pos):
+            if 0 <= cand < len(query_times) and abs(float(query_times[cand]) - t_vid) <= 1e-3:
+                q_idx = cand
+                break
+        if q_idx is None:
+            continue
+        frame_polys: list[np.ndarray] = []
+        quad = jaw_quads[q_idx]
+        if quad is None and len(valid_indices):
+            ins = int(np.searchsorted(valid_indices, q_idx))
+            nearest = min(
+                (valid_indices[k] for k in (ins - 1, ins) if 0 <= k < len(valid_indices)),
+                key=lambda idx: abs(float(query_times[idx]) - t_vid),
+                default=None,
+            )
+            if nearest is not None and abs(float(query_times[nearest]) - t_vid) <= 0.35:
+                quad = jaw_quads[int(nearest)]
+        if quad is not None:
+            frame_polys.append(quad)
+        for tag_slot in (0, 1):
+            if valid_tags[q_idx, tag_slot] and not both_valid[q_idx]:
+                tc = corners[q_idx, tag_slot].astype(float)
+                ctr = tc.mean(axis=0, keepdims=True)
+                frame_polys.append(np.clip(ctr + 1.5 * (tc - ctr), 0.0, float(CROP - 1)))
+        if frame_polys:
+            polygons_by_source[source_start + int(sel) * int(frame_step)] = frame_polys
+    return polygons_by_source
 
 
 def _selected_exposures(frames, selected):
@@ -88,8 +202,11 @@ def specifications(inputs: VioTaskInput, arms: tuple[str, ...]) -> dict[str, dic
         spec = (getattr(inputs.recordings[arm].camera, 'base_tag', None)
                 if inputs.base_tag_enabled else None)
         if spec is not None:
-            specs[arm] = dict(id=int(spec['id']), size_m=float(spec['size_mm']) / 1000.,
-                              dictionary=spec.get('dictionary', 'DICT_4X4_100'))
+            entry = dict(id=int(spec['id']), size_m=float(spec['size_mm']) / 1000.,
+                         dictionary=spec.get('dictionary', 'DICT_4X4_100'))
+            if spec.get('T_camera_base_tag_matrix') is not None:
+                entry['T_camera_base_tag'] = spec['T_camera_base_tag_matrix']
+            specs[arm] = entry
     return specs
 
 
@@ -98,6 +215,11 @@ def clock_offsets(inputs: VioTaskInput, arms: tuple[str, ...]) -> dict[str, floa
     return {arm: float(inputs.offsets_s[arm])
             - inputs.recordings[arm].camera.measurements['front']['cam_time_offset_ns'] * 1e-9
             for arm in arms}
+
+
+def _base_tag_workers(arm_count: int) -> int:
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    return max(1, min(12, available // max(1, 2 * arm_count)))
 
 
 def detect_base_tags(inputs: VioTaskInput, arms: tuple[str, ...], board, base_tag_specs: dict):
@@ -109,23 +231,37 @@ def detect_base_tags(inputs: VioTaskInput, arms: tuple[str, ...], board, base_ta
 
     base_tag_cache_dirs = {}
     if len(arms) > 1 and base_tag_specs:
+        workers = _base_tag_workers(len(arms))
+        bt_settings = detection.DetectionSettings(
+            border_bits=1,
+            frame_step=inputs.frame_step,
+            full_frame_every=1,
+            ids=tuple(sorted(owners_by_tag_id)),
+            lens='front',
+            minimum_side_px=inputs.parameters.shared.poster.detection.minimum_side_px,
+            max_radius_half_px=inputs.parameters.shared.poster.detection.max_radius_half_px,
+            minimum_decision_margin=inputs.parameters.shared.poster.detection.minimum_decision_margin,
+            thin_border_fallback=True,
+        )
+
         def prepare_base_tag_cache(arm: str):
             cache_dir = inputs.base_tag_cache / arm
             detection.cached(
-                inputs.videos[arm], cache_dir,
-                detection.DetectionSettings(border_bits=1, frame_step=inputs.frame_step, full_frame_every=1,
-                    ids=tuple(sorted(owners_by_tag_id)), lens='front',
-                    minimum_side_px=inputs.parameters.shared.poster.detection.minimum_side_px),
+                inputs.videos[arm], cache_dir, bt_settings,
                 progress=inputs.console.write, cache_audit=inputs.cache_audit,
-                stage='base_tags', label='基座标签')
+                stage='base_tags', label='基座标签', workers=workers)
             return arm, cache_dir
 
-        base_tag_started = monotonic()
-        inputs.console.write('基座标签检测（双手并行）', recording=inputs.name, step=(2, 3))
-        base_tag_cache_dirs = dict(daemon_map(prepare_base_tag_cache, arms))
-        inputs.console.write(
-            f'基座标签检测耗时 {monotonic() - base_tag_started:.1f}s',
-            recording=inputs.name, step=(2, 3))
+        if all(detection.is_cached(inputs.videos[arm], inputs.base_tag_cache / arm, bt_settings) for arm in arms):
+            base_tag_cache_dirs = dict(prepare_base_tag_cache(arm) for arm in arms)
+            inputs.console.write('基座标签检测（复用共享解码缓存）', recording=inputs.name, step=(2, 3))
+        else:
+            base_tag_started = monotonic()
+            inputs.console.write('基座标签检测（双手并行）', recording=inputs.name, step=(2, 3))
+            base_tag_cache_dirs = dict(daemon_map(prepare_base_tag_cache, arms))
+            inputs.console.write(
+                f'基座标签检测耗时 {monotonic() - base_tag_started:.1f}s',
+                recording=inputs.name, step=(2, 3))
     return owners_by_tag_id, base_tag_cache_dirs
 
 
@@ -141,68 +277,6 @@ def stage_observations(directory, snapshot, base_cache):
     return snapshot.observations, base
 
 
-def build_front_map(recording, directory, stride, *, cancel_event=None):
-    """Build the front monocular atlas and relocalize to extract frame information."""
-    try:
-        with cancellation_scope(cancel_event):
-            if cancel_event is not None and cancel_event.is_set():
-                raise OperationCancelled('工作镜头地图准备已取消')
-            context = mapping.orb_context(recording)
-            if stride > 0 and slam.supports_inprocess_localization(context):
-                directory.mkdir(parents=True)
-                (directory / 'logs').mkdir()
-                _, (localization,) = slam.build_and_localize_maps(
-                    (recording.lens_video('front'),), context, directory,
-                    front_information_stride=stride,
-                )
-            else:
-                atlas = mapping.build(recording, 'front', directory)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise OperationCancelled('工作镜头地图准备已取消')
-                (localization,) = slam.relocalize_all_maps((atlas,), context, directory,
-                                                           front_information_stride=stride)
-    finally:
-        # 建图留下的软链接指向临时 work/；运行目录必须自包含，否则二次复用会报资产越界或缺失。
-        if directory.exists():
-            for linked in directory.rglob('*'):
-                if linked.is_symlink():
-                    target = linked.resolve()
-                    linked.unlink()
-                    if target.is_file():
-                        try:
-                            os.link(target, linked)
-                        except OSError:
-                            shutil.copy2(target, linked)
-    return localization
-
-
-def align_front_map(recording, item, localization, *, rejections: list[dict] | None = None):
-    """Align localized front-map segments to the arm's IMU seed poses and time grid."""
-    camera = recording.camera.measurements['front']
-    mount = imu_from_camera(camera)
-    times = np.round(video_to_imu_seconds(recording.video_times_s, camera['cam_time_offset_ns']), 9)
-    groups = {}
-    with localization.frames_csv.open() as stream:
-        for row in csv.DictReader(stream):
-            if row['ok'] != '1' or row['state'] != '2':
-                continue
-            covariance = camera_covariance(row['camera_information'])
-            if covariance is None:
-                continue
-            frame = int(row['frame_idx'])
-            rotation = Rotation.from_quat([float(row[k]) for k in ('qx', 'qy', 'qz', 'qw')]).as_matrix()
-            position = [float(row[k]) for k in ('tx', 'ty', 'tz')]
-            groups.setdefault(row['map'], []).append((times[frame], position, rotation, covariance))
-
-    return front_map.align_observations(groups, item.times_s, item.seed_poses, mount, rejections=rejections)
-
-
-def prepare_front_map(recording, item, directory, stride, *, cancel_event=None, rejections: list[dict] | None = None):
-    return align_front_map(
-        recording, item, build_front_map(recording, directory, stride, cancel_event=cancel_event),
-        rejections=rejections)
-
-
 def freeze_inputs(inputs, request, solve_inputs, board, diagnostics, shared_gravity):
     artifacts = _write_numerical_inputs(inputs, solve_inputs)
     write_json(inputs.directory / 'poster_vio' / 'inputs.json', dict(
@@ -211,7 +285,7 @@ def freeze_inputs(inputs, request, solve_inputs, board, diagnostics, shared_grav
         assets=artifacts, diagnostics=diagnostics, shared_gravity_m_s2=shared_gravity.tolist(),
         coordinate=request.coordinate_record, base_tag_specs=request.base_tag_specs,
         clock_offsets_s=request.clock_offsets_s,
-        **(dict(front_map_selection=request.front_map_selection) if request.front_map_selection else {}),
+        **(dict(front_natural_selection=request.front_natural_selection) if request.front_natural_selection else {}),
         scene_map_priors_used=False))
 
 
@@ -228,6 +302,7 @@ def _write_numerical_inputs(inputs: VioTaskInput, solve_inputs) -> dict:
                       tag_initialization_mask=item.tag_initialization_mask, single_tag_factor_mask=item.single_tag_factor_mask,
                       base_tag_indices=item.base_tag_indices,
                       base_tag_present=np.array(item.T_imu_base_tag is not None),
+                      base_tag_prior_source=np.array(item.base_tag_prior_source),
                       T_imu_base_tag=item.T_imu_base_tag if item.T_imu_base_tag is not None else np.eye(4))
         observation = item.observation
         arrays.update(base_tag_times_s=observation.base_tag_times_s,
@@ -239,9 +314,6 @@ def _write_numerical_inputs(inputs: VioTaskInput, solve_inputs) -> dict:
             arrays[f'natural_{lens}_T_cam_imu'] = calibration.T_cam_imu
             arrays[f'natural_{lens}_intrinsics'] = np.array([
                 getattr(calibration.model, name) for name in ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4')])
-        for index, segment in enumerate(item.front_maps):
-            for key, value in vars(segment).items():
-                arrays[f'front_map_{index}_{key}'] = np.asarray(value)
         for track in item.natural_tracks:
             for key in ('node_indices', 'pixels', 'initial_point_m'):
                 arrays[f'track_{track["camera"]}_{track["track_id"]}_{key}'] = track[key]

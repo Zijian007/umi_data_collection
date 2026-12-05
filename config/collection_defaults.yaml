@@ -13,7 +13,7 @@ backend:
   mode: auto  # auto / scene_map / poster_vio / poster_independent。
   auto_order: [poster_vio, poster_independent]  # 轮到 scene_map 时才准备地图。
   poster_vio:
-    base_tag: false  # true=允许使用 kit 中声明的夹爪基座标签，false=关闭这项约束。
+    base_tag: true  # true=双手套件默认使用 kit 中声明的夹爪基座标签（单手套件/单手任务默认关闭），false=关闭这项约束。
   edge_trim:
     enabled: false  # true=按可靠双标签观测裁剪首尾长时间无海报片段，false=不裁剪。
     minimum_missing_duration_s: 1.0  # 首尾无标签超过此秒数才裁剪，单位 s。

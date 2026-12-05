@@ -40,6 +40,23 @@ def style(text: str, code: str, *, enabled: bool) -> str:
     return f'\033[{code}m{text}\033[0m' if enabled else text
 
 
+_BADGE_COLORS = {
+    'OK': '32',
+    'PASS': '32',
+    'WARN': '33',
+    'FAIL': '31;1',
+    'UNAVAILABLE': '31;1',
+}
+
+
+def badge(status: str, *, width: int = 4, color: bool | None = None) -> str:
+    """Format a status badge like ``[PASS]`` or ``[WARN]`` with optional TTY color."""
+    enabled = use_color(sys.stderr) if color is None else color
+    label = f'[{status:<{width}}]'
+    code = _BADGE_COLORS.get(status)
+    return style(label, code, enabled=enabled) if code else label
+
+
 def display_path(path: Path | str, *, follow_symlinks: bool = True) -> str:
     """Shorten paths under the repository root while preserving external paths."""
     raw = str(path)
@@ -155,6 +172,22 @@ class Console:
         with _print_lock:
             print(f'\n{header}', file=sys.stderr, flush=True)
             self._last_visible = time.monotonic()
+
+    def block(self, lines: list[str]) -> None:
+        """Print clean indented card lines to stderr without repetitive timestamp prefixes."""
+        if not lines:
+            return
+        if not self._quiet:
+            with _print_lock:
+                for line in lines:
+                    print(line, file=sys.stderr, flush=True)
+                self._last_visible = time.monotonic()
+        if self._line_sink:
+            for line in lines:
+                try:
+                    self._line_sink(line)
+                except Exception:
+                    pass
 
     @contextmanager
     def heartbeat(self, message: str, *, step: tuple[int, int] | None = None, interval_s: float = 15):

@@ -84,6 +84,8 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
                 ids=board.ids,
                 dictionary=board.dictionary,
                 minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px,
+                max_radius_half_px=scene.parameters.shared.poster.detection.max_radius_half_px,
+                minimum_decision_margin=0.0,
             ),
             layout=board,
             progress=console.write,

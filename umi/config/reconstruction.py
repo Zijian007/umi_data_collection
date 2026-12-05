@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import MISSING, asdict, fields
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -15,8 +15,8 @@ from types import MappingProxyType
 from ruamel.yaml.error import YAMLError
 
 from umi.config.parameter_models import (
-    ReconstructionParameters,
-    reconstruction_leaf_paths,
+    PosterDetectionParameters, PosterVioBaseTagOptions, PosterVioFrontendOptions,
+    ReconstructionParameters, SceneMapFusionOptions, reconstruction_leaf_paths,
 )
 from umi.core.frame import validate_roi, validate_video_parameters
 from umi.infra.files import read_yaml
@@ -60,8 +60,17 @@ _TRAJECTORY_PATHS = frozenset(
 )
 _SCENE_ONLY = YAML_LEAF_PATHS - _TRAJECTORY_PATHS
 
-# 可省略的后端字段从 shared.poster.acceptance.maximum_position_support_gap_s 继承默认值。
-FRONT_MAP_FIELDS = ('backends.poster_vio.front_map.enabled',)
+_DATACLASS_DEFAULTS = {
+    (*prefix, field.name): field.default
+    for prefix, cls in (
+        (('shared', 'poster', 'detection'), PosterDetectionParameters),
+        (('backends', 'poster_vio', 'base_tag'), PosterVioBaseTagOptions),
+        (('backends', 'poster_vio', 'frontend'), PosterVioFrontendOptions),
+        (('backends', 'scene_map', 'fusion'), SceneMapFusionOptions),
+    )
+    for field in fields(cls) if field.default is not MISSING
+}
+# 这两个字段省略时继承 shared.poster.acceptance.maximum_position_support_gap_s。
 OPTIONAL = frozenset({
     ('backends', 'poster_independent', 'maximum_position_support_gap_s'),
     ('backends', 'poster_vio', 'maximum_position_support_gap_s'),
@@ -86,6 +95,7 @@ _ZERO_ALLOWED = frozenset({
     'shared.alignment.chains.split_rotation_deg',
     'shared.alignment.chains.refine_pairs',
     'shared.poster.corners.sigma_per_radius_px',
+    'shared.poster.detection.minimum_decision_margin',
     'shared.poster.culling.maximum_fraction',
     'segment_engine.chains.group_scale_ratio',
     'segment_engine.reporting.warnings.minimum_localized_fraction',
@@ -96,9 +106,17 @@ _ZERO_ALLOWED = frozenset({
     'backends.poster_vio.culling.maximum_natural_fraction',
     'backends.poster_vio.holdout.stride',
     'backends.poster_vio.keyframes.maximum_dt_s',
+    'backends.poster_vio.base_tag.cross_maximum_dt_s',
     'backends.poster_vio.holdout.natural_stride',
     'backends.poster_vio.board_tilt_minimum_gap_s',
-    'backends.poster_vio.front_map.minimum_cull_rounds',
+    'backends.poster_vio.frontend.minimum_parallax_deg',
+    'backends.poster_vio.frontend.minimum_landmark_depth_m',
+    'backends.poster_vio.frontend.maximum_landmark_depth_m',
+    'backends.poster_vio.frontend.front_bridge_margin_s',
+    'backends.poster_vio.frontend.front_cauchy_scale',
+    'backends.poster_vio.base_tag.maximum_single_tag_rms_px',
+    'backends.poster_vio.base_tag.cross_gyro_sigma_px_per_rad_s',
+    'backends.scene_map.fusion.visual_factor_period_s',
 })
 _SIGNED_ALLOWED = frozenset({
     'recording.video.crop.offset_x_px',
@@ -197,7 +215,8 @@ def _read_default_fields(path: Path, expected_fields, *, prefix=()) -> dict:
     leaves = _leaves(read_yaml(path), str(path), prefix=prefix, require_version=not prefix)
     if unexpected := sorted('.'.join(key) for key in leaves.keys() - expected_fields):
         raise ValueError(f'{path} 含不属于此文件的字段：{"、".join(unexpected)}')
-    if missing := sorted('.'.join(key) for key in expected_fields - leaves.keys() - OPTIONAL):
+    required = expected_fields - OPTIONAL - _DATACLASS_DEFAULTS.keys()
+    if missing := sorted('.'.join(key) for key in required - leaves.keys()):
         raise ValueError(f'{path} 缺少字段：{"、".join(missing)}')
     return leaves
 
@@ -208,7 +227,8 @@ def _common_document() -> dict:
     common_keys = {key for key in YAML_LEAF_PATHS if key[0] != 'backends'}
     if unexpected := sorted('.'.join(key) for key in leaves.keys() - common_keys):
         raise ValueError(f'{COMMON_PATH} 含不属于此文件的字段：{"、".join(unexpected)}')
-    if missing := sorted('.'.join(key) for key in common_keys - leaves.keys() - OPTIONAL):
+    required = common_keys - _DATACLASS_DEFAULTS.keys()
+    if missing := sorted('.'.join(key) for key in required - leaves.keys()):
         raise ValueError(f'{COMMON_PATH} 缺少字段：{"、".join(missing)}')
     return leaves
 
@@ -244,7 +264,7 @@ def _default_tree_cached() -> tuple[dict, MappingProxyType]:
         leaves.update(backend)
         origins.update({key: f'{file}:{".".join(key[2:])}' for key in backend})
     sources: dict[str, str] = {}
-    tree = _build_tree(leaves, origins=origins, gap_sources=sources)
+    tree = _build_tree({**_DATACLASS_DEFAULTS, **leaves}, origins=origins, gap_sources=sources)
     tree['schema_version'] = SCHEMA_VERSION
     tree['backends']['scene_map']['poster'] = dict(POSTER_POLICY_DEFAULTS)
     return tree, MappingProxyType(sources)
@@ -314,18 +334,34 @@ def validate_reconstruction(parameters: ReconstructionParameters) -> Reconstruct
     validate_environment_tags(parameters.shared.poster)
 
     vio = parameters.backends.poster_vio
-    if vio.base_tag.minimum_self_frames < 3:
-        raise ValueError('backends.poster_vio.base_tag.minimum_self_frames 至少为 3')
-    if vio.base_tag.maximum_rotation_correction_deg > 180:
-        raise ValueError('backends.poster_vio.base_tag.maximum_rotation_correction_deg 不能超过 180')
+    if vio.base_tag.minimum_cross_frames < 3:
+        raise ValueError('backends.poster_vio.base_tag.minimum_cross_frames 至少为 3')
+    for name in (
+        'cross_maximum_rotation_correction_deg',
+        'calibrated_maximum_rotation_correction_deg',
+    ):
+        if getattr(vio.base_tag, name) > 180:
+            raise ValueError(f'backends.poster_vio.base_tag.{name} 不能超过 180')
+    if vio.base_tag.cross_maximum_grazing_deg >= 90:
+        raise ValueError('backends.poster_vio.base_tag.cross_maximum_grazing_deg 必须小于 90')
     if vio.minimum_training_observation_times < 3:
         raise ValueError('backends.poster_vio.minimum_training_observation_times 至少为 3')
     if vio.maximum_gravity_difference_deg > 180:
         raise ValueError('backends.poster_vio.maximum_gravity_difference_deg 不能超过 180')
     if not 2 <= vio.frontend.minimum_track_length <= vio.frontend.maximum_track_length:
         raise ValueError('backends.poster_vio.frontend 轨迹长度必须满足 2 <= minimum <= maximum')
-    if vio.frontend.maximum_observations_per_track < vio.frontend.minimum_track_length:
-        raise ValueError('backends.poster_vio.frontend.maximum_observations_per_track 不能少于 minimum_track_length')
+    if not 2 <= vio.frontend.front_minimum_track_length <= vio.frontend.maximum_track_length:
+        raise ValueError('backends.poster_vio.frontend 工作镜头轨迹长度必须满足 2 <= front_minimum_track_length <= maximum')
+    if vio.frontend.maximum_observations_per_track < max(
+            vio.frontend.minimum_track_length, vio.frontend.front_minimum_track_length):
+        raise ValueError('backends.poster_vio.frontend.maximum_observations_per_track 不能少于最短轨迹长度')
+    if vio.frontend.front_base_tag_mask_scale < 1.0:
+        raise ValueError('backends.poster_vio.frontend.front_base_tag_mask_scale 不能小于 1.0')
+    if vio.frontend.minimum_parallax_deg >= 180:
+        raise ValueError('backends.poster_vio.frontend.minimum_parallax_deg 必须小于 180')
+    if (vio.frontend.maximum_landmark_depth_m > 0
+            and vio.frontend.minimum_landmark_depth_m >= vio.frontend.maximum_landmark_depth_m):
+        raise ValueError('backends.poster_vio.frontend.minimum_landmark_depth_m 必须小于 maximum_landmark_depth_m')
     if not 0 <= vio.culling.maximum_natural_fraction < 1:
         raise ValueError('backends.poster_vio.culling.maximum_natural_fraction 必须在 [0, 1) 内')
     if vio.holdout.stride == 1:
@@ -367,6 +403,7 @@ def _decode(values: dict) -> ReconstructionParameters:
     gripper_tags = measurements['gripper_tags']
     roi = list(validate_roi(gripper_tags['roi_px']))
     normalized = dict(values, measurements=dict(measurements, gripper_tags=dict(gripper_tags, roi_px=roi)))
+    normalized = loader.merge_dict_trees(_build_tree(_DATACLASS_DEFAULTS), normalized)
     parameters = loader.decode_dataclass(ReconstructionParameters, normalized)
     return validate_reconstruction(parameters)
 

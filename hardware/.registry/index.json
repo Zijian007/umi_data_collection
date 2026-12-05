@@ -4,23 +4,23 @@
   "devices": {
     "IAQEB26097M4CP": {
       "status": "active",
-      "calibration": "front_measured_a288baaa5e52b62f",
-      "rear_calibration_sources": {
-        "measured": "rear_measured_3aed17b4e4d64488"
-      },
       "calibration_sources": {
-        "measured": "front_measured_a288baaa5e52b62f"
-      }
+        "measured": "front_measured_8d85feedcb94729f"
+      },
+      "rear_calibration_sources": {
+        "measured": "rear_measured_2e53e7c0bc6cfc1e"
+      },
+      "base_tag_calibration": "base_tag_id2_ad8f121fbdd5cd62"
     },
     "IAQEB2609JPAR3": {
       "status": "active",
-      "calibration": "front_measured_3353eb60f136bf72",
-      "rear_calibration_sources": {
-        "measured": "rear_measured_366a09f6c2f472cf"
-      },
       "calibration_sources": {
-        "measured": "front_measured_3353eb60f136bf72"
-      }
+        "measured": "front_measured_05b9133ab4e93a34"
+      },
+      "rear_calibration_sources": {
+        "measured": "rear_measured_ef36a710895160da"
+      },
+      "base_tag_calibration": "base_tag_id3_64b0f40a3880bb6e"
     }
   }
 }

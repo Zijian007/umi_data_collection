@@ -11,9 +11,14 @@ schema_version: 1  # 配置结构版本；当前固定为整数 1。
 # 1. A/C · 板检测、参考位姿与覆盖统计
 # ────────────────────────────────────────────────────────────────────
 # A/C：检测 AprilGrid，并用 PnP 从板角点求独立的相机位姿。
-# 板布局和打印文件见 hardware/calibration_targets/README.md；实测边长通过 --tag-size-mm 输入。
+# 板布局和打印文件见 hardware/calibration_targets/README.md；默认边长在这里配置，可用命令行 --tag-size-mm 单次覆盖。
 # “标签数”指完整识别出的方块个数；每个标签提供 4 个角点。
 board:
+  # ── 标定板物理尺寸 ──
+  # AprilGrid 单个标签黑色外框的默认实测边长，单位 mm（不含外侧白边；A4 约 24.0，A3 约 36.0）。
+  # 运行 run / verify / base-tag / eval 时省略 --tag-size-mm / --grid-tag-size-mm 即使用此值。
+  tag_size_mm: 24.0  # AprilGrid 单个标签黑框默认边长，单位 mm；正数。
+
   # ── 采样与检测 ──
   # A 段质量评估每隔多少帧检测一次；越大越快，但覆盖统计越稀疏。
   intrinsics_step: 5  # A 段内参检测抽帧步长；正整数，越大检测更稀疏。
@@ -49,9 +54,9 @@ board:
 
   # ── A · 图像覆盖统计 ──
   # 将一帧计入“扫到边缘的右/左/下/上方向”统计（frames_reaching_by_direction）时，最远角点至少达到的半径比例。
-  # 半径按原始镜头半宽 960 px 归一化，由图像规格推导；0.5 即 480 px。
+  # 半径按原始镜头半宽 960 px 归一化，由图像规格推导；0.75 即 720 px（覆盖 1920 实测外圈，有效鱼眼圆半径 880 px）。
   # 调大更难计入。A 的验收门限另见 checks。
-  coverage_reach: 0.5  # 覆盖范围阈值；正数，单位 m。
+  coverage_reach: 0.75  # 覆盖范围阈值；无量纲半径比例（按 960 px 归一化）。
 
   # 先取每帧最远角点的归一化半径，再取跨帧的该百分位（0–100），记为 reach_radius_percentile。
   # 99 表示第 99 百分位；调大更容易受少量极端角点影响，不是“99% 覆盖率”。
@@ -60,10 +65,28 @@ board:
   # 一个方向累计至少多少个达标采样帧，才计为“该方向已覆盖”；只影响方向统计。
   minimum_direction_frames: 3  # 每个运动方向最少帧数；正整数。
 
+# 1b. A · 内参空间均衡抽帧与模糊/外点过滤
+# ────────────────────────────────────────────────────────────────────
+# 在不降低外圈覆盖的前提下，限制中心帧过采样、滤除运动模糊与异常重投影帧，并显著加速 Basalt A 求解。
+intrinsics_selection:
+  enabled: true  # 是否启用 A 段空间分桶均衡抽帧与模糊过滤；布尔值。
+  screen_step: 1  # A 段快速筛选抽帧步长（基于 30 Hz 准备序列）；正整数。
+  min_tags: 6  # A 段单帧候选所需的最少 AprilGrid 标签数；整数 >=4。
+  blur_sharpness_ratio: 0.45  # A 段标签域清晰度相对中位数的下限比例；范围 (0,1)。
+  target_frames: 300  # A 段空间均衡抽取的目标总帧数上限；正整数。
+  center_radius: 0.55  # A 段中心桶归一化半径上限（按 960 px 归一）；范围 (0,1)。
+  outer_radius: 0.75  # A 段外圈桶归一化半径下限（按 960 px 归一）；范围 (center_radius,1)。
+  max_center_frames: 70  # A 段中心桶最多保留帧数，兼顾中心透视锚定与防止过采样；正整数。
+  max_mid_frames_per_quadrant: 25  # A 段中环四个象限单象限最多保留帧数，锚定中圈多项式过渡；正整数。
+  max_outer_frames_per_sector: 16  # A 段外圈八个方位扇区单扇区最多保留帧数，防止外圈独占引发高阶畸变振荡；正整数。
+  outlier_refinement_enabled: true  # 首轮 A 求解后是否按单帧 KB4 重投影 RMS 剔除外点帧并二轮精修；布尔值。
+  outlier_frame_rms_px: 2.5  # A 段二轮精修剔除异常帧的单帧重投影 RMS 上限，单位 px；正数。
+  minimum_frames_after_prune: 80  # A 段二轮剔除外点后至少保留的帧数；正整数。
+
 # 2. factory A · 工厂内参转换与验证（仅工厂来源）
 # ────────────────────────────────────────────────────────────────────
 # 工厂来源只替代内参求解；A 留出验证和 B/C/D 验收仍必须执行。
-# 转换门槛在 1440 裁切、名义鱼眼圆内的 <=85° 前向射线上评估。
+# 转换门槛在 1920 半幅、有效鱼眼圆（r <= 880 px）内的 <=85° 前向射线上评估。
 factory:
   # ── 候选生成 · 转换与原片一致性 ──
   maximum_fit_rms_px: 1.0  # factory A 拟合 RMS 上限，单位 px；正数。
@@ -77,10 +100,22 @@ factory:
   # A 图像重投影只提醒；证据不足为 INCOMPLETE，B/C/D 的原有规则仍决定验收。
   holdout_warn_rms_px: 2.0  # factory A 留出 RMS 提醒上限，单位 px；正数。
 
-# 3. B · 相机–IMU 求解先验
+# 3. B · 相机–IMU 求解先验与帧预清洗
 # ────────────────────────────────────────────────────────────────────
 # B 段传给 Basalt 的 IMU 噪声先验与轨迹融合共用 reconstruction/common.yaml 的 shared.imu.noise，不在这里重复设置。
 # 一次标定实验需要不同先验时，在标定 --expert-config 中写 imu: {gyro_noise, acc_noise, gyro_bias_rw, acc_bias_rw}。
+camera_imu_selection:
+  # 是否在 B 段打包进 bag 前执行首尾无板裁剪、已知内参 PnP 去外点、间隙保护去糊与断板诊断。
+  enabled: true  # 是否启用 B 段帧预清洗；布尔值。
+  min_tags: 4  # B 段单帧保留所需的最少 AprilGrid 标签数；整数 >=4。
+  max_pnp_reproj_deg: 0.5  # B 段已知内参 PnP 中位角重投影误差上限，单位 deg；正数。
+  blur_sharpness_ratio: 0.35  # B 段标签域清晰度相对中位数的下限比例；范围 (0,1)。
+  max_blur_drop_gap_s: 0.25  # B 段剔除糊帧后允许产生的最大相邻有效帧间隔，单位 s；正数。
+  imu_margin_s: 0.15  # B 段首尾裁剪后在首末有效图像外保留的 IMU 边距，单位 s；正数。
+  minimum_kept_frames: 30  # B 段预清洗后最少保留的有效帧数；正整数。
+  coarse_toff_prealign_enabled: true  # 是否用视觉角速度与陀螺仪互相关粗对齐时间偏移后再进 Basalt；布尔值。
+  coarse_toff_min_corr: 0.85  # 启用粗时间偏移预对齐所需的互相关系数下限；范围 (0,1)。
+  coarse_toff_min_apply_ms: 1.5  # 触发预对齐的最小粗时间偏移绝对值，单位 ms；正数。
 
 # 4. C · 轨迹验证引擎配置
 # ────────────────────────────────────────────────────────────────────
@@ -130,46 +165,50 @@ checks:
   intrinsics_minimum_corners: 30  # A 每帧最少角点数；正整数。
 
   # A 的最远角点半径百分位指标下限，无量纲；低于此值给 WARN。
-  # 指标按固定图像规格的半径和 board.coverage_percentile 定义；0.5 表示半径比例 50%。
-  intrinsics_minimum_reach: 0.5  # A 覆盖半径阈值；正数，单位按相机归一化覆盖定义。
+  # 指标按固定图像规格的半径（960 px）和 board.coverage_percentile 定义；0.75 表示半径比例 75%（720 px）。
+  intrinsics_minimum_reach: 0.75  # A 覆盖半径阈值；无量纲半径比例（按 960 px 归一化）。
 
   # A 重投影误差均值的提醒上限，单位 px；超过给 WARN。
   # 均值 = 每个角点像素误差范数的算术平均；报告另列 RMS，仅供参考（RMS 不小于均值）。
   intrinsics_mean_reprojection_px: 1.0  # A 角点重投影误差均值的提醒上限，单位 px。
 
-  # 内参 fx 相对样例 fx 的偏差提醒界限，无量纲；这里只比较 fx，0.03 即 3%。
-  focal_warn_fraction: 0.03  # 焦距相对偏差提醒阈值；范围 [0,1]，须 <= focal_fail_fraction。
-
-  # fx 相对样例的偏差失败界限，无量纲；必须 >= focal_warn_fraction。
-  focal_fail_fraction: 0.10  # 焦距相对偏差失败阈值；范围 [0,1]，须 >= focal_warn_fraction。
-
-  # 主点 (cx, cy) 与样例主点的二维距离上限，单位 px；超过给 WARN。
-  principal_point_warn_px: 40.0  # 主点偏差提醒阈值，单位 px；正数。
-
-  # ── B · 相机–IMU 证据与样例差异 ──
+  # ── B · 相机–IMU 证据 ──
   # B 平均每帧角点数下限，口径同 intrinsics_minimum_corners；不足给 WARN。
   camera_imu_minimum_corners: 25  # B 每帧最少角点数；正整数。
 
   # B 角速度模长第 95 百分位的下限，单位 rad/s；不足给 WARN，提示运动激励偏弱。
   minimum_gyro_p95_rad_s: 0.8  # B 角速度 P95 最低运动证据，单位 rad/s；正数。
 
+  # B 加速度模长标准差下限，单位 m/s²；不足给 WARN，提示平移激励偏弱、杠杆臂难收敛。
+  minimum_accel_std_m_s2: 0.3  # B 加速度模长标准差最低平移激励，单位 m/s²；正数。
+
+  # B 预清洗后相邻有效帧允许的最长断板间隙，单位 s；超出给 WARN，提示中途断板易导致样条松弛。
+  maximum_board_gap_s: 0.5  # B 最长连续无板间隔提醒上限，单位 s；正数。
+
   # B 重投影误差均值的提醒上限，单位 px，口径同 intrinsics_mean_reprojection_px；超过给 WARN。
   camera_imu_mean_reprojection_px: 1.2  # B 角点重投影误差均值的提醒上限，单位 px。
 
-  # 相机在 IMU 系中的平移向量，与样例平移向量之差的模长提醒界限，单位 mm。
-  translation_warn_mm: 10.0  # 平移偏差提醒阈值，单位 mm；正数且 <= translation_fail_mm。
+  # ── 同机双镜头（front ↔ rear）交叉一致性体检（仅当对侧镜头已登记时生效） ──
+  # front 与 rear 沿光轴方向的物理基线 |t_z| 下限，单位 mm；X3 工厂 MEI 约 26.5 mm，单目广角实测约 26–32 mm（双板近轴入瞳内移约 3 mm，由 joint 结合三维中心误差独立门控）。
+  cross_lens_axial_baseline_min_mm: 25.5  # 双镜头单目广角轴向基线提醒下限，单位 mm；正数且 <= max。
 
-  # 上述平移差的失败界限，单位 mm；必须 >= translation_warn_mm。
-  translation_fail_mm: 50.0  # 平移偏差失败阈值，单位 mm；正数。
+  # front 与 rear 沿光轴方向的物理基线 |t_z| 上限，单位 mm。
+  cross_lens_axial_baseline_max_mm: 33.5  # 双镜头轴向基线提醒上限，单位 mm；正数。
 
-  # 相机–IMU 外参旋转相对样例的旋转角提醒界限，单位 °。
-  rotation_warn_deg: 2.0  # 旋转偏差提醒阈值，单位 deg；正数且 <= rotation_fail_deg。
+  # front 与 rear 垂直光轴方向的横向偏移 hypot(t_x, t_y) 上限，单位 mm。
+  cross_lens_lateral_offset_max_mm: 4.5  # 双镜头横向偏移提醒上限，单位 mm；正数。
 
-  # 上述旋转差的失败界限，单位 °；必须 >= rotation_warn_deg。
-  rotation_fail_deg: 10.0  # 旋转偏差失败阈值，单位 deg；正数。
+  # front 与 rear 光轴反平行偏斜角 angle(-z_front, z_rear) 上限，单位 °（不受双传感器 Z 轴结构滚转影响）。
+  cross_lens_optical_tilt_max_deg: 1.0  # 双镜头光轴偏斜提醒上限，单位 deg；正数且 <= total。
 
-  # 相机–IMU 时间偏移与样例之差的绝对值提醒界限，单位 ms；不是时间偏移本身的上限。
-  time_offset_warn_ms: 5.0  # 时差偏差提醒阈值，单位 ms；正数。
+  # front 与 rear 相对理想背靠背旋转 diag(-1, 1, -1) 的总偏角上限，单位 °。
+  cross_lens_total_rotation_max_deg: 2.5  # 双镜头相对理想背靠背总偏角提醒上限，单位 deg；正数。
+
+  # 同机 front 与 rear 相机–IMU 时间偏移之差绝对值提醒上限，单位 ms；超出提示单侧时间差漂移。
+  cross_lens_time_offset_diff_max_ms: 1.0  # 双镜头时间差一致性提醒上限，单位 ms；正数且 <= fail。
+
+  # 同机 front 与 rear 相机–IMU 时间偏移之差失败上限，单位 ms；同批成对联合验收超出此值说明存在跨帧时差错误，禁止安装；单侧对照历史已装对侧时仅给 WARN，避免旧错误对侧死锁重标。
+  cross_lens_time_offset_diff_fail_ms: 3.0  # 双镜头时间差一致性失败上限，单位 ms；正数。
 
   # ── C · 轨迹证据、位置误差与尺度误差 ──
   # C 至少应有的有效板参考位姿帧数；不足给 WARN。

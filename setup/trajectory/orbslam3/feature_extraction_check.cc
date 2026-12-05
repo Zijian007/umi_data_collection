@@ -1,6 +1,7 @@
 // Check scheduling-independent ORB output and the optional frame tag detector.
 #include "Frame.h"
 #include "ORBextractor.h"
+#include "ORBmatcher.h"
 #include "CameraModels/Pinhole.h"
 #include <omp.h>
 #include <iostream>
@@ -74,11 +75,81 @@ void checkOptionalTags() {
     sameFeatures(initial.mvKeys, tracking.mvKeys, initial.mDescriptors, tracking.mDescriptors);
     sameFeatures(initial.mvKeys, restarted.mvKeys, initial.mDescriptors, restarted.mDescriptors);
 }
+
+void checkKeypointMask() {
+    cv::Mat image(480, 640, CV_8U);
+    cv::RNG pixels(4242);
+    pixels.fill(image, cv::RNG::UNIFORM, 0, 256);
+    ORB_SLAM3::Pinhole camera(std::vector<float>{500.f, 500.f, 320.f, 240.f});
+    ORB_SLAM3::ORBextractor extractor(800, 1.2f, 8, 20, 7);
+    ORB_SLAM3::ORBVocabulary vocabulary;
+    cv::Mat distortion = cv::Mat::zeros(5, 1, CV_32F);
+    ORB_SLAM3::Frame frame(image, 0., &extractor, &vocabulary, &camera, distortion, 0.f, 0.f,
+                           nullptr, ORB_SLAM3::IMU::Calib(), nullptr);
+    require(frame.N > 50, "synthetic texture produced too few ORB features");
+    const auto allIndices = frame.GetFeaturesInArea(320.f, 240.f, 400.f);
+    require(!allIndices.empty(), "unmasked area lookup returned nothing");
+
+    frame.mvbKpMasked.assign(frame.N, false);
+    size_t unmaskedCount = 0;
+    for (int i = 0; i < frame.N; ++i) {
+        if (frame.mvKeys[i].pt.x >= 320.f) frame.mvbKpMasked[i] = true;
+        else ++unmaskedCount;
+    }
+    require(unmaskedCount > 10 && unmaskedCount < static_cast<size_t>(frame.N), "mask split degenerate");
+
+    ORB_SLAM3::Frame copied(frame);
+    ORB_SLAM3::CachedMonoFeatures cached;
+    frame.CaptureCachedFeatures(cached, false, cv::Mat());
+    ORB_SLAM3::Frame restored(cached, &extractor, &vocabulary, &camera, distortion, 0.f, 0.f);
+
+    for (const ORB_SLAM3::Frame* candidate : {&frame, &copied, &restored}) {
+        const auto kept = candidate->GetFeaturesInArea(320.f, 240.f, 400.f);
+        require(!kept.empty() && kept.size() < allIndices.size(), "keypoint mask did not filter area lookup");
+        for (size_t idx : kept) {
+            require(!candidate->mvbKpMasked[idx] && candidate->mvKeys[idx].pt.x < 320.f,
+                    "masked keypoint leaked through GetFeaturesInArea");
+        }
+    }
+
+    ORB_SLAM3::Frame second(image, 0.1, &extractor, &vocabulary, &camera, distortion, 0.f, 0.f,
+                            nullptr, ORB_SLAM3::IMU::Calib(), nullptr);
+    second.mvbKpMasked = frame.mvbKpMasked;
+    std::vector<cv::Point2f> prevMatched(frame.mvKeysUn.size());
+    for (size_t i = 0; i < frame.mvKeysUn.size(); ++i) prevMatched[i] = frame.mvKeysUn[i].pt;
+    std::vector<int> matches12;
+    ORB_SLAM3::ORBmatcher matcher(0.9f, true);
+    const int matched = matcher.SearchForInitialization(frame, second, prevMatched, matches12, 20);
+    require(matched > 0, "unmasked initialization matches unexpectedly empty");
+    for (size_t i = 0; i < matches12.size(); ++i) {
+        if (matches12[i] >= 0) {
+            require(!frame.mvbKpMasked[i] && !second.mvbKpMasked[matches12[i]],
+                    "masked keypoint leaked through SearchForInitialization");
+        }
+    }
+
+    // Pre-octree ORBextractor masking must exclude masked pixels AND reallocate octree quota to unmasked scene.
+    cv::Mat excludeRight = cv::Mat::zeros(image.size(), CV_8UC1);
+    excludeRight(cv::Rect(320, 0, 320, 480)).setTo(255);
+    std::vector<cv::KeyPoint> preMaskedKeys;
+    cv::Mat preMaskedDesc;
+    std::vector<int> noOverlap{-1, -1};
+    extractor(image, excludeRight, preMaskedKeys, preMaskedDesc, noOverlap);
+    require(preMaskedKeys.size() > unmaskedCount,
+            "ORBextractor mask did not reallocate octree quota to unmasked region");
+    for (const auto& kp : preMaskedKeys) {
+        const int mx = std::min(std::max(cvRound(kp.pt.x), 0), excludeRight.cols - 1);
+        const int my = std::min(std::max(cvRound(kp.pt.y), 0), excludeRight.rows - 1);
+        require(excludeRight.at<uchar>(my, mx) == 0 && kp.pt.x <= 305.5f,
+                "ORBextractor leaked masked or patch-overlapping keypoint");
+    }
+}
 }
 
 int main() {
     cv::setNumThreads(1);
     checkParallelFeatures();
     checkOptionalTags();
-    std::cout << "feature extraction: serial/parallel ordering, descriptor bytes, optional tags: PASS\n";
+    checkKeypointMask();
+    std::cout << "feature extraction: serial/parallel ordering, descriptor bytes, optional tags, keypoint mask: PASS\n";
 }

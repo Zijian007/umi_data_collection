@@ -9,16 +9,12 @@ from pathlib import Path
 from umi.core.frame import CROP
 from umi.infra.provenance import canonical_hash, file_hash
 
-SAMPLE_CAMERA_JSON = Path(__file__).parent / 'assets/samples/calibration_r1440.json'
-SAMPLE_REAR_GEOMETRY = SAMPLE_CAMERA_JSON.with_name('rear_sample.json')
-
-
 class CalibrationError(ValueError):
     pass
 
 
 def read_basalt(path: Path) -> dict:
-    """The fields the pipeline needs from a Basalt calibration.json (single kb4 camera, 1440x1440 crop)."""
+    """The fields the pipeline needs from a Basalt calibration.json (single kb4 camera, 1920x1920 full half-frame)."""
     raw_data = json.loads(Path(path).read_text(encoding="utf-8"))
     return parse_basalt(raw_data, label=str(path))
 
@@ -84,31 +80,26 @@ def calibration_path(directory: Path) -> Path:
 
 
 def describe(bundle_dir: Path, source: str) -> dict:
-    json_path = SAMPLE_CAMERA_JSON if source == 'factory' else calibration_path(bundle_dir)
+    json_path = calibration_path(bundle_dir)
     calib_info = read_basalt(json_path)
-    version = 2
-    meta = {}
-    if source != 'factory':
-        try:
-            modern = json_path.name == 'calibration.json'
-            meta = json.loads((bundle_dir / ('manifest.json' if modern else 'bundle.json')).read_text())
-            if not isinstance(meta, dict):
-                raise ValueError('标定包元数据必须是对象')
-            version = meta.get('schema_version', 1)
-            if type(version) is not int or version not in ((3,) if modern else (2,)):
-                raise ValueError(f'不支持标定包版本 {version}')
-            if modern and (meta.get('kind') != 'umi_camera_calibration_result'
-                           or not isinstance(meta.get('camera_serial'), str) or not meta['camera_serial']
-                           or meta.get('lens') not in ('front', 'rear')):
-                raise ValueError('标定清单缺少有效的相机身份或镜头')
-            digest = meta['files']['calibration.json'] if modern else meta['calibration_sha256']
-            if digest != file_hash(json_path):
-                raise ValueError('原始标定 JSON 校验失败')
-        except (OSError, ValueError, KeyError) as error:
-            raise CalibrationError(f'无法读取标定包 {bundle_dir}：{error}') from error
-    else:
-        digest = file_hash(json_path)
-    intrinsic_source = 'sample' if source == 'factory' else intrinsics_source(meta)
+    try:
+        modern = json_path.name == 'calibration.json'
+        meta = json.loads((bundle_dir / ('manifest.json' if modern else 'bundle.json')).read_text())
+        if not isinstance(meta, dict):
+            raise ValueError('标定包元数据必须是对象')
+        version = meta.get('schema_version', 1)
+        if type(version) is not int or version not in ((3,) if modern else (2,)):
+            raise ValueError(f'不支持标定包版本 {version}')
+        if modern and (meta.get('kind') != 'umi_camera_calibration_result'
+                       or not isinstance(meta.get('camera_serial'), str) or not meta['camera_serial']
+                       or meta.get('lens') not in ('front', 'rear')):
+            raise ValueError('标定清单缺少有效的相机身份或镜头')
+        digest = meta['files']['calibration.json'] if modern else meta['calibration_sha256']
+        if digest != file_hash(json_path):
+            raise ValueError('原始标定 JSON 校验失败')
+    except (OSError, ValueError, KeyError) as error:
+        raise CalibrationError(f'无法读取标定包 {bundle_dir}：{error}') from error
+    intrinsic_source = intrinsics_source(meta)
     if intrinsic_source == 'factory':
         try:
             validate_factory(meta, calib_info, serial=meta['camera_serial'], lens=meta['lens'])
@@ -144,8 +135,7 @@ def calibration_provenance(metadata: dict) -> dict:
 
 
 def intrinsics_source(metadata: dict) -> str:
-    # Existing measured bundles precede this field. The old selector named
-    # "factory" (the lab sample) is handled separately by assets.describe().
+    # Older measured bundles precede this field.
     return validate_intrinsics_source(calibration_provenance(metadata).get('intrinsics_source', 'measured'))
 
 
@@ -180,9 +170,9 @@ def check_recording(path, origin: dict) -> None:
     if native['serial'] != factory['camera_serial']:
         raise ValueError('原片序列号与工厂内参来源设备不一致')
     index = factory['lens_index']
-    reference = lens_model(next(x for x in factory['native']['recordings']['B']['lenses'] if x['index'] == index), 1440)
-    current = lens_model(next(x for x in native['lenses'] if x['index'] == index), 1440)
-    axis = np.linspace(0, 1439, 17)
+    reference = lens_model(next(x for x in factory['native']['recordings']['B']['lenses'] if x['index'] == index), CROP)
+    current = lens_model(next(x for x in native['lenses'] if x['index'] == index), CROP)
+    axis = np.linspace(0, CROP - 1, 17)
     xx, yy = np.meshgrid(axis, axis)
     pixels = np.column_stack((xx.ravel(), yy.ravel()))
     a = reference.unproject(pixels)

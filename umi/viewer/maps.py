@@ -135,7 +135,7 @@ def load_shared(directory: Path, summary: dict) -> dict:
     if hashlib.sha256(display_map).hexdigest() != reference['sha256']:
         raise ValueError('场景地图内容已变化')
     document = validate(json.loads(display_map))
-    output_map = scene.get('T_output_map') or scene.get('T_board_scene')
+    output_map = scene.get('T_output_map')
     if output_map is not None:
         for item in document['maps']:
             if item['coordinates'] == 'trajectory':

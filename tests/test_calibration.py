@@ -28,6 +28,8 @@ from rosbags.rosbag1 import Reader
 from rosbags.typesys import Stores, get_typestore
 from test_calibration_workflow import factory_bundle
 
+from registry_fakes import SAMPLE_CAMERA_JSON
+
 from umi.apps import calib as calib_cli
 from umi.calibration import acceptance, devices, reports, result_io
 from umi.calibration import devices as inventory
@@ -45,7 +47,6 @@ from umi.calibration.validation import gravity, trajectory
 from umi.config import loader as config
 from umi.devices import calibration_assets, registry
 from umi.devices import calibration_assets as calibration
-from umi.devices.calibration_assets import SAMPLE_CAMERA_JSON
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import locked, read_yaml, write_json, write_yaml
@@ -159,21 +160,16 @@ class CalibrationDirectoryTests(unittest.TestCase):
         self.assertEqual(request.lens, 'rear')
         self.assertEqual(request.output_directory, Path('results/front').resolve())
 
-    def test_config_preview_reports_lens_and_symmetric_output_without_reading_media(self):
+    def test_parse_run_args_reports_lens_and_symmetric_output_without_reading_media(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for lens in ('front', 'rear'):
-                with self.subTest(lens=lens), \
-                     patch.object(inputs, 'prepare_inputs') as prepare, \
-                     patch.object(calib_cli.runtime, 'use_calibration_environment') as environment, \
-                     redirect_stdout(io.StringIO()) as output:
+                with self.subTest(lens=lens):
                     folder = root/lens
-                    self.assertEqual(calib_cli.main(['run', str(folder), '--show-config'], prepare_environment=True), 0)
-                report = json.loads(output.getvalue())
-                self.assertEqual(report['selection']['lens'], lens)
-                self.assertEqual(report['effective']['output'], str(folder/'calibration_result'))
-                prepare.assert_not_called()
-                environment.assert_not_called()
+                    parsed = calib_cli.build_parser().parse_args(['run', str(folder)])
+                    request = inputs.parse_run_args(parsed)
+                    self.assertEqual(request.lens, lens)
+                    self.assertEqual(request.output_directory, (folder/'calibration_result').resolve())
             self.assertEqual(list(root.iterdir()), [])
 
     def test_removed_selectors_and_missing_folder_are_argument_errors(self):
@@ -320,10 +316,10 @@ class StageCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             doc = dict(measurements={}, execution=dict(steps={}), evaluation=None)
             runner = StageRunner(Path(temporary), doc)
-            for step in (Step.INTRINSICS, Step.CAMERA_IMU, Step.GRAVITY, Step.TRAJECTORY, Step.SAMPLE):
+            for step in (Step.INTRINSICS, Step.CAMERA_IMU, Step.GRAVITY, Step.TRAJECTORY):
                 runner.run(step, {}, lambda: dict(value=1))
             runner.run(Step.INTRINSICS, {'changed':True}, lambda: dict(value=2))
-            self.assertEqual(set(doc['measurements']), {Step.INTRINSICS, Step.SAMPLE})
+            self.assertEqual(set(doc['measurements']), {Step.INTRINSICS})
 
     def test_worker_budget_and_invalid_values(self):
         with patch.object(calibration_recordings.os, 'sched_getaffinity', return_value=set(range(64))):
@@ -361,7 +357,7 @@ class PreparedImageTests(unittest.TestCase):
                     name = str(round((float(frame.pts * frame.time_base) + 1.) * 1e9)) + '.png'
                     names.append(name)
                     y = frame.planes[0]
-                    expected.append(np.frombuffer(y, np.uint8).reshape(y.height, y.line_size)[240:1680, 2160:3600].copy())
+                    expected.append(np.frombuffer(y, np.uint8).reshape(y.height, y.line_size)[:1920, 1920:3840].copy())
 
             def extract(source, out, **options):
                 cam, imu = out / 'mav0/cam0', out / 'mav0/imu0'
@@ -388,7 +384,7 @@ class BoardCacheTests(unittest.TestCase):
     def test_corners_round_trip_exactly_and_changed_sampling_or_broken_cache_recomputes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            found = dict(n_frames=6, video_time_s=np.arange(6)/30, shape=(1440, 1440), dets={0: {7: np.arange(8.).reshape(4, 2)}, 2: {}, 4: {2: np.ones((4, 2))}})
+            found = dict(n_frames=6, video_time_s=np.arange(6)/30, shape=(1920, 1920), dets={0: {7: np.arange(8.).reshape(4, 2)}, 2: {}, 4: {2: np.ones((4, 2))}})
             with patch.object(board_detection, 'detect_all', return_value=found) as detect:
                 dataset = Mock(return_value=root)
                 def run(step=2):
@@ -512,7 +508,7 @@ class CoverageMetricTests(unittest.TestCase):
         def frame(r):
             x = 720 + r * 960
             return {0: np.array([[x, 720.], [x - 1, 720.], [x - 1, 721.], [x, 721.]])}
-        return dict(n_frames=3, video_time_s=np.arange(3)/30, shape=(1440, 1440), dets={0: frame(.3), 1: frame(.6), 2: frame(.9)})
+        return dict(n_frames=3, video_time_s=np.arange(3)/30, shape=(1920, 1920), dets={0: frame(.3), 1: frame(.6), 2: frame(.9)})
 
     def test_metric_names_do_not_encode_parameter_values(self):
         board = replace(config.load('calibration').values.board, coverage_percentile=50.0, coverage_reach=0.7)
@@ -531,7 +527,7 @@ class CoverageMetricTests(unittest.TestCase):
 
 class Kb4Tests(unittest.TestCase):
     def test_named_access_and_json_list(self):
-        kb4 = board_pnp.read_kb4(Path('umi/devices/assets/samples/calibration_r1440.json'))
+        kb4 = board_pnp.read_kb4(SAMPLE_CAMERA_JSON)
         self.assertIsInstance(kb4, Kb4)
         self.assertEqual(kb4.principal_point, (kb4.cx, kb4.cy))
         self.assertEqual(json.loads(json.dumps(kb4)), list(kb4))
@@ -737,90 +733,83 @@ class DiagnosticTests(unittest.TestCase):
         distorted[:, 1] += .05*np.sin(self.t*10)
         self.assertGreater(trajectory_metrics.compare_visual(self.reference, self.t, distorted)['ate_sim3_rmse_mm'], 20.)
 
-    def write_visual(self, path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Two map gauges must never be joined into one coordinate system.
-        lines = ['frame_idx,t,ok,tx,ty,tz,map']
-        for i, (t, p) in enumerate(zip(self.t, self.p)):
-            group = i // 50
-            point = p*(group+2)+group*5
-            lines.append(f'{i},{t:.9f},1,{point[0]},{point[1]},{point[2]},m{group}')
-        path.write_text('\n'.join(lines))
-
-    def test_attempt_diagnostics_compare_maps_separately_and_survive_missing_fusion(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp)
-            self.write_visual(output/'debug/reconstruction/try_1/front/loc/frames.csv')
-            summary = dict(attempts=[{'try': 1, 'usable': False, 'reason': 'scale divergence'}])
-            result = trajectory.read_attempts(output, summary, self.reference, self.board)
-            self.assertFalse(result[0]['selected'])
-            self.assertIn('fusion_unavailable', result[0])
-            self.assertEqual(set(result[0]['visual_by_map']), {'m0', 'm1'})
-            for comparison in result[0]['visual_by_map'].values():
-                self.assertLess(comparison['ate_sim3_rmse_mm'], 1e-6)
-            self.assertIn('scale divergence', '\n'.join(reports.trajectory_diagnostic_lines(dict(diagnostics=result))))
-            json.dumps(result, allow_nan=False)
-
-    def test_failed_engine_retains_attempt_diagnostics_in_c_measurement(self):
+    def test_rejected_map_is_reported_in_c_measurement(self):
         with tempfile.TemporaryDirectory() as tmp:
             execution = ExecutionOptions(RunPaths(Path(tmp)), None, 1)
-            execution.paths.work.mkdir(parents=True)
             video = Path('C.insv')
-            output = execution.paths.work / 'C_traj_candidate'
-            output.mkdir(parents=True)
-            (output / 'attempts.json').write_text(json.dumps(dict(chosen=None, attempts=[{'try': 1, 'usable': False}], reason='scale divergence')))
-            self.write_visual(output / 'debug/reconstruction/try_1/front/loc/frames.csv')
-            prepared = SimpleNamespace(video_times_s=np.array([0., 1.]))
+            rejected = [dict(index=0, reason='scale divergence')]
             with patch.object(trajectory.registry, 'read_insv_serial', return_value='cam-serial'), \
-                 patch.object(trajectory, 'prepare_recording', return_value=prepared) as prep, \
-                 patch.object(trajectory.local_orb, 'reconstruct_prepared', side_effect=trajectory.local_orb.LocalReconstructionFailed('scale divergence', True)), \
+                 patch.object(trajectory, 'prepare_recording') as prep, \
+                 patch.object(trajectory.mapping, 'build'), \
+                 patch.object(trajectory.mapping, 'choose_map',
+                              side_effect=trajectory.mapping.MapAcceptanceError('cam-serial', 'front', rejected)), \
                  patch.object(trajectory.board_pnp, 'board_reference', return_value=self.reference):
                 result = trajectory.trajectory_check(video, {}, execution, grid={}, board=self.board,
                     trajectory_configuration=config.load('calibration').load_trajectory_validation(tag_size_m=.0357),
                     calibration_json=SAMPLE_CAMERA_JSON, bundle='factory', tag='candidate')
             self.assertEqual(prep.call_args.args[2].shared.orb.initial_tag.size_m, .0357)
             self.assertEqual(result['status'], 'trajectory_failed')
-            self.assertEqual(result['reason'], 'scale divergence')
-            self.assertEqual(len(result['diagnostics']), 1)
-            self.assertNotIn('diagnostic_output', result)
+            self.assertIn('scale divergence', result['reason'])
+            self.assertEqual(result['map_selection'], dict(index=None, rejected=rejected))
             json.dumps(result, allow_nan=False)
 
-    def test_calibration_c_in_process_uses_cores_and_camera_extrinsics(self):
+    def test_calibration_c_uses_same_engine_and_cache_identity_for_both_lenses(self):
+        from umi.calibration.validation import joint_trajectory
+        from umi.core.geometry import imu_from_camera
+        from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            execution = ExecutionOptions(RunPaths(root), '2-3', 1)
-            execution.paths.work.mkdir(parents=True)
-            execution.paths.output.mkdir(parents=True, exist_ok=True)
             video = root / 'VID.insv'
-            prepared = SimpleNamespace(video_times_s=np.array([0.]))
+            video.write_bytes(b'fixture video')
+            times = np.array([0.])
+            prepared = SimpleNamespace(video_times_s=times, imu=np.zeros((2, 7)))
+            raw = VisualObservations(times, np.eye(4)[None, ...], np.array([0]), 'map')
             fused = SimpleNamespace(T_reference_imu=np.eye(4)[None, ...],
-                                    evidence=dict(independent=dict(constraint_fraction=dict(full=1.))))
+                                    evidence=dict(localization_fraction=1.))
             measured = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
-            from umi.core.geometry import imu_from_camera
-            expected_center = (np.eye(4) @ imu_from_camera(measured))[:3, 3]
-            with patch.object(trajectory.registry, 'read_insv_serial', return_value='cam-serial'), \
-                 patch.object(trajectory, 'prepare_recording', return_value=prepared) as prep, \
-                 patch.object(trajectory.local_orb, 'reconstruct_prepared', return_value=(fused, {'try': 1, 'usable': True})), \
-                 patch.object(trajectory.board_pnp, 'read_kb4', return_value=[]), \
-                 patch.object(trajectory.board_pnp, 'board_reference', return_value={'idx': [0], 'n_frames': 1}), \
-                 patch.object(trajectory_metrics, 'compare', return_value={'status': 'ok', 'ate_se3_rmse_mm': 5.0}) as compare:
-                check = trajectory.trajectory_check(
-                    video, {}, execution, calibration_json=SAMPLE_CAMERA_JSON, bundle='factory', tag='test',
-                    grid={}, board=config.load('calibration').values.board,
-                    trajectory_configuration=config.load('calibration').load_trajectory_validation())
-            self.assertEqual(prep.call_args.kwargs['cores'], '2-3')
-            self.assertEqual(check['status'], 'ok')
-            self.assertEqual(check['ate_se3_rmse_mm'], 5.0)
-            np.testing.assert_allclose(compare.call_args.args[2], [expected_center])
+            expected_center = imu_from_camera(measured)[:3, 3]
+            configuration = config.load('calibration')
+            values = configuration.load_trajectory_validation()
+            for lens, mask_key in (('front', 'mask'), ('rear', 'rear_mask')):
+                with self.subTest(lens=lens):
+                    execution = ExecutionOptions(RunPaths(root / lens), '2-3', 1)
+                    generator, _ = trajectory.prepare_backend(lens=lens, serial='cam-serial')
+                    selection = dict(index=0, rejected=[], placement=dict(
+                        scale=1.0, R_ref_map=np.eye(3).tolist(), t_ref_map=[0., 0., 0.]))
+                    with patch.object(VisualObservations, 'placed', return_value=raw), \
+                         patch.object(trajectory, 'prepare_recording', return_value=prepared) as prep, \
+                         patch.object(trajectory.mapping, 'build') as build, \
+                         patch.object(trajectory.mapping, 'choose_map', return_value=(selection, raw)), \
+                         patch.object(trajectory.fusion, 'fuse', return_value=fused) as fuse, \
+                         patch.object(trajectory.board_pnp, 'board_reference', return_value={'n_frames': 1}), \
+                         patch.object(trajectory_metrics, 'compare', return_value={'status': 'ok'}) as compare:
+                        check = trajectory.trajectory_check(
+                            video, {}, execution, calibration_json=SAMPLE_CAMERA_JSON, bundle='measured',
+                            tag='candidate', grid={}, board=configuration.values.board,
+                            trajectory_configuration=values, generator=generator)
+                    self.assertEqual(prep.call_args.kwargs['cores'], '2-3')
+                    self.assertEqual(build.call_args.args[1], lens)
+                    self.assertEqual(set(fuse.call_args.args[2]), {lens})
+                    self.assertEqual(check['status'], 'ok')
+                    np.testing.assert_allclose(compare.call_args.args[2], [expected_center])
+                    mask = prep.call_args.args[1].files[mask_key]
+                    identity = joint_trajectory.visual_cache_identity(
+                        artifact_identity.file_hash(video), lens, measured, values.values,
+                        joint_trajectory.c_validation_parameters(), mask_sha256=artifact_identity.file_hash(mask))
+                    cached = joint_trajectory.load_visual_observations([execution.paths.run_directory], identity)
+                    self.assertIsNotNone(cached)
+                    np.testing.assert_array_equal(cached[2].indices, raw.indices)
 
 
 """Boundary tests for evidence freshness, installed identity and checkpoint dependencies."""
 
 
 class CheckpointContractTests(unittest.TestCase):
-    def test_new_version_uses_current_gravity_parameters(self):
+    def test_rerun_uses_current_gravity_parameters(self):
         with tempfile.TemporaryDirectory() as tmp, calibration_tests.FullWorkflowTests().simulation(Path(tmp)) as (args, commands, _):
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)),0)
+            original = result_io.read(Path(args.out))
             override=Path(tmp)/'d.yaml'
             override.write_text('gravity:\n  window_s: 0.7\n')
             args.config=override
@@ -828,8 +817,7 @@ class CheckpointContractTests(unittest.TestCase):
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)),0)
             gravity = next(command for command in commands if 'umi.calibration.imu_physical_check' in command)
             self.assertEqual(gravity[gravity.index('--window-s')+1], '0.7')
-            original = result_io.read(Path(args.out))
-            updated = result_io.read(Path(tmp)/'out_v002')
+            updated = result_io.read(Path(args.out))
             self.assertNotEqual(original['computation'], updated['computation'])
 
     def test_recheck_uses_result_lock_and_preserves_old_evaluation(self):
@@ -837,7 +825,7 @@ class CheckpointContractTests(unittest.TestCase):
             calibration_workflow.run(inputs.parse_run_args(args))
             out=Path(args.out)
             original=(out/'run/record.json').read_bytes()
-            with locked(out.parent,name=f'.{out.name}.calibration.lock'):
+            with locked(out / 'run', name='.lock'):
                 self.assertEqual(calibration_workflow.recheck(out,None),2)
             self.assertEqual((out/'run/record.json').read_bytes(),original)
             before=result_io.read(out)
@@ -846,19 +834,19 @@ class CheckpointContractTests(unittest.TestCase):
             self.assertEqual(after['evaluation_history'][-1],before['evaluation'])
             self.assertEqual(after['measurements'],before['measurements'])
 
-    def test_incompatible_method_version_starts_new_run_and_refuses_recheck_and_install(self):
+    def test_incompatible_method_version_refuses_recheck_and_install_and_resets_on_rerun(self):
         with tempfile.TemporaryDirectory() as tmp, calibration_tests.FullWorkflowTests().simulation(Path(tmp),mock_install=False) as (args, _, _):
             calibration_workflow.run(inputs.parse_run_args(args))
             out=Path(args.out)
             path=out/'run/record.json'
             doc=json.loads(path.read_text());doc['measurement_version']=999
-            path.write_text(json.dumps(doc));original=path.read_bytes()
+            path.write_text(json.dumps(doc))
             with self.assertRaises(ValueError): result_io.load_result(out)
-            self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)),0)
-            self.assertTrue((Path(tmp)/'out_v002'/'report.txt').is_file())
             self.assertEqual(calibration_workflow.recheck(out,None),2)
-            self.assertEqual(devices.install_bundle(out,True),2)
-            self.assertEqual(path.read_bytes(),original)
+            self.assertEqual(devices.install_bundle(out),2)
+            self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)),0)
+            self.assertTrue((out/'report.txt').is_file())
+            self.assertFalse((Path(tmp)/'out_v002').exists())
 
     def test_replacing_parameter_and_manifest_together_still_cannot_reuse_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp, calibration_tests.FullWorkflowTests().simulation(Path(tmp),mock_install=False) as (args, _, _):
@@ -872,7 +860,7 @@ class CheckpointContractTests(unittest.TestCase):
             (out/'manifest.json').write_text(json.dumps(manifest))
             calibration_assets.describe(out,'registry') # standalone asset pair is consistent
             with patch.object(registry,'register') as register:
-                self.assertEqual(devices.install_bundle(out,True),2)
+                self.assertEqual(devices.install_bundle(out),2)
                 register.assert_not_called()
 
     def test_verify_launcher_never_installs_basalt(self):
@@ -912,7 +900,7 @@ class GravityFailureTests(unittest.TestCase):
                     return 5 if mode=='refused' else 0
                 with patch.object(calibration_runtime,'run_calibration_command',side_effect=command):
                     with self.assertRaises(json.JSONDecodeError if mode == 'malformed' else RuntimeError):
-                        gravity.validate_gravity(dataset,calibration_assets.SAMPLE_CAMERA_JSON,cfg,execution)
+                        gravity.validate_gravity(dataset,SAMPLE_CAMERA_JSON,cfg,execution)
                 self.assertEqual((old/'imu_calib_physical_check.json').read_text(),'{"status":"REPORT_ONLY"}')
 
 class SolverAdapterTests(unittest.TestCase):
@@ -922,7 +910,7 @@ class SolverAdapterTests(unittest.TestCase):
             root=Path(tmp)
             execution=ExecutionOptions(RunPaths(root/'out'),None,1)
             commands=[]
-            initial=calibration_assets.SAMPLE_CAMERA_JSON.read_bytes()
+            initial=SAMPLE_CAMERA_JSON.read_bytes()
             def command(argv,log,**kwargs):
                 argv=list(map(str,argv));commands.append(argv)
                 if '--result-path' in argv:
@@ -945,9 +933,9 @@ class SolverAdapterTests(unittest.TestCase):
     def test_rear_cli_uses_explicit_exit_code_and_preserves_options(self):
         from umi.apps import calib as cli
         with patch('umi.calibration.workflow.run',return_value=1) as run:
-            self.assertEqual(cli.main(['run','/data/rear','--workers','2']),1)
+            self.assertEqual(cli.main(['run','/data/rear','--recompute']),1)
             self.assertEqual(run.call_args.args[0].lens,'rear')
-            self.assertEqual(run.call_args.args[0].workers,2)
+            self.assertTrue(run.call_args.args[0].force)
 
 
 """双镜头档案只读查询：损坏隔离、来源选择与套件缺项的退出语义。"""
@@ -970,7 +958,7 @@ class InventoryTests(unittest.TestCase):
         self.kit()
 
     def add_rear(self, *, source='measured'):
-        raw = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
+        raw = json.loads(SAMPLE_CAMERA_JSON.read_text())
         raw.update(kind='umi_rear_calibration', camera_serial='camera', lens='rear', validation=dict(verdict='PASS'))
         if source == 'factory':
             bundle = factory_bundle(self.root / 'rear_factory', lens='rear')
@@ -1012,21 +1000,20 @@ class InventoryTests(unittest.TestCase):
         versions = {v['version']: v for v in row['versions']}
         self.assertEqual(set(versions), {self.measured['calibration_version'], self.factory['calibration_version'], self.rear})
         self.assertEqual(row['calibration_sources'], dict(measured=self.measured['calibration_version'], factory=self.factory['calibration_version']))
-        self.assertTrue(versions[self.factory['calibration_version']]['default'])
+        self.assertTrue(versions[self.measured['calibration_version']]['default'])
         self.assertFalse(versions[self.rear]['default'])
         self.assertEqual(versions[self.measured['calibration_version']]['intrinsics_source'], 'measured')
         self.assertEqual(versions[self.factory['calibration_version']]['intrinsics_source'], 'factory')
         after = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()}
         self.assertEqual(before, after)
 
-    def test_missing_optional_rear_is_distinct_from_required_rear(self):
+    def test_missing_optional_rear_reports_unavailable_dual_and_rejects_removed_flags(self):
         code, report = self.command('--kit', 'test')
         self.assertEqual(code, 0)
         self.assertFalse(report['kit']['arms']['right']['dual_calibrations_available'])
-        self.assertEqual(self.command('--kit', 'test', '--require-rear')[0], 1)
-        self.assertEqual(self.command('--require-rear')[0], 2)
-        with self.assertRaises(SystemExit):
-            self.command('--intrinsics-source', 'factory')
+        for removed in (('--kit', 'test', '--require-rear'), ('--intrinsics-source', 'factory')):
+            with self.assertRaises(SystemExit):
+                self.command(*removed)
 
     def test_explicit_bad_binding_fails_even_when_rear_optional(self):
         self.kit(rear='rear_missing')
@@ -1037,7 +1024,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_valid_pair_is_not_claimed_as_combination_validation(self):
         self.kit(rear=self.rear)
-        code, result = self.command('--kit', 'test', '--require-rear')
+        code, result = self.command('--kit', 'test')
         self.assertEqual(code, 0)
         self.assertTrue(result['kit']['arms']['right']['dual_calibrations_available'])
         self.assertEqual(result['kit']['combination_validation'], 'not_checked')
@@ -1090,9 +1077,9 @@ class InventoryTests(unittest.TestCase):
         write_json(directory / 'manifest.json', metadata)
         self.assertFalse(inventory.lens_version('camera', self.rear, 'rear')['ok'])
 
-    def test_retired_sample_and_borrowed_devices_are_not_approved_for_new_collection(self):
+    def test_invalid_sample_and_borrowed_devices_are_not_approved_for_new_collection(self):
         index = registry.load_index()
-        for status, owner in [('retired', 'camera'), ('sample', 'camera'), ('active', 'sample')]:
+        for status, owner in [('invalid', 'camera'), ('sample', 'camera'), ('active', 'sample')]:
             with self.subTest(status=status, owner=owner):
                 index['devices']['camera'].update(status=status, calibration_owner=owner)
                 registry.save_index(index)
@@ -1118,7 +1105,7 @@ class ResultReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             out, portable = root / 'result', root / 'portable'
-            description = calibration.make_result(calibration.SAMPLE_CAMERA_JSON, out,
+            description = calibration.make_result(SAMPLE_CAMERA_JSON, out,
                 provenance=dict(camera_serial='camera', lens='front', board=dict(tagSize=.024)))
             portable.mkdir()
             for name in ('calibration.json', 'manifest.json'):
@@ -1182,14 +1169,14 @@ class ResultReportTests(unittest.TestCase):
                 self.assertEqual(workflow.run(inputs.parse_run_args(args)), 0)
                 out = Path(args.out)
                 self.assertEqual(registry.load_index()['devices'], {})
-                self.assertEqual(devices.install_bundle(out, force=False), 0)
+                self.assertEqual(devices.install_bundle(out), 0)
                 doc = result_io.load_result(out, complete=True)
                 self.assertEqual(doc['activation']['state'], 'active')
                 installed = Path(registry.get('camera')['dir'])
                 self.assertEqual({p.name for p in installed.iterdir()}, {'manifest.json','calibration.json'})
                 self.assertEqual((out/'report.txt').read_bytes(), (installed.parent/'report.txt').read_bytes())
 
-    def test_force_cannot_bypass_incomplete_or_wrong_identity_and_no_registry_write(self):
+    def test_install_rejects_incomplete_or_wrong_identity_without_registry_write(self):
         from test_calibration_workflow import FullWorkflowTests
 
         from umi.calibration import result_io, workflow
@@ -1217,23 +1204,24 @@ class ResultReportTests(unittest.TestCase):
                 from contextlib import nullcontext
 
                 from umi.infra.files import locked
-                lock = locked(out.parent, name=f'.{out.name}.calibration.lock') if case == 'locked' else nullcontext()
+                lock = locked(out / 'run', name='.lock') if case == 'locked' else nullcontext()
                 with lock, patch.object(registry, 'register') as register:
-                    self.assertEqual(devices.install_bundle(out, True, camera_serial='other' if case == 'serial' else None), 2)
+                    self.assertEqual(devices.install_bundle(out, camera_serial='other' if case == 'serial' else None), 2)
                     register.assert_not_called()
 
-    def test_force_can_override_rejection_only_with_complete_evidence(self):
+    def test_rejected_result_can_never_be_installed(self):
         from test_calibration_workflow import AcceptanceTests, FullWorkflowTests
 
         from umi.calibration import workflow
         from umi.calibration.pipeline import inputs
         with tempfile.TemporaryDirectory() as tmp, FullWorkflowTests().simulation(Path(tmp),
                 trajectory=AcceptanceTests().trajectory(ate=40), mock_install=False) as (args, _, _):
-            workflow.run(inputs.parse_run_args(args))
-            doc = devices._installable(Path(args.out), 'front', force=True)
-            self.assertEqual(doc['evaluation']['decision'], 'rejected')
-            with self.assertRaises(ValueError): devices._installable(Path(args.out), 'front')
-            self.assertEqual(devices.install_bundle(Path(args.out),False),1)
+            self.assertEqual(workflow.run(inputs.parse_run_args(args)), 1)
+            with self.assertRaises(devices.RejectedResult):
+                devices._installable(Path(args.out), 'front')
+            with patch.object(registry, 'register') as register:
+                self.assertEqual(devices.install_bundle(Path(args.out)), 1)
+                register.assert_not_called()
 
     def test_old_layouts_and_measurement_versions_are_refused_without_writing(self):
         from umi.calibration import result_io
@@ -1245,7 +1233,7 @@ class ResultReportTests(unittest.TestCase):
                 path.write_text(json.dumps(dict(kind='umi_calibration_run', schema_version=version)))
                 original=path.read_bytes()
                 with self.assertRaises(ValueError): result_io.load_result(out)
-                self.assertEqual(devices.install_bundle(out, True), 2)
+                self.assertEqual(devices.install_bundle(out), 2)
                 self.assertEqual(path.read_bytes(), original)
 
     def test_errors_and_scale_are_presented_without_claiming_task_accuracy(self):
@@ -1259,3 +1247,915 @@ class ResultReportTests(unittest.TestCase):
             text='\n'.join(reports.trajectory_error_lines(data))
             self.assertIn('无法评估',text)
             self.assertNotIn('0.00',text)
+
+
+class FrameSelectionAndHardeningTests(unittest.TestCase):
+    @staticmethod
+    def _tag_quad(cx: float, cy: float, size: float = 40.0) -> np.ndarray:
+        h = size / 2.0
+        return np.array([[cx - h, cy + h], [cx + h, cy + h], [cx + h, cy - h], [cx - h, cy - h]], dtype=float)
+
+    def test_bag_conversion_filters_timestamps_and_imu_window(self):
+        from umi.calibration import euroc_to_bag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            euroc = root / 'euroc'
+            img_dir = euroc / 'mav0/cam0/data'
+            imu_dir = euroc / 'mav0/imu0'
+            img_dir.mkdir(parents=True)
+            imu_dir.mkdir(parents=True)
+            ts_list = [1_000_000_000 + i * 33_000_000 for i in range(6)]
+            cam_lines = ['#timestamp [ns],filename']
+            for ts in ts_list:
+                name = f'{ts}.png'
+                cv2.imwrite(str(img_dir / name), np.full((32, 32), 120, dtype=np.uint8))
+                cam_lines.append(f'{ts},{name}')
+            (euroc / 'mav0/cam0/data.csv').write_text('\n'.join(cam_lines) + '\n', encoding='utf-8')
+            imu_lines = ['#timestamp [ns],w_x,w_y,w_z,a_x,a_y,a_z']
+            for i in range(20):
+                imu_lines.append(f'{1_000_000_000 + i * 10_000_000},0,0,0,0,0,9.81')
+            (imu_dir / 'data.csv').write_text('\n'.join(imu_lines) + '\n', encoding='utf-8')
+            out_bag = root / 'filtered.bag'
+            manifest = euroc_to_bag.write_mono_bag(
+                euroc,
+                out_bag,
+                selected_timestamps_ns=[ts_list[1], ts_list[3], ts_list[4]],
+                imu_window_ns=(1_020_000_000, 1_120_000_000),
+            )
+            self.assertEqual(manifest['source_n_images'], 6)
+            self.assertEqual(manifest['n_images'], 3)
+            self.assertEqual(manifest['source_n_imu'], 20)
+            self.assertEqual(manifest['n_imu'], 11)
+            self.assertTrue(manifest['selected_filter_applied'])
+            self.assertEqual(manifest['imu_window_ns'], [1_020_000_000, 1_120_000_000])
+
+    def test_b_selection_trims_head_tail_preserves_continuity_and_tracks_gap(self):
+        from umi.calibration.solve import frame_selection
+
+        params = replace(
+            config.load('calibration').values.camera_imu_selection,
+            min_tags=4,
+            blur_sharpness_ratio=0.5,
+            max_blur_drop_gap_s=0.10,
+            minimum_kept_frames=5,
+            coarse_toff_prealign_enabled=False,
+        )
+        # 20 frames at 30 Hz (~33 ms step):
+        # 0: isolated single head frame (should be trimmed)
+        # 1..3: no board
+        # 4..14: sustained visible run, frame 7 is blurry (droppable -> 66 ms gap <= 100 ms),
+        #        frames 10,11 missing -> 100 ms gap, frame 12 is blurry (NOT droppable -> would create 133 ms gap!)
+        # 15..19: tail no board
+        good_dets = {i: self._tag_quad(960 + i * 40, 960) for i in range(6)}
+        screened = []
+        for idx in range(20):
+            ts = 1_000_000_000 + idx * 33_333_333
+            if idx in (1, 2, 3, 10, 11, 15, 16, 17, 18, 19):
+                dets, sharp = {}, 0.0
+            elif idx in (7, 12):
+                dets, sharp = good_dets, 0.2
+            else:
+                dets, sharp = good_dets, 2.0
+            screened.append(frame_selection.ScreenedFrame(idx, ts, dets, sharp))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            euroc = Path(tmp)
+            with patch.object(frame_selection, 'screen_euroc_frames', return_value=screened):
+                result = frame_selection.select_camera_imu_frames(euroc, None, None, params)
+        self.assertTrue(result['active'])
+        kept_indices = [round((t - 1_000_000_000) / 33_333_333) for t in result['selected_timestamps_ns']]
+        self.assertNotIn(0, kept_indices)
+        self.assertNotIn(7, kept_indices)
+        self.assertIn(12, kept_indices)
+        self.assertEqual(kept_indices[0], 4)
+        self.assertEqual(kept_indices[-1], 14)
+        self.assertEqual(result['stats']['trimmed_head_frames'], 4)
+        self.assertEqual(result['stats']['trimmed_tail_frames'], 5)
+        self.assertEqual(result['stats']['dropped_blur_frames'], 1)
+        self.assertAlmostEqual(result['stats']['max_board_gap_s'], 0.1, places=2)
+
+    def test_coarse_time_offset_recovers_known_positive_shift(self):
+        from scipy.spatial.transform import Rotation
+        from umi.calibration.solve import frame_selection
+
+        true_offset_s = 0.0065
+        t_imu = np.arange(0.0, 6.0, 0.002)
+        # Smooth multi-peak angular velocity profile along Z.
+        wz_imu = 1.5 * np.sin(2.0 * np.pi * 0.45 * t_imu) + 0.9 * np.cos(2.0 * np.pi * 0.85 * t_imu)
+        gyro = np.column_stack([np.zeros_like(wz_imu), np.zeros_like(wz_imu), wz_imu])
+
+        t_cam = np.arange(0.2, 5.8, 1.0 / 30.0)
+        # Camera time t_cam observes IMU physical time t_cam + true_offset_s.
+        t_phys = t_cam + true_offset_s
+        theta = (
+            -1.5 / (2.0 * np.pi * 0.45) * np.cos(2.0 * np.pi * 0.45 * t_phys)
+            + 0.9 / (2.0 * np.pi * 0.85) * np.sin(2.0 * np.pi * 0.85 * t_phys)
+        )
+        rots = Rotation.from_rotvec(np.column_stack([np.zeros_like(theta), np.zeros_like(theta), theta])).as_matrix()
+        est = frame_selection.estimate_coarse_time_offset_ns(t_cam, rots, t_imu, gyro)
+        self.assertEqual(est['status'], 'ok')
+        self.assertGreater(est['correlation'], 0.95)
+        self.assertAlmostEqual(est['offset_ns'] / 1e6, 6.5, delta=0.8)
+
+    def test_a_selection_caps_center_frames_and_preserves_rare_outer_direction(self):
+        from umi.calibration.solve import frame_selection
+
+        params = replace(
+            config.load('calibration').values.intrinsics_selection,
+            target_frames=80,
+            max_center_frames=15,
+            max_outer_frames_per_sector=20,
+            minimum_frames_after_prune=20,
+        )
+        screened = []
+        # 120 center frames + 10 rare bottom-edge outer frames (r ~ 0.85, down direction).
+        for idx in range(120):
+            dets = {t: self._tag_quad(960 + (t - 3) * 35, 960) for t in range(6)}
+            screened.append(frame_selection.ScreenedFrame(idx, 1_000_000_000 + idx * 33_000_000, dets, 2.0))
+        rare_ts = set()
+        for k in range(10):
+            idx = 120 + k
+            ts = 1_000_000_000 + idx * 33_000_000
+            rare_ts.add(ts)
+            dets = {t: self._tag_quad(960 + (t - 3) * 35, 960 + 816) for t in range(6)}
+            screened.append(frame_selection.ScreenedFrame(idx, ts, dets, 2.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(frame_selection, 'screen_euroc_frames', return_value=screened):
+                res1 = frame_selection.select_intrinsics_frames(Path(tmp), params)
+                res2 = frame_selection.select_intrinsics_frames(Path(tmp), params)
+        self.assertTrue(res1['active'])
+        self.assertEqual(res1['selected_timestamps_ns'], res2['selected_timestamps_ns'])
+        self.assertTrue(rare_ts.issubset(set(res1['selected_timestamps_ns'])))
+        self.assertLessEqual(res1['stats']['center_frames'], 15)
+        self.assertEqual(res1['stats']['outer_frames'], 10)
+
+        # Verify mid-ring frames are never starved when abundant outer, mid, and center frames coexist.
+        rich_params = config.load('calibration').values.intrinsics_selection
+        rich_screened = []
+        frame_id = 0
+        # 220 outer frames across all 8 sectors (r ~ 0.82)
+        for k in range(220):
+            ang = (k % 8) * (np.pi / 4.0)
+            cx = 960.0 + 790.0 * np.cos(ang)
+            cy = 960.0 + 790.0 * np.sin(ang)
+            dets = {t: self._tag_quad(cx + (t % 3 - 1) * 28, cy + (t // 3 - 0.5) * 28) for t in range(6)}
+            rich_screened.append(frame_selection.ScreenedFrame(frame_id, 1_000_000_000 + frame_id * 33_000_000, dets, 2.0))
+            frame_id += 1
+        # 100 mid-ring frames across all 4 quadrants (r ~ 0.64 < 0.75)
+        for k in range(100):
+            ang = (k % 4) * (np.pi / 2.0) + np.pi / 4.0
+            cx = 960.0 + 580.0 * np.cos(ang)
+            cy = 960.0 + 580.0 * np.sin(ang)
+            dets = {t: self._tag_quad(cx + (t % 3 - 1) * 24, cy + (t // 3 - 0.5) * 24) for t in range(6)}
+            rich_screened.append(frame_selection.ScreenedFrame(frame_id, 1_000_000_000 + frame_id * 33_000_000, dets, 2.0))
+            frame_id += 1
+        # 100 center frames (r < 0.35)
+        for k in range(100):
+            dets = {t: self._tag_quad(960.0 + (t - 3) * 25, 960.0) for t in range(6)}
+            rich_screened.append(frame_selection.ScreenedFrame(frame_id, 1_000_000_000 + frame_id * 33_000_000, dets, 2.0))
+            frame_id += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(frame_selection, 'screen_euroc_frames', return_value=rich_screened):
+                res_rich = frame_selection.select_intrinsics_frames(Path(tmp), rich_params)
+        self.assertGreaterEqual(res_rich['stats']['mid_frames'], 60)
+        self.assertGreaterEqual(res_rich['stats']['center_frames'], 50)
+        self.assertLessEqual(res_rich['stats']['outer_frames'], 160)
+
+    def test_damping_diagnostics_detects_phase2_lambda_lockup_and_prealign_sumback(self):
+        from umi.calibration.models import ExecutionOptions, RunPaths
+        from umi.devices import calibration_assets as assets
+
+        locked_log = (
+            'Current error: 544122\n'
+            '\t[REJECTED] lambda: 6.98e+08 max_inc: 5.8813\n'
+            'Optimization Converged !!\n'
+            'Current error: 544122\n'
+            '\t[ACCEPTED] lambda: 9.21e+08 max_inc: 6.23e-09\n'
+            'Optimization Converged !!\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / 'camera_imu.log'
+            log.write_text(locked_log, encoding='utf-8')
+            diag = basalt.parse_damping_diagnostics(log)
+            self.assertTrue(diag['lambda_locked'])
+            self.assertEqual(diag['last_phase_iterations'], 1)
+            self.assertGreater(diag['last_lambda'], 1e8)
+
+            # Verify estimate_camera_imu blocks lambda lockup with actionable message.
+            sample_raw = json.loads(SAMPLE_CAMERA_JSON.read_text(encoding='utf-8'))
+            init_path = root / 'init.json'
+            init_path.write_text(json.dumps(sample_raw), encoding='utf-8')
+            zero_doc = json.loads(json.dumps(sample_raw))
+            zero_doc['value0']['cam_time_offset_ns'] = 0
+            out_path = root / 'solved.json'
+            out_path.write_text(json.dumps(zero_doc), encoding='utf-8')
+            paths = RunPaths(root / 'run_out')
+            paths.logs.mkdir(parents=True)
+            (paths.logs / 'camera_imu.log').write_text(locked_log, encoding='utf-8')
+            execution = ExecutionOptions(paths, None, 1, {})
+            intr = IntrinsicsResult(init_path, board_pnp.read_kb4(init_path), {}, {})
+            with patch.object(basalt, '_run_solver', return_value=(out_path, {})), \
+                    self.assertRaisesRegex(ValueError, '阻尼锁死'):
+                basalt.estimate_camera_imu(None, {}, intr, config.load('calibration').values.imu, execution)
+
+            # Verify prealign offset sums cleanly back into final calibration.json while preserving optical_hash.
+            clean_log = (
+                'Current error: 100\n\t[ACCEPTED] lambda: 1e-06\nOptimization Converged !!\n'
+                'Current error: 90\n\t[ACCEPTED] lambda: 1e-06\n'
+                'Current error: 80\n\t[ACCEPTED] lambda: 1e-06\n'
+                'Current error: 75\n\t[ACCEPTED] lambda: 1e-06\nOptimization Converged !!\n'
+            )
+            (paths.logs / 'camera_imu.log').write_text(clean_log, encoding='utf-8')
+            residual_doc = json.loads(json.dumps(sample_raw))
+            residual_doc['value0']['cam_time_offset_ns'] = 430_000
+            out_path.write_text(json.dumps(residual_doc), encoding='utf-8')
+            fake_sel = dict(
+                active=True,
+                selected_timestamps_ns=[1, 2, 3],
+                imu_window_ns=(0, 5),
+                prealign_toff_ns=6_000_000,
+                stats=dict(
+                    enabled=True, active=True, total_frames=10, kept_frames=3,
+                    trimmed_head_frames=1, trimmed_tail_frames=1, dropped_low_tag_frames=0,
+                    dropped_pnp_frames=0, dropped_blur_frames=0, max_board_gap_s=0.05,
+                    valid_frame_fraction=1.0, insufficient_frames=False, pnp_verified=True,
+                    coarse_toff=dict(status='ok', offset_ns=6_000_000, correlation=0.95, pairs=50),
+                    prealign_toff_ns=6_000_000,
+                ),
+            )
+            with patch.object(basalt.frame_selection, 'select_camera_imu_frames', return_value=fake_sel), \
+                    patch.object(basalt, '_run_solver', return_value=(out_path, {'mean_reprojection_px': 0.4})):
+                res = basalt.estimate_camera_imu(
+                    root, {}, intr, config.load('calibration').values.imu, execution,
+                    selection_parameters=config.load('calibration').values.camera_imu_selection,
+                )
+            self.assertEqual(res.parameters['cam_time_offset_ns'], 6_430_000)
+            self.assertEqual(res.solver_metrics['selection']['final_toff_ns'], 6_430_000)
+            self.assertEqual(assets.optical_hash(res.parameters), assets.optical_hash(assets.read_basalt(init_path)))
+
+
+class AcceptanceUpgradeAndCrossLensTests(unittest.TestCase):
+    def test_missing_a_direction_triggers_warn_instead_of_info(self):
+        from umi.calibration.models import Decision
+
+        checks = []
+        metrics = dict(
+            reach_radius_percentile=0.85,
+            coverage_percentile=99.0,
+            coverage_reach_threshold=0.75,
+            frames_reaching_by_direction=dict(right=23, left=25, down=0, up=89),
+        )
+        acceptance.coverage_items(checks, metrics, 0.75, minimum_direction_frames=3)
+        by_id = {row['id']: row for row in checks}
+        self.assertEqual(by_id['intrinsics.coverage_directions']['result'], 'WARN')
+        self.assertIn('下0', by_id['intrinsics.coverage_directions']['limit'])
+        self.assertEqual(acceptance.decision(checks), Decision.WARNINGS)
+
+    def test_b_accel_excitation_gap_and_negative_toff_trigger_warn(self):
+        from umi.calibration.models import CameraImuResult
+        from umi.devices import calibration_assets as assets
+
+        params = config.load('calibration').values.checks
+        ref = assets.read_basalt(SAMPLE_CAMERA_JSON)
+        bad = json.loads(json.dumps(ref))
+        bad['cam_time_offset_ns'] = -11_287_000
+        result = CameraImuResult(
+            Path('unused'),
+            bad,
+            dict(corners_per_frame=80, mean_reprojection_px=0.5, rms_reprojection_px=0.6,
+                 selection=dict(max_board_gap_s=0.95)),
+        )
+        rows = acceptance.assess_camera_imu(
+            result, dict(gyro_norm_p95_rad_s=1.2, accel_norm_std_m_s2=0.15), params
+        )
+        by_id = {row['id']: row for row in rows}
+        self.assertEqual(by_id['camera_imu.accel_excitation']['result'], 'WARN')
+        self.assertEqual(by_id['camera_imu.board_gap']['result'], 'WARN')
+        self.assertEqual(by_id['camera_imu.time_offset_sign']['result'], 'FAIL')
+        self.assertEqual(acceptance.decision(rows).value, 'rejected')
+
+    def test_cross_lens_checks_use_diag_minus1_1_minus1_and_flag_drift(self):
+        from scipy.spatial.transform import Rotation
+
+        params = config.load('calibration').values.checks
+        front = dict(p=[0.0, 0.0, 0.0], q_xyzw=[0.0, 0.0, 0.0, 1.0], cam_time_offset_ns=6_430_000)
+
+        # Good X3 pair: axial -30 mm, 1.5 deg sensor Z-roll (physical mounting), 0.3 deg tilt, 0.33 ms toff diff.
+        R_good = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.25, 0.15, -1.5], degrees=True).as_matrix()
+        rear_good = dict(
+            p=[-0.0012, -0.0003, -0.0300],
+            q_xyzw=Rotation.from_matrix(R_good).as_quat().tolist(),
+            cam_time_offset_ns=6_100_000,
+        )
+        rows, summary = acceptance.assess_cross_lens(
+            'front', front, dict(lens='rear', version='v1', intrinsics_source='measured', parameters=rear_good), params
+        )
+        self.assertTrue(all(row['result'] == 'OK' for row in rows), rows)
+        self.assertAlmostEqual(summary['axial_baseline_mm'], 30.0, places=2)
+        self.assertLess(summary['optical_tilt_deg'], 0.5)
+
+        # Drifted pair: axial 24.80 mm, 1.15 deg tilt, 1.92 ms toff diff -> WARN + joint guidance.
+        R_bad = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.6, 1.0, -1.5], degrees=True).as_matrix()
+        rear_bad = dict(
+            p=[-0.0002, -0.0002, -0.02480],
+            q_xyzw=Rotation.from_matrix(R_bad).as_quat().tolist(),
+            cam_time_offset_ns=4_510_000,
+        )
+        rows_bad, summary_bad = acceptance.assess_cross_lens(
+            'front', front, dict(lens='rear', version='v2', intrinsics_source='measured', parameters=rear_bad), params
+        )
+        by_id = {row['id']: row for row in rows_bad}
+        self.assertEqual(by_id['cross_lens.axial_baseline']['result'], 'WARN')
+        self.assertEqual(by_id['cross_lens.optical_tilt']['result'], 'WARN')
+        self.assertEqual(by_id['cross_lens.time_offset_diff']['result'], 'WARN')
+        text = '\n'.join(reports.cross_lens_lines(dict(cross_lens=summary_bad, checks=rows_bad)))
+        self.assertIn('./umi-calib.sh joint', text)
+
+        # Severe cross-frame time offset jump (> 3 ms):
+        # - against historical installed registry sibling -> WARN only (no single-side recalibration deadlock)
+        # - against same-batch paired candidate (origin='batch') -> FAIL (blocks joint install)
+        rear_jump = dict(rear_good, cam_time_offset_ns=-11_287_000)
+        rows_hist, _ = acceptance.assess_cross_lens(
+            'front', front, dict(lens='rear', version='v3', origin='registry', intrinsics_source='measured', parameters=rear_jump), params
+        )
+        by_hist = {row['id']: row for row in rows_hist}
+        self.assertEqual(by_hist['cross_lens.time_offset_diff']['result'], 'WARN')
+        self.assertTrue(acceptance.decision(rows_hist).installable)
+
+        rows_pair, summary_pair = acceptance.assess_cross_lens(
+            'front', front, dict(lens='rear', version='batch_candidate', origin='batch', intrinsics_source='measured', parameters=rear_jump), params
+        )
+        by_pair = {row['id']: row for row in rows_pair}
+        self.assertEqual(by_pair['cross_lens.time_offset_diff']['result'], 'FAIL')
+        self.assertEqual(acceptance.decision(rows_pair).value, 'rejected')
+        self.assertEqual(summary_pair['sibling_origin'], 'batch')
+        pair_text = '\n'.join(reports.cross_lens_lines(dict(cross_lens=summary_pair, checks=rows_pair)))
+        self.assertIn('同批成对联合验收', pair_text)
+
+
+class PrecheckCliTests(unittest.TestCase):
+    def test_precheck_cli_readonly_ok_and_fail_exit_codes(self):
+        import io
+        from contextlib import redirect_stdout
+        from umi.apps import calib as calib_cli
+        from umi.calibration import precheck
+
+        with tempfile.TemporaryDirectory() as tmp:
+            front = Path(tmp) / 'front'
+            for idx, stage in enumerate('ABCD'):
+                d = front / stage
+                d.mkdir(parents=True)
+                (d / f'{stage}.insv').write_bytes(f'fake-{stage}-{idx}'.encode())
+            before = sorted(p.relative_to(front) for p in front.rglob('*'))
+
+            ok_seg = lambda s: dict(segment=s, status='OK', video=f'{s}.insv', metrics={}, summary='ok', advice=[])
+            with patch.object(registry, 'read_insv_serial', return_value='IAQEB2609JPAR3'), \
+                    patch.object(precheck, 'check_a_segment', return_value=ok_seg('A')), \
+                    patch.object(precheck, 'check_b_segment', return_value=ok_seg('B')), \
+                    patch.object(precheck, 'check_c_segment', return_value=ok_seg('C')), \
+                    patch.object(precheck, 'check_d_segment', return_value=ok_seg('D')):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = calib_cli.main(['precheck', str(front), '--json'])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload['overall'], 'OK')
+            self.assertEqual(payload['serial'], 'IAQEB2609JPAR3')
+            # Must be strictly read-only.
+            self.assertEqual(sorted(p.relative_to(front) for p in front.rglob('*')), before)
+
+            fail_d = dict(segment='D', status='FAIL', video='D.insv', metrics={}, summary='no static', advice=['重录'])
+            with patch.object(registry, 'read_insv_serial', return_value='IAQEB2609JPAR3'), \
+                    patch.object(precheck, 'check_a_segment', return_value=ok_seg('A')), \
+                    patch.object(precheck, 'check_b_segment', return_value=ok_seg('B')), \
+                    patch.object(precheck, 'check_c_segment', return_value=ok_seg('C')), \
+                    patch.object(precheck, 'check_d_segment', return_value=fail_d):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = calib_cli.main(['precheck', str(front), '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(buf.getvalue())['overall'], 'FAIL')
+
+    def test_precheck_mixup_guardrails_catch_duplicates_and_swapped_segments(self):
+        from umi.calibration import precheck
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b, c, d = (root / f'{s}.insv' for s in 'ABCD')
+            a.write_bytes(b'same-data')
+            b.write_bytes(b'same-data')
+            c.write_bytes(b'c-data')
+            d.write_bytes(b'd-data')
+            found = dict(A=a, B=b, C=c, D=d)
+            results = [
+                dict(segment='A', status='OK', metrics=dict(visible_frames=50, duration_s=40.0, gyro_norm_p95_rad_s=2.1)),
+                dict(segment='B', status='OK', metrics=dict(valid_frames=50, duration_s=40.0, gyro_norm_p95_rad_s=0.15)),
+                dict(segment='C', status='OK', metrics=dict(duration_s=30.0, gyro_norm_p95_rad_s=1.0)),
+                dict(segment='D', status='FAIL', metrics=dict(duration_s=45.0, qualifying_windows=0)),
+            ]
+            alerts = precheck.check_segment_mixups(found, results)
+            codes = {item['code']: item['status'] for item in alerts}
+            self.assertEqual(codes.get('mixup.duplicate_recording'), 'FAIL')
+            self.assertEqual(codes.get('mixup.b_d_swapped'), 'FAIL')
+            self.assertEqual(codes.get('mixup.a_b_swapped'), 'WARN')
+
+    def test_session_batch_orchestration_runs_fronts_then_deferred_base_tag_then_rears(self):
+        from umi.apps import calib as calib_cli
+        from umi.calibration import workflow as calibration_workflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cam1 = root / 'CAM1/20261203'
+            cam2 = root / 'CAM2/20261203'
+            for cam in (cam1, cam2):
+                (cam / 'front/E').mkdir(parents=True)
+                (cam / 'rear').mkdir(parents=True)
+
+            # --out must be rejected when multiple targets are expanded.
+            self.assertEqual(calib_cli.main(['run', str(cam1), '--out', str(root / 'out')]), 2)
+
+            calls = []
+
+            def fake_run(request, *, defer_install=False):
+                calls.append((
+                    'run',
+                    request.folder.parent.parent.name,
+                    request.lens,
+                    defer_install,
+                ))
+                return 0
+
+            def fake_pair(front_out, rear_out, *, config_path=None):
+                calls.append(('pair', front_out.parent.parent.parent.name))
+                return 0
+
+            def fake_install(output_dir):
+                calls.append(('install', output_dir.parent.parent.parent.name, output_dir.parent.name))
+                return 0
+
+            def fake_deferred(front_dir, request):
+                return (front_dir / 'E') if front_dir == cam1 / 'front' else None
+
+            def fake_base_tag(bt_args):
+                calls.append(('base-tag', bt_args.inputs[0].parent.parent.parent.name, 'E'))
+                return 0
+
+            with patch.object(calibration_workflow, 'run', side_effect=fake_run), \
+                    patch.object(calibration_workflow, 'evaluate_pair', side_effect=fake_pair), \
+                    patch.object(devices, 'install', side_effect=fake_install), \
+                    patch.object(calib_cli, '_needs_deferred_base_tag', side_effect=fake_deferred), \
+                    patch.object(calib_cli, '_run_base_tag_calibration', side_effect=fake_base_tag):
+                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'])
+            self.assertEqual(code, 0)
+            self.assertEqual(set(calls[:2]), {('run', 'CAM1', 'front', True), ('run', 'CAM1', 'rear', True)})
+            self.assertEqual(set(calls[2:4]), {('run', 'CAM2', 'front', True), ('run', 'CAM2', 'rear', True)})
+            self.assertEqual(calls[4:], [
+                ('pair', 'CAM1'),
+                ('pair', 'CAM2'),
+                ('install', 'CAM1', 'front'),
+                ('install', 'CAM2', 'front'),
+                ('base-tag', 'CAM1', 'E'),
+                ('install', 'CAM1', 'rear'),
+                ('install', 'CAM2', 'rear'),
+            ])
+
+            # If paired cross-lens evaluation fails for CAM1, neither CAM1/front nor CAM1/rear installs.
+            calls.clear()
+
+            def fail_cam1_pair(front_out, rear_out, *, config_path=None):
+                cam_name = front_out.parent.parent.parent.name
+                calls.append(('pair', cam_name))
+                return 1 if cam_name == 'CAM1' else 0
+
+            with patch.object(calibration_workflow, 'run', side_effect=fake_run), \
+                    patch.object(calibration_workflow, 'evaluate_pair', side_effect=fail_cam1_pair), \
+                    patch.object(devices, 'install', side_effect=fake_install), \
+                    patch.object(calib_cli, '_needs_deferred_base_tag', return_value=None):
+                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'])
+            self.assertEqual(code, 1)
+            self.assertEqual(set(calls[:2]), {('run', 'CAM1', 'front', True), ('run', 'CAM1', 'rear', True)})
+            self.assertEqual(set(calls[2:4]), {('run', 'CAM2', 'front', True), ('run', 'CAM2', 'rear', True)})
+            self.assertEqual(calls[4:], [
+                ('pair', 'CAM1'),
+                ('pair', 'CAM2'),
+                ('install', 'CAM2', 'front'),
+                ('install', 'CAM2', 'rear'),
+            ])
+
+            # If cam1/front fails during parallel front+rear run, paired evaluation and install are skipped.
+            calls.clear()
+
+            def fail_cam1_front(request, *, defer_install=False):
+                calls.append((request.folder.parent.parent.name, request.lens))
+                return 1 if request.folder == cam1 / 'front' else 0
+
+            with patch.object(calibration_workflow, 'run', side_effect=fail_cam1_front), \
+                    patch.object(calibration_workflow, 'evaluate_pair', side_effect=fake_pair) as pair_mock:
+                code = calib_cli.main(['run', str(cam1)])
+            self.assertEqual(code, 1)
+            self.assertEqual(set(calls), {('CAM1', 'front'), ('CAM1', 'rear')})
+            pair_mock.assert_not_called()
+
+    def test_evaluate_pair_updates_both_reports_and_blocks_severe_time_offset_mismatch(self):
+        from scipy.spatial.transform import Rotation
+        from umi.calibration import result_io, workflow as calibration_workflow
+        from umi.devices import calibration_assets
+
+        def write_candidate(out_dir: Path, *, lens: str, p_vec, q_xyzw, toff_ns: int):
+            (out_dir / 'run' / 'work').mkdir(parents=True, exist_ok=True)
+            (out_dir / 'run' / 'logs').mkdir(parents=True, exist_ok=True)
+            sample = json.loads(SAMPLE_CAMERA_JSON.read_text(encoding='utf-8'))
+            t_ic = sample['value0']['T_imu_cam'][0]
+            t_ic.update(px=p_vec[0], py=p_vec[1], pz=p_vec[2],
+                        qx=q_xyzw[0], qy=q_xyzw[1], qz=q_xyzw[2], qw=q_xyzw[3])
+            sample['value0']['cam_time_offset_ns'] = toff_ns
+            calib_path = out_dir / 'calibration.json'
+            calib_path.write_text(json.dumps(sample), encoding='utf-8')
+            digest = artifact_identity.file_hash(calib_path)
+            grid = dict(tagCols=6, tagRows=6, tagSpacing=0.3, tagSize=0.024)
+            (out_dir / 'manifest.json').write_text(json.dumps(dict(
+                kind='umi_camera_calibration_result', schema_version=3, camera_serial='CAM_PAIR',
+                lens=lens, intrinsics_source='measured',
+                files={'calibration.json': digest}, provenance=dict(board=grid, recordings={}),
+            )), encoding='utf-8')
+            cfg = config.load('calibration')
+            traj_cfg = cfg.load_trajectory_validation(tag_size_m=0.024)
+            raw_measurements = dict(
+                estimate_intrinsics=dict(
+                    calibration_snapshot=json.dumps(sample),
+                    solver=dict(converged=1, corners_per_frame=100.0, mean_reprojection_px=0.6, rms_reprojection_px=0.7),
+                    coverage=dict(
+                        reach_radius_percentile=0.85,
+                        coverage_percentile=99.0,
+                        coverage_reach_threshold=0.75,
+                        board_pose_fraction=0.9,
+                        board_distance_m=[0.2, 0.35],
+                        frames_reaching_by_direction=dict(right=10, left=10, down=10, up=10),
+                    ),
+                ),
+                estimate_camera_imu=dict(
+                    solver=dict(converged=2, corners_per_frame=100.0, mean_reprojection_px=0.8, rms_reprojection_px=0.9),
+                ),
+                prepare_camera_imu=dict(imu=dict(gyro_norm_p95_rad_s=1.5, accel_norm_std_m_s2=0.6)),
+                measure_gravity=dict(status='REPORT_ONLY', max_residual=0.05, directions=6, windows=40),
+                validate_trajectory=dict(
+                    status='ok', validity='valid', n=200, board_frames=200, board_extent_m=0.35,
+                    ate_se3_rmse_mm=8.0, ate_se3_p95_mm=14.0, ate_sim3_rmse_mm=7.5,
+                    scale_board_over_trajectory=1.01,
+                ),
+            )
+            measurements = {
+                key: dict(data=val, sha256=artifact_identity.canonical_hash(val))
+                for key, val in raw_measurements.items()
+            }
+            doc = dict(
+                kind='umi_calibration_run', schema_version=3, measurement_version=1,
+                operation='calibrate', output=str(out_dir),
+                subject=dict(serial='CAM_PAIR', lens=lens, parameter_file='calibration.json',
+                             intrinsics_source='measured', parameter_sha256=digest),
+                inputs=dict(grid=dict(tagCols=6, tagRows=6, tagSpacing=0.3, tagSize=0.024),
+                            recordings={}),
+                computation=dict(configuration=cfg.snapshot(), trajectory_validation=traj_cfg.snapshot(),
+                                 intrinsics_source='measured', backend=dict(kind=lens)),
+                measurements=measurements,
+                execution=dict(status='complete', error=None, steps={}, timings={}, details={}),
+                evaluation=dict(decision='accepted', checks=[], policy_version=acceptance.POLICY_VERSION),
+                evaluation_history=[],
+            )
+            doc['evaluation']['evidence_fingerprint'] = result_io.fingerprint(doc)
+            result_io.write(out_dir, doc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            front_out = root / 'front/calibration_result'
+            rear_out = root / 'rear/calibration_result'
+            R_rear = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.2, 0.1, -1.0], degrees=True).as_matrix()
+            q_rear = Rotation.from_matrix(R_rear).as_quat().tolist()
+
+            # Case 1: Severe time-offset mismatch (> 3 ms, even when both sides are positive) -> both rejected.
+            write_candidate(front_out, lens='front', p_vec=[0.0, 0.0, 0.0], q_xyzw=[0.0, 0.0, 0.0, 1.0], toff_ns=6_000_000)
+            write_candidate(rear_out, lens='rear', p_vec=[0.0, 0.0, -0.030], q_xyzw=q_rear, toff_ns=1_000_000)
+            self.assertEqual(calibration_workflow.evaluate_pair(front_out, rear_out), 1)
+            self.assertEqual(result_io.read(front_out)['evaluation']['decision'], 'rejected')
+            self.assertEqual(result_io.read(rear_out)['evaluation']['decision'], 'rejected')
+            self.assertTrue((front_out / 'run' / 'work').is_dir())
+            self.assertFalse((rear_out / 'rear_calibration.json').exists())
+            self.assertIn('同批成对联合验收', (front_out / 'report.txt').read_text(encoding='utf-8'))
+
+            # Case 2: Consistent pair -> both pass, work/ cleaned up, rear_calibration.json published.
+            write_candidate(rear_out, lens='rear', p_vec=[0.0, 0.0, -0.030], q_xyzw=q_rear, toff_ns=5_600_000)
+            self.assertEqual(calibration_workflow.evaluate_pair(front_out, rear_out), 0)
+            self.assertEqual(result_io.read(front_out)['evaluation']['decision'], 'accepted')
+            self.assertEqual(result_io.read(rear_out)['evaluation']['decision'], 'accepted')
+            self.assertFalse((front_out / 'run' / 'work').exists())
+            self.assertFalse((rear_out / 'run' / 'work').exists())
+            self.assertTrue((rear_out / 'rear_calibration.json').is_file())
+
+    def test_rear_is_fully_independent_of_front_in_backend_lens_settings_and_registry(self):
+        from types import SimpleNamespace
+        from umi.config.reconstruction import load_reconstruction
+        from umi.devices import calibration_assets
+        from umi.perception.video import lens
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. The rear trajectory backend needs neither front calibration nor registry.
+            source = SimpleNamespace(camera_serial='CAM_REAR_FIRST')
+            generator, identity = trajectory.prepare_backend(
+                lens='rear', serial=source.camera_serial, intrinsics_source='measured')
+            self.assertTrue(callable(generator))
+            self.assertEqual(identity['kind'], 'rear')
+            self.assertNotIn('camera', identity)
+
+            # 2. prepare_lens_settings works for rear-only without front or front_mask.
+            settings = lens.prepare_lens_settings(
+                {},
+                lens_settings={'rear': 'rear-yaml'},
+                front_mask=None,
+                output=root / 'settings',
+                video=load_reconstruction().recording.video,
+            )
+            self.assertIsNone(settings.front_settings)
+            self.assertIsNone(settings.front_mask)
+            self.assertEqual(settings.rear_settings.read_text(encoding='utf-8'), 'rear-yaml')
+            rear_vid = settings.for_video('rear', root / 'rear.mp4')
+            self.assertIsNone(rear_vid.mask)
+
+            # 3. registry.register_rear works before front is installed; installing front later keeps rear.
+            reg_root = root / '.registry'
+            cameras_dir = reg_root / 'cameras'
+            index_path = reg_root / 'index.json'
+            cameras_dir.mkdir(parents=True)
+            index_path.write_text(json.dumps(dict(kind='umi_device_registry', version=3, devices={})), encoding='utf-8')
+            sample = json.loads(SAMPLE_CAMERA_JSON.read_text(encoding='utf-8'))
+            rear_json = root / 'rear_calibration.json'
+            rear_json.write_text(json.dumps(dict(
+                sample, kind='umi_rear_calibration', camera_serial='CAM_REAR_FIRST',
+                lens='rear', intrinsics_source='measured', validation=dict(verdict='PASS'),
+            )), encoding='utf-8')
+            bundle = root / 'front_bundle'
+            bundle.mkdir()
+            calib_file = bundle / 'calibration.json'
+            calib_file.write_text(json.dumps(sample), encoding='utf-8')
+            (bundle / 'manifest.json').write_text(json.dumps(dict(
+                kind='umi_camera_calibration_result', schema_version=3, camera_serial='CAM_REAR_FIRST',
+                lens='front', intrinsics_source='measured',
+                files={'calibration.json': artifact_identity.file_hash(calib_file)},
+            )), encoding='utf-8')
+
+            with patch.object(registry, 'ROOT', reg_root), \
+                    patch.object(registry, 'INDEX', index_path), \
+                    patch.object(registry, 'CAMERAS', cameras_dir):
+                installed_rear = registry.register_rear(rear_json, note='rear first')
+                self.assertEqual(installed_rear['serial'], 'CAM_REAR_FIRST')
+                inv = devices.device_inventory()
+                self.assertEqual(len(inv), 1)
+                self.assertTrue(inv[0]['ok'], inv[0])
+                with self.assertRaisesRegex(registry.RegistryError, 'front'):
+                    registry.get('CAM_REAR_FIRST')
+                registry.register('CAM_REAR_FIRST', bundle, note='front second')
+                self.assertEqual(
+                    registry.current_rear_version('CAM_REAR_FIRST', 'measured'),
+                    installed_rear['version'],
+                )
+
+    def test_actionable_suggestions_pinpoint_c_dropout_lever_arm_side_and_missing_edges(self):
+        # Clean PASS produces zero suggestion clutter.
+        self.assertEqual(reports.actionable_suggestions({}, dict(checks=[dict(id='a.corners', result='OK')])), [])
+
+        # C segment ORB dropout + A missing direction + B board gap + cross-lens baseline drift with objective B flaws.
+        doc = dict(
+            subject=dict(lens='front'),
+            measurements=dict(
+                estimate_intrinsics=dict(data=dict(coverage=dict(
+                    frames_reaching_by_direction=dict(right=20, left=18, down=1, up=30),
+                ))),
+                estimate_camera_imu=dict(data=dict(
+                    solver=dict(mean_reprojection_px=1.05, selection=dict(max_board_gap_s=1.07)),
+                )),
+                validate_trajectory=dict(data=dict(
+                    status='ok', map_position_fraction=0.769, ate_se3_rmse_mm=164.7, ate_sim3_rmse_mm=47.8,
+                    scale_board_over_trajectory=0.174,
+                )),
+            ),
+        )
+        evaluation = dict(
+            checks=[
+                dict(id='intrinsics.coverage_directions', result='WARN'),
+                dict(id='camera_imu.board_gap', result='WARN'),
+                dict(id='cross_lens.axial_baseline', result='WARN'),
+                dict(id='trajectory.ate', result='FAIL'),
+            ],
+            cross_lens=dict(
+                axial_baseline_mm=35.01, lateral_offset_mm=3.71, optical_tilt_deg=0.97,
+                p_front_mm=[8.56, 15.49, 16.78], p_rear_mm=[8.74, -19.53, 13.25],
+                time_offset_front_ms=5.566, time_offset_rear_ms=4.682, time_offset_diff_ms=0.884,
+                sibling_lens='rear', sibling_origin='batch',
+            ),
+        )
+        peer_doc = dict(
+            subject=dict(lens='rear'),
+            measurements=dict(
+                estimate_camera_imu=dict(data=dict(
+                    solver=dict(mean_reprojection_px=1.30, selection=dict(max_board_gap_s=0.53)),
+                )),
+            ),
+        )
+        peer_eval = dict(checks=[
+            dict(id='b.reprojection_mean', result='WARN'),
+            dict(id='camera_imu.board_gap', result='WARN'),
+        ])
+        tips = '\n'.join(reports.actionable_suggestions(doc, evaluation, peer_doc=peer_doc, peer_eval=peer_eval))
+        self.assertIn('下(1)', tips)
+        self.assertIn('±35°–45°', tips)
+        self.assertIn('单靠交叉无法直接归因单侧', tips)
+        self.assertIn('front/B 断板 1.07 s', tips)
+        self.assertIn('rear/B 断板 0.53 s、重投影 1.30 px', tips)
+        self.assertIn('视觉位置仅覆盖 77%', tips)
+
+        # Verify scope alignment width (front / rear / 交叉 all align cleanly).
+        line_f = reports.format_terminal_check(dict(id='camera_imu.board_gap', result='WARN', value=1.068, limit='<= 0.5'), scope='front', color=False)
+        line_r = reports.format_terminal_check(dict(id='camera_imu.board_gap', result='WARN', value=0.534, limit='<= 0.5'), scope='rear', color=False)
+        line_c = reports.format_terminal_check(dict(id='cross_lens.axial_baseline', result='WARN', value=35.01, limit='27.5–33.5'), scope='交叉', color=False)
+        self.assertIn('[WARN] front · ', line_f)
+        self.assertIn('[WARN] rear  · ', line_r)
+        self.assertIn('[WARN] 交叉  · ', line_c)
+
+    def test_uninstall_clears_camera_registry_and_archives_for_clean_recalibration(self):
+        from umi.apps import calib as calib_cli
+        from umi.devices import calibration_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_root = root / '.registry'
+            cameras_dir = reg_root / 'cameras'
+            index_path = reg_root / 'index.json'
+            cameras_dir.mkdir(parents=True)
+            index_path.write_text(json.dumps(dict(kind='umi_device_registry', version=3, devices={})), encoding='utf-8')
+
+            bundle = root / 'bundle'
+            bundle.mkdir()
+            sample = json.loads(SAMPLE_CAMERA_JSON.read_text(encoding='utf-8'))
+            calib_file = bundle / 'calibration.json'
+            calib_file.write_text(json.dumps(sample), encoding='utf-8')
+            (bundle / 'manifest.json').write_text(json.dumps(dict(
+                kind='umi_camera_calibration_result', schema_version=3, camera_serial='CAM_CLEAN',
+                lens='front', intrinsics_source='measured',
+                files={'calibration.json': artifact_identity.file_hash(calib_file)},
+            )), encoding='utf-8')
+            rear_json = root / 'rear_calibration.json'
+            rear_payload = dict(sample, kind='umi_rear_calibration', camera_serial='CAM_CLEAN',
+                                lens='rear', intrinsics_source='measured', validation=dict(verdict='PASS'))
+            rear_json.write_text(json.dumps(rear_payload), encoding='utf-8')
+
+            with patch.object(registry, 'ROOT', reg_root), \
+                    patch.object(registry, 'INDEX', index_path), \
+                    patch.object(registry, 'CAMERAS', cameras_dir):
+                registry.register('CAM_CLEAN', bundle, note='initial')
+                registry.register_rear(rear_json, note='initial rear')
+                self.assertIsNotNone(devices.lookup_sibling_lens('CAM_CLEAN', 'front'))
+                self.assertTrue((cameras_dir / 'CAM_CLEAN').is_dir())
+
+                # Unknown serials are rejected.
+                self.assertEqual(calib_cli.main(['uninstall', 'UNKNOWN_CAM']), 2)
+
+                # Uninstall removes index entry and archive dir cleanly while leaving raw source files untouched.
+                self.assertEqual(calib_cli.main(['uninstall', 'CAM_CLEAN']), 0)
+                self.assertEqual(registry.load_index()['devices'], {})
+                self.assertFalse((cameras_dir / 'CAM_CLEAN').exists())
+                self.assertIsNone(devices.lookup_sibling_lens('CAM_CLEAN', 'front'))
+                self.assertEqual(devices.device_inventory(), [])
+                self.assertTrue(bundle.is_dir() and rear_json.is_file())
+
+                # Fresh reinstall works cleanly afterward.
+                registry.register('CAM_CLEAN', bundle, note='recalibrated')
+                self.assertIn('CAM_CLEAN', registry.load_index()['devices'])
+
+
+class FisheyeRefinementAndMaskTests(unittest.TestCase):
+    def test_radial_weighted_pnp_resists_outer_pupil_shift(self):
+        kb4 = Kb4(520.0, 520.0, 960.0, 960.0, 0.04, 0.002, -0.001, 0.0)
+        model = board_pnp.Kb4Model(*kb4)
+        grid = dict(tagCols=6, tagRows=6, tagSpacing=0.3, tagSize=0.04)
+        pts3d = board_pnp.grid_points_3d(grid)
+        # Place board close enough (z=0.12 m) and shifted so tags span paraxial center to >760 px outer rim.
+        T_cb_true = np.eye(4)
+        T_cb_true[:3, 3] = np.array([-0.02, -0.09, 0.12])
+        T_bc_true = np.linalg.inv(T_cb_true)
+
+        dets = {}
+        for tid, corners in pts3d.items():
+            pts_cam = corners @ T_cb_true[:3, :3].T + T_cb_true[:3, 3]
+            uv_ideal = model.project(pts_cam)
+            r = np.hypot(uv_ideal[:, 0] - kb4.cx, uv_ideal[:, 1] - kb4.cy)
+            # Simulate 2.5 mm forward entrance-pupil shift on outer-rim rays (r > 700 px).
+            shift_z = np.where(r > 700.0, 0.0025, 0.0)
+            pts_shifted = pts_cam.copy()
+            pts_shifted[:, 2] -= shift_z
+            dets[tid] = model.project(pts_shifted)
+
+        solved = board_pnp.pnp_from_detections(dets, kb4, pts3d)
+        self.assertIsNotNone(solved)
+        err_mm = float(np.linalg.norm(solved['T_bc'][:3, 3] - T_bc_true[:3, 3]) * 1000.0)
+        self.assertLess(err_mm, 0.6)
+        # Also verify board_corner_sigma_px stays flat inside 680 px and grows smoothly outside.
+        s_in = float(board_pnp.board_corner_sigma_px(np.array([960.0, 960.0 + 400.0]), kb4))
+        s_out = float(board_pnp.board_corner_sigma_px(np.array([960.0, 960.0 + 820.0]), kb4))
+        self.assertAlmostEqual(s_in, 0.6, places=4)
+        self.assertGreater(s_out, 4.0)
+
+    def test_bare_ring_mask_tracks_principal_point_without_gripper_cutout(self):
+        import cv2
+        from umi.config.reconstruction import load_reconstruction
+        from umi.perception.video import lens
+
+        measured = dict(cx=988.0, cy=935.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ring_path = lens.write_bare_ring_mask(measured, root / 'bare_ring.png', radius_px=880.0)
+            ring = cv2.imread(str(ring_path), cv2.IMREAD_GRAYSCALE)
+            self.assertEqual(ring.shape, (1920, 1920))
+            self.assertEqual(set(np.unique(ring)), {0, 255})
+            # Bare-camera bottom-center region (where gripper silhouette would be 255) remains unmasked (0)!
+            self.assertEqual(int(ring[1750, 988]), 0)
+            # Asymmetry around (960, 960) proves the disc follows (cx=988, cy=935):
+            # (988 + 875 = 1863, 935) is inside (0), while (988 - 885 = 103, 935) is outside (255).
+            self.assertEqual(int(ring[935, 1863]), 0)
+            self.assertEqual(int(ring[935, 103]), 255)
+
+            # Rear mask flows through prepare_lens_settings when explicitly supplied.
+            settings = lens.prepare_lens_settings(
+                {},
+                lens_settings={'rear': 'rear-yaml'},
+                rear_mask=ring_path,
+                output=root / 'settings',
+                video=load_reconstruction().recording.video,
+            )
+            rear_vid = settings.for_video('rear', root / 'rear.mp4')
+            self.assertIsNotNone(rear_vid.mask)
+            self.assertTrue(rear_vid.mask.is_file())
+
+            # compose_gripper_ring_mask preserves gripper cutout while shifting outer ring to (cx, cy).
+            fake_gripper = np.zeros((1920, 1920), dtype=np.uint8)
+            fake_gripper[1700:1850, 900:1050] = 255
+            fg_path = root / 'gripper.png'
+            cv2.imwrite(str(fg_path), fake_gripper)
+            combined_path = lens.compose_gripper_ring_mask(fg_path, measured, root / 'combined.png', radius_px=880.0)
+            combined = cv2.imread(str(combined_path), cv2.IMREAD_GRAYSCALE)
+            self.assertEqual(int(combined[1750, 988]), 255)
+            self.assertEqual(int(combined[935, 103]), 255)
+            self.assertEqual(int(combined[935, 988]), 0)
+
+    def test_intrinsics_monotonicity_gate_and_fov_band_diagnostics(self):
+        from umi.calibration.models import Decision
+        from umi.devices import calibration_assets as tcal
+
+        reference = tcal.read_basalt(SAMPLE_CAMERA_JSON)
+        checks_cfg = config.load('calibration').values.checks
+        board_metrics = dict(
+            reach_radius_percentile=0.85,
+            coverage_percentile=99.0,
+            coverage_reach_threshold=0.75,
+            board_pose_fraction=0.95,
+            board_distance_m=[0.22, 0.45],
+            frames_reaching_by_direction=dict(right=8, left=8, down=8, up=8),
+            reprojection_by_fov_band=[
+                dict(lo_deg=0.0, hi_deg=40.0, corners=400, rms_px=0.19, p95_px=0.35),
+                dict(lo_deg=40.0, hi_deg=60.0, corners=300, rms_px=0.25, p95_px=0.48),
+                dict(lo_deg=60.0, hi_deg=75.0, corners=180, rms_px=0.34, p95_px=0.66),
+                dict(lo_deg=75.0, hi_deg=85.0, corners=60, rms_px=0.46, p95_px=0.88),
+            ],
+        )
+        good_kb4 = [reference['fx'], reference['fy'], reference['cx'], reference['cy'], *reference['k']]
+        good_res = IntrinsicsResult(
+            Path('unused'),
+            good_kb4,
+            dict(corners_per_frame=80, mean_reprojection_px=0.25, rms_reprojection_px=0.31),
+            board_metrics,
+        )
+        rows = acceptance.assess_intrinsics(good_res, parameters=checks_cfg)
+        by_id = {r['id']: r for r in rows}
+        self.assertEqual(by_id['intrinsics.radial_monotonicity']['result'], 'OK')
+        self.assertEqual(by_id['intrinsics.fov_band_rms']['result'], 'OK')
+        self.assertIn('75–85°: 0.46', by_id['intrinsics.fov_band_rms']['value'])
+        self.assertEqual(acceptance.decision(rows), Decision.ACCEPTED)
+
+        # A folded KB4 curve (dr/dtheta <= 0 inside 85 deg) must be rejected with FAIL.
+        folded_kb4 = [reference['fx'], reference['fy'], reference['cx'], reference['cy'], -0.35, 0.0, 0.0, 0.0]
+        folded_res = IntrinsicsResult(
+            Path('unused'),
+            folded_kb4,
+            dict(corners_per_frame=80, mean_reprojection_px=0.25, rms_reprojection_px=0.31),
+            board_metrics,
+        )
+        folded_rows = acceptance.assess_intrinsics(folded_res, parameters=checks_cfg)
+        folded_by_id = {r['id']: r for r in folded_rows}
+        self.assertEqual(folded_by_id['intrinsics.radial_monotonicity']['result'], 'FAIL')
+        self.assertEqual(acceptance.decision(folded_rows), Decision.REJECTED)
+
+
+
+

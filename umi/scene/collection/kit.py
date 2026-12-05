@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from umi.core.arms import ARMS, read_arms
-from umi.devices import calibration_assets, registry
+from umi.devices import calibration_assets, gripper_assets, registry
 from umi.infra.files import read_yaml
+from umi.infra.paths import DEFAULT_GRIPPER_CONFIG as DEFAULT_GRIPPER
+from umi.infra.paths import GRIPPERS_ROOT as GRIPPERS
 from umi.infra.paths import KITS_ROOT as KITS
 from umi.infra.paths import PROJECT_ROOT
 from umi.scene.collection.resolve import BATCH_FIELDS
@@ -16,43 +18,93 @@ from umi.scene.collection.resolve import require_keys
 from umi.scene.collection.resolve import validate_name
 
 
+def _resolve_asset_path(
+    raw: str,
+    directory: Path | None,
+    *,
+    allowed_roots: tuple[Path, ...],
+    label: str,
+) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f'{label} 需要文件路径')
+    path = Path(raw)
+    if directory is not None:
+        if path.is_absolute():
+            raise ValueError(f'{label} 请填写相对配置文件的文件路径')
+        resolved = (directory / path).resolve()
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise ValueError(f'{label} 必须位于套件目录或共享夹爪目录内')
+        return resolved
+    if not path.is_absolute():
+        raise ValueError('资产快照需要已解析的绝对路径')
+    if path.exists():
+        return path
+    # 兼容历史批次快照保存的旧目录路径（kits/、hardware/kits/shared/ -> hardware/grippers/）。
+    for old_root in (PROJECT_ROOT / 'kits', KITS):
+        if path.is_relative_to(old_root):
+            relative = path.relative_to(old_root)
+            if relative.parent in (Path('.'), Path('kit_001'), Path('shared')) and relative.name == 'tcp_camera.json':
+                return GRIPPERS / 'tcp_camera.json'
+            if old_root == PROJECT_ROOT / 'kits':
+                if relative.parent in (Path('.'), Path('kit_001')) and relative.name == 'tag_distance.json':
+                    return KITS / 'shared' / 'tag_distance.json'
+                return KITS / relative
+    return path
+
+
+def _validate_base_tag(
+    spec: dict,
+    directory: Path | None,
+    *,
+    allowed_roots: tuple[Path, ...],
+) -> dict:
+    require_keys(spec, {'id', 'size_mm', 'dictionary', 'extrinsic'}, {'id', 'size_mm'}, 'gripper.base_tag')
+    if type(spec['id']) is not int or not 0 <= spec['id'] < 100:
+        raise ValueError('gripper.base_tag.id 必须是 0–99 整数')
+    if type(spec['size_mm']) not in (int, float) or not math.isfinite(spec['size_mm']) or spec['size_mm'] <= 0:
+        raise ValueError('gripper.base_tag.size_mm 必须是正数')
+    dictionary = spec.get('dictionary', 'DICT_4X4_100')
+    if dictionary != 'DICT_4X4_100':
+        raise ValueError('gripper.base_tag.dictionary 当前必须为 DICT_4X4_100')
+    entry = dict(id=spec['id'], size_mm=float(spec['size_mm']), dictionary=dictionary)
+    if 'extrinsic' in spec:
+        ext_path = _resolve_asset_path(
+            spec['extrinsic'], directory, allowed_roots=allowed_roots, label='gripper.base_tag.extrinsic'
+        )
+        if ext_path.suffix.lower() != '.json':
+            raise ValueError('gripper.base_tag.extrinsic 需要 .json 文件')
+        if directory is not None or ext_path.is_file():
+            if not ext_path.is_file():
+                raise ValueError(f'gripper.base_tag.extrinsic 文件不存在：{ext_path}')
+            ext_doc = gripper_assets.read_base_tag_extrinsic(ext_path)
+            if 'tag_id' in ext_doc and ext_doc['tag_id'] != entry['id']:
+                raise ValueError(
+                    f"gripper.base_tag.extrinsic 的 tag_id={ext_doc['tag_id']} 与 id={entry['id']} 不一致"
+                )
+            if (
+                'tag_size_mm' in ext_doc
+                and abs(float(ext_doc['tag_size_mm']) - entry['size_mm']) > 0.05
+            ):
+                raise ValueError(
+                    f"gripper.base_tag.extrinsic 的 tag_size_mm={ext_doc['tag_size_mm']} 与 size_mm={entry['size_mm']} 不一致"
+                )
+        entry['extrinsic'] = str(ext_path)
+    return entry
+
+
 def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
-    """解析夹爪文件路径及内联 base tag 声明；路径可引用上一级共享 kits 资产。"""
+    """解析夹爪资产路径及内联标签声明；路径可引用当前套件或共享 hardware/grippers/ 资产。"""
     require_keys(declaration, {'tcp', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, 'gripper')
+    allowed_roots = (directory.resolve().parent, GRIPPERS.resolve()) if directory is not None else ()
     resolved = {}
-    for asset, filename in declaration.items():
+    for asset, value in declaration.items():
         if asset == 'base_tag':
-            require_keys(filename, {'id', 'size_mm', 'dictionary'}, {'id', 'size_mm'}, 'gripper.base_tag')
-            if type(filename['id']) is not int or not 0 <= filename['id'] < 100:
-                raise ValueError('gripper.base_tag.id 必须是 0–99 整数')
-            if type(filename['size_mm']) not in (int, float) or not math.isfinite(filename['size_mm']) or filename['size_mm'] <= 0:
-                raise ValueError('gripper.base_tag.size_mm 必须是正数')
-            dictionary = filename.get('dictionary', 'DICT_4X4_100')
-            if dictionary != 'DICT_4X4_100':
-                raise ValueError('gripper.base_tag.dictionary 当前必须为 DICT_4X4_100')
-            resolved[asset] = dict(id=filename['id'], size_mm=float(filename['size_mm']), dictionary=dictionary)
+            resolved[asset] = _validate_base_tag(value, directory, allowed_roots=allowed_roots)
             continue
-        if not isinstance(filename, str) or not filename.strip():
-            raise ValueError(f'gripper.{asset} 需要文件路径')
-        path = Path(filename)
-        if directory is not None:
-            if path.is_absolute():
-                raise ValueError(f'gripper.{asset} 请填写相对 kit.yaml 的文件路径')
-            path = (directory / path).resolve()
-            shared_root = directory.resolve().parent
-            if not path.is_relative_to(shared_root):
-                raise ValueError(f'gripper.{asset} 必须位于套件目录或共享 kits 目录内')
-        else:
-            if not path.is_absolute():
-                raise ValueError('资产快照需要已解析的绝对路径')
-            # 已有批次快照保存了迁移前的绝对路径。
-            old_root = PROJECT_ROOT / 'kits'
-            if path.is_relative_to(old_root) and not path.exists():
-                relative = path.relative_to(old_root)
-                if (relative.parent in (Path('.'), Path('kit_001'))
-                        and relative.name in ('tcp_camera.json', 'tag_distance.json')):
-                    relative = Path('shared') / relative.name
-                path = KITS / relative
+        if asset == 'tag_distance' and isinstance(value, dict):
+            resolved[asset] = gripper_assets.validate_tag_sizes(value)
+            continue
+        path = _resolve_asset_path(value, directory, allowed_roots=allowed_roots, label=f'gripper.{asset}')
         suffix = '.png' if asset == 'mask' else '.json'
         if path.suffix.lower() != suffix:
             raise ValueError(f'gripper.{asset} 需要 {suffix} 文件')
@@ -62,13 +114,151 @@ def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
     return resolved
 
 
+def resolve_gripper_profile_path(declaration: dict, kit_dir: Path) -> Path | None:
+    """解析套件共享的 gripper.yaml 路径；若所有手均显式声明完整 standalone tcp 则返回 None。"""
+    raw = declaration.get('gripper')
+    if raw is not None:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError('套件顶层 gripper 需要 .yaml 配置文件路径')
+        allowed_roots = (kit_dir.resolve().parent, GRIPPERS.resolve())
+        path = _resolve_asset_path(raw, kit_dir, allowed_roots=allowed_roots, label='gripper')
+        if path.suffix.lower() not in ('.yaml', '.yml'):
+            raise ValueError('套件顶层 gripper 需要 .yaml 配置文件')
+        if not path.is_file():
+            raise ValueError(f'套件夹爪配置文件不存在：{path}')
+        return path
+    arms = declaration.get('arms')
+    if isinstance(arms, dict) and any(
+        not isinstance(binding, dict)
+        or not isinstance(binding.get('gripper'), dict)
+        or 'tcp' not in binding['gripper']
+        for binding in arms.values()
+    ):
+        if not DEFAULT_GRIPPER.is_file():
+            raise ValueError(f'未配置单手 gripper.tcp，且默认夹爪配置不存在：{DEFAULT_GRIPPER}')
+        return DEFAULT_GRIPPER.resolve()
+    return None
+
+
+def _load_gripper_profile(profile_path: Path, arm: str) -> dict:
+    """读取共享 gripper.yaml 并解析指定手（left/right）的默认夹爪资产。"""
+    document = read_yaml(profile_path)
+    require_keys(document, {'tcp', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, f'夹爪配置 {profile_path.name}')
+    profile_dir = profile_path.parent
+    allowed_roots = (profile_dir.resolve(), GRIPPERS.resolve())
+    resolved: dict = {}
+    for asset, value in document.items():
+        if value is None:
+            continue
+        if asset == 'tag_distance':
+            if isinstance(value, dict):
+                resolved[asset] = gripper_assets.validate_tag_sizes(value)
+            else:
+                path = _resolve_asset_path(value, profile_dir, allowed_roots=allowed_roots, label='gripper.tag_distance')
+                if path.suffix.lower() != '.json':
+                    raise ValueError('gripper.tag_distance 需要 .json 文件或内联配置')
+                resolved[asset] = str(path)
+            continue
+        if asset == 'base_tag':
+            require_keys(value, {'id', 'ids', 'size_mm', 'dictionary', 'extrinsic'}, {'size_mm'}, 'gripper.base_tag')
+            entry = {k: v for k, v in value.items() if k != 'ids'}
+            if 'ids' in value:
+                ids = value['ids']
+                if not isinstance(ids, dict) or ids.keys() - set(ARMS):
+                    raise ValueError('gripper.base_tag.ids 只能包含 left/right 键')
+                if arm not in ids:
+                    continue
+                entry['id'] = ids[arm]
+            if 'id' not in entry:
+                raise ValueError('gripper.base_tag 需要 id 或 ids')
+            resolved[asset] = _validate_base_tag(entry, profile_dir, allowed_roots=allowed_roots)
+            continue
+        path = _resolve_asset_path(value, profile_dir, allowed_roots=allowed_roots, label=f'gripper.{asset}')
+        suffix = '.png' if asset == 'mask' else '.json'
+        if path.suffix.lower() != suffix:
+            raise ValueError(f'gripper.{asset} 需要 {suffix} 文件')
+        resolved[asset] = str(path)
+    if 'base_tag' in resolved and resolved['base_tag']['id'] in (0, 1) and 'tag_distance' in resolved:
+        raise ValueError('base tag ID 不能与夹爪测距标签 0/1 冲突')
+    return resolved
+
+
+def resolve_arm_gripper(declaration: dict, arm: str, kit_dir: Path | None) -> dict:
+    """解析单手最终夹爪资产：共享 gripper.yaml（如有）与单手局部覆盖合并。"""
+    binding = declaration['arms'][arm]
+    arm_override = binding.get('gripper')
+    if kit_dir is None:
+        return gripper_paths(arm_override, None)
+    profile_path = resolve_gripper_profile_path(declaration, kit_dir)
+    if profile_path is None:
+        return gripper_paths(arm_override, kit_dir)
+    merged = _load_gripper_profile(profile_path, arm)
+    if arm_override is None:
+        return merged
+    if not isinstance(arm_override, dict):
+        raise ValueError('gripper 必须为映射配置')
+    require_keys(arm_override, {'tcp', 'mask', 'tag_distance', 'base_tag'}, set(), 'gripper')
+    allowed_roots = (kit_dir.resolve().parent, GRIPPERS.resolve())
+    for asset, value in arm_override.items():
+        if value is None:
+            if asset == 'tcp':
+                raise ValueError('gripper.tcp 不能设为 null')
+            merged.pop(asset, None)
+            continue
+        if asset == 'base_tag':
+            if not isinstance(value, dict):
+                raise ValueError('gripper.base_tag 必须为映射配置')
+            base = dict(merged.get('base_tag', {}))
+            base.update(value)
+            # 只有显式来自当前 kit.yaml 的 extrinsic 才按 kit_dir 相对解析；继承的已是绝对路径。
+            ext_dir = kit_dir if 'extrinsic' in value else None
+            merged[asset] = _validate_base_tag(base, ext_dir, allowed_roots=allowed_roots)
+            continue
+        if asset == 'tag_distance':
+            if isinstance(value, dict):
+                base = dict(merged['tag_distance']) if isinstance(merged.get('tag_distance'), dict) else {}
+                base.update(value)
+                merged[asset] = gripper_assets.validate_tag_sizes(base)
+            else:
+                path = _resolve_asset_path(value, kit_dir, allowed_roots=allowed_roots, label='gripper.tag_distance')
+                if path.suffix.lower() != '.json':
+                    raise ValueError('gripper.tag_distance 需要 .json 文件或内联配置')
+                merged[asset] = str(path)
+            continue
+        path = _resolve_asset_path(value, kit_dir, allowed_roots=allowed_roots, label=f'gripper.{asset}')
+        suffix = '.png' if asset == 'mask' else '.json'
+        if path.suffix.lower() != suffix:
+            raise ValueError(f'gripper.{asset} 需要 {suffix} 文件')
+        merged[asset] = str(path)
+    if 'base_tag' in merged and merged['base_tag']['id'] in (0, 1) and 'tag_distance' in merged:
+        raise ValueError('base tag ID 不能与夹爪测距标签 0/1 冲突')
+    return merged
+
+
+def kit_declaration_paths(name: str) -> list[Path]:
+    """返回影响该套件配置身份的所有声明文件（kit.yaml 及所引用的 gripper.yaml）。"""
+    kit_dir = KITS / validate_name(name)
+    kit_yaml = kit_dir / 'kit.yaml'
+    paths = [kit_yaml]
+    if kit_yaml.is_file():
+        profile = resolve_gripper_profile_path(read_yaml(kit_yaml), kit_dir)
+        if profile is not None:
+            paths.append(profile)
+    return paths
+
+
 def read_devices(bindings: dict) -> dict[str, dict]:
     if not isinstance(bindings, dict) or not bindings:
         raise ValueError('devices 需要按完整序列号固定设备配置')
     devices = {}
     for serial, binding in bindings.items():
         registry.validate_id(serial)
-        require_keys(binding, {'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source'}, {'calibration'}, '设备配置')
+        require_keys(
+            binding,
+            {'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
+            {'calibration'},
+            '设备配置',
+        )
         devices[serial] = {field: registry.validate_id(value) for field, value in binding.items() if field != 'gripper'}
         if 'gripper' in binding:
             devices[serial]['gripper'] = gripper_paths(binding['gripper'])
@@ -80,7 +270,7 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
 
     当前 kit 只接受按镜头的来源选择；固定版本与旧配置只在资产快照路径中读取。
     """
-    require_keys(declaration, {'arms', 'description'} if name is not None
+    require_keys(declaration, {'arms', 'description', 'gripper'} if name is not None
                  else {'id', 'arms', 'description', 'intrinsics_source'},
                  {'arms'} if name is not None else {'id', 'arms'}, '套件')
     identity = name if name is not None else declaration['id']
@@ -98,7 +288,7 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
     resolved = {}
     for arm, binding in arms.items():
         if name is not None:
-            require_keys(binding, {'serial', 'intrinsics', 'gripper'}, {'serial', 'gripper'}, '当前 kit 设备')
+            require_keys(binding, {'serial', 'intrinsics', 'gripper'}, {'serial'}, '当前 kit 设备')
             lenses = binding.get('intrinsics', {})
             require_keys(lenses, {'front', 'rear'}, set(), 'intrinsics')
             for value in lenses.values():
@@ -107,35 +297,34 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
                 front=source or lenses.get('front', 'measured'), rear=source or lenses.get('rear', 'factory'))
         else:
             # Frozen snapshots retain fixed identities and never select current assets.
-            require_keys(binding, {'serial', 'calibration', 'calibrations', 'gripper',
-                'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source'},
-                {'serial', 'gripper'}, '套件资产快照')
-            selected = source or binding.get('intrinsics_source')
-            profiles = binding.get('calibrations')
-            if profiles is not None:
-                if 'calibration' in binding or 'rear_calibration' in binding:
-                    raise ValueError('calibrations 与旧的 calibration/rear_calibration 不能混用')
-                if not isinstance(profiles, dict) or not profiles or profiles.keys()-set(calibration_assets.SOURCES):
-                    raise ValueError('calibrations 只允许 measured/factory 来源')
-                for variant in profiles.values():
-                    require_keys(variant, {'front', 'rear'}, {'front'}, '镜头标定版本')
-                    for value in variant.values(): registry.validate_id(value)
-                selected = selected or 'measured'
-                calibration_assets.validate_intrinsics_source(selected)
-                if selected not in profiles:
-                    raise ValueError(f'套件 {identity} 的 {arm} 缺少 {selected} 完整标定版本')
-                profile = profiles[selected]
-                camera = dict(serial=registry.validate_id(binding['serial']), calibration=profile['front'],
-                              intrinsics_source=selected)
-                if 'rear' in profile: camera['rear_calibration'] = profile['rear']
-            else:
-                if 'calibration' not in binding:
-                    raise ValueError('套件设备需要 calibration 或 calibrations')
-                camera = {field: registry.validate_id(value) for field, value in binding.items()
-                          if field not in ('gripper', 'calibrations')}
-                if selected is not None:
-                    camera['intrinsics_source'] = calibration_assets.validate_intrinsics_source(selected)
-        camera['gripper'] = gripper_paths(binding['gripper'], KITS / name if name is not None else None)
+            require_keys(binding, {'serial', 'calibration', 'gripper', 'rear_calibration',
+                'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
+                {'serial', 'calibration', 'gripper'}, '套件资产快照')
+            camera = {field: registry.validate_id(value) for field, value in binding.items() if field != 'gripper'}
+            for field in ('intrinsics_source', 'rear_intrinsics_source'):
+                if field in camera:
+                    calibration_assets.validate_intrinsics_source(camera[field])
+        camera['gripper'] = resolve_arm_gripper(declaration, arm, KITS / name if name is not None else None)
+        if name is not None and 'base_tag' in camera['gripper'] and not camera['gripper']['base_tag'].get('extrinsic'):
+            bt_version = registry.current_base_tag_version(camera['serial'])
+            if bt_version is not None:
+                bt_doc = gripper_assets.read_base_tag_extrinsic(registry.base_tag_path(camera['serial'], bt_version))
+                bt_spec = camera['gripper']['base_tag']
+                if bt_doc.get('tag_id') != bt_spec['id']:
+                    raise ValueError(
+                        f"相机 {camera['serial']} 已登记 base_tag 外参的 tag_id={bt_doc.get('tag_id')} "
+                        f"与套件 {arm} 手配置的 id={bt_spec['id']} 不一致；"
+                        f"若对调了左右手相机，请重新执行 umi-calib.sh base-tag --install 或卸载旧外参"
+                    )
+                if (
+                    'tag_size_mm' in bt_doc
+                    and abs(float(bt_doc['tag_size_mm']) - float(bt_spec['size_mm'])) > 0.05
+                ):
+                    raise ValueError(
+                        f"相机 {camera['serial']} 已登记 base_tag 外参的 tag_size_mm={bt_doc['tag_size_mm']} "
+                        f"与套件配置 size_mm={bt_spec['size_mm']} 不一致"
+                    )
+                camera['base_tag_calibration'] = bt_version
         resolved[arm] = camera
     if len({camera['serial'] for camera in resolved.values()}) != len(resolved):
         raise ValueError('套件的左右手必须使用不同相机')

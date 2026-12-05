@@ -4,8 +4,8 @@ An Insta360 X3 360 4K60 recording is one 3840x1920 picture: the working lens
 (工作镜头, legacy key front) sees the gripper and occupies the right half; the
 environment lens (环境镜头, legacy key rear) occupies the left half.
 These image halves do not identify the left/right hand or factory lens indices.
-The r1440 calibration belongs to a 1440
-centre crop of that half. Calibration extraction keeps every second frame.
+The calibration belongs to the full 1920x1920 half-frame of each lens
+(zero crop margin). Calibration extraction keeps every second frame.
 Trajectory videos use the crop, frame step and output size from config/algorithms/reconstruction/common.yaml (recording.video).
 This module owns recording-mode recognition, calibrated bounds, pixel conversion
 and the exact derived video rate. Processing never extends the calibrated field of view.
@@ -17,7 +17,7 @@ from fractions import Fraction
 
 PROFILE = "x3_360_4k_60"
 SRC_W, SRC_H = 3840, 1920
-CROP = 1440
+CROP = 1920
 STEP = 2
 T0_S = 1.0                                  # EuRoC files shift the clock by one second
 FPS_SRC_RATE = '60000/1001'
@@ -67,7 +67,7 @@ def validate_roi(roi, shape: tuple[int, int] = (SRC_H, SRC_H)) -> tuple[int, int
 
 
 def calibrated_crop_xywh(crop=None) -> tuple[int, int, int, int]:
-    """裁切坐标以已标定的 1440 方图为基准，拒绝越出已标定视野。"""
+    """裁切坐标以已标定的 1920 方图为基准，拒绝越出已标定视野。"""
     if crop is None:
         return 0, 0, CROP, CROP
     if type(crop.size_px) is not int or not 2 <= crop.size_px <= CROP or crop.size_px % 2:
@@ -77,7 +77,7 @@ def calibrated_crop_xywh(crop=None) -> tuple[int, int, int, int]:
     x = (CROP - crop.size_px) // 2 + crop.offset_x_px
     y = (CROP - crop.size_px) // 2 + crop.offset_y_px
     if min(x, y) < 0 or max(x, y) + crop.size_px > CROP:
-        raise ValueError('video.crop 超出已标定的 1440×1440 视野')
+        raise ValueError(f'video.crop 超出已标定的 {CROP}×{CROP} 视野')
     return x, y, crop.size_px, crop.size_px
 
 

@@ -88,9 +88,9 @@ def snapshot(out: Path, backends: list[str], source: Path | None) -> None:
         if target.exists():
             shutil.rmtree(target)
         sources = {name: paths.evidence / name for name in SNAPSHOT_FILES}
-        sources.update({'episode.json': paths.manifest, 'bimanual.csv': paths.data / 'bimanual.csv'})
+        sources.update({'episode.json': paths.manifest, 'bimanual.csv': paths.published / 'bimanual.csv'})
         for arm in ARMS:
-            sources[f'{arm}/trajectory.csv'] = paths.data / arm / 'trajectory.csv'
+            sources[f'{arm}/trajectory.csv'] = paths.published / arm / 'trajectory.csv'
             sources[f'{arm}/details/frames.csv'] = paths.evidence / arm / 'details/frames.csv'
         for name, source_file in sources.items():
             if source_file.is_file():

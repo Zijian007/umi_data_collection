@@ -270,3 +270,7 @@ class Kb4Model:
 
     def full_view(self):
         return replace(self, cx=self.cx+240, cy=self.cy+240)
+
+    def cropped_view(self, crop_px: int = 1440):
+        offset = (1920 - crop_px) / 2
+        return replace(self, cx=self.cx - offset, cy=self.cy - offset)

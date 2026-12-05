@@ -51,6 +51,8 @@ def prepare_poster(
         ids=board.ids,
         dictionary=board.dictionary,
         minimum_side_px=parameters.detection.minimum_side_px,
+        max_radius_half_px=parameters.detection.max_radius_half_px,
+        minimum_decision_margin=0.0,
     )
     cache_directory = detection_cache if detection_cache is not None else directory / 'detection'
     if detection_snapshot is None:

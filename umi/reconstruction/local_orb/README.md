@@ -74,11 +74,11 @@ umi/reconstruction/estimation/fusion/
 
 ORB 金字塔各层的特征、方向和描述子并行计算，随后按原层级顺序合并；最多使用 4 个工作线程，`OMP_THREAD_LIMIT=1` 可用于串行对照。离线驱动关闭 OpenMP 动态缩减，避免运行库把请求的 4 个线程缩成 1 个。OpenMP 只编译到特征提取文件，BA 求解和关键帧策略保持原值。视觉启动器默认设置 `OMP_WAIT_POLICY=PASSIVE`，让特征线程在串行建图期间休眠。无原生窗口的纯单目模式在初始化完成后不再检测仅供初始化使用的标签，地图重置后恢复；原生窗口显示、IMU 单目路径和独立夹爪标签检测保持原行为。构建时自动检查串行/并行角点及描述子逐项相同，以及标签检测关闭与恢复。
 
-解释器使用 `UMI_PY`；未显式设置时，启动脚本使用当前依赖目录的 `env/bin/python`。历史序列化字段 `source: factory` 表示样例测量，不是厂家标定。设备资产只接受当前校验格式。
+解释器使用 `UMI_PY`；未显式设置时，启动脚本使用当前依赖目录的 `env/bin/python`。设备内参来源由登记版本的 `intrinsics_source` 声明。双镜头重建需要显式提供有效的环境镜头标定。
 
 ## 输出
 
-标定 C 验证和开发测试使用本地 ORB 重建。默认输出相机和 IMU 轨迹。需要 TCP 时显式提供 `--tcp hardware/kits/shared/tcp_camera.json`。可用 `--mask <PNG>` 覆盖硬件通用遮手图 `hardware/grippers/masks/front_hand_mask.png`。单段输出目录如下。
+标定 C 验证和开发测试使用本地 ORB 重建。默认输出相机和 IMU 轨迹。需要 TCP 时显式提供 `--tcp hardware/grippers/tcp_camera.json`。可用 `--mask <PNG>` 覆盖硬件通用遮手图 `hardware/grippers/masks/front_hand_mask.png`。单段输出目录如下。
 
 ```text
 <输出目录>/<录像名>/

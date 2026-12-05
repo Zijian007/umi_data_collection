@@ -82,8 +82,8 @@ class LocalizationMergeTests(unittest.TestCase):
 
 class CameraFrameTests(unittest.TestCase):
     def test_calibrated_crop_coordinates_are_preserved(self):
-        self.assertEqual(frame.crop_xywh('right'), (2160, 240, 1440, 1440))
-        self.assertEqual(frame.crop_xywh('left'), (240, 240, 1440, 1440))
+        self.assertEqual(frame.crop_xywh('right'), (1920, 0, 1920, 1920))
+        self.assertEqual(frame.crop_xywh('left'), (0, 0, 1920, 1920))
         with self.assertRaises(ValueError):
             frame.crop_xywh('auto')
 
@@ -119,7 +119,7 @@ class CameraFrameTests(unittest.TestCase):
     def test_geometry_record_uses_fixed_crop_and_configured_output_size(self):
         geometry = frame.geometry_record(960, mode='dual')
         self.assertEqual(geometry['slam_video_px'], [960, 960])
-        self.assertEqual(geometry['front_lens']['crop_xywh'], [2160, 240, 1440, 1440])
+        self.assertEqual(geometry['front_lens']['crop_xywh'], [1920, 0, 1920, 1920])
         self.assertEqual(geometry['frame_step'], 2)
         self.assertTrue(geometry['rear_lens']['used'])
         self.assertAlmostEqual(geometry['fps_used'], 30000/1001)
@@ -704,7 +704,8 @@ class SharedDecodingTests(unittest.TestCase):
             board = tag_board.load(tag_board.DEFAULT_LAYOUT)
             result = poster_detection.cached(self.video, cache / 'environment_tags/left',
                 poster_detection.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
-                                       minimum_side_px=episode.scene.parameters.shared.poster.detection.minimum_side_px), layout=board)
+                                       minimum_side_px=episode.scene.parameters.shared.poster.detection.minimum_side_px,
+                                       minimum_decision_margin=0.0), layout=board)
         self.assertTrue(result['cache_reused'])
 
     def test_scene_map_without_poster_does_not_decode_tags_before_fallback(self):

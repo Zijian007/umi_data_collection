@@ -1,0 +1,12 @@
+{
+  "version": "rear_measured_a45e9ca555b61403",
+  "assets": {
+    "rear_calibration.json": "6fb3533fc47dbd2aa4787877c0276b72cc4de1a46f9699c44a992548d0502a68"
+  },
+  "kind": "umi_rear_calibration",
+  "serial": "IAQEB26097M4CP",
+  "lens": "rear",
+  "intrinsics_source": "measured",
+  "note": "umi-calib install from /mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB26097M4CP/20261203/rear/calibration_result",
+  "installed_at": "2026-12-03T19:13:36+08:00"
+}

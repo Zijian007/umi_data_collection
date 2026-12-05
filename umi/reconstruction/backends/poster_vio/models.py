@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
 from umi.config.parameter_models import FusionParameters, ReconstructionParameters
 from umi.core.geometry import validate_transform, validate_transforms
 from umi.perception.poster.quality import cull_decision
-
-if TYPE_CHECKING:
-    from umi.reconstruction.backends.poster_vio.constraints.front_map import FrontMap
-
 
 class SolverProgress(Protocol):
     def __call__(self, event: str, /, **details: Any) -> None: ...
@@ -84,7 +80,7 @@ class ArmSolveInput:
     depth_barrier_indices: np.ndarray | None = None
     single_tag_factor_mask: np.ndarray | None = None
     recovered_inertial_seed: bool = False
-    front_maps: tuple[FrontMap, ...] = ()
+    base_tag_prior_source: str = 'cross_observation_seed'
 
     @property
     def arm(self) -> str:
@@ -248,6 +244,11 @@ def _validate_initial_states_and_cameras(item: ArmSolveInput, node_count: int) -
             raise ValueError(f'{item.arm} poster_vio {name} 初值无效')
     if item.T_imu_base_tag is not None:
         validate_transform(item.T_imu_base_tag)
+        if item.base_tag_prior_source not in (
+            'cross_observation_seed',
+            'kit_calibrated_extrinsic',
+        ):
+            raise ValueError(f'{item.arm} base tag 安装种子来源无效')
     base_indices = np.asarray(item.base_tag_indices)
     if (base_indices.ndim != 1 or not np.issubdtype(base_indices.dtype, np.integer)
             or np.any(base_indices < 0) or np.any(base_indices >= node_count)):
@@ -360,6 +361,8 @@ def validate_problem(request: PosterVioProblem) -> None:
             raise ValueError('poster_vio 左右手 base tag ID 必须不同')
         if spec.get('dictionary', 'DICT_4X4_100') != 'DICT_4X4_100':
             raise ValueError('base tag 字典必须为 DICT_4X4_100')
+        if spec.get('T_camera_base_tag') is not None:
+            validate_transform(np.asarray(spec['T_camera_base_tag'], dtype=float))
         ids.append(spec['id'])
     if request.clock_offsets_s and (
             set(request.clock_offsets_s) != set(request.arms)

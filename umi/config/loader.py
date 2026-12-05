@@ -105,8 +105,9 @@ def _validate_parameters(values: CalibrationParameters) -> None:
 
     walk(values)
     for warn, fail in [('ate_warn_mm', 'ate_fail_mm'), ('scale_warn', 'scale_fail'),
-                       ('focal_warn_fraction', 'focal_fail_fraction'), ('translation_warn_mm', 'translation_fail_mm'),
-                       ('rotation_warn_deg', 'rotation_fail_deg')]:
+                       ('cross_lens_axial_baseline_min_mm', 'cross_lens_axial_baseline_max_mm'),
+                       ('cross_lens_optical_tilt_max_deg', 'cross_lens_total_rotation_max_deg'),
+                       ('cross_lens_time_offset_diff_max_ms', 'cross_lens_time_offset_diff_fail_ms')]:
         if getattr(values.checks, warn) > getattr(values.checks, fail):
             raise ValueError(f'checks.{warn} 不能大于 {fail}')
     if not 0 < values.gravity.distinct_direction_cosine < 1:
@@ -117,6 +118,22 @@ def _validate_parameters(values: CalibrationParameters) -> None:
         raise ValueError('board.minimum_bearing_z 或 coverage_percentile 超出范围')
     if values.board.minimum_reference_tags < values.board.minimum_pnp_tags or values.board.minimum_pnp_tags < 4:
         raise ValueError('board 需要 minimum_reference_tags >= minimum_pnp_tags >= 4')
+    a_sel = values.intrinsics_selection
+    if a_sel.min_tags < 4:
+        raise ValueError('intrinsics_selection.min_tags 必须 >= 4')
+    if not 0 < a_sel.blur_sharpness_ratio < 1:
+        raise ValueError('intrinsics_selection.blur_sharpness_ratio 必须在 0–1 之间')
+    if not 0 < a_sel.center_radius < a_sel.outer_radius < 1:
+        raise ValueError('intrinsics_selection 需要 0 < center_radius < outer_radius < 1')
+    if a_sel.minimum_frames_after_prune > a_sel.target_frames:
+        raise ValueError('intrinsics_selection.minimum_frames_after_prune 不能大于 target_frames')
+    b_sel = values.camera_imu_selection
+    if b_sel.min_tags < 4:
+        raise ValueError('camera_imu_selection.min_tags 必须 >= 4')
+    if not 0 < b_sel.blur_sharpness_ratio < 1:
+        raise ValueError('camera_imu_selection.blur_sharpness_ratio 必须在 0–1 之间')
+    if not 0 < b_sel.coarse_toff_min_corr < 1:
+        raise ValueError('camera_imu_selection.coarse_toff_min_corr 必须在 0–1 之间')
 
 
 def decode_parameters(kind: str, configuration_values: dict):
@@ -131,6 +148,9 @@ def decode_parameters(kind: str, configuration_values: dict):
 def computation_values(kind: str, values: dict) -> dict:
     configuration_values = json.loads(json.dumps(values))
     if kind == 'trajectory':
+        # Calibration C uses local ORB or fixed-map fusion. Poster VIO cannot
+        # influence either engine's observations or metric trajectory.
+        configuration_values.get('backends', {}).pop('poster_vio', None)
         reporting = configuration_values.get('segment_engine', {}).get('reporting')
         if isinstance(reporting, dict):
             reporting.pop('warnings', None)

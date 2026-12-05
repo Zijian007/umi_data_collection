@@ -1,11 +1,12 @@
 """Track calibrated front/rear features on synchronized grayscale frames.
 
-Pixels use the calibrated 1440 crop.  Forward/backward optical flow and geometric
-triangulation reject invalid tracks before they enter the joint graph. The KB4
-geometry and landmark staging follow specialist da29719 (MIT, see NOTICE.md).
+Pixels use the calibrated 1920 full half-frame (restricted to the valid fisheye disc r <= 880 px).
+Forward/backward optical flow and geometric triangulation reject invalid tracks before they enter
+the joint graph. The KB4 geometry and landmark staging follow specialist da29719 (MIT, see NOTICE.md).
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,15 @@ from umi.reconstruction.backends.poster_vio.observations.triangulation import tr
 
 # cv2.setRNGSeed 修改进程全局随机状态；并发跟踪双镜头时仅需保护 RANSAC 调用段。
 _ESSENTIAL_RNG_LOCK = threading.Lock()
+_VALID_FISHEYE_RADIUS_PX = 880.0
+
+
+@lru_cache(maxsize=8)
+def _valid_fisheye_disc_mask(cx: float = CROP / 2.0, cy: float = CROP / 2.0) -> np.ndarray:
+    """Mask out the four black corners beyond the valid 1920×1920 fisheye disc (r > 880 px) around (cx, cy)."""
+    yy, xx = np.ogrid[:CROP, :CROP]
+    inside = (xx - float(cx)) ** 2 + (yy - float(cy)) ** 2 <= _VALID_FISHEYE_RADIUS_PX ** 2
+    return np.where(inside, 255, 0).astype(np.uint8)
 
 
 def _sample_indices(length, limit):
@@ -56,6 +66,8 @@ class FeatureCameraInput:
     model: object
     feature_mask: np.ndarray | None = None
     excluded_polygons: dict = field(default_factory=dict)
+    minimum_track_length: int | None = None
+    purify_front: bool = False
 
 
 @dataclass
@@ -94,13 +106,21 @@ class _FeatureTracker:
         if item.feature_mask is not None and (
                 item.feature_mask.shape != (CROP, CROP) or item.feature_mask.dtype != np.uint8):
             raise ValueError('poster_vio 自然特征遮手图必须匹配标定裁切和灰度格式')
-        self.mask = (np.full((CROP, CROP), 255, dtype=np.uint8)
-                     if item.feature_mask is None else item.feature_mask)
+        cx = round(float(getattr(item.model, 'cx', CROP / 2.0)), 2)
+        cy = round(float(getattr(item.model, 'cy', CROP / 2.0)), 2)
+        disc_mask = _valid_fisheye_disc_mask(cx, cy)
+        self.mask = (disc_mask.copy() if item.feature_mask is None
+                     else cv2.bitwise_and(item.feature_mask, disc_mask))
         self.frames, self.times, self.nodes = frames, times, nodes
         self.crop = crop_xywh(LENS_HALF[item.camera])
         self.camera_from_imu_inverse = np.linalg.inv(item.camera_from_imu)
         self.max_features = max_features
-        self.minimum_track_length, self.maximum_track_length = minimum_track_length, maximum_track_length
+        effective_min_len = item.minimum_track_length if item.minimum_track_length is not None else minimum_track_length
+        if type(effective_min_len) is not int or not 2 <= effective_min_len <= maximum_track_length:
+            raise ValueError('poster_vio 自然特征相机最短轨迹长度无效')
+        if maximum_observations_per_track is not None and maximum_observations_per_track < effective_min_len:
+            raise ValueError('poster_vio 自然特征观测上限不能少于相机最短轨迹长度')
+        self.minimum_track_length, self.maximum_track_length = effective_min_len, maximum_track_length
         self.maximum_observations_per_track = maximum_observations_per_track
         self.active: dict[int, _ActiveTrack] = {}
         self.retained, self.bank = {}, {}
@@ -158,7 +178,9 @@ class _FeatureTracker:
             consistent = bearing_inliers(points[candidates], predicted[candidates], self.item.model,
                 self._camera_pose(self.nodes[self.selected_index - 1]), self._camera_pose(node),
                 threshold_px=self.parameters.frontend.geometric_threshold_px,
-                seed=int(source_index) * 2 + int(self.item.camera == 'front'))
+                seed=int(source_index) * 2 + int(self.item.camera == 'front'),
+                max_half_angle_deg=getattr(self.parameters.frontend, 'feature_max_half_angle_deg', 75.0),
+                use_essential_ransac=not self.item.purify_front)
             self.stats['geometric_rejections'] += int(np.count_nonzero(~consistent))
             keep[candidates] &= consistent
 
@@ -249,7 +271,13 @@ class _FeatureTracker:
             track['holdout_mask'] = held
             candidates.append(track)
             training.append(dict(node_indices=track['node_indices'][~held], pixels=track['pixels'][~held]))
-        points = triangulate_batch(training, self.item.seed_poses, self.item.camera_from_imu, self.item.model)
+        min_parallax = float(getattr(self.parameters.frontend, 'minimum_parallax_deg', 0.5))
+        min_depth = float(getattr(self.parameters.frontend, 'minimum_landmark_depth_m', 0.15))
+        max_depth = float(getattr(self.parameters.frontend, 'maximum_landmark_depth_m', 6.0))
+        points = triangulate_batch(training, self.item.seed_poses, self.item.camera_from_imu, self.item.model,
+                                   minimum_parallax_deg=min_parallax,
+                                   minimum_depth_m=min_depth, maximum_depth_m=max_depth,
+                                   purify_front=bool(self.item.purify_front))
         self.stats['triangulation_batches'] += 1
         for track, point in zip(candidates, points):
             if not np.isfinite(point).all():
@@ -347,7 +375,8 @@ def _dispatch_frames(frames: GrayFrames, trackers):
                 future.cancel()
 
 
-def bearing_inliers(previous, current, model, previous_pose, current_pose, *, threshold_px=3., seed=0):
+def bearing_inliers(previous, current, model, previous_pose, current_pose, *, threshold_px=3., seed=0,
+                    max_half_angle_deg: float = 87.0, use_essential_ransac: bool = True):
     """Calibrated epipolar/rotation gate plus deterministic essential RANSAC.
 
     A dominant moving object can fit its own essential matrix; agreement with
@@ -355,7 +384,8 @@ def bearing_inliers(previous, current, model, previous_pose, current_pose, *, th
     """
     first, second = model.unproject(previous), model.unproject(current)
     valid = np.isfinite(first).all(axis=1) & np.isfinite(second).all(axis=1)
-    valid &= (first[:, 2] > .05) & (second[:, 2] > .05)
+    min_z = float(np.cos(np.deg2rad(max_half_angle_deg)))
+    valid &= (first[:, 2] > min_z) & (second[:, 2] > min_z)
     relative = np.linalg.inv(current_pose) @ previous_pose
     rotated = first @ relative[:3, :3].T
     distance = np.linalg.norm(relative[:3, 3])
@@ -368,7 +398,7 @@ def bearing_inliers(previous, current, model, previous_pose, current_pose, *, th
     denominator = np.linalg.norm(normal, axis=1)
     valid &= np.abs(np.sum(normal * second, axis=1)) <= tolerance * np.maximum(denominator, 1e-12)
     candidates = np.flatnonzero(valid)
-    if len(candidates) >= 8:
+    if use_essential_ransac and len(candidates) >= 8:
         a, b = first[candidates], second[candidates]
         norm_a, norm_b = a[:, :2] / a[:, 2:], b[:, :2] / b[:, 2:]
         with _ESSENTIAL_RNG_LOCK:

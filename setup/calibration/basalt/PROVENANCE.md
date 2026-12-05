@@ -34,3 +34,13 @@
 
 各库的许可证：glibc（LGPL-2.1+）、libstdc++ / libgcc（GPL-3.0 带运行时库例外）、libX11 / libxcb / libXau / libXdmcp / wayland / libxkbcommon / libffi / libglvnd（MIT 类）。
 这些库未经修改，对应源码可从各自上游或 conda-forge / Ubuntu 的源码包获得。
+
+## 后续重编待合入修复（阶段 1 → 阶段 2 LM 阻尼重置）
+
+当前已交付压缩包（`c531b065...`）对应的 `umi_basalt_patch.diff` 在 `src/calibrate_imu.cpp` 的 `--fixed-scale-opt-offset` 分支进入阶段 2（仅放开 `cam_time_offset_ns`）时未重置 LM 阻尼 `lambda` / `lambda_vee`。当 B 段存在无视觉约束悬空样条节点时，阶段 1 可能把 `lambda` 推高到 `1e8+` 并带入阶段 2，导致阶段 2 第 1 步步长被压死为 `0 ns`。
+
+下次从官方 `0.1.7` 源码重编二进制时，请在 `umi_basalt_patch.diff` 中补充以下两处改动并更新上方 tarball sha256：
+1. 在 `include/basalt/optimization/spline_optimize.h`（`SplineOptimization`）暴露 `resetLambda()`（复位 `lambda = 1e-6; lambda_vee = 2.0;`）并透传至 `CamImuCalib`；
+2. 在 `src/calibrate_imu.cpp` 的 `if (fixed_scale_opt_offset)` 中调用 `cv.setOptCamTimeOffset(true);` 前显式调用 `cv.resetLambda();`。
+
+在未重编二进制前，Python 侧已通过 `umi/calibration/solve/frame_selection.py`（B 段首尾裁剪、已知内参 PnP 去外点、间隙保护去糊、粗时间偏移互相关预对齐）与 `umi/calibration/solve/basalt.py`（`parse_damping_diagnostics` 阻尼锁死识别）规避该问题。

@@ -22,6 +22,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from scipy.spatial.transform import Rotation as Rot
 
+from registry_fakes import SAMPLE_CAMERA_JSON
+
 from umi.config.reconstruction import load_reconstruction
 from umi.core.geometry import poster_plane_frame_transform
 from umi.core.timing import (
@@ -339,7 +341,7 @@ class FusionRegressionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.camera = calibration_assets.read_basalt(calibration_assets.SAMPLE_CAMERA_JSON)
+        self.camera = calibration_assets.read_basalt(SAMPLE_CAMERA_JSON)
         times = np.arange(241)/(30000/1001)
         rotation, position, _ = fusion_motion(times)
         camera_position = position + np.einsum('nij,j->ni', rotation, self.camera['p'])
@@ -360,7 +362,7 @@ class FusionRegressionTests(unittest.TestCase):
             for t, g, a in zip(ti, gyro, specific):
                 writer.writerow([round((1+t)*1e9)+self.camera['cam_time_offset_ns'], *g, *a])
 
-    def solve(self, parameters, camera=calibration_assets.SAMPLE_CAMERA_JSON, *, refine=False):
+    def solve(self, parameters, camera=SAMPLE_CAMERA_JSON, *, refine=False):
         path = self.root/'parameters.json'
         path.write_text(json.dumps(asdict(parameters)))
         output = self.root/'out'
@@ -430,7 +432,7 @@ class FusionRegressionTests(unittest.TestCase):
             'shared.imu.noise.gyro_bias_rw': .00003,
             'shared.zupt.enabled': False,
         })
-        camera = json.loads(calibration_assets.SAMPLE_CAMERA_JSON.read_text())
+        camera = json.loads(SAMPLE_CAMERA_JSON.read_text())
         camera['value0']['T_imu_cam'][0]['px'] += .001
         path = self.root/'camera.json'
         path.write_text(json.dumps(camera))
@@ -446,7 +448,7 @@ class FusionRegressionTests(unittest.TestCase):
         from umi.reconstruction.local_orb.fusion_io import load_inputs
         from umi.reconstruction.estimation.fusion.solver import solve
         inputs = load_inputs(front_frames=self.frames, rear_frames=self.frames, imu_csv=self.imu,
-            camera_json=calibration_assets.SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
+            camera_json=SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=[.500794,.498606,-.501155,.499441], rear_lever=[.0147,-.0093,-.0163], use_rear=False)
         parameters = load_reconstruction()
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
@@ -476,7 +478,7 @@ class FusionRegressionTests(unittest.TestCase):
             for k, time in enumerate(times):
                 writer.writerow([k, time, 2, 1, *(rear_position[k]/.7), *rear_orientation[k], 'm0'])
         inputs = load_inputs(front_frames=self.frames, rear_frames=rear, imu_csv=self.imu,
-            camera_json=calibration_assets.SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
+            camera_json=SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=rear_quaternion, rear_lever=rear_lever, use_rear=True)
         parameters = load_reconstruction()
         solved = solve(inputs, parameters, use_rear=True, log=lambda *args, **kwargs: None)
@@ -491,7 +493,7 @@ class FusionRegressionTests(unittest.TestCase):
         output = self.root/'signed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (-.500794, -.498606, .501155, -.499441), (-.0147, .0093, .0163), output,
-            Path(calibration_assets.SAMPLE_CAMERA_JSON), path)
+            Path(SAMPLE_CAMERA_JSON), path)
         with contextlib.redirect_stdout(io.StringIO()):
             fusion_runner.fuse(request)
         self.assertTrue((output/'traj_tum.txt').is_file())
@@ -509,7 +511,7 @@ class FusionRegressionTests(unittest.TestCase):
         parameters.write_text(json.dumps(load_reconstruction().record()))
         output = self.root/'failed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
-            (0, 0, 0, 1), (0, 0, 0), output, Path(calibration_assets.SAMPLE_CAMERA_JSON), parameters)
+            (0, 0, 0, 1), (0, 0, 0), output, Path(SAMPLE_CAMERA_JSON), parameters)
         with self.assertRaisesRegex(fusion_runner.FusionFailed, 'alignment_failure.json'):
             fusion_runner.fuse(request)
         evidence = json.loads((output/'alignment_failure.json').read_text())
@@ -736,8 +738,8 @@ class PosterSupportTests(unittest.TestCase):
     def geometry(self, *, depth=1., collapsed=False, sigma=1.):
         parameters = load_reconstruction().shared.poster
         parameters = replace(parameters, corners=replace(parameters.corners, sigma_px=sigma))
-        model = camera_model(dict(camera_type='kb4', resolution=[1440, 1440],
-                                  fx=520., fy=520., cx=720., cy=720., k=[0.]*4))
+        model = camera_model(dict(camera_type='kb4', resolution=[1920, 1920],
+                                  fx=520., fy=520., cx=960., cy=960., k=[0.]*4))
         square = np.array([[-.1, -.1, 0.], [.1, -.1, 0.], [.1, .1, 0.], [-.1, .1, 0.]])
         points = np.array([square + [-.4, 0., 0.], square + [.4, 0., 0.]])
         if collapsed:

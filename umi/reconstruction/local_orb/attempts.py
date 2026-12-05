@@ -15,7 +15,7 @@ import numpy as np
 
 from umi.config import parameter_models
 from umi.core.geometry import imu_from_camera
-from umi.devices.calibration_assets import SAMPLE_REAR_GEOMETRY, read_basalt
+from umi.devices.calibration_assets import read_basalt
 from umi.infra.execution import ProcessingError, write_error_log
 from umi.infra.files import write_json
 from umi.infra.provenance import canonical_hash, file_hash
@@ -54,11 +54,13 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
                  require_poster_support: bool = False, progress_console: Console | None = None) -> AttemptResult:
     """管理重试与选择；单轮具体阶段顺序见 run_attempt()。"""
     active = progress_console or console
+    if any(video.lens == 'rear' for video in videos) and context.settings.rear_q_ic is None:
+        raise ValueError('双镜头 ORB 重建需要环境镜头标定')
     tries, last_stage = [], None
     best: tuple[int, FusionArtifacts] | None = None
     quality_only = True
     alignment_failures = {}
-    poster_failures = set()
+    failure_signatures = set()
     usable_inputs = {} if require_poster_support else None
     front_gyro_rotations = _prepare_mapping_gyro(run_inputs, context)
     retry = context.parameters.segment_engine.retry
@@ -66,7 +68,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
         directory = context.paths.attempt(number)
         directory.mkdir(parents=True, exist_ok=True)
         quality, return_code, reason = None, 0, None
-        repeated, repeat_of_attempt = False, None
+        repeated, repeat_of_attempt, signature = False, None, None
         try:
             fusion = run_attempt(videos, run_inputs, context, directory, recording_name=recording_name, attempt=number,
                                  alignment_failures=alignment_failures,
@@ -87,11 +89,10 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
             reason = str(error)
             repeated = isinstance(error, RepeatedAlignmentFailure)
             diagnostic = getattr(error, 'diagnostic', None)
-            poster_failure = diagnostic if diagnostic and diagnostic['code'] == 'POSTER_GEOMETRY_FAILURE' else None
-            if poster_failure is not None:
-                signature = canonical_hash(poster_failure)
-                repeated = signature in poster_failures
-                poster_failures.add(signature)
+            signature = _failure_signature(diagnostic)
+            if signature is not None:
+                repeated |= signature in failure_signatures
+                failure_signatures.add(signature)
             write_error_log(directory / 'stage_error.log', error)
         finally:
             # 每个命令保留独立原始日志；runner_tryN 汇总阶段进度及失败原因。
@@ -110,8 +111,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
                              stop_reason='identical_usable_fusion_inputs')
             break
         if repeated:
-            stop_reason = ('identical_poster_failure'
-                           if poster_failure is not None else 'identical_alignment_inputs')
+            stop_reason = 'identical_poster_failure' if signature is not None else 'identical_alignment_inputs'
             try_entry['stop_reason'] = stop_reason
             active.write(
                 f'{reason}；结构化诊断与上一轮完全一致，停止重试',
@@ -212,6 +212,20 @@ def run_attempt(videos: tuple[LensVideo, ...], run_inputs: RecordingData, contex
         write_json(directory / 'logs/run.json', record)
 
 
+def _failure_signature(diagnostic: dict | None) -> str | None:
+    evidence = diagnostic or {}
+    code = evidence.get('code')
+    if code == 'NO_USABLE_LENS':
+        # The poster seed uses the fixed IMU and tag observations. Ignore
+        # the changing ORB segments when that same initialization fails again.
+        if reason := (evidence.get('poster_initialization') or {}).get('reason'):
+            return canonical_hash(dict(code=code, poster_initialization=reason))
+        return canonical_hash(evidence)
+    if code == 'POSTER_GEOMETRY_FAILURE':
+        return canonical_hash(evidence)
+    return None
+
+
 def _format_alignment_cause(evidence: dict) -> str:
     cause = evidence.get('message') or (evidence.get('poster_initialization') or {}).get('reason')
     if cause:
@@ -233,11 +247,13 @@ def fuse_visual_imu(localization: tuple[LensLocalization, ...], run_inputs: Reco
     """逐帧视觉定位 + 同一录像 IMU -> 米制、重力对齐的 IMU 世界位姿。"""
     settings = context.settings
     frames = {item.lens: item.frames_csv for item in localization}
+    if 'rear' in frames and (settings.rear_q_ic is None or settings.rear_lever is None):
+        raise ValueError('双镜头视觉惯性融合需要环境镜头标定')
     request = fusion_runner.FusionRequest(
         rear_frames=frames.get('rear', frames['front']), front_frames=frames['front'], imu_csv=run_inputs.imu_csv,
         offset_ns=int(settings.time_offset_ns),
-        rear_quaternion_xyzw=tuple(float(value) for value in settings.rear_q_ic.split(',')),
-        rear_lever_m=tuple(float(value) for value in settings.rear_lever.split(',')),
+        rear_quaternion_xyzw=settings.rear_q_ic or (0., 0., 0., 1.),
+        rear_lever_m=settings.rear_lever or (0., 0., 0.),
         output=directory / 'fuse', calibration=settings.camera_json, parameters=settings.parameters_file,
         times=run_inputs.times_csv, poster=settings.poster_manifest,
         use_rear='rear' in frames,
@@ -356,24 +372,20 @@ def reconstruction_settings(environment: dict[str, str], *, camera_json: Path, f
                             rear_measurement: dict | None = None) -> ReconstructionSettings:
     """Validate engines, then combine explicit measurements and algorithm settings."""
     camera = read_basalt(camera_json)
-    rear = json.loads(SAMPLE_REAR_GEOMETRY.read_text()) if rear_measurement is None else None
     engine = slam.validate_engines(environment)
-    lens = prepare_lens_settings(environment, lens_settings={
-        'front': slam_settings_text(camera, parameters),
-        'rear': (slam_settings_text(rear_measurement, parameters) if rear_measurement is not None
-                 else slam_settings_text(camera, parameters, rear=True))},
+    lens_settings = {'front': slam_settings_text(camera, parameters)}
+    if rear_measurement is not None:
+        lens_settings['rear'] = slam_settings_text(rear_measurement, parameters)
+    lens = prepare_lens_settings(environment, lens_settings=lens_settings,
         front_mask=front_mask, output=output, video=parameters.recording.video)
     parameters_file = output / 'parameters.json'
     parameters_file.write_text(json.dumps(parameters.record()), encoding='utf-8')
+    rear_q_ic, rear_lever = None, None
     if rear_measurement is not None:
-        import numpy as np
-
-        from umi.core.geometry import imu_from_camera
-        rear = dict(q_imu_camera_xyzw=rear_measurement['q_xyzw'],
-                    lever_camera_imu_m=np.linalg.inv(imu_from_camera(rear_measurement))[:3,3].tolist())
+        rear_q_ic = tuple(rear_measurement['q_xyzw'])
+        rear_lever = tuple(np.linalg.inv(imu_from_camera(rear_measurement))[:3, 3])
     return ReconstructionSettings(
         lens=lens, engine=engine, parameters_file=parameters_file,
         camera_json=camera_json, time_offset_ns=str(camera['cam_time_offset_ns']),
-        rear_q_ic=','.join(map(str, rear['q_imu_camera_xyzw'])),
-        rear_lever=','.join(map(str, rear['lever_camera_imu_m'])),
+        rear_q_ic=rear_q_ic, rear_lever=rear_lever,
     )

@@ -1,0 +1,19 @@
+{
+  "version": "rear_measured_328e5f5da6b2c42c",
+  "assets": {
+    "rear_calibration.json": "bae42bcc1b4dd5d24931e83749308af3980b7cba624e1b3e63a60dbbdc2b335a"
+  },
+  "kind": "umi_rear_calibration",
+  "serial": "IAQEB2609JPAR3",
+  "lens": "rear",
+  "intrinsics_source": "measured",
+  "note": "umi-calib install from /mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB2609JPAR3/20261203/dual/calibration_result/rear",
+  "summary": {
+    "a_reproj_px": 0.952,
+    "b_reproj_px": 1.323,
+    "toff_ms": 4.711,
+    "c_ate_mm": 5.04,
+    "extrinsics_source": "dual_aprilgrid_joint"
+  },
+  "installed_at": "2026-12-03T22:38:37+08:00"
+}

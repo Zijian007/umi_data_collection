@@ -60,7 +60,6 @@ class Scene:
 
     # 3. 配置来源追溯
     position_support_gap_sources: dict[str, str] = field(default_factory=dict)
-    processing_option_sources: dict[str, str] = field(default_factory=dict)
 
     @property
     def root(self) -> Path:

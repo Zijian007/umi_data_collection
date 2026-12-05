@@ -58,6 +58,21 @@ def definition(scene: Scene) -> dict:
     return result
 
 
+def _comparable_definition(defn: dict) -> dict:
+    """Strip task-only mount fields (gripper/base_tag_calibration) that do not affect scene map building."""
+    out = dict(defn)
+    if isinstance(out.get('devices'), dict):
+        out['devices'] = {
+            serial: {
+                k: ({gk: gv for gk, gv in v.items() if gk == 'mask'} if k == 'gripper' and isinstance(v, dict) else v)
+                for k, v in binding.items()
+                if k != 'base_tag_calibration'
+            }
+            for serial, binding in out['devices'].items()
+        }
+    return out
+
+
 def load_published(scene: Scene, *, version: str | None = None, manifest_sha256: str | None = None,
                    check_definition: bool = False, allow_import: bool = False) -> tuple[Path, dict]:
     try:
@@ -108,7 +123,7 @@ def _load_published(scene, *, version, manifest_sha256, check_definition, allow_
         raise MapUnavailableError('场景版本清单哈希不匹配')
     map_manifest = json.loads(manifest_bytes.decode('utf-8'))
     validate_manifest(map_manifest, version=version)
-    if check_definition and map_manifest['inputs']['definition'] != definition(scene):
+    if check_definition and _comparable_definition(map_manifest['inputs']['definition']) != _comparable_definition(definition(scene)):
         raise MapCompatibilityError('场景建图配置已变化；请准备建图原片并运行 ./umi-scene.sh run --force')
     if map_manifest['name'] != scene.name:
         raise MapCompatibilityError('固定地图的场景或镜头模式与当前配置不一致')
@@ -238,7 +253,7 @@ def map_reuse_key(input_identity: dict) -> str:
     definition = {name: value for name, value in input_identity['definition'].items()
                   if name not in ('mapping', 'devices')}
     definition['devices'] = {
-        serial: {name: value for name, value in binding.items() if name != 'gripper'}
+        serial: {name: value for name, value in binding.items() if name not in ('gripper', 'base_tag_calibration')}
         for serial, binding in input_identity['definition']['devices'].items()}
     return artifact_identity.canonical_hash(dict(
         schema_version=1, definition=definition,

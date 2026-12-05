@@ -71,20 +71,13 @@ class EntrypointPathTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f'usage: {command} ', result.stdout)
 
-    def test_script_presets_precede_extra_and_terminal_arguments(self):
+    def test_scripts_forward_terminal_arguments_verbatim(self):
         cases = (
-            ('umi-view.sh', 'umi.viewer', {'DATA_DIR': '"scene with spaces"', 'PORT': '"0"', 'SHOW_CONFIG': '1'},
-             ['scene with spaces', '--port', '0', '--show-config'], ['--host', '127.0.0.1']),
-            ('umi-scene.sh', 'umi.apps.scene', {'SCENE_PATHS': '("first scene" "second scene")', 'JOBS': '"4"', 'DRY_RUN': '1'},
-             ['first scene', 'second scene', '--jobs', '4', '--dry-run'], ['--jobs', '2']),
-            ('umi-eval.sh', 'umi.apps.eval', {'VIDEO': '"test recording.insv"', 'BACKENDS': '(poster_vio poster_independent)'},
-             ['test recording.insv', '--backend', 'poster_vio', 'poster_independent'], ['--dry-run']),
-            ('umi-export.sh', 'umi.apps.export',
-             {'INPUTS': '("first task" "second task")', 'OUTPUT_DIR': '"my output"', 'REPO_ID': '"local/dataset"'},
-             ['first task', 'second task', '--output', 'my output', '--repo-id', 'local/dataset'],
-             ['--fps', '20']),
-            ('umi-calib.sh', 'umi.apps.calib', {'COMMAND': '"run"', 'INPUTS': '("my camera/front")', 'TAG_SIZE_MM': '"24.5"'},
-             ['run', 'my camera/front', '--tag-size-mm', '24.5'], ['--dry-run']),
+            ('umi-view.sh', 'umi.viewer', ['scene with spaces', '--port', '0', '--host', '127.0.0.1']),
+            ('umi-scene.sh', 'umi.apps.scene', ['first scene', 'second scene', '--jobs', '2', '--dry-run']),
+            ('umi-eval.sh', 'umi.apps.eval', ['test recording.insv', '--backend', 'poster_vio', 'poster_independent']),
+            ('umi-export.sh', 'umi.apps.export', ['first task', '--output', 'my output', '--fps', '20']),
+            ('umi-calib.sh', 'umi.apps.calib', ['run', 'my camera/front', '--tag-size-mm', '24.5', '--dry-run']),
         )
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder) / 'script directory'
@@ -97,25 +90,15 @@ class EntrypointPathTests(unittest.TestCase):
             (deps / 'env.sh').touch()
             environment = dict(os.environ, UMI_DEPS=str(deps), UMI_PY=str(interpreter),
                                UMI_VIEW_PYTHON=str(interpreter), UMI_EXPORT_PYTHON=str(interpreter))
-            for command, module, presets, expected, terminal in cases:
+            for command, module, terminal in cases:
                 with self.subTest(command=command):
-                    settings = dict(presets, EXTRA_ARGS='(--extra "two words")')
-                    text = (PROJECT_ROOT / command).read_text()
-                    for name, value in settings.items():
-                        text, count = re.subn(rf'^{name}=.*$', f'{name}={value}', text, flags=re.MULTILINE)
-                        self.assertEqual(count, 1, name)
-                    editable = directory / command
-                    editable.write_text(text)
-                    editable.chmod(0o755)
-                    result = subprocess.run([editable, *terminal], cwd=folder, env=environment,
+                    result = subprocess.run([PROJECT_ROOT / command, *terminal], cwd=folder, env=environment,
                         check=True, capture_output=True, text=True, timeout=20)
-                    self.assertEqual(result.stdout.split('\0')[:-1],
-                        ['-m', module, *expected, '--extra', 'two words', *terminal])
+                    self.assertEqual(result.stdout.split('\0')[:-1], ['-m', module, *terminal])
                     if command == 'umi-scene.sh':
-                        legacy = subprocess.run([editable, 'run', *terminal], cwd=folder, env=environment,
+                        legacy = subprocess.run([PROJECT_ROOT / command, 'run', *terminal], cwd=folder, env=environment,
                             check=True, capture_output=True, text=True, timeout=20)
-                        self.assertEqual(legacy.stdout.split('\0')[:-1],
-                            ['-m', module, 'run', *expected, '--extra', 'two words', *terminal])
+                        self.assertEqual(legacy.stdout.split('\0')[:-1], ['-m', module, 'run', *terminal])
 
 
 class CalibrationStartupTests(unittest.TestCase):
@@ -132,7 +115,6 @@ class CalibrationStartupTests(unittest.TestCase):
                         calibration_cli.main(arguments, prepare_environment=True)
                     self.assertEqual(error.exception.code, expected)
             for arguments in ([], ['run', 'folder'],
-                              ['run', 'front', '--workers', '0'],
                               ['run', 'rear', '--tag-size-mm', 'nan']):
                 with self.subTest(arguments=arguments), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(calibration_cli.main(arguments, prepare_environment=True), 2)
@@ -157,7 +139,7 @@ class CalibrationStartupTests(unittest.TestCase):
             select_environment.assert_called_once_with(arguments, install_missing=True)
             self.assertEqual(run.call_args.args[0].folder, Path('folder with spaces/front'))
             self.assertEqual(run.call_args.args[0].tag_size_mm, 36.)
-        arguments = ['run', 'folder with spaces/rear', '--workers', '2']
+        arguments = ['run', 'folder with spaces/rear', '--recompute']
         with patch.object(calibration_runtime, 'use_calibration_environment') as select_environment, \
              patch.object(calibration_cli.workflow, 'run', return_value=0) as run, \
              redirect_stdout(io.StringIO()):
@@ -309,39 +291,20 @@ class CommandHelpTests(unittest.TestCase):
                            '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
                 self.assertIn(option, output.getvalue())
 
-    def test_launcher_header_options_match_argparse(self):
-        import re
-        from umi.apps import eval as eval_cli, export as export_cli
-
-        def parser_long_options(parser: argparse.ArgumentParser) -> set[str]:
-            options: set[str] = set()
-            for action in parser._actions:
-                if isinstance(action, argparse._SubParsersAction):
-                    for subparser in action.choices.values():
-                        options.update(parser_long_options(subparser))
-                elif action.help is not argparse.SUPPRESS:
-                    options.update(opt for opt in action.option_strings if opt.startswith('--') and opt != '--help')
-            return options
-
+    def test_shell_launchers_are_thin_documented_wrappers(self):
         root = Path(__file__).resolve().parents[1]
-        for script_name, builder in (
-            ('umi-scene.sh', scene_cli.build_parser),
-            ('umi-calib.sh', calibration_cli.build_parser),
-            ('umi-eval.sh', eval_cli.build_parser),
-            ('umi-export.sh', export_cli.build_parser),
-            ('umi-view.sh', viewer_server.build_parser),
-        ):
-            header = '\n'.join(
-                line for line in (root / script_name).read_text(encoding='utf-8').splitlines() if line.startswith('#')
-            )
-            documented = set(re.findall(r'--[a-z0-9-]+', header)) - {'--help'}
-            actual = parser_long_options(builder())
+        for script_name in ('umi-scene.sh', 'umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-view.sh'):
+            lines = (root / script_name).read_text(encoding='utf-8').splitlines()
+            header_comments = [line for line in lines[1:] if line.startswith('#')]
+            code_lines = [line for line in lines if line.strip() and not line.lstrip().startswith('#')]
             with self.subTest(script=script_name):
-                self.assertEqual(documented, actual)
+                self.assertGreaterEqual(len(header_comments), 3)
+                self.assertLessEqual(len(code_lines), 20)
+                self.assertTrue(code_lines[-1].startswith('exec ') and code_lines[-1].endswith('"$@"'))
 
     def test_calibration_help_groups_daily_and_maintenance_commands(self):
-        daily = ('run', 'verify', 'install', 'devices')
-        tools = ('check', 'recheck', 'retire', 'joint')
+        daily = ('precheck', 'run', 'verify', 'install', 'devices')
+        tools = ('check', 'recheck', 'uninstall', 'joint', 'base-tag')
         parser = calibration_cli.build_parser()
         daily_help, maintenance_help = parser.format_help().split('日常操作\n')[1].split('维护与诊断\n')
         self.assertEqual(tuple(line.split()[0] for line in daily_help.splitlines() if line.strip()), daily)
@@ -400,7 +363,7 @@ class TrajectoryHealthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             trajectory = root/'trajectory'
-            for relative in ('assets/samples/calibration_r1440.json', 'assets/config/front_x3_r1440_720.yaml',
+            for relative in ('assets/config/front_x3_r1440_720.yaml',
                              'Vocabulary/ORBvoc.txt', 'solver',
                              'umi_export_atlas'):
                 target = trajectory/relative
@@ -412,7 +375,6 @@ class TrajectoryHealthTests(unittest.TestCase):
             healthy = dict(serial='CAMERA', status='active', front_default='001', ok=True, errors=[], versions=[])
             broken = dict(healthy, ok=False, versions=[dict(ok=False, error='资产哈希不一致')])
             with patch.object(runtime, 'ORB_SETTINGS_ROOT', trajectory/'assets/config'), patch.object(runtime, 'PROJECT_ROOT', root), \
-                 patch.object(runtime, 'SAMPLE_CAMERA_JSON', trajectory / 'assets/samples/calibration_r1440.json'), \
                  patch.object(runtime.trajectory_calibration, 'DEFAULT_FRONT_MASK', hardware_mask), \
                  patch.dict(os.environ, dict(ORB3_DIR=str(trajectory), ORB3_VOCAB=str(trajectory/'Vocabulary/ORBvoc.txt'),
                                             ORB3_EXTRA_LD='/engine/extra', LD_LIBRARY_PATH='/unrelated')), \
