@@ -2,7 +2,7 @@
 
 在保留各手已对齐场景系 ORB 地图位姿先验与 IMU 预积分链的基础上，将双手放入同一
 GTSAM 因子图，在共同时间窗内出现跨手基座标签观测的精确异步时刻插入 IMU 节点并施加
-KB4 四角点重投影耦合因子（复用 poster_vio 的刚性安装变量、径向/快门模糊权重与物理门控）。
+KB4 四角点重投影耦合因子（使用公共 estimation.base_tag 安装契约与物理门控）。
 """
 
 from __future__ import annotations
@@ -29,17 +29,24 @@ from umi.perception.poster import detection
 from umi.perception.poster.geometry import camera_model
 from umi.perception.poster.quality import cull_threshold
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.reconstruction.backends.poster_vio.constraints import base_tag
-from umi.reconstruction.backends.poster_vio.initialize import (
+from umi.reconstruction.estimation.base_tag import (
+    NODE_SNAP_TOLERANCE_S,
+    BaseTagArmObservations,
+    BaseTagCameraContext,
+    BaseTagRequest,
+    active_owners,
+    add_cross_base_tag_graph,
     estimate_cross_tag_extrinsic,
+    evaluate_cross_base_tag,
+    matching_node,
+    nearest_node_index,
+    observation_rows,
+    observation_times,
 )
 from umi.reconstruction.estimation.fixed_map import fusion
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.estimation.inertial import InertialGraphKeys, build_inertial_graph
-
-
-_NODE_SNAP_TOLERANCE_S = 5e-4
 
 
 @dataclass(frozen=True)
@@ -57,22 +64,9 @@ class FixedMapArmContext:
 
 
 @dataclass(frozen=True)
-class _CameraAdapter:
-    T_cam_imu: np.ndarray
-    model: Any
+class FixedMapArmGraphState:
+    """Single arm state on the shared asynchronous joint-fusion timeline."""
 
-
-@dataclass(frozen=True)
-class _ObservationAdapter:
-    arm: str
-    base_tag_target_arms: tuple[str, ...]
-    base_tag_times_s: np.ndarray
-    base_tag_ids: np.ndarray
-    base_tag_corners_px: np.ndarray
-
-
-@dataclass(frozen=True)
-class _ArmGraphAdapter:
     arm: str
     context: FixedMapArmContext
     times_s: np.ndarray
@@ -80,17 +74,23 @@ class _ArmGraphAdapter:
     imu: np.ndarray
     seed_poses: np.ndarray
     parameters: ReconstructionParameters
-    observation: _ObservationAdapter
-    front_camera: _CameraAdapter
+    observation: BaseTagArmObservations
+    front_camera: BaseTagCameraContext
     T_imu_base_tag: np.ndarray | None = None
     base_tag_prior_source: str = 'cross_observation_seed'
 
 
 @dataclass(frozen=True)
-class _RequestAdapter:
-    arms: tuple[str, ...]
-    base_tag_specs: dict[str, dict[str, Any]]
-    clock_offsets_s: dict[str, float]
+class _SolvedJointScene:
+    expanded: list[FixedMapArmGraphState]
+    keys_by_arm: dict[str, InertialGraphKeys]
+    remapped_by_arm: dict[str, dict[str, VisualObservations]]
+    zero_nodes_by_arm: dict[str, int]
+    optimized: gtsam.Values
+    initial_error: float
+    final_error: float
+    base_evidence: dict[str, dict[str, Any]]
+    base_rejected: bool
 
 
 class _InsufficientOnlineMountSeed(Exception):
@@ -100,14 +100,19 @@ class _InsufficientOnlineMountSeed(Exception):
         super().__init__(detail.get('reason', f'{arm} base_tag 在线安装初值观测不足'))
 
 
-def base_tag_specifications(recordings: dict[str, Any], arms: tuple[str, ...], *, enabled: bool) -> dict[str, dict]:
-    specs: dict[str, dict] = {}
+def base_tag_specifications(
+    recordings: dict[str, Any],
+    arms: tuple[str, ...],
+    *,
+    enabled: bool,
+) -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {}
     if not enabled or len(arms) <= 1:
         return specs
     for arm in arms:
         spec = getattr(recordings[arm].camera, 'base_tag', None)
         if spec is not None:
-            entry = dict(
+            entry: dict[str, Any] = dict(
                 id=int(spec['id']),
                 size_m=float(spec['size_mm']) / 1000.0,
                 dictionary=spec.get('dictionary', 'DICT_4X4_100'),
@@ -122,14 +127,14 @@ def detect_scene_base_tags(
     *,
     videos: dict[str, Path],
     arms: tuple[str, ...],
-    base_tag_specs: dict[str, dict],
+    base_tag_specs: dict[str, dict[str, Any]],
     cache_root: Path,
     frame_step: int,
     parameters: ReconstructionParameters,
     board_ids: tuple[int, ...] = (),
-    console=None,
+    console: Any = None,
     recording_name: str = '',
-    cache_audit=None,
+    cache_audit: Any = None,
 ) -> tuple[dict[int, str], dict[str, detection.TagObservations]]:
     owners_by_tag_id = {int(spec['id']): arm for arm, spec in base_tag_specs.items()}
     if len(owners_by_tag_id) != len(base_tag_specs):
@@ -153,7 +158,7 @@ def detect_scene_base_tags(
         thin_border_fallback=True,
     )
 
-    def run_arm(arm: str):
+    def run_arm(arm: str) -> tuple[str, detection.TagObservations]:
         arm_cache = cache_root / arm
         detection.cached(
             videos[arm],
@@ -204,84 +209,84 @@ def _remap_visual_observations(
 
 
 def _expand_arm_nodes(
-    request: _RequestAdapter,
-    adapters: list[_ArmGraphAdapter],
-) -> list[_ArmGraphAdapter]:
-    by_arm = {item.arm: item for item in adapters}
-    extra: dict[str, list[float]] = {item.arm: [] for item in adapters}
-    for item in adapters:
-        obs = item.observation
+    request: BaseTagRequest,
+    arm_states: list[FixedMapArmGraphState],
+) -> list[FixedMapArmGraphState]:
+    by_arm = {arm_state.arm: arm_state for arm_state in arm_states}
+    extra: dict[str, list[float]] = {arm_state.arm: [] for arm_state in arm_states}
+    for arm_state in arm_states:
+        obs = arm_state.observation
         for target, t_s in zip(obs.base_tag_target_arms, obs.base_tag_times_s):
-            if target == item.arm:
+            if target == arm_state.arm:
                 continue
             owner = by_arm[target]
-            owner_t = float(base_tag.observation_times(request, item.arm, target, t_s))
-            if (item.times_s[0] <= t_s <= item.times_s[-1]
+            owner_t = float(observation_times(request, arm_state.arm, target, t_s))
+            if (arm_state.times_s[0] <= t_s <= arm_state.times_s[-1]
                     and owner.times_s[0] <= owner_t <= owner.times_s[-1]):
-                extra[item.arm].append(float(t_s))
+                extra[arm_state.arm].append(float(t_s))
                 extra[target].append(owner_t)
 
-    expanded: list[_ArmGraphAdapter] = []
-    for item in adapters:
-        source_times = np.round(item.context.times, 9)
-        candidates = np.unique(np.round(extra[item.arm], 9)) if extra[item.arm] else np.empty(0, dtype=float)
+    expanded: list[FixedMapArmGraphState] = []
+    for arm_state in arm_states:
+        source_times = np.round(arm_state.context.times, 9)
+        candidates = np.unique(np.round(extra[arm_state.arm], 9)) if extra[arm_state.arm] else np.empty(0, dtype=float)
         added: list[float] = []
         for cand in candidates:
             t_val = float(cand)
-            if base_tag._nearest_node_index(source_times, t_val, _NODE_SNAP_TOLERANCE_S) is not None:
+            if nearest_node_index(source_times, t_val, NODE_SNAP_TOLERANCE_S) is not None:
                 continue
-            if added and abs(t_val - added[-1]) <= _NODE_SNAP_TOLERANCE_S + 1e-12:
+            if added and abs(t_val - added[-1]) <= NODE_SNAP_TOLERANCE_S + 1e-12:
                 continue
             added.append(t_val)
         node_times = np.unique(np.r_[source_times, added]) if added else source_times
         output_indices = np.array(
-            [base_tag.matching_node(node_times, float(t)) for t in source_times], dtype=int
+            [matching_node(node_times, float(t)) for t in source_times], dtype=int
         )
         seeds = (
-            item.context.baseline.T_reference_imu
+            arm_state.context.baseline.T_reference_imu
             if np.array_equal(node_times, source_times)
-            else resample_pose_series(source_times, item.context.baseline.T_reference_imu, node_times)
+            else resample_pose_series(source_times, arm_state.context.baseline.T_reference_imu, node_times)
         )
-        expanded.append(replace(item, times_s=node_times, output_indices=output_indices, seed_poses=seeds))
+        expanded.append(replace(arm_state, times_s=node_times, output_indices=output_indices, seed_poses=seeds))
     return expanded
 
 
 def _collect_map_supported_cross_observations(
-    request: _RequestAdapter,
-    adapters: list[_ArmGraphAdapter],
-    owner_item: _ArmGraphAdapter,
+    request: BaseTagRequest,
+    arm_states: list[FixedMapArmGraphState],
+    owner_state: FixedMapArmGraphState,
     *,
     max_support_dt_s: float | None,
     maximum_samples: int = 48,
-) -> tuple:
-    supported_times = {}
-    for item in adapters:
-        parts = [item.context.times[item.context.baseline.tracked]]
-        for vis in item.context.observations.values():
+) -> tuple[tuple[Any, ...], ...]:
+    supported_times: dict[str, np.ndarray] = {}
+    for arm_state in arm_states:
+        parts = [arm_state.context.times[arm_state.context.baseline.tracked]]
+        for vis in arm_state.context.observations.values():
             if len(vis.imu_times_s):
                 parts.append(vis.imu_times_s)
-        supported_times[item.arm] = np.unique(np.round(np.concatenate(parts), 9))
-    entries = []
-    for observer in adapters:
-        if observer.arm == owner_item.arm:
+        supported_times[arm_state.arm] = np.unique(np.round(np.concatenate(parts), 9))
+    entries: list[tuple[FixedMapArmGraphState, float, float, np.ndarray]] = []
+    for observer in arm_states:
+        if observer.arm == owner_state.arm:
             continue
         obs = observer.observation
         for target, time_s, pixels in zip(obs.base_tag_target_arms, obs.base_tag_times_s, obs.base_tag_corners_px):
-            if target != owner_item.arm:
+            if target != owner_state.arm:
                 continue
-            owner_time = float(base_tag.observation_times(request, observer.arm, owner_item.arm, time_s))
+            owner_time = float(observation_times(request, observer.arm, owner_state.arm, time_s))
             if not (observer.context.times[0] <= time_s <= observer.context.times[-1]
-                    and owner_item.context.times[0] <= owner_time <= owner_item.context.times[-1]):
+                    and owner_state.context.times[0] <= owner_time <= owner_state.context.times[-1]):
                 continue
             if max_support_dt_s is not None:
-                if (base_tag._nearest_node_index(supported_times[observer.arm], float(time_s), max_support_dt_s) is None
-                        or base_tag._nearest_node_index(supported_times[owner_item.arm], owner_time, max_support_dt_s) is None):
+                if (nearest_node_index(supported_times[observer.arm], float(time_s), max_support_dt_s) is None
+                        or nearest_node_index(supported_times[owner_state.arm], owner_time, max_support_dt_s) is None):
                     continue
             entries.append((observer, float(time_s), owner_time, pixels))
     if not entries:
         return ()
     if max_support_dt_s is not None:
-        by_owner_t = {}
+        by_owner_t: dict[float, tuple[FixedMapArmGraphState, float, float, np.ndarray]] = {}
         for entry in entries:
             by_owner_t.setdefault(entry[2], entry)
         entries = [by_owner_t[t] for t in sorted(by_owner_t)]
@@ -294,16 +299,16 @@ def _collect_map_supported_cross_observations(
             observer.context.times, observer.context.baseline.T_reference_imu, np.array([obs_t])
         )[0]
         own_pose = resample_pose_series(
-            owner_item.context.times, owner_item.context.baseline.T_reference_imu, np.array([own_t])
+            owner_state.context.times, owner_state.context.baseline.T_reference_imu, np.array([own_t])
         )[0]
         front = observer.front_camera
         result.append((obs_pose, own_pose, front.T_cam_imu, front.model, pixels, obs_t, own_t))
     return tuple(result)
 
 
-def _prune_target_arm(adapters: list[_ArmGraphAdapter], dropped_arm: str) -> list[_ArmGraphAdapter]:
-    pruned: list[_ArmGraphAdapter] = []
-    for cand in adapters:
+def _prune_target_arm(arm_states: list[FixedMapArmGraphState], dropped_arm: str) -> list[FixedMapArmGraphState]:
+    pruned: list[FixedMapArmGraphState] = []
+    for cand in arm_states:
         obs = cand.observation
         keep = np.array([t != dropped_arm for t in obs.base_tag_target_arms], dtype=bool)
         if np.all(keep):
@@ -312,7 +317,7 @@ def _prune_target_arm(adapters: list[_ArmGraphAdapter], dropped_arm: str) -> lis
         pruned.append(
             replace(
                 cand,
-                observation=_ObservationAdapter(
+                observation=BaseTagArmObservations(
                     arm=obs.arm,
                     base_tag_target_arms=tuple(t for t, k in zip(obs.base_tag_target_arms, keep) if k),
                     base_tag_times_s=obs.base_tag_times_s[keep],
@@ -325,25 +330,25 @@ def _prune_target_arm(adapters: list[_ArmGraphAdapter], dropped_arm: str) -> lis
 
 
 def _fit_scene_mounts(
-    request: _RequestAdapter,
-    adapters: list[_ArmGraphAdapter],
-) -> tuple[list[_ArmGraphAdapter], dict[str, dict | None]]:
-    owners = base_tag.active_owners(request, adapters)
-    updated = list(adapters)
-    mount_evidence: dict[str, dict | None] = {}
+    request: BaseTagRequest,
+    arm_states: list[FixedMapArmGraphState],
+) -> tuple[list[FixedMapArmGraphState], dict[str, dict[str, Any] | None]]:
+    owners = active_owners(request, arm_states)
+    updated = list(arm_states)
+    mount_evidence: dict[str, dict[str, Any] | None] = {}
     skipped_arms: list[tuple[str, dict[str, Any]]] = []
-    for index, item in enumerate(updated):
-        if item.arm not in owners:
-            mount_evidence[item.arm] = None
+    for index, arm_state in enumerate(updated):
+        if arm_state.arm not in owners:
+            mount_evidence[arm_state.arm] = None
             continue
-        spec = request.base_tag_specs[item.arm]
-        front = item.front_camera
+        spec = request.base_tag_specs[arm_state.arm]
+        front = arm_state.front_camera
         if spec.get('T_camera_base_tag') is not None:
             T_camera_base_tag = validate_transform(np.asarray(spec['T_camera_base_tag'], dtype=float))
             T_imu_cam_front = validate_transform(np.linalg.inv(front.T_cam_imu))
             mount = validate_transform(T_imu_cam_front @ T_camera_base_tag)
-            updated[index] = replace(item, T_imu_base_tag=mount, base_tag_prior_source='kit_calibrated_extrinsic')
-            mount_evidence[item.arm] = dict(
+            updated[index] = replace(arm_state, T_imu_base_tag=mount, base_tag_prior_source='kit_calibrated_extrinsic')
+            mount_evidence[arm_state.arm] = dict(
                 status='calibrated',
                 prior_source='kit_calibrated_extrinsic',
                 independent_mount_measurement=True,
@@ -352,85 +357,82 @@ def _fit_scene_mounts(
             )
             continue
 
-        poster_cfg = item.parameters.poster
-        bt_cfg = item.parameters.base_tag
+        poster_cfg = arm_state.parameters.poster
+        bt_cfg = arm_state.parameters.base_tag
         size_m = float(spec['size_m'])
-        fit_options = dict(
-            poster_parameters=poster_cfg,
-            maximum_rms_px=poster_cfg.acceptance.maximum_reprojection_rms_px,
-            maximum_cull_fraction=poster_cfg.culling.maximum_fraction,
-        )
         cross_anchored = _collect_map_supported_cross_observations(
             request,
             updated,
-            item,
+            arm_state,
             max_support_dt_s=bt_cfg.anchor_support_max_dt_s,
             maximum_samples=max(48, bt_cfg.minimum_cross_frames),
         )
         if len(cross_anchored) < bt_cfg.minimum_cross_frames:
-            skip_detail = dict(
+            skip_detail: dict[str, Any] = dict(
                 status='skipped_insufficient_mount_seed',
-                arm=item.arm,
+                arm=arm_state.arm,
                 anchored_cross_frames=len(cross_anchored),
                 minimum_cross_frames=bt_cfg.minimum_cross_frames,
                 reason=(
-                    f'{item.arm} 未配置离线标定 base_tag 外参，地图支撑跨手观测时刻仅有 '
+                    f'{arm_state.arm} 未配置离线标定 base_tag 外参，地图支撑跨手观测时刻仅有 '
                     f'{len(cross_anchored)} 个，要求 {bt_cfg.minimum_cross_frames} 个'
                 ),
             )
-            mount_evidence[item.arm] = skip_detail
-            skipped_arms.append((item.arm, skip_detail))
+            mount_evidence[arm_state.arm] = skip_detail
+            skipped_arms.append((arm_state.arm, skip_detail))
             continue
         try:
             mount, evidence = estimate_cross_tag_extrinsic(
                 cross_anchored,
                 size_m,
+                poster_parameters=poster_cfg,
+                maximum_rms_px=poster_cfg.acceptance.maximum_reprojection_rms_px,
+                maximum_cull_fraction=poster_cfg.culling.maximum_fraction,
                 minimum_frames=bt_cfg.minimum_cross_frames,
                 cross_sigma_px=bt_cfg.cross_reproj_sigma_px,
-                **fit_options,
             )
         except ValueError as err:
             skip_detail = dict(
                 status='skipped_insufficient_mount_seed',
-                arm=item.arm,
+                arm=arm_state.arm,
                 anchored_cross_frames=len(cross_anchored),
                 reason=str(err),
             )
-            mount_evidence[item.arm] = skip_detail
-            skipped_arms.append((item.arm, skip_detail))
+            mount_evidence[arm_state.arm] = skip_detail
+            skipped_arms.append((arm_state.arm, skip_detail))
             continue
-        updated[index] = replace(item, T_imu_base_tag=mount, base_tag_prior_source='cross_observation_seed')
-        mount_evidence[item.arm] = evidence
+        updated[index] = replace(arm_state, T_imu_base_tag=mount, base_tag_prior_source='cross_observation_seed')
+        mount_evidence[arm_state.arm] = evidence
     for dropped_arm, _ in skipped_arms:
         updated = _prune_target_arm(updated, dropped_arm)
-    if skipped_arms and not base_tag.active_owners(request, updated):
+    if skipped_arms and not active_owners(request, updated):
         first_arm, first_detail = skipped_arms[0]
         raise _InsufficientOnlineMountSeed(first_arm, first_detail)
     return updated, mount_evidence
 
 
 def _solve_joint_scene_graph(
-    request: _RequestAdapter,
-    adapters: list[_ArmGraphAdapter],
+    request: BaseTagRequest,
+    arm_states: list[FixedMapArmGraphState],
     fusion_parameters: FusionParameters,
     zupt_parameters: ZuptParameters,
-):
-    expanded = _expand_arm_nodes(request, adapters)
+) -> _SolvedJointScene:
+    expanded = _expand_arm_nodes(request, arm_states)
     graph = gtsam.NonlinearFactorGraph()
     values = gtsam.Values()
     keys_by_arm: dict[str, InertialGraphKeys] = {}
     remapped_by_arm: dict[str, dict[str, VisualObservations]] = {}
     zero_nodes_by_arm: dict[str, int] = {}
 
-    for arm_index, item in enumerate(expanded):
-        ctx = item.context
+    for arm_index, arm_state in enumerate(expanded):
+        ctx = arm_state.context
         keys = InertialGraphKeys(arm_index * 1_000_000)
-        keys_by_arm[item.arm] = keys
-        rotations = Rotation.from_matrix(item.seed_poses[:, :3, :3])
-        positions = item.seed_poses[:, :3, 3]
-        velocities = np.gradient(positions, item.times_s, axis=0)
+        keys_by_arm[arm_state.arm] = keys
+        rotations = Rotation.from_matrix(arm_state.seed_poses[:, :3, :3])
+        positions = arm_state.seed_poses[:, :3, 3]
+        velocities = np.gradient(positions, arm_state.times_s, axis=0)
         arm_graph, arm_values = build_inertial_graph(
-            item.times_s,
+            arm_state.times_s,
             ctx.imu,
             rotations,
             positions,
@@ -442,23 +444,23 @@ def _solve_joint_scene_graph(
         )
         graph.push_back(arm_graph)
         values.insert(arm_values)
-        max_gap_s = item.parameters.scene_map.mapping_alignment.maximum_gap_s
+        max_gap_s = arm_state.parameters.scene_map.mapping_alignment.maximum_gap_s
         remapped = _remap_visual_observations(
-            ctx.observations, np.round(ctx.times, 9), item.output_indices, max_gap_s
+            ctx.observations, np.round(ctx.times, 9), arm_state.output_indices, max_gap_s
         )
-        remapped_by_arm[item.arm] = remapped
-        fusion.add_map_pose_priors(graph, remapped, ctx.T_cam_imu, item.parameters, pose_key_fn=keys.pose)
-        zero_nodes_by_arm[item.arm] = fusion.add_zero_velocity(
-            graph, item.times_s, ctx.imu, zupt_parameters, velocity_key_fn=keys.velocity
+        remapped_by_arm[arm_state.arm] = remapped
+        fusion.add_map_pose_priors(graph, remapped, ctx.T_cam_imu, arm_state.parameters, pose_key_fn=keys.pose)
+        zero_nodes_by_arm[arm_state.arm] = fusion.add_zero_velocity(
+            graph, arm_state.times_s, ctx.imu, zupt_parameters, velocity_key_fn=keys.velocity
         )
 
-    tag_keys, records = base_tag.add_graph(
+    tag_keys, records = add_cross_base_tag_graph(
         request,
         expanded,
         graph,
         values,
         keys_by_arm,
-        lambda obs_item, _lens: obs_item.front_camera,
+        lambda obs_state, _lens: obs_state.front_camera,
     )
     solver = gtsam.LevenbergMarquardtParams()
     solver.setMaxIterations(fusion_parameters.lm_iterations)
@@ -467,8 +469,8 @@ def _solve_joint_scene_graph(
         raise SceneFusionQualityError('场景地图跨手 base_tag 初始图残差非有限')
     optimized = gtsam.LevenbergMarquardtOptimizer(graph, values, solver).optimize()
     final_error = float(graph.error(optimized))
-    base_evidence, base_rejected = base_tag.evaluate(expanded, tag_keys, records, optimized)
-    return dict(
+    base_evidence, base_rejected = evaluate_cross_base_tag(expanded, tag_keys, records, optimized)
+    return _SolvedJointScene(
         expanded=expanded,
         keys_by_arm=keys_by_arm,
         remapped_by_arm=remapped_by_arm,
@@ -482,23 +484,23 @@ def _solve_joint_scene_graph(
 
 
 def _propose_single_round_cull(
-    adapters: list[_ArmGraphAdapter],
-    base_evidence: dict[str, dict],
-) -> tuple[list[_ArmGraphAdapter], dict[str, list[dict]]] | None:
+    arm_states: list[FixedMapArmGraphState],
+    base_evidence: dict[str, dict[str, Any]],
+) -> tuple[list[FixedMapArmGraphState], dict[str, list[dict[str, Any]]]] | None:
     """Allow one bounded outlier-removal pass on base_tag sightings within culling.maximum_fraction."""
-    updated: list[_ArmGraphAdapter] = []
-    removed_by_arm: dict[str, list[dict]] = {}
+    updated: list[FixedMapArmGraphState] = []
+    removed_by_arm: dict[str, list[dict[str, Any]]] = {}
     any_removed = False
-    for item in adapters:
-        poster_cfg = item.parameters.poster
-        bt_cfg = item.parameters.base_tag
+    for arm_state in arm_states:
+        poster_cfg = arm_state.parameters.poster
+        bt_cfg = arm_state.parameters.base_tag
         limit = cull_threshold(poster_cfg)
-        obs = item.observation
+        obs = arm_state.observation
         n = len(obs.base_tag_times_s)
         keep = np.ones(n, dtype=bool)
         eligible = np.ones(n, dtype=bool)
-        arm_removed: list[dict] = []
-        for rec in base_evidence[item.arm]['observations']:
+        arm_removed: list[dict[str, Any]] = []
+        for rec in base_evidence[arm_state.arm]['observations']:
             row = int(rec['observation'])
             if rec['status'] == 'skipped':
                 eligible[row] = False
@@ -513,7 +515,7 @@ def _propose_single_round_cull(
                     whitened_rms_px=float(err),
                 ))
         if not arm_removed:
-            updated.append(item)
+            updated.append(arm_state)
             continue
         for target in set(obs.base_tag_target_arms):
             t_mask = np.array([owner == target for owner in obs.base_tag_target_arms], dtype=bool)
@@ -527,15 +529,15 @@ def _propose_single_round_cull(
                 if rem_unique < bt_cfg.minimum_cross_frames:
                     return None
         any_removed = True
-        removed_by_arm[item.arm] = arm_removed
-        new_obs = _ObservationAdapter(
+        removed_by_arm[arm_state.arm] = arm_removed
+        new_obs = BaseTagArmObservations(
             arm=obs.arm,
             base_tag_target_arms=tuple(t for t, k in zip(obs.base_tag_target_arms, keep) if k),
             base_tag_times_s=obs.base_tag_times_s[keep],
             base_tag_ids=obs.base_tag_ids[keep],
             base_tag_corners_px=obs.base_tag_corners_px[keep],
         )
-        updated.append(replace(item, observation=new_obs))
+        updated.append(replace(arm_state, observation=new_obs))
     return (updated, removed_by_arm) if any_removed else None
 
 
@@ -561,13 +563,13 @@ def fuse_bimanual_with_base_tags(
         arm: float(offsets_s.get(arm, 0.0)) - contexts[arm].front_offset_ns * 1e-9
         for arm in arms
     }
-    request = _RequestAdapter(arms=arms, base_tag_specs=base_tag_specs, clock_offsets_s=clock_offsets)
+    request = BaseTagRequest(arms=arms, base_tag_specs=base_tag_specs, clock_offsets_s=clock_offsets)
 
-    adapters: list[_ArmGraphAdapter] = []
+    arm_states: list[FixedMapArmGraphState] = []
     for arm in arms:
         ctx = contexts[arm]
         front_model = camera_model(ctx.front_measured)
-        rows = base_tag.observation_rows(
+        rows = observation_rows(
             raw_detections.get(arm),
             ctx.front_offset_ns,
             ctx.times,
@@ -583,15 +585,15 @@ def fuse_bimanual_with_base_tags(
             maximum_single_tag_rms_px=bt_cfg.maximum_single_tag_rms_px,
             cross_maximum_grazing_deg=bt_cfg.cross_maximum_grazing_deg,
         )
-        obs_adapter = _ObservationAdapter(
+        obs = BaseTagArmObservations(
             arm=arm,
             base_tag_target_arms=rows.target_arms,
             base_tag_times_s=rows.times,
             base_tag_ids=rows.ids,
             base_tag_corners_px=rows.pixels,
         )
-        adapters.append(
-            _ArmGraphAdapter(
+        arm_states.append(
+            FixedMapArmGraphState(
                 arm=arm,
                 context=ctx,
                 times_s=np.round(ctx.times, 9),
@@ -599,12 +601,12 @@ def fuse_bimanual_with_base_tags(
                 imu=ctx.imu,
                 seed_poses=ctx.baseline.T_reference_imu,
                 parameters=parameters,
-                observation=obs_adapter,
-                front_camera=_CameraAdapter(ctx.T_cam_imu['front'], front_model),
+                observation=obs,
+                front_camera=BaseTagCameraContext(ctx.T_cam_imu['front'], front_model),
             )
         )
 
-    owners = base_tag.active_owners(request, adapters)
+    owners = active_owners(request, arm_states)
     if not owners:
         return {
             arm: replace(
@@ -618,7 +620,7 @@ def fuse_bimanual_with_base_tags(
         }
 
     try:
-        adapters, mount_seed_evidence = _fit_scene_mounts(request, adapters)
+        arm_states, mount_seed_evidence = _fit_scene_mounts(request, arm_states)
     except _InsufficientOnlineMountSeed as skip_err:
         return {
             arm: replace(
@@ -628,50 +630,46 @@ def fuse_bimanual_with_base_tags(
             for arm in arms
         }
 
-    solved = _solve_joint_scene_graph(
-        request, adapters, parameters.fusion, parameters.zupt
-    )
-    culled_records: dict[str, list[dict]] = {}
-    cull_plan = _propose_single_round_cull(adapters, solved['base_evidence'])
+    solved = _solve_joint_scene_graph(request, arm_states, parameters.fusion, parameters.zupt)
+    culled_records: dict[str, list[dict[str, Any]]] = {}
+    cull_plan = _propose_single_round_cull(arm_states, solved.base_evidence)
     if cull_plan is not None:
-        culled_adapters, plan_records = cull_plan
-        if base_tag.active_owners(request, culled_adapters):
-            solved = _solve_joint_scene_graph(
-                request, culled_adapters, parameters.fusion, parameters.zupt
-            )
+        culled_states, plan_records = cull_plan
+        if active_owners(request, culled_states):
+            solved = _solve_joint_scene_graph(request, culled_states, parameters.fusion, parameters.zupt)
             culled_records = plan_records
 
-    if (solved['base_rejected']
-            or not np.isfinite(solved['final_error'])
-            or solved['final_error'] > solved['initial_error'] + 1e-5):
+    if (solved.base_rejected
+            or not np.isfinite(solved.final_error)
+            or solved.final_error > solved.initial_error + 1e-5):
         raise SceneFusionQualityError('场景地图双臂跨手 base_tag 联合优化未通过物理修正或重投影门限')
 
-    optimized = solved['optimized']
+    optimized = solved.optimized
     out: dict[str, FusedTrajectory] = {}
-    for item in solved['expanded']:
-        arm = item.arm
-        ctx = item.context
-        keys = solved['keys_by_arm'][arm]
-        full_poses = np.array([optimized.atPose3(keys.pose(i)).matrix() for i in range(len(item.times_s))])
+    for arm_state in solved.expanded:
+        arm = arm_state.arm
+        ctx = arm_state.context
+        keys = solved.keys_by_arm[arm]
+        full_poses = np.array([optimized.atPose3(keys.pose(i)).matrix() for i in range(len(arm_state.times_s))])
         if not np.isfinite(full_poses).all():
             raise SceneFusionQualityError(f'{arm} 场景地图跨手 base_tag 优化位姿非有限')
         map_rms = fusion.measure_map_consistency(
-            full_poses, solved['remapped_by_arm'][arm], ctx.T_cam_imu, parameters
+            full_poses, solved.remapped_by_arm[arm], ctx.T_cam_imu, parameters
         )
-        arm_poses = full_poses[item.output_indices]
+        arm_poses = full_poses[arm_state.output_indices]
         bt_ev = dict(
-            solved['base_evidence'][arm],
+            solved.base_evidence[arm],
             status='fused',
             mount_seed=mount_seed_evidence.get(arm),
             culled_observations=culled_records.get(arm, []),
-            added_sync_nodes=int(len(item.times_s) - len(ctx.times)),
+            added_sync_nodes=int(len(arm_state.times_s) - len(ctx.times)),
         )
         updated_evidence = dict(
             ctx.baseline.evidence,
             visual_consistency_rms_m=map_rms,
-            initial_error=solved['initial_error'],
-            final_error=solved['final_error'],
-            zero_velocity_nodes=solved['zero_nodes_by_arm'][arm],
+            initial_error=solved.initial_error,
+            final_error=solved.final_error,
+            zero_velocity_nodes=solved.zero_nodes_by_arm[arm],
             base_tag=bt_ev,
         )
         out[arm] = replace(ctx.baseline, T_reference_imu=arm_poses, evidence=updated_evidence)

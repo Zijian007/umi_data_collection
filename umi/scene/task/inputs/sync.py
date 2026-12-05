@@ -17,9 +17,7 @@ from umi.config.audio_sync import AUDIO_SYNC_RECIPES
 from umi.core.arms import arm_label
 from umi.infra import provenance
 from umi.infra.files import write_json
-from umi.perception.audio import kiwi_audio as landmark_audio
-from umi.perception.audio.specialist_audio import AudioSyncError
-from umi.perception.audio.specialist_audio import estimate_offset_from_files
+from umi.perception.audio import AudioSyncError, estimate_offset_from_files, kiwi_audio as landmark_audio
 
 
 def format_offsets(offsets_s: dict[str, float]) -> str:

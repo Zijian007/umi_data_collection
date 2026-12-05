@@ -332,9 +332,9 @@ class GapRecoveryTests(unittest.TestCase):
         level = np.mgrid[0:6, 0:6][0] * 28. + 20. + grid * 65.
         patch = np.pad(np.repeat(np.repeat(level, 12, axis=0), 12, axis=1), 6, mode='edge').astype('uint8')
         other = cv2.aruco.generateImageMarker(dictionary, 0, 72)[6::12, 6::12] > 0
-        self.assertFalse(recovery._reads_code(patch, grid))
-        self.assertTrue(recovery._reads_code(patch, grid, local_contrast=True))
-        self.assertFalse(recovery._reads_code(patch, other, local_contrast=True))
+        self.assertFalse(recovery.reads_tag_code(patch, grid))
+        self.assertTrue(recovery.reads_tag_code(patch, grid, local_contrast=True))
+        self.assertFalse(recovery.reads_tag_code(patch, other, local_contrast=True))
 
     def setUp(self):
         self.estimator = estimator()
@@ -410,7 +410,7 @@ class GapRecoveryTests(unittest.TestCase):
         true = np.float32(self.pair - self.origin)
         seed = np.float32(true + [[2., 0.], [1., -2.], [-2., 1.], [0., 1.]])
         raw = cv2.GaussianBlur(self.gray, (3, 3), .65).astype(np.float32)
-        fitted = np.asarray([recovery._refine_border(raw, corners) for corners in seed])
+        fitted = np.asarray([recovery.refine_tag_border(raw, corners) for corners in seed])
         self.assertLess(np.linalg.norm(fitted - true, axis=-1).mean(), .6)
         distance, status = self.estimator.distance(fitted + self.origin)
         self.assertEqual(status, 'two_tags')
@@ -422,7 +422,7 @@ class GapRecoveryTests(unittest.TestCase):
         detector = recovery._DirectDetector(self.cache.roi_px, self.estimator.distance)
         with (patch.object(detector.detector, 'detect', side_effect=choices),
               patch.object(detector, '_valid', return_value=True),
-              patch.object(recovery, '_refine_border', side_effect=lambda image, corners: corners)):
+              patch.object(recovery, 'refine_tag_border', side_effect=lambda image, corners: corners)):
             _, method = detector.detect(self.gray, [])
         self.assertEqual(method, 'conflict')
 
@@ -505,10 +505,10 @@ class GapRecoveryTests(unittest.TestCase):
         region = shadowed[top:bottom, left:right].astype(np.float32)
         region = region * 0.25 + np.linspace(0.0, 140.0, bottom - top, dtype=np.float32)[:, None]
         shadowed[top:bottom, left:right] = np.clip(region * gradient + 25.0, 0, 255).astype(np.uint8)
-        grid0 = recovery._tag_grids()[0] > 0
-        patch0, _ = recovery._rectify(shadowed, tag0_corners)
-        self.assertFalse(recovery._reads_code(patch0, grid0))
-        self.assertTrue(recovery._reads_code(patch0, grid0, local_contrast=True))
+        grid0 = recovery.tag_grids()[0] > 0
+        patch0, _ = recovery.rectify_quad(shadowed, tag0_corners)
+        self.assertFalse(recovery.reads_tag_code(patch0, grid0))
+        self.assertTrue(recovery.reads_tag_code(patch0, grid0, local_contrast=True))
         tag1_only = FrameDetection.from_target_corners(
             np.stack((np.full((4, 2), np.nan, np.float32), self.pair[1] - self.origin))
         )
@@ -615,7 +615,7 @@ class GapRecoveryTests(unittest.TestCase):
             centre = true[tag].mean(axis=0)
             directions = true[tag] - centre
             outer_seed = true[tag] + directions / np.linalg.norm(directions, axis=1, keepdims=True) * 7.0
-            fitted = recovery._refine_border(raw, outer_seed)
+            fitted = recovery.refine_tag_border(raw, outer_seed)
             self.assertLess(np.linalg.norm(fitted - true[tag], axis=-1).mean(), 1.0)
 
     def test_inner_black_border_detector_snaps_outer_white_sticker_to_black_square(self):

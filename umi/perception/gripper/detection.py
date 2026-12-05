@@ -14,10 +14,10 @@ from umi.config import reconstruction
 from umi.core.frame import SRC_H, SRC_W, validate_roi
 
 # Each side has six 12-pixel cells, surrounded by a six-pixel margin.
-_SQUARE = np.float32([[6, 6], [77, 6], [77, 77], [6, 77]])
+UNIT_SQUARE = np.float32([[6, 6], [77, 6], [77, 77], [6, 77]])
 
 
-def _normalize(patch):
+def normalize_corners(patch):
     import cv2
 
     patch = patch.astype(np.float32)
@@ -30,7 +30,7 @@ def _cell_values(patch):
     return np.median(cells, axis=(1, 3))
 
 
-def _reads_code(patch, grid, *, local_contrast=False):
+def reads_tag_code(patch, grid, *, local_contrast=False):
     import cv2
 
     intensity = _cell_values(patch)
@@ -44,7 +44,7 @@ def _reads_code(patch, grid, *, local_contrast=False):
         return False
     # A shadow can split white cells into two brightness groups. Re-read
     # the same raw patch with its slowly varying illumination removed.
-    levels = cv2.normalize(_cell_values(_normalize(patch)), None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    levels = cv2.normalize(_cell_values(normalize_corners(patch)), None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
     threshold, _ = cv2.threshold(levels, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     if np.array_equal(levels > threshold, grid):
         return True
@@ -55,22 +55,22 @@ def _reads_code(patch, grid, *, local_contrast=False):
     return bool(corrected[grid].min() - corrected[~grid].max() >= 6.)
 
 
-def _rectify(gray, corners):
+def rectify_quad(gray, corners):
     import cv2
 
-    transform = cv2.getPerspectiveTransform(_SQUARE, np.float32(corners))
+    transform = cv2.getPerspectiveTransform(UNIT_SQUARE, np.float32(corners))
     patch = cv2.warpPerspective(gray, transform, (84, 84), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
     return patch, transform
 
 
-def _tag_grids():
+def tag_grids():
     import cv2
 
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     return tuple(cv2.aruco.generateImageMarker(dictionary, tag, 72)[6::12, 6::12] for tag in (0, 1))
 
 
-def _refine_border(gray, corners):
+def refine_tag_border(gray, corners):
     """Locate all four dark outer edges in the original image, allowing inward snap from outer sticker borders."""
     import cv2
 
@@ -277,14 +277,14 @@ class MarkerDetector:
         aruco_corners = aruco_det.target_corners()
         missing_tags = [tag for tag in (0, 1) if not np.isfinite(apriltag_corners[tag]).all() and np.isfinite(aruco_corners[tag]).all()]
         edge_image = cv2.GaussianBlur(gray, (3, 3), 0.65).astype(np.float32) if missing_tags else None
-        grids = tuple(cells > 0 for cells in _tag_grids()) if missing_tags else None
+        grids = tuple(cells > 0 for cells in tag_grids()) if missing_tags else None
 
         for tag in (0, 1):
             if np.isfinite(apriltag_corners[tag]).all():
                 chosen = apriltag_corners[tag]
             elif np.isfinite(aruco_corners[tag]).all():
-                snapped = _refine_border(edge_image, aruco_corners[tag])
-                chosen = snapped if _reads_code(_rectify(gray, snapped)[0], grids[tag], local_contrast=True) else aruco_corners[tag]
+                snapped = refine_tag_border(edge_image, aruco_corners[tag])
+                chosen = snapped if reads_tag_code(rectify_quad(gray, snapped)[0], grids[tag], local_contrast=True) else aruco_corners[tag]
             else:
                 continue
             merged_polygons.append(chosen[None])

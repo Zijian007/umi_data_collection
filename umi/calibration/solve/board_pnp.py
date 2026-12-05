@@ -24,7 +24,7 @@ from umi.devices.x3.factory_geometry import Kb4Model
 # Half the original square lens image (960 px for 1920x1920 full half-frame).
 COVERAGE_RADIUS_PX = SRC_H / 2
 _PNP_PARAXIAL_RADIUS_PX = 680.0
-_PNP_BASE_SIGMA_PX = 0.6
+PNP_BASE_SIGMA_PX = 0.6
 _PNP_SIGMA_PER_RADIUS_PX = 20.0
 FOV_BANDS_DEG = ((0.0, 40.0), (40.0, 60.0), (60.0, 75.0), (75.0, 85.0), (85.0, 95.0))
 
@@ -34,7 +34,7 @@ def board_corner_sigma_px(uv: np.ndarray, kb4: Kb4) -> np.ndarray:
     uv = np.asarray(uv, dtype=float)
     radius = np.hypot(uv[..., 0] - kb4.cx, uv[..., 1] - kb4.cy)
     overshoot = np.maximum(0.0, radius / _PNP_PARAXIAL_RADIUS_PX - 1.0)
-    return np.hypot(_PNP_BASE_SIGMA_PX, _PNP_SIGMA_PER_RADIUS_PX * overshoot)
+    return np.hypot(PNP_BASE_SIGMA_PX, _PNP_SIGMA_PER_RADIUS_PX * overshoot)
 
 
 def read_kb4(calib_json: Path) -> Kb4:

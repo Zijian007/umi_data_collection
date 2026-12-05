@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build against the shared library in the pinned PyPI wheel. GTSAM itself is not rebuilt.
+# Build UMI C++ GTSAM factors against the pinned PyPI gtsam wheel (GTSAM itself is not rebuilt).
+# 用法: bash setup/trajectory/gtsam/build.sh <deps_dir>
+# 示例: bash setup/trajectory/gtsam/build.sh .deps
 set -euo pipefail
 deps=$(cd "${1:?dependency directory required}" && pwd)
 env_dir="$deps/env"

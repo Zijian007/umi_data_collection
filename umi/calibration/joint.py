@@ -10,7 +10,6 @@ import os
 import shlex
 import shutil
 import time
-import types
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -673,6 +672,7 @@ def refine_session(
     config_path: Path | None = None,
     workers: int | None = None,
     force: bool = False,
+    parallel: bool = True,
 ) -> dict:
     """Run dual-board joint refinement for a session and publish standard installable outputs on pass."""
     started = time.monotonic()
@@ -787,12 +787,7 @@ def refine_session(
         if workers is None
         else max(1, n_threads // 3)
     )
-    use_obs_processes = (
-        isinstance(observe, types.FunctionType)
-        and getattr(observe, '__module__', '') == 'umi.calibration.pipeline.joint_observations'
-        and layout is None
-        and available_cpus >= 6
-    )
+    use_obs_processes = parallel and layout is None and available_cpus >= 6
     if use_obs_processes:
         runtime.console.write(f'双板精修观测（3 进程并行）：dual {dual_path.name} · front {videos["front", "B"].name} · rear {videos["rear", "B"].name}')
         ctx = multiprocessing.get_context('spawn')

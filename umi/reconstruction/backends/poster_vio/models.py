@@ -10,6 +10,7 @@ import numpy as np
 
 from umi.config.parameter_models import FusionParameters, ReconstructionParameters
 from umi.core.geometry import validate_transform, validate_transforms
+from umi.devices.x3.factory_geometry import Kb4Model
 from umi.perception.poster.quality import cull_decision
 
 class SolverProgress(Protocol):
@@ -21,7 +22,7 @@ class NaturalCamera:
     """Fixed calibration used by one camera's natural pixel factors."""
 
     T_cam_imu: np.ndarray
-    model: object
+    model: Kb4Model
 
 
 class PosterSolveQualityError(ValueError):
@@ -60,7 +61,7 @@ class ArmSolveInput:
     imu: np.ndarray
     seed_poses: np.ndarray
     T_cam_imu: np.ndarray
-    camera_model: object
+    camera_model: Kb4Model
     board_points_m: np.ndarray
     tag_indices: np.ndarray
     fusion_parameters: FusionParameters

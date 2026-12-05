@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import threading
-import types
 from typing import Sequence
 
 import av
@@ -41,6 +40,7 @@ from umi.perception.audio.media import AudioSyncError
 from umi.perception.poster.detection import DetectionSettings, PosterDetector
 from umi.perception.poster.pnp import solve_frame_candidates
 from umi.perception.video.decode import configure_decoder
+from umi.reconstruction.estimation.base_tag import quad_convex_winding
 
 MINIMUM_REFERENCE_TAGS = 12
 MINIMUM_BASE_TAG_SIDE_PX = 14.0
@@ -267,16 +267,6 @@ def reprojection_p95_accepted(
     return False
 
 
-def _quad_convex_winding(corners: np.ndarray) -> tuple[bool, float]:
-    pts = np.asarray(corners, dtype=float).reshape(4, 2)
-    edges = np.roll(pts, -1, axis=0) - pts
-    next_edges = np.roll(edges, -1, axis=0)
-    cross = edges[:, 0] * next_edges[:, 1] - edges[:, 1] * next_edges[:, 0]
-    if np.all(cross > 1e-3) or np.all(cross < -1e-3):
-        return True, float(np.sum(cross))
-    return False, 0.0
-
-
 def _observer_corner_weights(obs_uv: np.ndarray, observer_kb4: Kb4Model) -> np.ndarray:
     """Normalized radial inverse-sigma weights (= 1.0 near principal point, smoothly lower near edge)."""
     kb4_struct = board_pnp.Kb4(
@@ -284,7 +274,7 @@ def _observer_corner_weights(obs_uv: np.ndarray, observer_kb4: Kb4Model) -> np.n
         observer_kb4.k1, observer_kb4.k2, observer_kb4.k3, observer_kb4.k4,
     )
     sigmas = board_pnp.board_corner_sigma_px(obs_uv, kb4_struct)
-    base_sigma = float(board_pnp._PNP_BASE_SIGMA_PX)
+    base_sigma = float(board_pnp.PNP_BASE_SIGMA_PX)
     return base_sigma / np.maximum(sigmas, base_sigma)
 
 
@@ -310,7 +300,7 @@ def solve_base_tag_extrinsic(
     for idx, obs in enumerate(observations):
         T_obs_target = validate_transform(np.linalg.inv(obs.T_grid_observer) @ obs.T_grid_target_front)
         obs_from_target_list.append(T_obs_target)
-        is_convex, winding = _quad_convex_winding(obs.tag_corners_px)
+        is_convex, winding = quad_convex_winding(obs.tag_corners_px)
         if not is_convex:
             continue
         T_target_obs = np.linalg.inv(T_obs_target)
@@ -985,6 +975,7 @@ def calibrate_from_paths(
     report_path: Path | None = None,
     workers: int | None = None,
     board_params=None,
+    parallel: bool = True,
 ) -> tuple[dict, dict]:
     """执行 E 段 / 独立 base-tag 标定并写出外参 JSON 与诊断报告，返回 (document, report)。"""
     target_video = Path(target_video).expanduser().resolve()
@@ -1044,12 +1035,8 @@ def calibrate_from_paths(
     target_gyro_p95_deg_s = imu_info[2] if imu_info is not None else None
     observer_gyro_p95_deg_s = obs_imu_info[2] if obs_imu_info is not None else None
 
-    use_real_extractors = (
-        isinstance(_extract_target_poses, types.FunctionType)
-        and isinstance(_extract_observer_frames, types.FunctionType)
-    )
-    if use_real_extractors:
-        e_cache_dir = _resolve_e_cache_dir(target_video, output_path)
+    e_cache_dir = _resolve_e_cache_dir(target_video, output_path)
+    if parallel:
         tgt_workers = max(1, worker_count // 3)
         obs_workers = max(1, worker_count - tgt_workers)
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix='e-extract') as pair_pool:
@@ -1084,6 +1071,8 @@ def calibrate_from_paths(
             grid_points=grid_points,
             board_params=board_params,
             workers=worker_count,
+            imu_info=imu_info,
+            cache_dir=e_cache_dir,
         )
         observer_frames_raw = _extract_observer_frames(
             observer_video,
@@ -1092,6 +1081,7 @@ def calibrate_from_paths(
             grid_points=grid_points,
             board_params=board_params,
             workers=worker_count,
+            cache_dir=e_cache_dir,
         )
 
     static_candidates = _select_static_target_poses(target_times, target_front_poses, imu_info)

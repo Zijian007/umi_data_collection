@@ -17,7 +17,7 @@ from umi.calibration import imu_physical_check
 from umi.calibration.pipeline import inputs, recordings, runtime
 from umi.calibration.pipeline.board_detection import GridDetector
 from umi.calibration.solve import board_pnp
-from umi.calibration.solve.frame_selection import _perspective_tilt_score, tag_region_sharpness
+from umi.calibration.solve.frame_selection import perspective_tilt_score, tag_region_sharpness
 from umi.config import loader as config_loader
 from umi.core.frame import SRC_H, SRC_W, crop_xywh
 from umi.devices import registry
@@ -360,7 +360,7 @@ def check_a_segment(
         for direction in board_pnp.corners_reaching_directions(uv, radii, reach_threshold):
             by_dir[direction] += 1
         if len(dets) >= 6 and float(np.ptp(pts, axis=0).max()) >= 20.0:
-            real_tilts.append(_perspective_tilt_score(dets))
+            real_tilts.append(perspective_tilt_score(dets))
 
     mean_corners = round(float(np.mean(corner_counts)), 1) if corner_counts else 0.0
     reach_p95 = round(float(np.percentile(reach_list, 95.0)), 3) if reach_list else 0.0

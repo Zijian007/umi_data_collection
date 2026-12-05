@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Unified test, JS viewer, CLI health, and architecture-contract runner."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import configparser
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+
+QUICK_TESTS = (
+    'test_calibration.BagConversionTests',
+    'test_calibration.CalibrationDirectoryTests',
+    'test_calibration.BoardLayoutTests',
+    'test_calibration.CoverageMetricTests',
+    'test_calibration.Kb4Tests',
+    'test_calibration.SolverLogTests',
+    'test_calibration.GravityEvidenceTests',
+    'test_calibration.TimeComparisonTests',
+    'test_calibration.TimeValidityTests',
+    'test_configuration.OperationalSettingsTests',
+    'test_configuration.CollectionDefaultsTests',
+    'test_scene_configuration.SceneConfigurationTests',
+    'test_scene_configuration.KitTests',
+    'test_scene_configuration.TaskConfigurationTests',
+    'test_scene_configuration.EffectiveConfigurationTests',
+    'test_platform.DocumentationContractsTests',
+    'test_platform.SharedBoundaryTests',
+    'test_platform.CodeRevisionTests',
+    'test_platform.FileHashTests',
+    'test_scene.AudioSyncTests',
+    'test_collection.IngestTests',
+    'test_maps.MapEpochTests',
+    'test_maps.RecoveryTests',
+    'test_maps.ReverseRuntimeTests',
+    'test_fusion.FusionQualityTests',
+    'test_fusion.FusionRegressionTests',
+    'test_fusion.SamplingStabilityTests',
+    'test_fusion.SharedAlignmentTests',
+    'test_fusion.CoordinateContractTests',
+    'test_poster.TagBoardTests',
+    'test_poster_vio.PosterVioContractTests',
+    'test_poster_vio.PosterVioFrontendTests',
+    'test_poster_vio.PosterVioInitializationTests',
+    'test_poster_vio.PosterVioRefinementTests',
+    'test_poster_vio.FeatureGeometryTests',
+    'test_poster_vio.SpecialistTaskTests',
+    'test_poster_vio.BaseTagDetectionTests',
+    'test_poster_vio.BaseTagWorkflowTests',
+    'test_poster_vio.CrossCameraBaseTagTests',
+    'test_perception.CameraFrameTests',
+    'test_perception.CameraGeometryTests',
+    'test_local_orb.VideoParametersTests',
+)
+
+
+def _python_env() -> dict[str, str]:
+    env = dict(os.environ)
+    entries = [str(ROOT_DIR), str(TESTS_DIR)]
+    if existing := env.get('PYTHONPATH'):
+        entries.append(existing)
+    env['PYTHONPATH'] = os.pathsep.join(entries)
+    return env
+
+
+def _discover_test_modules() -> list[str]:
+    modules: list[str] = []
+    for py in sorted(TESTS_DIR.rglob('test_*.py')):
+        rel = py.relative_to(TESTS_DIR).with_suffix('')
+        modules.append('.'.join(rel.parts))
+    return modules
+
+
+def _run_module_group(module: str, targets: list[str], env: dict[str, str]) -> tuple[str, int, str]:
+    result = subprocess.run(
+        [sys.executable, '-m', 'unittest', '-q', *targets],
+        cwd=ROOT_DIR,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return module, result.returncode, result.stdout
+
+
+def _module_bucket(target: str) -> str:
+    if target.endswith('.py'):
+        rel = Path(target)
+        if rel.is_absolute():
+            rel = rel.relative_to(TESTS_DIR)
+        elif rel.parts and rel.parts[0] == 'tests':
+            rel = Path(*rel.parts[1:])
+        return '.'.join(rel.with_suffix('').parts)
+    parts = target.split('.')
+    for idx, part in enumerate(parts):
+        if part[:1].isupper():
+            return '.'.join(parts[:idx]) if idx > 0 else target
+    return target
+
+
+def _run_unit_tests(targets: list[str], jobs: int) -> int:
+    env = _python_env()
+    if targets:
+        result = subprocess.run(
+            [sys.executable, '-m', 'unittest', '-q', *targets],
+            cwd=ROOT_DIR,
+            env=env,
+        )
+        return result.returncode
+
+    all_targets = _discover_test_modules()
+    by_module: dict[str, list[str]] = defaultdict(list)
+    for target in all_targets:
+        by_module[_module_bucket(target)].append(target)
+
+    failures: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(_run_module_group, mod, group, env) for mod, group in by_module.items()]
+        for future in as_completed(futures):
+            mod, code, output = future.result()
+            if code:
+                failures.append((mod, output))
+
+    if failures:
+        print(f'并行测试失败：{len(failures)} 个模块', file=sys.stderr)
+        for mod, output in sorted(failures):
+            print(f'\n===== {mod} =====', file=sys.stderr)
+            print(output, file=sys.stderr, end='')
+        return 1
+    print(f'并行测试通过：{len(by_module)} 个模块，worker={jobs}')
+    return 0
+
+
+def _run_quick_tests(jobs: int) -> int:
+    env = _python_env()
+    by_module: dict[str, list[str]] = defaultdict(list)
+    for target in QUICK_TESTS:
+        by_module[_module_bucket(target)].append(target)
+
+    failures: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(_run_module_group, mod, group, env) for mod, group in by_module.items()]
+        for future in as_completed(futures):
+            mod, code, output = future.result()
+            if code:
+                failures.append((mod, output))
+    if failures:
+        print(f'快速测试失败：{len(failures)} 个模块', file=sys.stderr)
+        for mod, output in sorted(failures):
+            print(f'\n===== {mod} =====', file=sys.stderr)
+            print(output, file=sys.stderr, end='')
+        return 1
+    print(f'快速测试通过：{len(by_module)} 个模块，worker={jobs}')
+    return 0
+
+
+def _run_js_tests() -> int:
+    node = shutil.which('node')
+    if node is None:
+        print('[-] 未安装 node，跳过查看器前端测试')
+        return 0
+    return subprocess.run([node, '--test', 'tests/js/viewer.test.mjs'], cwd=ROOT_DIR).returncode
+
+
+def _is_type_checking_guard(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == 'TYPE_CHECKING') or (
+        isinstance(test, ast.Attribute) and test.attr == 'TYPE_CHECKING'
+    )
+
+
+def _runtime_imports(py_path: Path) -> list[tuple[int, str, list[str]]]:
+    tree = ast.parse(py_path.read_text(encoding='utf-8'), filename=str(py_path))
+    imports: list[tuple[int, str, list[str]]] = []
+
+    def visit(stmt: ast.stmt) -> None:
+        if _is_type_checking_guard(stmt):
+            return
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                imports.append((stmt.lineno, alias.name, []))
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ''
+            if stmt.level:
+                parts = list(py_path.relative_to(ROOT_DIR).parts[:-1])
+                for _ in range(stmt.level - 1):
+                    parts.pop()
+                mod = '.'.join(parts + ([mod] if mod else []))
+            imports.append((stmt.lineno, mod, [alias.name for alias in stmt.names]))
+        for child in ast.iter_child_nodes(stmt):
+            if isinstance(child, ast.stmt) and child is not stmt:
+                visit(child)
+
+    for stmt in tree.body:
+        visit(stmt)
+    return imports
+
+
+def check_import_contracts() -> list[str]:
+    """Validate all contracts declared in `.importlinter` via static runtime-import AST analysis."""
+    cfg = configparser.ConfigParser()
+    cfg.read(ROOT_DIR / '.importlinter', encoding='utf-8')
+    mods: dict[str, tuple[Path, list[tuple[int, str, list[str]]]]] = {}
+    for py in sorted((ROOT_DIR / 'umi').rglob('*.py')):
+        rel = py.relative_to(ROOT_DIR)
+        mod = '.'.join(rel.parent.parts if py.name == '__init__.py' else rel.with_suffix('').parts)
+        mods[mod] = (py, _runtime_imports(py))
+
+    def matches(mod: str, pattern: str) -> bool:
+        return mod == pattern or mod.startswith(pattern + '.')
+
+    violations: list[str] = []
+    for section in cfg.sections():
+        if not section.startswith('importlinter:contract:'):
+            continue
+        contract = cfg[section]
+        ctype = contract['type']
+        if ctype == 'layers':
+            tiers = [
+                [m.strip() for m in line.split('|') if m.strip()]
+                for line in contract['layers'].splitlines() if line.strip()
+            ]
+
+            def tier_of(mod_name: str) -> int | None:
+                best: tuple[int, int] | None = None
+                for tier_idx, group in enumerate(tiers):
+                    for pat in group:
+                        if matches(mod_name, pat) and (best is None or len(pat) > best[0]):
+                            best = (len(pat), tier_idx)
+                return None if best is None else best[1]
+
+            for mod, (py, imps) in sorted(mods.items()):
+                src_tier = tier_of(mod)
+                if src_tier is None:
+                    continue
+                for lineno, imp_mod, names in imps:
+                    dst_tier = tier_of(imp_mod)
+                    if dst_tier is not None and dst_tier < src_tier:
+                        violations.append(f'[{section}] {py.relative_to(ROOT_DIR)}:{lineno}: {mod} -> {imp_mod}')
+                    for name in names:
+                        candidate = f'{imp_mod}.{name}' if imp_mod else name
+                        sub_tier = tier_of(candidate)
+                        if sub_tier is not None and sub_tier < src_tier:
+                            violations.append(f'[{section}] {py.relative_to(ROOT_DIR)}:{lineno}: {mod} -> {candidate}')
+        elif ctype == 'forbidden':
+            sources = [s.strip() for s in contract['source_modules'].splitlines() if s.strip()]
+            forbidden = [s.strip() for s in contract['forbidden_modules'].splitlines() if s.strip()]
+            for mod, (py, imps) in sorted(mods.items()):
+                if any(matches(mod, src) for src in sources):
+                    for lineno, imp_mod, names in imps:
+                        if any(
+                            matches(imp_mod, forb) or any(matches(f'{imp_mod}.{n}', forb) for n in names)
+                            for forb in forbidden
+                        ):
+                            violations.append(f'[{section}] {py.relative_to(ROOT_DIR)}:{lineno}: {mod} -> {imp_mod}')
+        elif ctype == 'independence':
+            group = [s.strip() for s in contract['modules'].splitlines() if s.strip()]
+            for mod, (py, imps) in sorted(mods.items()):
+                src_idx = next((idx for idx, pat in enumerate(group) if matches(mod, pat)), None)
+                if src_idx is None:
+                    continue
+                for lineno, imp_mod, names in imps:
+                    for idx, pat in enumerate(group):
+                        if idx != src_idx and (matches(imp_mod, pat) or any(matches(f'{imp_mod}.{n}', pat) for n in names)):
+                            violations.append(f'[{section}] {py.relative_to(ROOT_DIR)}:{lineno}: {mod} -> {imp_mod}')
+    return violations
+
+
+def _run_checks() -> int:
+    deps_dir = Path(os.environ.get('UMI_DEPS', str(ROOT_DIR / '.deps')))
+    if subprocess.run(['./umi-calib.sh', 'check'], cwd=ROOT_DIR).returncode:
+        return 1
+    env_script = deps_dir / 'env.sh'
+    if env_script.is_file():
+        traj_cmd = 'source "$1" && PYTHONPATH="$2${PYTHONPATH:+:$PYTHONPATH}" "$UMI_PY" -m umi.apps.check'
+        if subprocess.run(['bash', '-c', traj_cmd, '_', str(env_script), str(ROOT_DIR)], cwd=ROOT_DIR).returncode:
+            return 1
+    cxx = shutil.which('c++')
+    if cxx is not None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            binary = Path(tmp_dir) / 'kb4_test'
+            compile_res = subprocess.run(
+                [cxx, '-std=c++14', '-DNDEBUG', '-I', 'setup/trajectory/orbslam3',
+                 'tests/cpp/test_kb4_bearing.cpp', '-o', str(binary)],
+                cwd=ROOT_DIR,
+            )
+            if compile_res.returncode or subprocess.run([str(binary)], cwd=ROOT_DIR).returncode:
+                return 1
+    else:
+        print('[-] 未安装 c++，跳过 KB4 射线几何测试')
+
+    lint_cmd = shutil.which('lint-imports')
+    if lint_cmd is not None:
+        res = subprocess.run([lint_cmd, '--config', '.importlinter'], cwd=ROOT_DIR, env=_python_env())
+        if res.returncode:
+            return res.returncode
+    violations = check_import_contracts()
+    if violations:
+        print('架构分层检查失败：', file=sys.stderr)
+        for item in violations:
+            print(f'  {item}', file=sys.stderr)
+        return 1
+    print('✓ 架构分层契约检查通过（5 条契约 0 违规）')
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_jobs = int(os.environ.get('UMI_TEST_JOBS', '8'))
+    parser = argparse.ArgumentParser(prog='./test.sh', description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--unit', nargs='*', help='运行 Python 单元测试（可选模块、模块.类或方法）')
+    mode.add_argument('--quick', action='store_true', help='运行快速数值/配置/契约内循环测试')
+    mode.add_argument('--js', action='store_true', help='仅运行三维查看器 JS 测试')
+    mode.add_argument('--checks', action='store_true', help='运行 CLI 环境自检、KB4 C++ 与架构契约检查')
+    mode.add_argument('--all', action='store_true', help='运行全部单元测试、JS 测试与环境/架构检查')
+    parser.add_argument('--jobs', type=int, default=default_jobs, help='并行测试 worker 数，默认 UMI_TEST_JOBS 或 8')
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error('--jobs 必须为正整数')
+
+    print('=' * 50)
+    print('          UMI Data Collection 统一测试')
+    print('=' * 50)
+
+    if args.unit is not None:
+        print('\n[单元] 运行主单元测试套件...' if not args.unit else '\n[单元] 运行指定测试...')
+        if _run_unit_tests(list(args.unit), args.jobs):
+            return 1
+        print('✓ 主单元测试通过')
+    elif args.quick:
+        print('\n[快速] 运行数值、配置、时序和接口契约测试...')
+        if _run_quick_tests(args.jobs):
+            return 1
+        print('✓ 快速测试通过')
+    elif args.js:
+        print('\n[前端] 运行三维查看器 JS 测试...')
+        if _run_js_tests():
+            return 1
+        print('✓ 查看器前端测试通过')
+    elif args.checks:
+        print('\n[自检] 运行 CLI 与架构分层检查...')
+        if _run_checks():
+            return 1
+        print('✓ 检查通过')
+    else:
+        print(f'\n[单元] 运行主单元测试套件 (tests/)，并行 worker={args.jobs}...')
+        if _run_unit_tests([], args.jobs):
+            return 1
+        print('✓ 主单元测试通过')
+        print('\n[前端] 运行三维查看器 JS 测试...')
+        if _run_js_tests():
+            return 1
+        print('✓ 查看器前端测试通过')
+        if args.all:
+            print('\n[自检] 运行 CLI 运行时自检与架构检查...')
+            if _run_checks():
+                return 1
+            print('✓ CLI 自检与架构检查通过')
+
+    print('\n' + '=' * 50)
+    print('               已执行的测试与检查通过！')
+    print('=' * 50)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

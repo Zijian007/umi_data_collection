@@ -279,7 +279,7 @@ def stage_observations(directory, snapshot, base_cache):
 
 
 def freeze_inputs(inputs, request, solve_inputs, board, diagnostics, shared_gravity):
-    artifacts = _write_numerical_inputs(inputs, solve_inputs)
+    artifacts = write_numerical_inputs(inputs, solve_inputs)
     write_json(inputs.directory / 'poster_vio' / 'inputs.json', dict(
         kind='umi_poster_vio_inputs', schema_version=1,
         board=board.record(), camera_assets=request.camera_assets, imu_assets=request.imu_assets,
@@ -290,7 +290,7 @@ def freeze_inputs(inputs, request, solve_inputs, board, diagnostics, shared_grav
         scene_map_priors_used=False))
 
 
-def _write_numerical_inputs(inputs: VioTaskInput, solve_inputs) -> dict:
+def write_numerical_inputs(inputs: VioTaskInput, solve_inputs) -> dict:
     """把每手冻结的数值输入写成 numerical_inputs.npz，返回各手输入文件的内容哈希。"""
     assets = {}
     for item in solve_inputs:

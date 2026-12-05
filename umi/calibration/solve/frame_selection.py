@@ -469,7 +469,7 @@ def select_camera_imu_frames(
     )
 
 
-def _perspective_tilt_score(dets: dict[int, np.ndarray]) -> float:
+def perspective_tilt_score(dets: dict[int, np.ndarray]) -> float:
     """Fast proxy for board inclination / perspective foreshortening without needing intrinsics."""
     tag_sizes: list[float] = []
     ratios: list[float] = []
@@ -580,7 +580,7 @@ def _frame_spatial_profile(
         min_r=min_r,
         max_r=max_r,
         radial_span=radial_span,
-        tilt=_perspective_tilt_score(frame.dets),
+        tilt=perspective_tilt_score(frame.dets),
         outer_sectors=outer_sectors,
         mid_quadrants=mid_quadrants,
         tier=tier,

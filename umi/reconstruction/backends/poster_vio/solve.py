@@ -1,7 +1,7 @@
 """联合优化求解、关键帧间条件惯性恢复与留出验收。
 
 算法主线（`solve_joint_poster_imu()` 入口）：
-1. 固定节点与规范先验：锁定节点时间网格（`graph_indices()`），决定海报全固定或仅释放倾角（`_board_pose_prior()`）。
+1. 固定节点与规范先验：锁定节点时间网格（`graph_indices()`），决定海报全固定或仅释放倾角（`board_pose_prior()`）。
 2. 有限轮剔除与热启动求解（`_refine()` → `_solve_once()`）：首轮可短迭代预剔除，每轮在固定累计预算内剔除
    外点观测单元后热启动重解；`_evaluate_solve_nodes()` 汇总训练残差、偏置检查与诊断证据。
 3. 关键帧间条件恢复（`_recover_final_states()` → `recover_states()`）：固定相邻已求解关键帧端点，
@@ -22,12 +22,12 @@ from umi.core.geometry import validate_transform
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.constraints.graph import (
-    _JointGraph,
-    _board_pose_prior,
-    _build_arm_inertial,
-    _lm_parameters,
-    _optimize,
+    JointGraph,
+    board_pose_prior,
+    build_arm_inertial,
     graph_indices,
+    lm_parameters,
+    optimize_graph,
 )
 from umi.reconstruction.backends.poster_vio.models import (
     ArmSolveInput,
@@ -134,14 +134,14 @@ def _solve_once(request, arms, board_seed, *, board_prior, graph_nodes, warm=Non
                 maximum_iterations=None, progress: SolverProgress | None = None,
                 inertial_cache: dict[str, tuple] | None = None):
     """Build the joint factor graph, run LM optimization, and assess training residuals."""
-    graph = _JointGraph.build(request, arms, board_seed, graph_nodes, board_prior,
+    graph = JointGraph.build(request, arms, board_seed, graph_nodes, board_prior,
                               inertial_cache=inertial_cache)
-    solver = _lm_parameters(graph, warm=warm, initial_lambda=initial_lambda,
+    solver = lm_parameters(graph, warm=warm, initial_lambda=initial_lambda,
                             maximum_iterations=maximum_iterations)
     initial_error = float(graph.graph.error(graph.values))
     if not np.isfinite(initial_error):
         raise PosterSolveQualityError('poster_vio 初始图残差非有限')
-    optimized, optimizer = _optimize(graph.graph, graph.values, solver, progress)
+    optimized, optimizer = optimize_graph(graph.graph, graph.values, solver, progress)
     final_error = float(graph.graph.error(optimized))
     trajectories, evidence, counts, support_fraction, rms_values, rejected = _evaluate_solve_nodes(
         arms, graph_nodes, graph, optimized, optimizer,
@@ -157,7 +157,7 @@ def _solve_once(request, arms, board_seed, *, board_prior, graph_nodes, warm=Non
 class _RefinementResult:
     solved: PosterVioResult
     optimized: gtsam.Values
-    graph: _JointGraph
+    graph: JointGraph
     graph_nodes: dict[str, np.ndarray]
     selections: dict[str, dict]
     records: dict[str, list[dict]]
@@ -178,7 +178,7 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
     refine_tilt = all(0 < item.parameters.poster_vio.board_tilt_minimum_gap_s <= gaps[item.arm]
                       for item in arms)
     gravity = arms[0].gravity_m_s2 if arms[0].gravity_m_s2 is not None else np.array([0., 0., -1.])
-    board_prior = _board_pose_prior(board_seed, gravity, refine_tilt)
+    board_prior = board_pose_prior(board_seed, gravity, refine_tilt)
     max_rounds = min(item.parameters.poster_vio.culling.maximum_rounds for item in arms)
     if progress is not None:
         progress('solve')
@@ -232,7 +232,7 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
     budget_rejected = False
     graph_nodes = {item.arm: graph_indices(item) for item in arms}
     inertial_cache = {
-        item.arm: _build_arm_inertial(
+        item.arm: build_arm_inertial(
             replace(item, times_s=item.times_s[graph_nodes[item.arm]],
                     seed_poses=item.seed_poses[graph_nodes[item.arm]],
                     seed_velocities=None if item.seed_velocities is None else item.seed_velocities[graph_nodes[item.arm]]),

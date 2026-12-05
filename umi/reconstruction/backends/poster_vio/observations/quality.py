@@ -187,9 +187,9 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
     from umi.perception.poster.pnp import solve_frame_candidates
     from umi.perception.poster.quality import cull_decision, cull_threshold
     from umi.reconstruction.backends.poster_vio.initialize import (
-        _build_hypothesis_groups,
-        _evaluate_hypothesis_groups,
-        _select_frame_consensus,
+        build_hypothesis_groups,
+        evaluate_hypothesis_groups,
+        select_frame_consensus,
     )
 
     rows = np.flatnonzero(held)
@@ -209,26 +209,26 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
         local_usable = in_fov[local]
         valid_indices = np.flatnonzero(local_usable)
         if len(valid_indices) >= 2 and len(valid_indices) * 2 > len(local):
-            candidates, prefix_poses, prefix_lens = _evaluate_hypothesis_groups(
+            candidates, prefix_poses, prefix_lens = evaluate_hypothesis_groups(
                 [valid_indices], points[local], pixels[local], rays[local], local_usable,
                 model, item.parameters, solve_frame_candidates, True,
                 cull_limit=cull_limit, minimum_seed_tags=2)
             pose, inliers = None, None
             if candidates:
-                pose, inliers, _, _ = _select_frame_consensus(
+                pose, inliers, _, _ = select_frame_consensus(
                     candidates, np.zeros(len(candidates)), None,
                     points[local], pixels[local], model, item.parameters)
             if (len(valid_indices) > 2
                     and item.parameters.poster_vio.initialization.maximum_hypotheses > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < len(valid_indices))):
-                pair_groups = _build_hypothesis_groups(valid_indices, item.parameters, minimum_seed_tags=2)[1:]
-                candidates, _, _ = _evaluate_hypothesis_groups(
+                pair_groups = build_hypothesis_groups(valid_indices, item.parameters, minimum_seed_tags=2)[1:]
+                candidates, _, _ = evaluate_hypothesis_groups(
                     pair_groups, points[local], pixels[local], rays[local], local_usable,
                     model, item.parameters, solve_frame_candidates, True,
                     cull_limit=cull_limit, minimum_seed_tags=2,
                     prefix_poses=prefix_poses, prefix_lens=prefix_lens)
                 if candidates:
-                    pose, inliers, _, _ = _select_frame_consensus(
+                    pose, inliers, _, _ = select_frame_consensus(
                         candidates, np.zeros(len(candidates)), None,
                         points[local], pixels[local], model, item.parameters)
                 else:

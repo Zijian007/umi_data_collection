@@ -14,32 +14,8 @@ from umi.reconstruction.backends.poster_vio.models import track_key
 from umi.reconstruction.backends.poster_vio.models import training_tags
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_track
 
+from umi.reconstruction.estimation.base_tag import forward_fov_mask, sample_tag_frames
 from umi.reconstruction.estimation.metric_initialization import PosterInitializationQualityError
-
-
-def sample_tag_frames(times, maximum_dt_s):
-    """Select complete tag frames for the joint graph without changing seeds."""
-    times = np.asarray(times, dtype=float)
-    if not len(times) or not maximum_dt_s:
-        return np.ones(len(times), dtype=bool)
-    unique = np.unique(times)
-    selected_times = [unique[0]]
-    for time_s in unique[1:]:
-        if time_s - selected_times[-1] >= maximum_dt_s - 1e-9:
-            selected_times.append(time_s)
-    if selected_times[-1] != unique[-1]:
-        selected_times.append(unique[-1])
-    return np.isin(times, selected_times)
-
-
-def forward_fov_mask(pixels, model, *, max_angle_deg: float = 85.0) -> np.ndarray:
-    """Keep tag observations whose four corners unproject inside the calibrated forward cone."""
-    pixels = np.asarray(pixels, dtype=float)
-    if not len(pixels):
-        return np.zeros(0, dtype=bool)
-    cos_fov_limit = float(np.cos(np.deg2rad(max_angle_deg)))
-    rays = model.unproject(pixels.reshape(-1, 2)).reshape(len(pixels), 4, 3)
-    return np.isfinite(rays).all(axis=(1, 2)) & (rays[:, :, 2] > cos_fov_limit).all(axis=1)
 
 
 def select_tag_observations(detections, board, offset_ns, parameters, *, start_s=None, end_s=None, model=None):

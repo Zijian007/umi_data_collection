@@ -915,7 +915,7 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
                  patch.object(joint, 'motion_noise_report', return_value={}), \
                  patch.object(joint, '_optical_checks', return_value=(refined_cams, np.eye(4), fake_optical)), \
                  patch.object(joint, 'compare_c', return_value=fake_c):
-                res1 = joint.refine_session(session, dual_video)
+                res1 = joint.refine_session(session, dual_video, parallel=False)
                 self.assertEqual(res1['status'], 'passed')
                 self.assertFalse(res1['reused'])
                 # Monocular calibration.json files remain 100% untouched!
@@ -928,14 +928,14 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
                 self.assertEqual(front_manifest['provenance']['extrinsics_source'], 'dual_aprilgrid_joint')
 
                 # Second call with identical inputs reuses immediately.
-                res2 = joint.refine_session(session, dual_video)
+                res2 = joint.refine_session(session, dual_video, parallel=False)
                 self.assertTrue(res2['reused'])
 
                 # Replace dual video -> recomputes while preserving observations/ cache!
                 obs_sentinel = session / 'dual/calibration_result/observations/front_keep.npz'
                 obs_sentinel.write_bytes(b'keep-me')
                 dual_video.write_bytes(b'dual-video-v2')
-                res3 = joint.refine_session(session, dual_video)
+                res3 = joint.refine_session(session, dual_video, parallel=False)
                 self.assertEqual(res3['status'], 'passed')
                 self.assertFalse(res3['reused'])
                 self.assertTrue(obs_sentinel.is_file())
@@ -978,7 +978,7 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
 
             with patch.object(joint, 'inspect', side_effect=lambda p: dict(serial='CAM_TOFF', sha256=file_hash(Path(p)))), \
                  patch.object(joint, 'observe') as observe_mock:
-                res = joint.refine_session(session, dual_video)
+                res = joint.refine_session(session, dual_video, parallel=False)
             self.assertEqual(res['status'], 'rejected')
             observe_mock.assert_not_called()
             self.assertIn('时间差之差过大', res['report']['failures'][0])
@@ -995,7 +995,7 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
             with patch.object(calib_cli.workflow, 'run', return_value=0), \
                  patch.object(joint, 'refine_session', return_value=dict(status='rejected', report=dict(failures=['双板退化']))), \
                  patch.object(calib_cli.devices, 'install') as install_mock:
-                code = calib_cli.main(['run', str(session), '--install'])
+                code = calib_cli.main(['run', str(session), '--install'], parallel=False)
             self.assertEqual(code, 1)
             install_mock.assert_not_called()
 
@@ -1003,7 +1003,7 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
             with patch.object(calib_cli.workflow, 'run', return_value=0), \
                  patch.object(joint, 'refine_session') as refine_mock, \
                  patch.object(calib_cli.workflow, 'evaluate_pair', return_value=0):
-                code_factory = calib_cli.main(['run', str(session), '--intrinsics', 'factory'])
+                code_factory = calib_cli.main(['run', str(session), '--intrinsics', 'factory'], parallel=False)
             self.assertEqual(code_factory, 0)
             refine_mock.assert_not_called()
 

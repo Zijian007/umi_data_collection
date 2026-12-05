@@ -690,7 +690,7 @@ def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
         observations=tuple(item.observation for item in updated_tuple),
         front_natural_selection=selection,
     )
-    new_hashes = assets._write_numerical_inputs(inputs, updated_tuple)
+    new_hashes = assets.write_numerical_inputs(inputs, updated_tuple)
     inputs_json_path = directory / 'inputs.json'
     if inputs_json_path.is_file():
         saved_inputs = json.loads(inputs_json_path.read_text(encoding='utf-8'))

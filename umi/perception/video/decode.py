@@ -7,9 +7,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Generic, Protocol, TypeVar
 
 from umi.config import operational_settings as settings
+
+ResultT = TypeVar('ResultT')
 
 
 @dataclass(frozen=True)
@@ -55,10 +57,10 @@ class _DecodedFrame:
         return self._crop_grays[key]
 
 
-class FrameConsumer(Protocol):
+class FrameConsumer(Protocol[ResultT]):
     def validate(self, streams) -> None: ...
-    def consume(self, index: int, frame) -> None: ...
-    def finish(self) -> Any: ...
+    def consume(self, index: int, frame: Any) -> None: ...
+    def finish(self) -> ResultT: ...
 
 
 def configure_decoder(stream) -> None:
@@ -88,9 +90,9 @@ class VideoDecode:
 
     def __init__(self, video: Path):
         self.video = video
-        self._consumers: list[tuple[FrameConsumer, Callable[[Any], None] | None, bool]] = []
+        self._consumers: list[tuple[FrameConsumer[Any], Callable[[Any], None] | None, bool]] = []
 
-    def add(self, consumer: FrameConsumer, save: Callable[[Any], None] | None = None, *,
+    def add(self, consumer: FrameConsumer[ResultT], save: Callable[[ResultT], None] | None = None, *,
             background: bool = False) -> None:
         self._consumers.append((consumer, save, background))
 

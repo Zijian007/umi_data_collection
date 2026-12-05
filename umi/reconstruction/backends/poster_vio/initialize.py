@@ -15,21 +15,16 @@ from dataclasses import dataclass
 
 import gtsam
 import numpy as np
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import resample_pose_series
 from umi.core.timing import video_to_imu_seconds
-from umi.perception.poster.geometry import skew_batch
 from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
-from umi.perception.poster.quality import (
-    corner_sigma_px, cull_decision, cull_threshold, whitened_tag_rms_px,
-)
+from umi.perception.poster.quality import cull_decision, cull_threshold, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.observations.selection import (
     sample_tag_frames, select_holdout_frames, select_keyframes, select_tag_observations,
 )
-from umi.reconstruction.estimation.poster_factors import base_tag_corners_m
 from umi.reconstruction.estimation.inertial import build_inertial_graph, integrate_gyro_rotation, preintegrate_samples
 from umi.reconstruction.estimation.metric_initialization import (
     INERTIAL_KEYFRAME_S,
@@ -168,7 +163,7 @@ def _align_seed(times, poses, imu, fusion, arm, *, robust, coverage_gap):
     return poses, gravity, bias, velocities, evidence
 
 
-def _build_hypothesis_groups(valid_indices: np.ndarray, parameters, *, minimum_seed_tags: int = 2) -> list[np.ndarray]:
+def build_hypothesis_groups(valid_indices: np.ndarray, parameters, *, minimum_seed_tags: int = 2) -> list[np.ndarray]:
     """Build full-board and capped tag-pair subsets for planar PnP hypothesis generation."""
     # Full board + distributed tag pairs, with deterministic cap. Single tags are
     # deliberately excluded: their planar PnP solution is not a reliable seed.
@@ -183,7 +178,7 @@ def _build_hypothesis_groups(valid_indices: np.ndarray, parameters, *, minimum_s
     return groups
 
 
-def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable, model, parameters,
+def evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable, model, parameters,
                                 solve_candidates, reuse_rays, *, cull_limit: float, minimum_seed_tags: int = 2,
                                 prefix_poses=None, prefix_lens=None) -> tuple[list[tuple], list, list[int]]:
     """对给定标签子集生成 IPPE 位姿，并用一次向量化 KB4 重投影筛选严格多数共识候选。"""
@@ -231,7 +226,7 @@ def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable
     return candidates, raw_poses, raw_group_lens
 
 
-def _select_frame_consensus(candidates, errors, max_rotation_step_deg,
+def select_frame_consensus(candidates, errors, max_rotation_step_deg,
                             local_points, local_pixels, model, parameters):
     """按 IMU 旋转连续性、多解歧义门限和内点重投影检查选出单帧唯一板位姿。"""
     viable = [i for i, error in enumerate(errors)
@@ -346,23 +341,23 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         pose = None
         if usable_count >= minimum_seed_tags and usable_count * 2 > len(local_points):
             # 先只用整板假设；若全部可用标签皆为内点且通过连续性/歧义/RMS 门限，直接跳过标签对枚举。
-            candidates, prefix_poses, prefix_lens = _evaluate_hypothesis_groups(
+            candidates, prefix_poses, prefix_lens = evaluate_hypothesis_groups(
                 [valid_indices], local_points, local_pixels, rays, usable, model, parameters,
                 solve_candidates, reuse_rays, cull_limit=cull_limit, minimum_seed_tags=minimum_seed_tags)
             if candidates:
-                pose, inliers, rms, reason = _select_frame_consensus(
+                pose, inliers, rms, reason = select_frame_consensus(
                     candidates, continuity_errors(candidates, float(time)), max_rotation_step_deg,
                     local_points, local_pixels, model, parameters)
             if (usable_count > minimum_seed_tags
                     and parameters.poster_vio.initialization.maximum_hypotheses > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < usable_count)):
-                pair_groups = _build_hypothesis_groups(valid_indices, parameters, minimum_seed_tags=minimum_seed_tags)[1:]
-                candidates, _, _ = _evaluate_hypothesis_groups(
+                pair_groups = build_hypothesis_groups(valid_indices, parameters, minimum_seed_tags=minimum_seed_tags)[1:]
+                candidates, _, _ = evaluate_hypothesis_groups(
                     pair_groups, local_points, local_pixels, rays, usable, model, parameters,
                     solve_candidates, reuse_rays, cull_limit=cull_limit, minimum_seed_tags=minimum_seed_tags,
                     prefix_poses=prefix_poses, prefix_lens=prefix_lens)
                 if candidates:
-                    pose, inliers, rms, reason = _select_frame_consensus(
+                    pose, inliers, rms, reason = select_frame_consensus(
                         candidates, continuity_errors(candidates, float(time)), max_rotation_step_deg,
                         local_points, local_pixels, model, parameters)
                 else:
@@ -397,187 +392,6 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         status='culled' if np.any(~keep) else 'clean',
         budget=decision, removed=removed, retained_observations=int(keep.sum()),
         isolated_imu_discontinuity_frames=int(resolved))
-
-
-def _mount_seed_consensus(candidates, *, max_rotation_deg: float = 25., max_translation_m: float = .05):
-    """Rank mount hypotheses by distinct exposures agreeing in SE(3) and average each cluster."""
-    rows, matrices = zip(*candidates)
-    matrices = np.stack(matrices)
-    rotations, translations = matrices[:, :3, :3], matrices[:, :3, 3]
-    # trace(R_i.T @ R_j) gives the geodesic rotation distance without a matrix log.
-    rotation_cos = (np.einsum('aij,bij->ab', rotations, rotations) - 1.) / 2.
-    distance = np.linalg.norm(translations[:, None] - translations[None, :], axis=-1)
-    neighbors = (rotation_cos >= np.cos(np.deg2rad(max_rotation_deg))) & (distance <= max_translation_m)
-    rows = np.asarray(rows)
-    votes = np.array([len(np.unique(rows[near])) for near in neighbors], dtype=int)
-    seeds = []
-    chosen_indices = []
-    for index in np.argsort(-votes, kind='stable'):
-        if any(rotation_cos[index, prev] >= np.cos(np.deg2rad(5.))
-               and distance[index, prev] <= .02 for prev in chosen_indices):
-            continue
-        chosen_indices.append(index)
-        near = np.flatnonzero(neighbors[index])
-        # Keep one best-matching candidate per exposure before averaging in SE(3).
-        by_row = {}
-        for item_idx in near:
-            row_id = int(rows[item_idx])
-            score = (1. - float(rotation_cos[index, item_idx])) + float(distance[index, item_idx])
-            if row_id not in by_row or score < by_row[row_id][0]:
-                by_row[row_id] = (score, item_idx)
-        cluster_idx = np.array([entry[1] for entry in by_row.values()], dtype=int)
-        averaged = np.eye(4, dtype=float)
-        averaged[:3, :3] = Rotation.from_matrix(rotations[cluster_idx]).mean().as_matrix()
-        averaged[:3, 3] = np.median(translations[cluster_idx], axis=0)
-        seeds.append((averaged, int(votes[index]), np.array(sorted(by_row), dtype=int)))
-        if len(seeds) == 3:
-            break
-    return seeds
-
-
-def estimate_cross_tag_extrinsic(
-        cross_observations, size_m: float, *, poster_parameters=None, maximum_rms_px: float = 5.,
-        maximum_cull_fraction: float = .15, minimum_frames: int = 5,
-        cross_sigma_px: float | None = None) -> tuple[np.ndarray, dict]:
-    """Fit a single owner-IMU mount seed using cross sightings with two poster-anchored seed poses.
-
-    Fixed pre-BA poster seed poses have centimetre-level jitter that amplifies at close gripper
-    range. We therefore validate physical rigidity via SE(3) consensus clustering across viewpoints
-    and refine with Huber-weighted KB4 reprojection under the cross-camera noise scale, leaving
-    final millimetre-level convergence to the joint factor graph.
-    """
-    count = len(cross_observations)
-    if count < minimum_frames:
-        raise ValueError(f'跨手锚点观测时刻不足（仅有 {count} 个，要求 {minimum_frames} 个）')
-
-    tag_points = base_tag_corners_m(float(size_m))
-    twist = np.concatenate((-skew_batch(tag_points), np.broadcast_to(np.eye(3), (4, 3, 3))), axis=2)
-    camera_from_owner = np.stack([ext @ np.linalg.inv(observer) @ owner
-                                  for observer, owner, ext, _, _, _, _ in cross_observations])
-    observed = np.stack([entry[4] for entry in cross_observations])
-    base_sigma = float(poster_parameters.corners.sigma_px) if poster_parameters is not None else 1.0
-    cross_scale = (1.0 if cross_sigma_px is None else float(cross_sigma_px) / max(base_sigma, 1e-12))
-    candidates, camera_groups = [], {}
-    scale = np.full((count, 4), 1.0 / max(cross_scale, 1e-12), dtype=float)
-    for row, (_, _, _, model, pixels, _, _) in enumerate(cross_observations):
-        camera_groups.setdefault(id(model), (model, []))[1].append(row)
-        if poster_parameters is not None:
-            scale[row] = (base_sigma / corner_sigma_px(pixels, model, poster_parameters)) / max(cross_scale, 1e-12)
-        try:
-            camera_tags = solve_frame_candidates(tag_points, pixels, model)
-        except ValueError:
-            continue
-        owner_from_camera = np.linalg.inv(camera_from_owner[row])
-        candidates.extend((row, owner_from_camera @ camera_tag) for _, camera_tag in camera_tags)
-    if not candidates:
-        raise ValueError('base tag 没有有效的跨手位姿 PnP 候选')
-    camera_groups = [(model, np.asarray(rows)) for model, rows in camera_groups.values()]
-
-    consensus_seeds = _mount_seed_consensus(candidates)
-    required_votes = max(minimum_frames, int(np.ceil(0.5 * count)))
-    best_votes = max((votes for _, votes, _ in consensus_seeds), default=0)
-    if best_votes < required_votes:
-        raise ValueError(f'base tag 跨手锚点位姿缺乏一致 SE(3) 共识：观测={count}，'
-                         f'最大共识={best_votes}，要求={required_votes}')
-
-    def project(mount, *, jacobian=False):
-        camera_tags = camera_from_owner @ mount
-        points = tag_points @ camera_tags[:, :3, :3].transpose(0, 2, 1) + camera_tags[:, None, :3, 3]
-        valid = np.isfinite(points).all(axis=(1, 2)) & (points[..., 2] > 1e-3).all(axis=1)
-        residuals = np.full_like(observed, 1e4)
-        jac = np.zeros((count, 4, 2, 6)) if jacobian else None
-        for model, rows in camera_groups:
-            rows = rows[valid[rows]]
-            if not len(rows):
-                continue
-            local_points = points[rows].reshape(-1, 3)
-            prediction = model.project(local_points).reshape(-1, 4, 2)
-            finite = np.isfinite(prediction).all(axis=(1, 2))
-            valid[rows[~finite]] = False
-            rows = rows[finite]
-            residuals[rows] = prediction[finite] - observed[rows]
-            if jacobian and len(rows):
-                projection = model.project_jacobian(points[rows].reshape(-1, 3)).reshape(-1, 4, 2, 3)
-                jac[rows] = projection @ camera_tags[rows, None, :3, :3] @ twist
-        return residuals, valid, jac
-
-    def refine(seed_matrix, keep):
-        seed = gtsam.Pose3(seed_matrix)
-
-        def fun(delta):
-            residuals, _, _ = project(seed.retract(delta).matrix())
-            return (residuals[keep] * scale[keep, :, None]).ravel()
-
-        def jac(delta):
-            _, _, derivatives = project(seed.retract(delta).matrix(), jacobian=True)
-            local = derivatives[keep] * scale[keep, :, None, None]
-            return local.reshape(-1, 6) @ gtsam.Pose3.ExpmapDerivative(delta)
-
-        fit = least_squares(fun, np.zeros(6), jac=jac, loss='huber', f_scale=maximum_rms_px, max_nfev=100)
-        return seed.retract(fit.x).matrix() if fit.success and np.isfinite(fit.x).all() else None
-
-    seed_rms_limit = max(40.0, 8.0 * maximum_rms_px)
-    maximum_removed = int(np.floor(count * maximum_cull_fraction + 1e-12))
-
-    def measure(mount):
-        residuals, valid, _ = project(mount)
-        raw_squared = np.sum(residuals ** 2, axis=-1)
-        whitened_squared = raw_squared * scale ** 2
-        per_obs_whitened = np.sqrt(np.mean(whitened_squared, axis=1))
-        return raw_squared, whitened_squared, valid, per_obs_whitened
-
-    best, best_rank = None, None
-    best_median_rms = float('inf')
-    min_valid = max(minimum_frames, count - maximum_removed)
-    for seed_matrix, votes, cluster_rows in consensus_seeds:
-        if votes < required_votes:
-            continue
-        cluster_mask = np.zeros(count, dtype=bool)
-        cluster_mask[cluster_rows] = True
-        seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs = measure(seed_matrix)
-        seed_med = float(np.median(seed_per_obs[seed_valid])) if int(seed_valid.sum()) >= minimum_frames else float('inf')
-        # Only run fixed-pose LM refinement when the consensus seed already projects
-        # cleanly (e.g. tight poster seeds). With noisy pre-BA seeds, fixed-pose LM
-        # would push T_imu_base_tag into empty space to absorb inter-arm seed error.
-        mount = refine(seed_matrix, cluster_mask) if seed_med <= 2. * maximum_rms_px else None
-        if mount is not None:
-            rot_drift = Rotation.from_matrix(seed_matrix[:3, :3].T @ mount[:3, :3]).magnitude()
-            trans_drift = float(np.linalg.norm(mount[:3, 3] - seed_matrix[:3, 3]))
-            raw_squared, whitened_squared, valid, per_obs_whitened = measure(mount)
-            refined_med = float(np.median(per_obs_whitened[valid])) if int(valid.sum()) >= min_valid else float('inf')
-            if not (rot_drift <= np.deg2rad(15.0) and trans_drift <= 0.03
-                    and int(valid.sum()) >= min_valid and refined_med <= seed_med + 1e-6):
-                mount = seed_matrix
-                raw_squared, whitened_squared, valid, per_obs_whitened = (
-                    seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs)
-        else:
-            mount = seed_matrix
-            raw_squared, whitened_squared, valid, per_obs_whitened = (
-                seed_raw_sq, seed_white_sq, seed_valid, seed_per_obs)
-        if int(valid.sum()) < min_valid:
-            continue
-        median_rms = float(np.median(per_obs_whitened[valid]))
-        best_median_rms = min(best_median_rms, median_rms)
-        if not np.isfinite(median_rms) or median_rms > seed_rms_limit:
-            continue
-        inliers = valid & (per_obs_whitened <= max(2. * maximum_rms_px, 2. * median_rms))
-        if int(inliers.sum()) < minimum_frames:
-            inliers = valid
-        rank = (-votes, median_rms)
-        if best_rank is None or rank < best_rank:
-            best_rank = rank
-            best = mount, dict(
-                status='fitted', prior_source='cross_observation_seed', observations=count,
-                consensus_votes=votes, retained_observations=int(inliers.sum()),
-                reprojection_rms_px=float(np.sqrt(np.mean(raw_squared[inliers]))),
-                whitened_reprojection_rms_px=float(np.sqrt(np.mean(whitened_squared[inliers]))),
-                median_whitened_rms_px=median_rms)
-    if best is None:
-        residual_detail = (f'，最佳候选等效 RMS 中位数={best_median_rms:.2f}px'
-                           if np.isfinite(best_median_rms) else '')
-        raise ValueError(f'base tag 跨手安装拟合未通过共识或种子重投影门限：观测={count}，'
-                         f'最大共识={best_votes}，允许种子中位阈值={seed_rms_limit:.1f}px{residual_detail}')
-    return best
 
 
 class InertialAlignmentLimitError(PosterInitializationQualityError):
@@ -676,7 +490,6 @@ def reject_single_tag_geometry(single_tag_mask, points, pixels, ids, raw_times, 
 
 def _fit_tail_start(times, poses, velocities, imu, gravity, gyro_bias, acc_bias, parameters, fusion):
     """Smooth training PnP poses with IMU before extrapolating the last state."""
-    import gtsam
     from gtsam.symbol_shorthand import B, V, X
 
     indices = select_keyframes(times, poses, parameters)

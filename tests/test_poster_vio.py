@@ -949,7 +949,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         seed = np.eye(4)
         seed[:3, :3] = Rotation.from_euler('xyz', [.4, -.1, .8]).as_matrix()
         gravity = np.array([0., -9.81, 0.])
-        prior = graph._board_pose_prior(seed, gravity, True)
+        prior = graph.board_pose_prior(seed, gravity, True)
 
         def cost(world_axis):
             pose = seed.copy()
@@ -3109,7 +3109,7 @@ class PosterVioNumericalParityTests(unittest.TestCase):
 
     def test_natural_evidence_parity_and_inertial_cache(self):
         from umi.reconstruction.backends.poster_vio.constraints.graph import (
-            _build_arm_inertial, _point_key, graph_indices, graph_input,
+            build_arm_inertial, _point_key, graph_indices, graph_input,
         )
         from umi.reconstruction.backends.poster_vio.models import NaturalCamera, natural_camera, track_key
         from umi.reconstruction.backends.poster_vio.observations.quality import (
@@ -3178,7 +3178,7 @@ class PosterVioNumericalParityTests(unittest.TestCase):
 
         # 3. Cached inertial subgraph produces identical _solve_once result and leaves cached Values untouched.
         from umi.reconstruction.backends.poster_vio.models import PosterVioObservation, PosterVioProblem
-        from umi.reconstruction.backends.poster_vio.constraints.graph import _board_pose_prior
+        from umi.reconstruction.backends.poster_vio.constraints.graph import board_pose_prior
 
         vio_params = load_reconstruction()
         fusion = vio_params.fusion
@@ -3206,8 +3206,8 @@ class PosterVioNumericalParityTests(unittest.TestCase):
         )
         prob = PosterVioProblem(('left',), (obs,))
         gnodes = {'left': graph_indices(arm_in)}
-        bprior = _board_pose_prior(np.eye(4), arm_in.gravity_m_s2, False)
-        cache = {'left': _build_arm_inertial(graph_input(arm_in, gnodes['left']), InertialGraphKeys(0))}
+        bprior = board_pose_prior(np.eye(4), arm_in.gravity_m_s2, False)
+        cache = {'left': build_arm_inertial(graph_input(arm_in, gnodes['left']), InertialGraphKeys(0))}
         before_pose0 = cache['left'][1].atPose3(InertialGraphKeys(0).pose(0)).matrix().copy()
         res_uncached, _, _, _ = _solve_once(prob, (arm_in,), np.eye(4), board_prior=bprior, graph_nodes=gnodes)
         res_cached, _, _, _ = _solve_once(prob, (arm_in,), np.eye(4), board_prior=bprior, graph_nodes=gnodes,

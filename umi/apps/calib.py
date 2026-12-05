@@ -7,7 +7,6 @@ import math
 import multiprocessing
 import os
 import sys
-import types
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -20,7 +19,7 @@ from umi.config import operational_settings as settings
 from umi.infra.terminal import grouped_help
 
 
-def main(argv: list[str] | None = None, *, prepare_environment: bool = False) -> int:
+def main(argv: list[str] | None = None, *, prepare_environment: bool = False, parallel: bool = True) -> int:
     """Parse arguments and call each command's owning module explicitly."""
     parser = build_parser()
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -61,7 +60,7 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False) ->
     if args.cmd == 'run':
         if run_request is not None:
             return workflow.run(run_request)
-        return _run_batch_calibration(args, run_targets)
+        return _run_batch_calibration(args, run_targets, parallel=parallel)
     if args.cmd == "verify":
         return workflow.verify(inputs.parse_verify_args(args))
     if args.cmd == "recheck":
@@ -174,7 +173,7 @@ def _paired_lens_workers(requested: int | None) -> int:
     return max(1, min(budget, max(4, available // 2)))
 
 
-def _run_batch_calibration(args: argparse.Namespace, targets: list[Path]) -> int:
+def _run_batch_calibration(args: argparse.Namespace, targets: list[Path], *, parallel: bool = True) -> int:
     """Orchestrate multi-lens / multi-camera calibration with paired joint cross-lens acceptance."""
     front_targets = [target for target in targets if target.name == 'front']
     rear_targets = [target for target in targets if target.name == 'rear']
@@ -191,10 +190,7 @@ def _run_batch_calibration(args: argparse.Namespace, targets: list[Path]) -> int
 
     if paired_sessions and not args.dry_run:
         per_lens_workers = _paired_lens_workers(getattr(args, 'workers', None))
-        use_processes = (
-            isinstance(workflow.run, types.FunctionType)
-            and getattr(workflow.run, '__module__', '') == 'umi.calibration.workflow'
-        )
+        use_processes = parallel
         front_cores, rear_cores = _split_paired_cores(getattr(args, 'cores', None)) if use_processes else (None, None)
         for front_target in front_targets:
             session = front_target.expanduser().resolve().parent

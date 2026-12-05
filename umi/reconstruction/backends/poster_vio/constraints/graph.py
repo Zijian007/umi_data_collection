@@ -1,10 +1,10 @@
 """在冻结节点网格上构筑并优化单次联合 GTSAM 因子图。
 
 算法主线：
-1. `_JointGraph.build()`：固定或半自由（倾角释放）挂载共享海报板位姿先验（`_board_pose_prior()`），
+1. `JointGraph.build()`：固定或半自由（倾角释放）挂载共享海报板位姿先验（`board_pose_prior()`），
    按手调用 `_add_arm()` 加入预积分 IMU 链、海报角点、深度屏障、可选前图、留出先验与自然点因子，
    最后由 `base_tag.add_graph()` 连接跨手刚性基座标签。
-2. 稀疏消元顺序（`_lm_parameters()`）：使用 GTSAM 内置 `METIS` 嵌套剖分，
+2. 稀疏消元顺序（`lm_parameters()`）：使用 GTSAM 内置 `METIS` 嵌套剖分，
    自动在双手惯性链、自然点与跨手 `base_tag` 约束间最小化 Cholesky 填充。
 """
 
@@ -21,8 +21,7 @@ from scipy.spatial.transform import Rotation
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.observations.selection import select_keyframes
-from umi.reconstruction.backends.poster_vio.models import SolverProgress
-from umi.reconstruction.backends.poster_vio.models import natural_camera
+from umi.reconstruction.backends.poster_vio.models import ArmSolveInput, SolverProgress, natural_camera
 from umi.reconstruction.estimation import poster_factors as factors
 from umi.reconstruction.estimation.inertial import InertialGraphKeys, build_inertial_graph
 
@@ -59,21 +58,21 @@ def _add_holdout_pose_priors(graph, keys, item):
 
 
 @dataclass
-class _JointGraph:
+class JointGraph:
     """海报位姿（规范固定）+ 各手惯性链、标签因子、深度屏障、留出先验、自然点与基座标签。"""
 
-    graph: Any
-    values: Any
+    graph: gtsam.NonlinearFactorGraph
+    values: gtsam.Values
     board_key: int
     keys_by_arm: dict[str, InertialGraphKeys]
-    arms: tuple  # graph-node views of the arms
-    base_tag_keys: dict
-    base_records: Any
+    arms: tuple[ArmSolveInput, ...]  # graph-node views of the arms
+    base_tag_keys: dict[str, int]
+    base_records: list[dict[str, Any]]
     clock_offsets: dict[str, float]
 
     @classmethod
     def build(cls, request, arms, board_seed, graph_nodes, board_prior,
-              *, inertial_cache: dict[str, tuple] | None = None) -> '_JointGraph':
+              *, inertial_cache: dict[str, tuple[gtsam.NonlinearFactorGraph, gtsam.Values]] | None = None) -> 'JointGraph':
         graph, values = gtsam.NonlinearFactorGraph(), gtsam.Values()
         board_key = _BOARD_KEY
         board_pose = gtsam.Pose3(board_seed)
@@ -91,7 +90,7 @@ class _JointGraph:
                    dict(request.clock_offsets_s))
 
 
-def _build_arm_inertial(item, keys: InertialGraphKeys):
+def build_arm_inertial(item: ArmSolveInput, keys: InertialGraphKeys) -> tuple[gtsam.NonlinearFactorGraph, gtsam.Values]:
     """为冻结图节点网格构造单手惯性因子图与初始 Values，供跨剔除轮复用。"""
     positions = item.seed_poses[:, :3, 3]
     velocities = (np.gradient(positions, item.times_s, axis=0)
@@ -109,7 +108,7 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
     if inertial_cache is not None and item.arm in inertial_cache:
         arm_graph, arm_values = inertial_cache[item.arm]
     else:
-        arm_graph, arm_values = _build_arm_inertial(item, keys)
+        arm_graph, arm_values = build_arm_inertial(item, keys)
     graph.push_back(arm_graph)
     values.insert(arm_values)
     # Quiet IMU measurements also occur during constant-velocity motion.
@@ -157,7 +156,7 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
                 sigma_per_radius_px=poster.corners.sigma_per_radius_px)
 
 
-def _lm_parameters(joint: _JointGraph, *, warm, initial_lambda, maximum_iterations):
+def lm_parameters(joint: JointGraph, *, warm: gtsam.Values | None, initial_lambda: float | None, maximum_iterations: int | None) -> gtsam.LevenbergMarquardtParams:
     """LM 设置、热启动初值（就地写入 values）与保持稀疏的消元顺序。"""
     values = joint.values
     solver = gtsam.LevenbergMarquardtParams()
@@ -179,7 +178,7 @@ def _lm_parameters(joint: _JointGraph, *, warm, initial_lambda, maximum_iteratio
     return solver
 
 
-def _optimize(graph, values, solver, progress: SolverProgress | None):
+def optimize_graph(graph: gtsam.NonlinearFactorGraph, values: gtsam.Values, solver: gtsam.LevenbergMarquardtParams, progress: SolverProgress | None):
     if progress is not None:
         started = time.monotonic()
 
@@ -192,7 +191,7 @@ def _optimize(graph, values, solver, progress: SolverProgress | None):
     return optimizer.optimize(), optimizer
 
 
-def _board_pose_prior(board_seed, gravity, refine_tilt):
+def board_pose_prior(board_seed: np.ndarray, gravity: np.ndarray, refine_tilt: bool):
     pose = gtsam.Pose3(board_seed)
     if not refine_tilt:
         return gtsam.NonlinearEqualityPose3(_BOARD_KEY, pose)

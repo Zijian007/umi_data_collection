@@ -15,16 +15,16 @@ from numpy.typing import NDArray
 from umi.config import reconstruction
 from umi.perception.gripper import sampling
 from umi.perception.gripper.detection import (
-    _SQUARE,
     FrameDetection,
     FrameDetector,
     MarkerDetector,
-    _normalize,
-    _reads_code,
-    _rectify,
-    _refine_border,
-    _tag_grids,
+    UNIT_SQUARE,
+    normalize_corners,
+    reads_tag_code,
     reconcile_detections,
+    rectify_quad,
+    refine_tag_border,
+    tag_grids,
 )
 from umi.perception.gripper.sampling import DetectionProgress, ProgressCallback, SampledDetectionCache
 
@@ -265,20 +265,20 @@ class _Tracker:
         self.previous = np.float32(anchors).copy()
         self.grids = []
         self.templates = []
-        for cells in _tag_grids():
+        for cells in tag_grids():
             marker = np.repeat(np.repeat(cells, 12, axis=0), 12, axis=1)
             self.grids.append(cells > 0)
             margin = np.pad(marker, 6, constant_values=180)
-            self.templates.append(_normalize(cv2.GaussianBlur(margin, (0, 0), 0.9)))
+            self.templates.append(normalize_corners(cv2.GaussianBlur(margin, (0, 0), 0.9)))
 
     def observe(self, gray):
         verified = np.full((2, 4, 2), np.nan, np.float32)
         for tag, previous in enumerate(self.previous):
-            patch, transform = _rectify(gray, previous)
+            patch, transform = rectify_quad(gray, previous)
             try:
                 correlation, warp = cv2.findTransformECC(
                     self.templates[tag],
-                    _normalize(patch),
+                    normalize_corners(patch),
                     np.eye(3, dtype=np.float32),
                     cv2.MOTION_HOMOGRAPHY,
                     (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 25, 1e-4),
@@ -287,7 +287,7 @@ class _Tracker:
                 )
             except cv2.error:
                 continue  # Singular alignment or no convergence on this exposure.
-            corners = cv2.perspectiveTransform(_SQUARE[None], transform @ warp)[0]
+            corners = cv2.perspectiveTransform(UNIT_SQUARE[None], transform @ warp)[0]
             if (
                 not np.isfinite(correlation)
                 or correlation < 0.5
@@ -301,8 +301,8 @@ class _Tracker:
             # An alignment is a search seed. Only a fresh read of all 36 cells
             # on raw pixels can supply a measurement.
             self.previous[tag] = corners
-            patch, _ = _rectify(gray, corners)
-            if _reads_code(patch, self.grids[tag], local_contrast=True):
+            patch, _ = rectify_quad(gray, corners)
+            if reads_tag_code(patch, self.grids[tag], local_contrast=True):
                 verified[tag] = corners
         return verified
 
@@ -326,11 +326,11 @@ class _DirectDetector:
             inner_black_border=True,
         )
         self.contrast = cv2.createCLAHE(3, (10, 4))
-        self.grids = tuple(cells > 0 for cells in _tag_grids())
+        self.grids = tuple(cells > 0 for cells in tag_grids())
 
     def _valid(self, gray, corners):
         return np.isfinite(self.measure(corners)[0]) and all(
-            _reads_code(_rectify(gray, c - self.origin)[0], grid, local_contrast=True)
+            reads_tag_code(rectify_quad(gray, c - self.origin)[0], grid, local_contrast=True)
             for c, grid in zip(corners, self.grids)
         )
 
@@ -350,7 +350,7 @@ class _DirectDetector:
                 continue
             if not np.isfinite(geometric).all() and np.isfinite(self.measure(seed)[0]):
                 geometric = seed
-            fitted = np.asarray([_refine_border(edge_image, c) for c in seed - self.origin]) + self.origin
+            fitted = np.asarray([refine_tag_border(edge_image, c) for c in seed - self.origin]) + self.origin
             if self._valid(gray, fitted):
                 accepted.append((fitted, method))
             elif self._valid(gray, seed):
@@ -467,7 +467,7 @@ def _reanchor_tracker(
             and cv2.isContourConvex(local)
             and not np.any(local < 0)
             and not np.any(local >= [gray.shape[1], gray.shape[0]])
-            and _reads_code(_rectify(gray, local)[0], tracker.grids[tag], local_contrast=True)
+            and reads_tag_code(rectify_quad(gray, local)[0], tracker.grids[tag], local_contrast=True)
         ):
             tracker.previous[tag] = local
 
@@ -536,7 +536,7 @@ def _measure_gap(observations: _VerifiedObservations, exposures: _ReadExposures,
             if forward_pass.direct_method != 'missing':
                 result[j], methods[j] = direct, forward_pass.direct_method
             elif tracked_ok and all(
-                _reads_code(_rectify(gray, c - origin)[0], grid, local_contrast=True)
+                reads_tag_code(rectify_quad(gray, c - origin)[0], grid, local_contrast=True)
                 for c, grid in zip(tracked, forward.grids)
             ):
                 result[j], methods[j] = tracked, 'template'

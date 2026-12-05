@@ -1708,7 +1708,7 @@ class PrecheckCliTests(unittest.TestCase):
                     patch.object(devices, 'install', side_effect=fake_install), \
                     patch.object(calib_cli, '_needs_deferred_base_tag', side_effect=fake_deferred), \
                     patch.object(calib_cli, '_run_base_tag_calibration', side_effect=fake_base_tag):
-                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'])
+                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'], parallel=False)
             self.assertEqual(code, 0)
             self.assertEqual(set(calls[:2]), {('run', 'CAM1', 'front', True), ('run', 'CAM1', 'rear', True)})
             self.assertEqual(set(calls[2:4]), {('run', 'CAM2', 'front', True), ('run', 'CAM2', 'rear', True)})
@@ -1734,7 +1734,7 @@ class PrecheckCliTests(unittest.TestCase):
                     patch.object(calibration_workflow, 'evaluate_pair', side_effect=fail_cam1_pair), \
                     patch.object(devices, 'install', side_effect=fake_install), \
                     patch.object(calib_cli, '_needs_deferred_base_tag', return_value=None):
-                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'])
+                code = calib_cli.main(['run', str(cam1), str(cam2), '--install'], parallel=False)
             self.assertEqual(code, 1)
             self.assertEqual(set(calls[:2]), {('run', 'CAM1', 'front', True), ('run', 'CAM1', 'rear', True)})
             self.assertEqual(set(calls[2:4]), {('run', 'CAM2', 'front', True), ('run', 'CAM2', 'rear', True)})
@@ -1754,7 +1754,7 @@ class PrecheckCliTests(unittest.TestCase):
 
             with patch.object(calibration_workflow, 'run', side_effect=fail_cam1_front), \
                     patch.object(calibration_workflow, 'evaluate_pair', side_effect=fake_pair) as pair_mock:
-                code = calib_cli.main(['run', str(cam1)])
+                code = calib_cli.main(['run', str(cam1)], parallel=False)
             self.assertEqual(code, 1)
             self.assertEqual(set(calls), {('CAM1', 'front'), ('CAM1', 'rear')})
             pair_mock.assert_not_called()
