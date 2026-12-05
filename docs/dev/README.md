@@ -57,7 +57,7 @@
 
 - 位姿几何、时钟换算和录制规格等公共约定放 `core/`。通用文件读写在 `infra/files.py`，TUM 轨迹读写在 `store/tum.py`。
 - 设备或标定文件的读写放 `devices/`。提取图像和音频观测放 `perception/`，求解与验收数值放 `estimation/`。
-- 场景参数按录制、共享、后端和测量分组。估计器接收 `umi/config/parameter_models.py` 中按用途定义的类型，例如 `PosterVioParameters`。算法无需读取 YAML 或逐字段查找配置。
+- 场景重建默认参数按 `config/algorithms/reconstruction/common.yaml` 与各后端独立配置分组（`schema_version: 5`）。估计器接收 `umi/config/parameter_models.py` 中按用途定义的类型，例如 `PosterVioParameters`。算法无需读取 YAML 或逐字段查找配置。
 - 场景编排和发布放 `scene/`，标定编排放 `calibration/`，后端专用求解放 `reconstruction/backends/`；命令行参数与输出格式放 `apps/`。
 - 跨层引用前先看 `lint-imports` 是否通过；需要反向依赖时，通常说明该代码应下移一层。
 
@@ -91,11 +91,11 @@
 
 ```bash
 ./test.sh        # 一键测试：主单元测试 (unittest，含宽度映射) + 前端测试 (node)
-./test.sh --all  # 包含 CLI check 运行时检查与 KB4 C++ 数值回归
+./test.sh --all  # 包含 CLI check 运行时检查、KB4 C++ 数值回归与架构分层检查
 ./test.sh --quick  # 快速内循环：数值、schema、时序与缓存契约测试
-./test.sh --unit test_segment test_calibration  # 运行两个主题模块
-./test.sh --unit test_segment.RearAssetsTests test_calibration.InventoryTests
-./test.sh --unit test_configuration.ConfigTests.test_yaml_rejects_duplicate_keys_at_any_level
+./test.sh --unit test_local_orb test_devices_and_versions  # 运行两个主题模块
+./test.sh --unit test_local_orb.RearCalibrationTests test_devices_and_versions.InventoryTests
+./test.sh --unit test_operational_settings.ConfigTests.test_yaml_rejects_duplicate_keys_at_any_level
 ```
 
 全量和快速档按主题模块并行执行，默认最多 8 个 Python worker。可用
@@ -104,14 +104,14 @@
 也可分项执行各环境原生命令：
 
 ```bash
-.deps/calib_env/bin/python -m unittest discover -s tests -q
+PYTHONPATH=. .deps/calib_env/bin/python -m unittest discover -s tests -q
 node --test tests/js/viewer.test.mjs
 ./test.sh --checks
 ```
 
 Node 只用于查看器前端测试，运行查看器不需要 Node。Python 测试覆盖输入、标定验收、流程、复用、重建协议、产物布局与查看器；涉及求解器和 SLAM 的单元测试使用替代引擎。真实录像端到端回归和独立误差评估需另外记录输入、设备标定、版本及结果。
 
-`--quick` 从主题模块中选跑数值、配置、时序和接口契约类。`--unit` 默认运行全部 Python 测试，也可按 `test_模块`、`test_模块.测试类` 或 `test_模块.测试类.方法` 选跑。
+`--quick` 从主题模块中选跑数值、配置、时序和接口契约类。`--unit` 默认运行全部 Python 测试，也可按 `test_模块`、`tests.子包.test_模块` 或追加 `.测试类[.方法]` 选跑。
 
 仓库的轻量 CI 位于 `.github/workflows/quality.yml`：使用 Python、Ruff 和 import-linter 检查源码语法、代码规范与依赖分层，不依赖 GTSAM、OpenCV、SLAM 或真实录像。完整算法回归仍使用本机 `.deps` 环境执行 `./test.sh --quick`、`./test.sh --unit` 和必要的 `./test.sh --all`。
 

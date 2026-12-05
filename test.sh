@@ -3,7 +3,7 @@
 # 常用用法:
 #   ./test.sh --help                     # 查看完整参数帮助
 #   ./test.sh --all                      # 全量运行（单元 + JS + CLI 自检 + KB4 C++ + 架构检查）
-#   UMI_TEST_JOBS=1 ./test.sh --unit test_calibration.InventoryTests
+#   UMI_TEST_JOBS=1 ./test.sh --unit test_devices_and_versions.InventoryTests
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

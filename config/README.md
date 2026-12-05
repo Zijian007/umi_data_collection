@@ -137,4 +137,4 @@ processing:
 
 ## 配置维护与实现位置
 
-新增参数须放在实际消费它的流程节点并附完整单位/取值/调参注释。算法参数模型与校验分别定义于 [`umi/config/parameter_models.py`](../umi/config/parameter_models.py) 与 [`umi/config/reconstruction.py`](../umi/config/reconstruction.py)，统一加载与指纹快照由 [`umi/config/loader.py`](../umi/config/loader.py) 与 [`umi/scene/collection/resolve.py`](../umi/scene/collection/resolve.py) 负责。运行解释器优先读取 `UMI_PY` / `UMI_PY_TOOLS`。
+新增参数须放在实际消费它的流程节点并附完整单位/取值/调参注释。算法参数模型与校验分别定义于 [`umi/config/parameter_models.py`](../umi/config/parameter_models.py) 与 [`umi/config/reconstruction.py`](../umi/config/reconstruction.py)，统一加载与指纹快照由 [`umi/config/loader.py`](../umi/config/loader.py) 与 [`umi/scene/collection/resolve.py`](../umi/scene/collection/resolve.py) 负责。运行解释器优先读取 `UMI_PY`。

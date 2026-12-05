@@ -6,16 +6,16 @@
 
 三套任务后端位于 [`../backends/`](../backends/)，彼此独立且禁止互相导入（由 `.importlinter` 的 `backends_independent` 契约强制检查），均通过单向依赖调用本层组件：
 
-- [`poster_vio`](../backends/poster_vio/README.md) 使用 `inertial.py`、`conditional_inertial.py`、`metric_initialization.py`、`poster_factors.py`、`constraint_quality.py`；
-- [`poster_independent`](../backends/poster_independent/README.md)（经 `local_orb/`）使用 `fusion/`、`inertial.py`、`conditional_inertial.py`、`poster_factors.py`、`map_information.py`、`so3.py`；
-- [`scene_map`](../backends/scene_map/README.md)（与 `orb_mapping.py`）使用 `fixed_map/`、`inertial.py`、`poster_factors.py`、`constraint_quality.py`。
+- [`poster_vio`](../backends/poster_vio/README.md) 使用 `inertial.py`、`conditional_inertial.py`、`metric_initialization.py`、`poster_factors.py`、`constraint_quality.py`、`base_tag.py`；
+- [`poster_independent`](../backends/poster_independent/README.md)（经 `local_orb/`）使用 `fusion/`、`inertial.py`、`conditional_inertial.py`、`poster_factors.py`、`map_information.py`（SO(3) 原语位于 `umi/core/geometry.py`）；
+- [`scene_map`](../backends/scene_map/README.md)（与 `orb_mapping.py`）使用 `fixed_map/`、`inertial.py`、`poster_factors.py`、`constraint_quality.py`、`base_tag.py`。
 
 ## 模块地图
 
 ```text
 umi/reconstruction/estimation/
 ├── models.py                  公共数值模型（时间轴与请求元数据）
-├── so3.py                     SO(3) 对数与右雅可比逆
+├── base_tag.py                跨后端与标定共享的基座标签凸多边形校验、前向视场与双层筛选原语
 ├── inertial.py                IMU 静止零偏初值、分段预积分与 GTSAM 惯性因子链
 ├── conditional_inertial.py    固定关键帧端点间的条件惯性恢复（局部 ImuFactor + 随机游走）
 ├── metric_initialization.py   已知米制位姿的陀螺/重力/零偏拟合（含 Huber-IRLS 鲁棒分支）
