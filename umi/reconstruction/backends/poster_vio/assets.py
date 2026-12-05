@@ -13,7 +13,7 @@ import numpy as np
 
 from umi.config import operational_settings as settings
 from umi.core.frame import CROP, SRC_H, SRC_W
-from umi.infra.execution import daemon_map
+from umi.infra.execution import available_cpu_count, daemon_map
 from umi.infra.files import write_json
 from umi.infra.provenance import file_hash
 from umi.perception.poster import detection
@@ -75,17 +75,17 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
     if query_times.ndim != 1 or not len(query_times) or not np.all(np.diff(query_times) > 0):
         raise ValueError(f'{arm} 夹爪测距查询时间轴无效，无法构造工作镜头双指遮罩')
     gripper_tags = inputs.parameters.gripper_tags
-    sample_cache = SampledDetectionCache(
+    sample_cache = SampledDetectionCache.open(
         inputs.videos[arm], cache_root, inputs.recording_hashes[arm], query_times, None,
         roi_px=tuple(gripper_tags.roi_px),
         full_search_interval=gripper_tags.full_search_interval_frames,
         candidate_limit=gripper_tags.candidate_limit,
         recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
         recovery_batch_size=gripper_tags.recovery_batch_size,
+        require_cached=True,
     )
-    if not (sample_cache.directory / 'quick.json').is_file():
+    if sample_cache is None:
         return {}
-    sample_cache.load()
     corners = sample_cache.corners
 
     valid_tags = np.isfinite(corners).all(axis=(2, 3))
@@ -181,8 +181,8 @@ def track_cameras(video, cameras, *, masks=None, **options):
     import av
 
     masks = masks or {}
-    cameras = tuple(replace(item, feature_mask=_read_feature_mask(masks[item.camera]))
-                    if item.camera in masks else item for item in cameras)
+    cameras = tuple(replace(camera_input, feature_mask=_read_feature_mask(masks[camera_input.camera]))
+                    if camera_input.camera in masks else camera_input for camera_input in cameras)
 
     @contextmanager
     def read_frames(selected):
@@ -220,8 +220,7 @@ def clock_offsets(inputs: VioTaskInput, arms: tuple[str, ...]) -> dict[str, floa
 
 
 def _base_tag_workers(arm_count: int) -> int:
-    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
-    return max(1, min(12, available // max(1, 2 * arm_count)))
+    return max(1, min(12, available_cpu_count() // max(1, 2 * arm_count)))
 
 
 def detect_base_tags(inputs: VioTaskInput, arms: tuple[str, ...], board, base_tag_specs: dict):
@@ -293,37 +292,37 @@ def freeze_inputs(inputs, request, solve_inputs, board, diagnostics, shared_grav
 def write_numerical_inputs(inputs: VioTaskInput, solve_inputs) -> dict:
     """把每手冻结的数值输入写成 numerical_inputs.npz，返回各手输入文件的内容哈希。"""
     assets = {}
-    for item in solve_inputs:
-        directory = inputs.directory / 'poster_vio' / item.arm
-        arrays = dict(times_s=item.times_s, imu=item.imu, seed_poses=item.seed_poses,
-                      T_cam_imu=item.T_cam_imu, board_points_m=item.board_points_m, pixels=item.pixels,
-                      tag_indices=item.tag_indices, gravity_m_s2=item.gravity_m_s2,
-                      initial_acc_bias=item.initial_acc_bias, seed_velocities=item.seed_velocities,
-                      initial_gyro_bias=item.initial_gyro_bias, tag_holdout_mask=item.tag_holdout_mask,
-                      tag_initialization_mask=item.tag_initialization_mask, single_tag_factor_mask=item.single_tag_factor_mask,
-                      base_tag_indices=item.base_tag_indices,
-                      base_tag_present=np.array(item.T_imu_base_tag is not None),
-                      base_tag_prior_source=np.array(item.base_tag_prior_source),
-                      T_imu_base_tag=item.T_imu_base_tag if item.T_imu_base_tag is not None else np.eye(4))
-        observation = item.observation
+    for arm_input in solve_inputs:
+        directory = inputs.directory / 'poster_vio' / arm_input.arm
+        arrays = dict(times_s=arm_input.times_s, imu=arm_input.imu, seed_poses=arm_input.seed_poses,
+                      T_cam_imu=arm_input.T_cam_imu, board_points_m=arm_input.board_points_m, pixels=arm_input.pixels,
+                      tag_indices=arm_input.tag_indices, gravity_m_s2=arm_input.gravity_m_s2,
+                      initial_acc_bias=arm_input.initial_acc_bias, seed_velocities=arm_input.seed_velocities,
+                      initial_gyro_bias=arm_input.initial_gyro_bias, tag_holdout_mask=arm_input.tag_holdout_mask,
+                      tag_initialization_mask=arm_input.tag_initialization_mask, single_tag_factor_mask=arm_input.single_tag_factor_mask,
+                      base_tag_indices=arm_input.base_tag_indices,
+                      base_tag_present=np.array(arm_input.T_imu_base_tag is not None),
+                      base_tag_prior_source=np.array(arm_input.base_tag_prior_source),
+                      T_imu_base_tag=arm_input.T_imu_base_tag if arm_input.T_imu_base_tag is not None else np.eye(4))
+        observation = arm_input.observation
         arrays.update(base_tag_times_s=observation.base_tag_times_s,
                       base_tag_ids=observation.base_tag_ids,
                       base_tag_target_arms=np.asarray(observation.base_tag_target_arms, dtype='U5'),
                       base_tag_corners_px=observation.base_tag_corners_px)
         for lens in ('front', 'rear'):
-            calibration = natural_camera(item, lens)
+            calibration = natural_camera(arm_input, lens)
             arrays[f'natural_{lens}_T_cam_imu'] = calibration.T_cam_imu
             arrays[f'natural_{lens}_intrinsics'] = np.array([
                 getattr(calibration.model, name) for name in ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4')])
-        for track in item.natural_tracks:
+        for track in arm_input.natural_tracks:
             for key in ('node_indices', 'pixels', 'initial_point_m'):
                 arrays[f'track_{track["camera"]}_{track["track_id"]}_{key}'] = track[key]
             arrays[f'track_{track["camera"]}_{track["track_id"]}_revisit_count'] = track.get('revisit_count', 0)
             arrays[f'track_{track["camera"]}_{track["track_id"]}_holdout_mask'] = track.get(
                 'holdout_mask', np.zeros(len(track['pixels']), dtype=bool))
         np.savez_compressed(directory / 'numerical_inputs.npz', **arrays)
-        assets[item.arm] = {name: file_hash(directory / name)
+        assets[arm_input.arm] = {name: file_hash(directory / name)
                             for name in ('observations.npz', 'numerical_inputs.npz')}
         if (directory / 'base_tag_observations.npz').is_file():
-            assets[item.arm]['base_tag_observations.npz'] = file_hash(directory / 'base_tag_observations.npz')
+            assets[arm_input.arm]['base_tag_observations.npz'] = file_hash(directory / 'base_tag_observations.npz')
     return assets

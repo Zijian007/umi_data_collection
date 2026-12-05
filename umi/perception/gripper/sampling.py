@@ -48,11 +48,11 @@ class NearestFrames:
         self.tolerance_s = .5 / FPS_SRC + 1e-6
 
     @property
-    def done(self) -> bool:
+    def is_done(self) -> bool:
         return self.cursor == len(self.ordered)
 
     def feed(self, frame) -> Iterator[tuple[int, float, object | None]]:
-        if self.done:
+        if self.is_done:
             return
         if frame.pts is None or frame.time_base is None:
             raise ValueError('夹爪标签检测原片缺少帧时间戳')
@@ -61,7 +61,7 @@ class NearestFrames:
             raise ValueError('夹爪标签检测原片时间无效或非递增')
         if self.first_time is None:
             self.first_time = timestamp
-        while not self.done and self.query_times_s[self.ordered[self.cursor]] <= timestamp:
+        while not self.is_done and self.query_times_s[self.ordered[self.cursor]] <= timestamp:
             index = int(self.ordered[self.cursor])
             query = self.query_times_s[index]
             nearest, native_time = frame, timestamp
@@ -71,13 +71,13 @@ class NearestFrames:
                 nearest, native_time = None, float('nan')
             yield index, native_time, nearest
             self.cursor += 1
-        if self.done:
+        if self.is_done:
             self.previous_frame = None
         else:
             self.previous_frame, self.previous_time = frame, timestamp
 
     def finish(self) -> Iterator[tuple[int, float, object | None]]:
-        while not self.done:
+        while not self.is_done:
             index = int(self.ordered[self.cursor])
             query = self.query_times_s[index]
             if (self.previous_time is not None and query <= self.previous_time + 1e-8
@@ -105,7 +105,7 @@ def sampled_frames(video: Path, query_times_s: np.ndarray,
             container.seek(int(seek_time_s / stream.time_base), stream=stream, backward=True)
         for frame in container.decode(stream):
             yield from selection.feed(frame)
-            if selection.done:
+            if selection.is_done:
                 return
         yield from selection.finish()
 
@@ -161,7 +161,7 @@ class SampledDetectionCache:
                  recovery_batch_size: int | None = None,
                  on_progress: Callable[[ScanProgress], None] | None = None):
 
-        self.video, self.progress, self.on_progress = video, progress, on_progress
+        self.video, self.cache, self.progress, self.on_progress = video, cache, progress, on_progress
         self.roi_px = default_tag_roi() if roi_px is None else validate_roi(roi_px)
         self.full_search_interval = full_search_interval
         self.candidate_limit = candidate_limit
@@ -189,6 +189,21 @@ class SampledDetectionCache:
         self.attempted = self.blocked.copy()
         self.hashes: dict[str, str] = {}
 
+    @classmethod
+    def open(cls, video: Path, cache: Path, recording_sha256: str,
+             query_times_s: np.ndarray, progress: ProgressCallback | None, *,
+             decoder: VideoDecode | None = None,
+             quick_source: SampledDetectionCache | None = None,
+             quick_source_times_s: np.ndarray | None = None,
+             require_cached: bool = False,
+             **kwargs) -> SampledDetectionCache | None:
+        """Create and load a sampled detection cache so callers never read an unloaded instance."""
+        instance = cls(video, cache, recording_sha256, query_times_s, progress, **kwargs)
+        if require_cached and not (instance.directory / 'quick.json').is_file():
+            return None
+        instance.load(decoder=decoder, quick_source=quick_source, quick_source_times_s=quick_source_times_s)
+        return instance
+
     def _read(self, stage: str) -> dict | None:
         saved = read_npz_cache(self.directory / f'{stage}.npz', self.directory / f'{stage}.json', self.inputs,
                                mismatch='标签角点缓存身份或哈希变化')
@@ -205,25 +220,35 @@ class SampledDetectionCache:
         self._save('quick', native_times_s=self.native_times_s, corners_px=self.quick_corners, blocked=self.blocked)
 
     def load(self, *, decoder: VideoDecode | None = None,
-             quick_source: SampledDetectionCache | None = None) -> None:
+             quick_source: SampledDetectionCache | None = None,
+             quick_source_times_s: np.ndarray | None = None) -> None:
         saved = self._read('quick')
         if saved is not None:
             self.native_times_s, self.quick_corners, self.blocked = (
                 saved['native_times_s'], saved['corners_px'], saved['blocked'])
             cached_scan = '复用快速检测'
-        elif quick_source is not None:
+        elif quick_source is not None or quick_source_times_s is not None:
+            source = quick_source or SampledDetectionCache.open(
+                self.video, self.cache, self.inputs['recording_sha256'],
+                quick_source_times_s, None,
+                roi_px=self.roi_px,
+                full_search_interval=self.full_search_interval,
+                candidate_limit=self.candidate_limit,
+                recovery_candidate_limit=self.recovery_candidate_limit,
+                recovery_batch_size=self.recovery_batch_size,
+            )
             # The full and clipped queries address the same original exposures.
             # Keep recovery scoped to the clipped job so its ROI and budget are unchanged.
-            start = int(np.searchsorted(quick_source.query_times_s, self.query_times_s[0]))
+            start = int(np.searchsorted(source.query_times_s, self.query_times_s[0]))
             window = slice(start, start + len(self.query_times_s))
-            if (dict(quick_source.inputs, query_times_s=self.inputs['query_times_s']) != self.inputs
-                    or not np.array_equal(quick_source.query_times_s[window], self.query_times_s)):
+            if (dict(source.inputs, query_times_s=self.inputs['query_times_s']) != self.inputs
+                    or not np.array_equal(source.query_times_s[window], self.query_times_s)):
                 raise ValueError('裁剪测距帧与原片检测缓存不一致')
-            if 'quick' not in quick_source.hashes:
-                quick_source.load()
-            self.native_times_s = quick_source.native_times_s[window].copy()
-            self.quick_corners = quick_source.quick_corners[window].copy()
-            self.blocked = quick_source.blocked[window].copy()
+            if 'quick' not in source.hashes:
+                source.load()
+            self.native_times_s = source.native_times_s[window].copy()
+            self.quick_corners = source.quick_corners[window].copy()
+            self.blocked = source.blocked[window].copy()
             self._save_quick()
             cached_scan = '复用原片快速检测'
         else:

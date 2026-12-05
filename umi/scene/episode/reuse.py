@@ -11,7 +11,7 @@ from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml
 from umi.scene.collection.resolve import SceneOverrides, configuration_identity, scene_definition
 from umi.scene.maps.epochs import map_epoch_identity
-from umi.scene.task.publish import PublicationInputs
+from umi.scene.episode.publish import PublicationInputs
 from umi.store import layout, retention, runs
 from umi.store.task_results import (
     SCENE_RESULT_VERSION,
@@ -26,8 +26,8 @@ from umi.store.task_results import scene_map_identity
 
 if TYPE_CHECKING:
     from umi.scene.models import Episode, EpisodeRunResult
-    from umi.scene.task.inputs.prepare import ResolvedInputs
-    from umi.scene.task.routing import SelectedCandidate
+    from umi.scene.episode.inputs.prepare import ResolvedInputs
+    from umi.scene.episode.routing import SelectedCandidate
 
 RESULT_IDENTITY_VERSION = 11
 
@@ -74,7 +74,7 @@ def map_input_fields(episode, map_manifest, *, auto_map_attempted=False, request
 
 
 def episode_inputs(episode, cameras, map_manifest) -> dict:
-    from umi.perception.poster.layout import load as load_tag_board
+    from umi.perception.poster.layout import load as load_poster_layout
 
     tag_distance_assets = {arm: dict(sha256=camera.asset_hashes['tag_distance'])
                  for arm, camera in cameras.items() if camera.tag_distance_measurement is not None}
@@ -102,7 +102,7 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
         cameras={arm: camera.trajectory_identity() for arm, camera in cameras.items()},
         synchronization_sha256=artifact_identity.canonical_hash(episode.synchronization),
         tag_distance=tag_distance_assets,
-        environment_tags=load_tag_board(episode.scene.tag_layout).record() if episode.scene.tag_layout else None,
+        environment_tags=load_poster_layout(episode.scene.tag_layout).record() if episode.scene.tag_layout else None,
         reconstruction_parameters=parameters,
         **policies)
 

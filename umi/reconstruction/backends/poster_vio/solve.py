@@ -68,24 +68,24 @@ def _landmark_lookup(values, arm_index):
     return landmark
 
 
-def _evaluate_arm_nodes(arm_index, item, nodes, keys, optimized, board_pose, *,
+def _evaluate_arm_nodes(arm_index, arm_input, nodes, keys, optimized, board_pose, *,
                         graph, optimizer, initial_error, final_error, warm_started, base_record):
     """Extract one arm's node states, check physical/residual gates, and build diagnostics."""
-    poses, biases, recovery = _graph_node_states(item, nodes, optimized, keys)
+    poses, biases, recovery = _graph_node_states(arm_input, nodes, optimized, keys)
     if not np.isfinite(poses).all():
         raise PosterSolveQualityError('poster_vio 优化后位姿非有限')
-    tag = evaluate_tag_training(item, poses, board_pose)
+    tag = evaluate_tag_training(arm_input, poses, board_pose)
     natural = evaluate_natural_training(
-        item, poses, lambda camera, track_id: optimized.atPoint3(VioKeySpace.natural_point(arm_index, camera, track_id)))
+        arm_input, poses, lambda camera, track_id: optimized.atPoint3(VioKeySpace.natural_point(arm_index, camera, track_id)))
     max_acc_bias = max(float(np.linalg.norm(bias.accelerometer())) for bias in biases)
     rejected = bool(tag.rejected or natural.rejected
-                    or max_acc_bias > item.fusion_parameters.maximum_acc_bias_m_s2)
+                    or max_acc_bias > arm_input.fusion_parameters.maximum_acc_bias_m_s2)
     support = tag.position_support
     support_fraction = support['supported_frames'] / len(support['frames'])
-    observation_count = len(item.pixels) + natural.observations
+    observation_count = len(arm_input.pixels) + natural.observations
     trajectory = np.linalg.inv(board_pose) @ poses
-    gravity = (np.array([0., 0., -item.fusion_parameters.gravity_m_s2])
-               if item.gravity_m_s2 is None else item.gravity_m_s2)
+    gravity = (np.array([0., 0., -arm_input.fusion_parameters.gravity_m_s2])
+               if arm_input.gravity_m_s2 is None else arm_input.gravity_m_s2)
     evidence = dict(
         keyframes=recovery, warm_started=warm_started, optimizer_iterations=optimizer.iterations(),
         initial_error=initial_error, final_error=final_error, factor_count=graph.graph.size(),
@@ -93,13 +93,13 @@ def _evaluate_arm_nodes(arm_index, item, nodes, keys, optimized, board_pose, *,
         tag_depth=tag.depth, tag_observation_rms_px=tag.observation_rms_px,
         tag_observation_whitened_rms_px=tag.observation_whitened_rms_px,
         natural_residuals=natural.residuals,
-        natural_tracks=len(item.natural_tracks), natural_observations=natural.observations,
+        natural_tracks=len(arm_input.natural_tracks), natural_observations=natural.observations,
         natural_by_camera=natural.by_camera,
-        natural_support_imu_times_s=item.times_s[natural.supported_nodes].tolist(),
+        natural_support_imu_times_s=arm_input.times_s[natural.supported_nodes].tolist(),
         position_support=support, maximum_acc_bias_m_s2=max_acc_bias,
-        observation_imu_times_s=np.unique(item.times_s[item.tag_indices]).tolist(),
+        observation_imu_times_s=np.unique(arm_input.times_s[arm_input.tag_indices]).tolist(),
         gravity_output_m_s2=(board_pose[:3, :3].T @ gravity).tolist(),
-        extrinsics_fixed=True, base_tag_extrinsics_optimized=item.arm in graph.base_tag_keys,
+        extrinsics_fixed=True, base_tag_extrinsics_optimized=arm_input.arm in graph.base_tag_keys,
         actual_error='not_measured', base_tag=base_record)
     arm_rms = [tag.metrics['whitened_rms_px'], *natural.camera_rms_values]
     return trajectory, evidence, observation_count, support_fraction, arm_rms, rejected
@@ -116,15 +116,15 @@ def _evaluate_solve_nodes(arms, graph_nodes, graph, optimized, optimizer, *,
         rms = record['cross']['whitened_rms_px']
         if rms is not None:
             rms_values.append(rms)
-    for arm_index, item in enumerate(arms):
+    for arm_index, arm_input in enumerate(arms):
         trajectory, arm_evidence, count, fraction, arm_rms, arm_rejected = _evaluate_arm_nodes(
-            arm_index, item, graph_nodes[item.arm], graph.keys_by_arm[item.arm], optimized, board_pose,
+            arm_index, arm_input, graph_nodes[arm_input.arm], graph.keys_by_arm[arm_input.arm], optimized, board_pose,
             graph=graph, optimizer=optimizer, initial_error=initial_error, final_error=final_error,
-            warm_started=warm_started, base_record=base_evidence[item.arm])
-        trajectories[item.arm] = trajectory
-        evidence[item.arm] = arm_evidence
-        counts[item.arm] = count
-        support_fraction[item.arm] = fraction
+            warm_started=warm_started, base_record=base_evidence[arm_input.arm])
+        trajectories[arm_input.arm] = trajectory
+        evidence[arm_input.arm] = arm_evidence
+        counts[arm_input.arm] = count
+        support_fraction[arm_input.arm] = fraction
         rms_values.extend(arm_rms)
         rejected |= arm_rejected
     return trajectories, evidence, counts, support_fraction, rms_values, rejected
@@ -168,18 +168,18 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
                            progress: SolverProgress | None = None) -> PosterVioResult:
     """Refine with fixed cumulative budgets, then assess untouched tag frames."""
     board_seed = validate_transform(board_seed)
-    for item in arms:
-        validate_arm_input(item)
-        if not np.allclose(item.times_s[item.tag_indices], item.observation.times_s, rtol=0, atol=1e-9):
+    for arm_input in arms:
+        validate_arm_input(arm_input)
+        if not np.allclose(arm_input.times_s[arm_input.tag_indices], arm_input.observation.times_s, rtol=0, atol=1e-9):
             raise ValueError('poster_vio 冻结请求与数值标签观测不一致')
     # Freeze the gap decision before holdout and culling thin the observation grid.
     # A single shared board must stay fixed if any arm has continuous coverage.
-    gaps = {item.arm: float(np.diff(np.unique(item.times_s[item.tag_indices])).max()) for item in arms}
-    refine_tilt = all(0 < item.parameters.poster_vio.board_tilt_minimum_gap_s <= gaps[item.arm]
-                      for item in arms)
+    gaps = {arm_input.arm: float(np.diff(np.unique(arm_input.times_s[arm_input.tag_indices])).max()) for arm_input in arms}
+    refine_tilt = all(0 < arm_input.parameters.poster_vio.board_tilt_minimum_gap_s <= gaps[arm_input.arm]
+                      for arm_input in arms)
     gravity = arms[0].gravity_m_s2 if arms[0].gravity_m_s2 is not None else np.array([0., 0., -1.])
     board_prior = board_pose_prior(board_seed, gravity, refine_tilt)
-    max_rounds = min(item.parameters.poster_vio.culling.maximum_rounds for item in arms)
+    max_rounds = min(arm_input.parameters.poster_vio.culling.maximum_rounds for arm_input in arms)
     if progress is not None:
         progress('solve')
     refinement = _refine(
@@ -204,18 +204,18 @@ def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementRes
                                           vertical_before @ vertical_after)))
     rejected = refinement.budget_rejected or solved.quality.status != 'solved'
     rms_values = [solved.quality.reprojection_rms_px]
-    for item in arms:
-        evidence = solved.arm_evidence[item.arm]
+    for arm_input in arms:
+        evidence = solved.arm_evidence[arm_input.arm]
         evidence['board_tilt'] = dict(applied=refine_tilt, correction_deg=tilt_deg,
-            observation_gap_s=gaps[item.arm], minimum_gap_s=item.parameters.poster_vio.board_tilt_minimum_gap_s)
-        evidence['refinement'] = _refinement_summary(item, refinement.selections[item.arm],
-                                                     refinement.records[item.arm], max_rounds)
-        evidence['holdout'], failed, rms = evaluate_tag_holdout(item, solved)
+            observation_gap_s=gaps[arm_input.arm], minimum_gap_s=arm_input.parameters.poster_vio.board_tilt_minimum_gap_s)
+        evidence['refinement'] = _refinement_summary(arm_input, refinement.selections[arm_input.arm],
+                                                     refinement.records[arm_input.arm], max_rounds)
+        evidence['holdout'], failed, rms = evaluate_tag_holdout(arm_input, solved)
         rejected |= failed
         if rms is not None:
             rms_values.append(rms)
         evidence['natural_holdout'], failed, rms = evaluate_natural_holdout(
-            item, solved, _landmark_lookup(refinement.optimized, request.arms.index(item.arm)), world_from_board)
+            arm_input, solved, _landmark_lookup(refinement.optimized, request.arms.index(arm_input.arm)), world_from_board)
         rejected |= failed
         if rms is not None:
             rms_values.append(rms)
@@ -227,32 +227,32 @@ def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementRes
 
 def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress) -> _RefinementResult:
     """按累计预算逐轮剔除训练观测并重求解；首轮可先短求解，必要时再完整求解。"""
-    selections = {item.arm: initial_selection(item) for item in arms}
-    records = {item.arm: [] for item in arms}
+    selections = {arm_input.arm: initial_selection(arm_input) for arm_input in arms}
+    records = {arm_input.arm: [] for arm_input in arms}
     budget_rejected = False
-    graph_nodes = {item.arm: graph_indices(item) for item in arms}
+    graph_nodes = {arm_input.arm: graph_indices(arm_input) for arm_input in arms}
     inertial_cache = {
-        item.arm: build_arm_inertial(
-            replace(item, times_s=item.times_s[graph_nodes[item.arm]],
-                    seed_poses=item.seed_poses[graph_nodes[item.arm]],
-                    seed_velocities=None if item.seed_velocities is None else item.seed_velocities[graph_nodes[item.arm]]),
+        arm_input.arm: build_arm_inertial(
+            replace(arm_input, times_s=arm_input.times_s[graph_nodes[arm_input.arm]],
+                    seed_poses=arm_input.seed_poses[graph_nodes[arm_input.arm]],
+                    seed_velocities=None if arm_input.seed_velocities is None else arm_input.seed_velocities[graph_nodes[arm_input.arm]]),
             VioKeySpace.arm_inertial(arm_index))
-        for arm_index, item in enumerate(arms)}
+        for arm_index, arm_input in enumerate(arms)}
     warm, damping = None, None
     full_iterations = arms[0].fusion_parameters.lm_iterations
     # A recovered inertial seed or any active cross-hand base-tag graph can start
     # far from the joint pixel optimum. Judge culling budgets after a full initial LM solve.
     needs_full_initial = any(
-        item.recovered_inertial_seed or item.T_imu_base_tag is not None
-        for item in arms)
+        arm_input.has_recovered_inertial_seed or arm_input.T_imu_base_tag is not None
+        for arm_input in arms)
     initial_iterations = (full_iterations if needs_full_initial
                           else min(full_iterations, arms[0].parameters.poster_vio.culling.precull_iterations))
     if progress is not None:
-        progress('graph_size', arms={item.arm: (len(graph_nodes[item.arm]), len(item.pixels), len(item.natural_tracks))
-                                     for item in arms})
+        progress('graph_size', arms={arm_input.arm: (len(graph_nodes[arm_input.arm]), len(arm_input.pixels), len(arm_input.natural_tracks))
+                                     for arm_input in arms})
     round_limit = max_rounds
     for round_index in range(max_rounds + 2):
-        training = tuple(training_subset(item, selections[item.arm]) for item in arms)
+        training = tuple(training_subset(arm_input, selections[arm_input.arm]) for arm_input in arms)
         limit = initial_iterations if round_index == 0 else full_iterations
         while True:
             stage = 'precull' if limit < full_iterations else 'full'
@@ -269,17 +269,17 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
                 progress('round_finished', round_number=round_index + 1, elapsed_s=time.monotonic() - started,
                          iterations=iterations, rms_px=solved.quality.reprojection_rms_px)
             proposals, decisions = {}, {}
-            for item in arms:
-                evidence = solved.arm_evidence[item.arm]
-                proposal, decision = propose_cull(item, selections[item.arm], evidence,
-                                                  poses=solved.trajectories[item.arm])
+            for arm_input in arms:
+                evidence = solved.arm_evidence[arm_input.arm]
+                proposal, decision = propose_cull(arm_input, selections[arm_input.arm], evidence,
+                                                  poses=solved.trajectories[arm_input.arm])
                 decision.update(round=round_index, stage=stage,
                     warm_started=evidence['warm_started'], optimizer_iterations=evidence['optimizer_iterations'],
                     initial_error=evidence['initial_error'], final_error=evidence['final_error'],
                     tag_metrics=evidence['tag_metrics'], natural_metrics=residual_summary(
                         [error for track in evidence['natural_residuals'] for error in track['errors_px']]))
-                proposals[item.arm] = proposal
-                decisions[item.arm] = decision
+                proposals[arm_input.arm] = proposal
+                decisions[arm_input.arm] = decision
             pending = [decision for decision in decisions.values() if decision['status'] == 'refine']
             if pending and round_index == round_limit:
                 if max_rounds > 0 and round_limit == max_rounds and _can_extend_natural_culling(decisions):
@@ -334,14 +334,14 @@ def _can_extend_natural_culling(decisions: dict[str, dict]) -> bool:
     return len(tracks) == 1
 
 
-def _graph_node_states(item, indices, values, keys):
+def _graph_node_states(arm_input, indices, values, keys):
     """提取图节点位姿与偏置用于中间剔除轮；非图节点保留有效种子位姿。"""
-    poses = np.array(item.seed_poses, dtype=float, copy=True)
+    poses = np.array(arm_input.seed_poses, dtype=float, copy=True)
     biases = []
     for index, node in enumerate(indices):
         poses[node] = values.atPose3(keys.pose(index)).matrix()
         biases.append(values.atConstantBias(keys.bias(index)))
-    return poses, biases, dict(global_nodes=len(indices), output_nodes=len(item.times_s),
+    return poses, biases, dict(global_nodes=len(indices), output_nodes=len(arm_input.times_s),
                                recovered_nodes=0, recovery='deferred',
                                zero_residual_intervals=0, maximum_interval_final_error=0.,
                                independent_physical_accuracy=False)
@@ -353,39 +353,39 @@ def _recover_final_states(arms, graph_nodes, optimized, final_graph, solved: Pos
     board_inverse = np.linalg.inv(board_pose)
     trajectories = dict(solved.trajectories)
     rejected = solved.quality.status != 'solved'
-    for item in arms:
+    for arm_input in arms:
         poses, _, biases, recovery = recover_states(
-            item, graph_nodes[item.arm], optimized, final_graph.keys_by_arm[item.arm])
+            arm_input, graph_nodes[arm_input.arm], optimized, final_graph.keys_by_arm[arm_input.arm])
         if not np.isfinite(poses).all():
             raise PosterSolveQualityError('poster_vio 优化后位姿非有限')
         max_acc_bias = max(float(np.linalg.norm(bias.accelerometer())) for bias in biases)
-        rejected |= max_acc_bias > item.fusion_parameters.maximum_acc_bias_m_s2
-        trajectories[item.arm] = board_inverse @ poses
-        evidence = solved.arm_evidence[item.arm]
+        rejected |= max_acc_bias > arm_input.fusion_parameters.maximum_acc_bias_m_s2
+        trajectories[arm_input.arm] = board_inverse @ poses
+        evidence = solved.arm_evidence[arm_input.arm]
         evidence['keyframes'] = recovery
         evidence['maximum_acc_bias_m_s2'] = max_acc_bias
     quality = replace(solved.quality, status='rejected' if rejected else 'solved')
     result = replace(solved, trajectories=trajectories, quality=quality)
-    validate_result(result, tuple(item.arm for item in arms))
+    validate_result(result, tuple(arm_input.arm for arm_input in arms))
     return result
 
 
-def _refinement_summary(item, selection, records, max_rounds) -> dict:
+def _refinement_summary(arm_input, selection, records, max_rounds) -> dict:
     return dict(maximum_rounds=max_rounds, solves=len(records),
         rounds=records, cumulative_tag_removed=int(np.count_nonzero(
-            training_tags(item) & ~selection['tags'])),
-        initialization_removed=(0 if item.tag_initialization_mask is None else
-            int(np.count_nonzero(training_tags(item) & ~item.tag_initialization_mask))),
-        single_tag_factors_retained=(0 if item.single_tag_factor_mask is None else
-            int(np.count_nonzero(item.single_tag_factor_mask & selection['tags']))),
-        original_training_tag_observations=int(np.count_nonzero(training_tags(item))),
-        original_base_tag_observations=len(item.observation.base_tag_times_s),
+            training_tags(arm_input) & ~selection['tags'])),
+        initialization_removed=(0 if arm_input.tag_initialization_mask is None else
+            int(np.count_nonzero(training_tags(arm_input) & ~arm_input.tag_initialization_mask))),
+        single_tag_factors_retained=(0 if arm_input.single_tag_factor_mask is None else
+            int(np.count_nonzero(arm_input.single_tag_factor_mask & selection['tags']))),
+        original_training_tag_observations=int(np.count_nonzero(training_tags(arm_input))),
+        original_base_tag_observations=len(arm_input.observation.base_tag_times_s),
         cumulative_base_tag_removed=int(np.count_nonzero(~selection['base_tags'])))
 
 
-def recover_states(item, indices, values, keys):
+def recover_states(arm_input, indices, values, keys):
     """Recover X/V/B at exact times using the specialist keyframe split (see NOTICE.md)."""
-    count = len(item.times_s)
+    count = len(arm_input.times_s)
     poses = np.empty((count, 4, 4))
     velocities = np.empty((count, 3))
     biases = [None] * count
@@ -394,8 +394,8 @@ def recover_states(item, indices, values, keys):
         velocities[node] = values.atVector(keys.velocity(index))
         biases[node] = values.atConstantBias(keys.bias(index))
     recovered, maximum_error, zero_residual_intervals = 0, 0., 0
-    parameters = item.fusion_parameters
-    gravity = np.array([0., 0., -parameters.gravity_m_s2]) if item.gravity_m_s2 is None else np.asarray(item.gravity_m_s2, dtype=float)
+    parameters = arm_input.fusion_parameters
+    gravity = np.array([0., 0., -parameters.gravity_m_s2]) if arm_input.gravity_m_s2 is None else np.asarray(arm_input.gravity_m_s2, dtype=float)
     preintegration_parameters = gtsam.PreintegrationParams(gravity)
     preintegration_parameters.setAccelerometerCovariance(np.eye(3) * parameters.acc_noise ** 2)
     preintegration_parameters.setGyroscopeCovariance(np.eye(3) * parameters.gyro_noise ** 2)
@@ -407,12 +407,12 @@ def recover_states(item, indices, values, keys):
     for start, end in zip(indices[:-1], indices[1:]):
         if end == start + 1:
             continue
-        times = item.times_s[start:end + 1]
+        times = arm_input.times_s[start:end + 1]
         initial_poses, initial_velocities = [poses[start].copy()], [velocities[start].copy()]
         bias = biases[start]
         for before, after in zip(times[:-1], times[1:]):
             rotation, velocity, position, _, _, dt = preintegrate_samples(
-                item.imu[:, 0], item.imu[:, 1:4], item.imu[:, 4:7], before, after,
+                arm_input.imu[:, 0], arm_input.imu[:, 1:4], arm_input.imu[:, 4:7], before, after,
                 bias.gyroscope(), bias.accelerometer())
             previous_pose, previous_velocity = initial_poses[-1], initial_velocities[-1]
             pose = previous_pose.copy()
@@ -450,7 +450,7 @@ def recover_states(item, indices, values, keys):
         initial_states.append(InertialState(gtsam.Pose3(poses[end]), velocities[end], biases[end]))
         for local_index, (before, after) in enumerate(zip(times[:-1], times[1:])):
             integrated = gtsam.PreintegratedImuMeasurements(preintegration_parameters, initial_bias)
-            for frame_duration_s, gyro, acc in integrate_samples(item.imu, before, after):
+            for frame_duration_s, gyro, acc in integrate_samples(arm_input.imu, before, after):
                 integrated.integrateMeasurement(acc, gyro, frame_duration_s)
             conditional.add(gtsam.ImuFactor(
                 local_keys.pose(local_index), local_keys.velocity(local_index),

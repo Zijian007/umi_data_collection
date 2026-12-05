@@ -635,6 +635,60 @@ def check_d_segment(video: Path, configuration) -> dict:
     return dict(segment='D', status=status, video=video.name, metrics=metrics, summary=summary, advice=advice)
 
 
+def _collect_observer_base_tag_stats(
+    obs_frames: list,
+    obs_grid_dets: list,
+    candidate_ids: tuple[int, ...],
+    statuses: list[str],
+    advice: list[str],
+) -> tuple[int | None, int, list[float], float | None]:
+    resolved_tag_id: int | None = candidate_ids[0] if len(candidate_ids) == 1 else None
+    obs_tag_hits = 0
+    tag_sides: list[float] = []
+    tag_centers: list[np.ndarray] = []
+    hits_by_id: dict[int, list[np.ndarray]] = {int(tid): [] for tid in candidate_ids}
+    if candidate_ids:
+        settings = DetectionSettings(
+            border_bits=1,
+            ids=tuple(int(tid) for tid in candidate_ids),
+            dictionary='DICT_4X4_100',
+            lens='front',
+            minimum_side_px=bt_module.MINIMUM_BASE_TAG_SIDE_PX,
+            max_radius_half_px=bt_module.MAXIMUM_BASE_TAG_RADIUS_PX,
+            minimum_decision_margin=bt_module.MINIMUM_DECISION_MARGIN,
+            thin_border_fallback=True,
+        )
+        poster = PosterDetector(settings)
+        for (_, gray), (_, g_dets, _, _) in zip(obs_frames, obs_grid_dets):
+            if len(g_dets) < bt_module.MINIMUM_REFERENCE_TAGS:
+                continue
+            found_tags, _, _ = poster.detect(gray)
+            for found_id, corners in found_tags:
+                fid = int(found_id)
+                if fid in hits_by_id:
+                    hits_by_id[fid].append(np.asarray(corners, dtype=float))
+        ranked = sorted(((len(items), tid) for tid, items in hits_by_id.items() if items), reverse=True)
+        if ranked:
+            resolved_tag_id = int(ranked[0][1])
+            if len(ranked) >= 2 and ranked[1][0] >= 3 and ranked[1][0] >= 0.25 * ranked[0][0]:
+                statuses.append('WARN')
+                advice.append(
+                    f'观测画面同时出现多个候选 base_tag（ID {ranked[0][1]}:{ranked[0][0]}帧 / ID {ranked[1][1]}:{ranked[1][0]}帧），'
+                    '建议单独拍目标夹爪或运行时显式传 --tag-id'
+                )
+            for corners in hits_by_id[resolved_tag_id]:
+                obs_tag_hits += 1
+                edges = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+                tag_sides.append(float(edges.mean()))
+                tag_centers.append(corners.mean(axis=0))
+
+    tag_center_span_px = None
+    if len(tag_centers) >= 2:
+        pts = np.asarray(tag_centers, dtype=float)
+        tag_center_span_px = round(float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))), 1)
+    return resolved_tag_id, obs_tag_hits, tag_sides, tag_center_span_px
+
+
 def check_e_segment(
     e_videos: tuple[Path, Path],
     camera_serial: str,
@@ -685,50 +739,9 @@ def check_e_segment(
     obs_grid_dets = _detect_sparse_aprilgrid(obs_frames, workers=workers)
     obs_grid_good = sum(1 for _, dets, _, _ in obs_grid_dets if len(dets) >= bt_module.MINIMUM_REFERENCE_TAGS)
 
-    resolved_tag_id: int | None = candidate_ids[0] if len(candidate_ids) == 1 else None
-    obs_tag_hits = 0
-    tag_sides: list[float] = []
-    tag_centers: list[np.ndarray] = []
-    hits_by_id: dict[int, list[np.ndarray]] = {int(tid): [] for tid in candidate_ids}
-    if candidate_ids:
-        settings = DetectionSettings(
-            border_bits=1,
-            ids=tuple(int(tid) for tid in candidate_ids),
-            dictionary='DICT_4X4_100',
-            lens='front',
-            minimum_side_px=bt_module.MINIMUM_BASE_TAG_SIDE_PX,
-            max_radius_half_px=bt_module.MAXIMUM_BASE_TAG_RADIUS_PX,
-            minimum_decision_margin=bt_module.MINIMUM_DECISION_MARGIN,
-            thin_border_fallback=True,
-        )
-        poster = PosterDetector(settings)
-        for (_, gray), (_, g_dets, _, _) in zip(obs_frames, obs_grid_dets):
-            if len(g_dets) < bt_module.MINIMUM_REFERENCE_TAGS:
-                continue
-            found_tags, _, _ = poster.detect(gray)
-            for found_id, corners in found_tags:
-                fid = int(found_id)
-                if fid in hits_by_id:
-                    hits_by_id[fid].append(np.asarray(corners, dtype=float))
-        ranked = sorted(((len(items), tid) for tid, items in hits_by_id.items() if items), reverse=True)
-        if ranked:
-            resolved_tag_id = int(ranked[0][1])
-            if len(ranked) >= 2 and ranked[1][0] >= 3 and ranked[1][0] >= 0.25 * ranked[0][0]:
-                statuses.append('WARN')
-                advice.append(
-                    f'观测画面同时出现多个候选 base_tag（ID {ranked[0][1]}:{ranked[0][0]}帧 / ID {ranked[1][1]}:{ranked[1][0]}帧），'
-                    '建议单独拍目标夹爪或运行时显式传 --tag-id'
-                )
-            for corners in hits_by_id[resolved_tag_id]:
-                obs_tag_hits += 1
-                edges = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
-                tag_sides.append(float(edges.mean()))
-                tag_centers.append(corners.mean(axis=0))
-
-    tag_center_span_px = None
-    if len(tag_centers) >= 2:
-        pts = np.asarray(tag_centers, dtype=float)
-        tag_center_span_px = round(float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))), 1)
+    resolved_tag_id, obs_tag_hits, tag_sides, tag_center_span_px = _collect_observer_base_tag_stats(
+        obs_frames, obs_grid_dets, candidate_ids, statuses, advice,
+    )
 
     if target_good < 2:
         statuses.append('FAIL')
@@ -751,12 +764,10 @@ def check_e_segment(
         advice.append('未在 hardware/grippers/gripper.yaml 中读取到 base_tag 配置，跳过 base_tag 可见性抽检')
 
     metrics = dict(
-        observer_serial=observer_serial,
-        tag_id=resolved_tag_id,
+        observer_serial=observer_serial, tag_id=resolved_tag_id,
         target_p95_deg_s=round(static_p95, 2) if static_p95 is not None else None,
         observer_p95_deg_s=round(moving_p95, 2) if moving_p95 is not None else None,
-        target_grid_frames=target_good,
-        observer_grid_frames=obs_grid_good,
+        target_grid_frames=target_good, observer_grid_frames=obs_grid_good,
         observer_joint_tag_frames=obs_tag_hits,
         median_tag_side_px=round(float(np.median(tag_sides)), 1) if tag_sides else None,
         tag_center_span_px=tag_center_span_px,
@@ -974,6 +985,34 @@ def _median_tag_edge_px(dets: dict) -> float | None:
     return float(np.median(edges)) if edges else None
 
 
+def _dual_gyro_excitation(imu: dict, joint_times: list[float], statuses: list[str], advice: list[str]) -> tuple[float, list[float], float, bool]:
+    t_imu = imu['t_s']
+    if len(joint_times) >= 2:
+        in_joint = (t_imu >= joint_times[0]) & (t_imu <= joint_times[-1])
+        gyr_window = imu['gyr'][in_joint] if int(np.sum(in_joint)) >= 10 else imu['gyr'][t_imu >= 0.0]
+    else:
+        gyr_window = imu['gyr'][t_imu >= 0.0]
+    if len(gyr_window) == 0:
+        gyr_window = imu['gyr']
+    gyro_p95 = round(float(np.percentile(np.linalg.norm(gyr_window, axis=1), 95.0)), 3)
+    centered = gyr_window - gyr_window.mean(axis=0)
+    singular = np.linalg.svd(centered, compute_uv=False) / np.sqrt(max(1, len(centered)))
+    s0 = float(singular[0]) if len(singular) >= 1 else 0.0
+    s1 = float(singular[1]) if len(singular) >= 2 else 0.0
+    ratio = round(s1 / s0, 3) if s0 > 1e-9 else 0.0
+    multiaxis_ok = s1 >= 0.06 and ratio >= 0.15
+    if not multiaxis_ok:
+        statuses.append('FAIL')
+        advice.append(
+            f'共同见板时段缺少多轴旋转激励（第二主轴 RMS={s1:.3f} rad/s，比值 {ratio:.2f}），'
+            '不能纯平移，请绕滚转/俯仰/偏航各缓慢摆动 ±20°–35°'
+        )
+    if gyro_p95 > 1.2:
+        statuses.append('WARN')
+        advice.append(f'dual 段转动偏快（P95={gyro_p95:.2f} rad/s），易引入卷帘快门错位，建议放慢至 ≤ 0.7 rad/s（~40°/s）')
+    return gyro_p95, [round(float(x), 4) for x in singular], ratio, multiaxis_ok
+
+
 def check_dual_segment(
     video: Path,
     expected_serial: str,
@@ -990,10 +1029,7 @@ def check_dual_segment(
     actual_serial = registry.read_insv_serial(video)
     if actual_serial != expected_serial:
         return dict(
-            segment='DUAL',
-            status='FAIL',
-            video=video.name,
-            metrics=dict(**meta, serial=actual_serial),
+            segment='DUAL', status='FAIL', video=video.name, metrics=dict(**meta, serial=actual_serial),
             summary=f'序列号不匹配（期望 {expected_serial}，实际 {actual_serial}）',
             advice=['请确认 dual/ 中放的是同一台相机录制的双板原片'],
         )
@@ -1022,14 +1058,9 @@ def check_dual_segment(
         wild_f = bool(getattr(local.det, 'last_wild_tags', False))
         det_r = local.det.detect(rear_gray)
         wild_r = bool(getattr(local.det, 'last_wild_tags', False))
-        return (
-            t_s,
-            len(det_f),
-            len(det_r),
-            (wild_f or wild_r),
-            _median_tag_edge_px(det_f) if det_f else None,
-            _median_tag_edge_px(det_r) if det_r else None,
-        )
+        return (t_s, len(det_f), len(det_r), (wild_f or wild_r),
+                _median_tag_edge_px(det_f) if det_f else None,
+                _median_tag_edge_px(det_r) if det_r else None)
 
     with ThreadPoolExecutor(max(1, int(workers))) as pool:
         counts = list(pool.map(_detect_pair, sampled))
@@ -1058,12 +1089,10 @@ def check_dual_segment(
         if est_rear_dist_cm is not None and est_rear_dist_cm > 1.25 * rear_tag_mm:
             far_sides.append(f'rear ~{est_rear_dist_cm:.0f} cm')
         if far_sides:
-            ideal_lo = round(0.83 * front_tag_mm)
-            ideal_hi = round(1.08 * front_tag_mm)
             statuses.append('WARN')
             advice.append(
                 f"dual 单侧距板偏远（{'、'.join(far_sides)}），画面占比偏小易放大焦距与基线耦合误差，"
-                f'建议缩近两板间距使单侧距板约 {ideal_lo}–{ideal_hi} cm'
+                f'建议缩近两板间距使单侧距板约 {round(0.83 * front_tag_mm)}–{round(1.08 * front_tag_mm)} cm'
             )
     if wild_frames >= 3:
         statuses.append('FAIL')
@@ -1075,44 +1104,13 @@ def check_dual_segment(
         statuses.append('WARN')
         advice.append(f'dual 段有 {wild_frames}/{len(counts)} 帧单侧边缘蹭到多余 AprilTag，建议检查两板摆放角度')
 
-    t_imu = imu['t_s']
-    if len(joint_times) >= 2:
-        in_joint = (t_imu >= joint_times[0]) & (t_imu <= joint_times[-1])
-        gyr_window = imu['gyr'][in_joint] if int(np.sum(in_joint)) >= 10 else imu['gyr'][t_imu >= 0.0]
-    else:
-        gyr_window = imu['gyr'][t_imu >= 0.0]
-    if len(gyr_window) == 0:
-        gyr_window = imu['gyr']
-    gyro_p95 = round(float(np.percentile(np.linalg.norm(gyr_window, axis=1), 95.0)), 3)
-    centered = gyr_window - gyr_window.mean(axis=0)
-    singular = np.linalg.svd(centered, compute_uv=False) / np.sqrt(max(1, len(centered)))
-    s0 = float(singular[0]) if len(singular) >= 1 else 0.0
-    s1 = float(singular[1]) if len(singular) >= 2 else 0.0
-    ratio = round(s1 / s0, 3) if s0 > 1e-9 else 0.0
-    multiaxis_ok = s1 >= 0.06 and ratio >= 0.15
-    if not multiaxis_ok:
-        statuses.append('FAIL')
-        advice.append(
-            f'共同见板时段缺少多轴旋转激励（第二主轴 RMS={s1:.3f} rad/s，比值 {ratio:.2f}），'
-            '不能纯平移，请绕滚转/俯仰/偏航各缓慢摆动 ±20°–35°'
-        )
-    if gyro_p95 > 1.2:
-        statuses.append('WARN')
-        advice.append(f'dual 段转动偏快（P95={gyro_p95:.2f} rad/s），易引入卷帘快门错位，建议放慢至 ≤ 0.7 rad/s（~40°/s）')
-
+    gyro_p95, svd_rms, ratio, multiaxis_ok = _dual_gyro_excitation(imu, joint_times, statuses, advice)
     metrics = dict(
-        **meta,
-        serial=actual_serial,
-        sampled_frames=len(counts),
-        joint_valid_frames=len(joint_times),
-        front_mean_corners=front_mean_corners,
-        rear_mean_corners=rear_mean_corners,
-        estimated_front_distance_cm=est_front_dist_cm,
-        estimated_rear_distance_cm=est_rear_dist_cm,
-        gyro_norm_p95_rad_s=gyro_p95,
-        gyro_svd_rms_rad_s=[round(float(x), 4) for x in singular],
-        gyro_svd_ratio_s1_s0=ratio,
-        multiaxis_ok=multiaxis_ok,
+        **meta, serial=actual_serial, sampled_frames=len(counts), joint_valid_frames=len(joint_times),
+        front_mean_corners=front_mean_corners, rear_mean_corners=rear_mean_corners,
+        estimated_front_distance_cm=est_front_dist_cm, estimated_rear_distance_cm=est_rear_dist_cm,
+        gyro_norm_p95_rad_s=gyro_p95, gyro_svd_rms_rad_s=svd_rms,
+        gyro_svd_ratio_s1_s0=ratio, multiaxis_ok=multiaxis_ok,
     )
     axis_label = '正常' if multiaxis_ok else '退化'
     dist_text = (

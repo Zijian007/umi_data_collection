@@ -18,6 +18,7 @@ from umi.core.frame import CROP, FPS_SRC, FPS_TOLERANCE, MAX_FISHEYE_RADIUS_HALF
 from umi.core.timing import video_to_imu_seconds
 from umi.infra import provenance
 from umi.infra.cache import mark_used, read_npz_cache, write_npz_cache
+from umi.infra.execution import available_cpu_count
 from umi.infra.files import write_json
 from umi.perception.video.decode import ScanProgress, VideoDecode
 
@@ -36,11 +37,7 @@ def _reacquisition_minimum_tags(settings: DetectionSettings) -> int:
 
 
 def _default_detection_workers() -> int:
-    try:
-        available = len(os.sched_getaffinity(0))
-    except AttributeError:
-        available = os.cpu_count() or 1
-    return max(1, min(8, available // 2))
+    return max(1, min(8, available_cpu_count() // 2))
 
 
 def _detect_followed_sequence(

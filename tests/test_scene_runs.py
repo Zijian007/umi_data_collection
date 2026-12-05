@@ -27,17 +27,17 @@ from umi.devices import registry
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import mark_used
 from umi.infra.files import read_yaml, write_json, write_yaml
-from umi.perception.audio.specialist_audio import AudioSyncEstimate
+from umi.perception.audio.specialist import AudioSyncEstimate
 from umi.reconstruction.backends.scene_map import task as episode_execution
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
 from umi.reconstruction.estimation.fixed_map import poster
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene.task.inputs import detections as measurements
+from umi.scene.episode.inputs import detections as measurements
 from umi.scene.maps import epochs as map_epoch_selection
-from umi.scene.task import backend_inputs, routing
+from umi.scene.episode import backend_inputs, routing
 from umi.store import retention as cleanup, runs as episodes
-from umi.scene.task import run as trajectory_writers
+from umi.scene.episode import run as trajectory_writers
 from umi.scene import schedule as processing
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
@@ -48,9 +48,9 @@ from umi.scene.collection import ingest
 from umi.scene.collection import kit as kit_inputs
 from umi.config.reconstruction import load_reconstruction
 from umi.scene.collection.resolve import read_synchronization
-from umi.scene.task.inputs import preflight
-from umi.scene.task.inputs import prepare as recordings
-from umi.scene.task.inputs import sync as synchronization
+from umi.scene.episode.inputs import preflight
+from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.episode.inputs import sync as synchronization
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import epochs as processing_epochs
 from umi.scene.collection.batch import episode_paths as discover_episode_paths
@@ -58,7 +58,7 @@ from umi.scene.collection.task import read_episode as read_task_episode
 from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
 from umi.store import layout as processing_layout
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import pose_rows
 from umi.store.task_results import result_paths
 
@@ -72,7 +72,7 @@ class ProcessingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scene = SimpleNamespace(reconstruction_mode='auto', auto_order=('poster_vio', 'scene_map'))
-            inputs = TaskInputs(SimpleNamespace(scene=scene), {'left': 'original'}, {}, root, None, None, None,
+            inputs = EpisodeInputs(SimpleNamespace(scene=scene), {'left': 'original'}, {}, root, None, None, None,
                                 work_directory=root / 'work')
             chosen = SimpleNamespace(manifest={'mode': 'dual'}, failure=None)
             seen = []
@@ -91,7 +91,7 @@ class ProcessingTests(unittest.TestCase):
 
             def accept(value, selection):
                 self.assertEqual(value.recordings['left'], 'trimmed map camera')
-                return BackendResult({}, {}, OutputCoordinates.from_record({}))
+                return BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
 
             with patch.object(routing, 'uses_edge_trim', return_value=True), \
                     patch.object(routing.tag_trimming, 'prepare', side_effect=trim), \
@@ -808,7 +808,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
         self.assertTrue(report.is_file())
         self.assertTrue(json.loads(report.read_text())['passed'])
         with patch('umi.reconstruction.orb_mapping.localize',side_effect=AssertionError('cached localization must be reused')), \
-                patch('umi.scene.task.run.reuse_episode', return_value=None):
+                patch('umi.scene.episode.run.reuse_episode', return_value=None):
             workflow.run_episode(self.f.episode_path)
 
     def test_force_recomputes_cached_stages_and_result(self):
@@ -832,7 +832,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
                 next(cache_root.glob('*/' + filename)).write_bytes(b'broken')
                 with patch.object(scene_reconstruction.slam, 'localize_with_recovery',
                                   wraps=scene_reconstruction.slam.localize_with_recovery) as compute, \
-                        patch('umi.scene.task.run.reuse_episode', return_value=None):
+                        patch('umi.scene.episode.run.reuse_episode', return_value=None):
                     workflow.run_episode(self.f.episode_path)
                 self.assertEqual(compute.call_count, 1)
                 self.assertEqual({name: (output / name).read_bytes() for name in before}, before)
@@ -851,7 +851,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
 
         def localize(recording):
             return scene_reconstruction.localize_with_cache(
-                backend_inputs.scene_map_input(TaskInputs(episode, {'right': recording}, {}, self.f.root, None, None, None)),
+                backend_inputs.scene_map_input(EpisodeInputs(episode, {'right': recording}, {}, self.f.root, None, None, None)),
                 'right', recording, 'front', self.f.root / 'map.osa', 0, manifest)
 
         def observations(recording, lens, *args, **kwargs):
@@ -911,7 +911,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
         workflow.run_episode(self.f.episode_path)
         output = (self.f.task_root/'results').resolve()
         before = (output / 'episode.json').read_bytes()
-        with patch('umi.scene.task.publish.write_episode_result', side_effect=OSError('report write failed')):
+        with patch('umi.scene.episode.publish.write_episode_result', side_effect=OSError('report write failed')):
             with self.assertRaisesRegex(OSError, 'report write failed'):
                 workflow.run_episode(self.f.episode_path, force=True)
         self.assertEqual((self.f.task_root/'results').resolve(), output)
@@ -1152,9 +1152,9 @@ class EpisodeAnnotationTests(unittest.TestCase):
 
 class SharedPosterExecutionTests(unittest.TestCase):
     def run_arms(self, *, tag_fusion_enabled: bool, observed=('left', 'right')):
-        from umi.perception.poster import layout as tag_board
+        from umi.perception.poster import layout as poster_layout
 
-        scene = SimpleNamespace(name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
+        scene = SimpleNamespace(name='scene', environment_tag_detection=True, tag_layout=poster_layout.DEFAULT_LAYOUT,
                                 reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
                                 localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
                                 parameters=load_reconstruction().with_overrides({
@@ -1192,7 +1192,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
                 patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=reconstruct), \
                 patch.object(trajectory_writers, 'write_arm_result', side_effect=write), \
                 patch.object(poster, 'refine_shared_poster_pose', return_value=refined) as shared:
-            task_inputs = TaskInputs(episode, {arm: SimpleNamespace(video_times_s=np.array([0.])) for arm in ('left', 'right')},
+            task_inputs = EpisodeInputs(episode, {arm: SimpleNamespace(video_times_s=np.array([0.])) for arm in ('left', 'right')},
                 {'left': 0., 'right': 0.}, Path(directory), None, None,
                 SimpleNamespace(write=lambda *args, **kwargs: None))
             solved = routing._run_scene_map(task_inputs, routing.MapSelection.available(
@@ -1229,11 +1229,11 @@ class SharedPosterExecutionTests(unittest.TestCase):
         from scipy.spatial.transform import Rotation
 
         from umi.core.geometry import poster_plane_frame_transform
-        from umi.perception.poster import layout as tag_board
+        from umi.perception.poster import layout as poster_layout
 
-        board_layout = tag_board.load()
+        board_layout = poster_layout.load()
         scene = SimpleNamespace(
-            name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
+            name='scene', environment_tag_detection=True, tag_layout=poster_layout.DEFAULT_LAYOUT,
             reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
             localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
             parameters=load_reconstruction().with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
@@ -1269,7 +1269,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
                 patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=reconstruct), \
                 patch.object(trajectory_writers, 'write_arm_result', side_effect=write), \
                 patch.object(poster, 'refine_shared_poster_pose', return_value=refined):
-            task_inputs = TaskInputs(
+            task_inputs = EpisodeInputs(
                 episode, {arm: SimpleNamespace(video_times_s=np.array([0.])) for arm in ('left', 'right')},
                 {'left': 0., 'right': 0.}, Path(directory), None, None, SimpleNamespace(write=lambda *args, **kwargs: None),
             )
@@ -1560,14 +1560,13 @@ class TaskCleanupTests(unittest.TestCase):
         audit_log = layout.run_audit(run) / 'run.log'
         self.assertIn('轨迹已发布', audit_log.read_text())
 
-    def test_historical_failure_log_uses_legacy_manifest_reference(self):
+    def test_failure_log_follows_last_attempt_audit_log(self):
         metadata = layout.internal(self.task)
-        failed = metadata / 'runs/failed-legacy'
-        failed.mkdir(parents=True)
+        failed = metadata / 'runs/failed-run'
+        log = layout.run_audit(failed) / 'run.log'
+        log.parent.mkdir(parents=True)
         write_json(metadata / 'state.json', dict(attempt=dict(run=layout.run_reference(self.task, failed))))
-        log = metadata / 'logs/old-id/run.log'
-        write_json(log.with_name('run_manifest.json'), dict(run_directory=str(failed)))
-        log.write_text('legacy failure')
+        log.write_text('attempt failure')
         unrelated = metadata / 'runs/newer/audit/run.log'
         unrelated.parent.mkdir(parents=True)
         unrelated.write_text('unrelated log')

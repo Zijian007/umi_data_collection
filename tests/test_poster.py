@@ -25,7 +25,7 @@ from umi.infra import provenance
 from umi.infra.files import read_yaml, write_yaml
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import geometry as poster_pose
-from umi.perception.poster import layout as tag_board
+from umi.perception.poster import layout as poster_layout
 from umi.perception.poster.layout import DEFAULT_LAYOUT, load
 from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
@@ -43,8 +43,8 @@ from umi.reconstruction.estimation.fusion import solver as fusion_solver
 from umi.reconstruction.estimation.fusion.models import FusionInputs
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene.task.inputs import detections as measurements
-from umi.scene.task import backend_inputs, routing
+from umi.scene.episode.inputs import detections as measurements
+from umi.scene.episode import backend_inputs, routing
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batches
 from umi.scene.collection import task as episode_inputs
@@ -56,7 +56,7 @@ from umi.scene.maps import binding as map_repository_binding
 from umi.scene.maps import versions as map_repository
 from umi.scene.maps.binding import MapSelection
 from umi.store.coordinates import OutputCoordinates
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import read_arm_summary
 from umi.store.task_results import result_paths
 from umi.store.task_results import scene_reference
@@ -385,7 +385,7 @@ def poster_fusion_fixture():
     measured = dict(camera_type='kb4', resolution=[1920,1920], fx=520., fy=525., cx=960., cy=960.,
                     k=[.01, -.001, .0001, -.00001], cam_time_offset_ns=13000000)
     model = poster_pose.camera_model(measured)
-    board = tag_board.load()
+    board = poster_layout.load()
     board_pose = pose((.12, .07, -.04), (-.5, -.65, 2.1))
     rear_times = times[1:-1:2]+.013  # intentionally not on working-lens nodes
     ids = np.array([i for j in range(len(rear_times)) for i in ((12, 48, 88) if j%2 else (18, 42, 82))])
@@ -974,7 +974,7 @@ class PosterWorkflowTests(unittest.TestCase):
             write_yaml(path, dict(kit='rig', arms=['left', 'right'],
                                   description='',
                                   map=dict(layout='shared', reference_arm='left'),
-                                  poster=dict(layout=str(tag_board.DEFAULT_LAYOUT), detection=True),
+                                  poster=dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True),
                                   backend=dict(mode='scene_map', scene_map=dict(poster_constraint='staged'))))
             expert = Path(temporary)/'expert.yaml'
             write_yaml(expert, dict(standalone=dict(poster_fusion=True)))
@@ -1003,7 +1003,7 @@ class PosterWorkflowTests(unittest.TestCase):
         self.addCleanup(helper.doCleanups)
         helper.build_scene()
         original = helper.root/'poster.json'
-        shutil.copyfile(tag_board.DEFAULT_LAYOUT, original)
+        shutil.copyfile(poster_layout.DEFAULT_LAYOUT, original)
         declaration_path = helper.batch_root / 'collection.yaml'
         declaration = read_yaml(declaration_path)
         declaration['poster'] = dict(layout=str(original), detection=True)
@@ -1023,8 +1023,8 @@ class PosterWorkflowTests(unittest.TestCase):
             workflow.run_episode(helper.episode_path)
         output = helper.task_root/'results'
         frozen = result_paths(output).evidence / 'devices/environment_poster.json'
-        self.assertEqual(tag_board.load(frozen).asset_hash, tag_board.load().asset_hash)
-        self.assertEqual(identities, [tag_board.load().asset_hash]*2)
+        self.assertEqual(poster_layout.load(frozen).asset_hash, poster_layout.load().asset_hash)
+        self.assertEqual(identities, [poster_layout.load().asset_hash]*2)
         for arm in ('left', 'right'):
             summary = read_arm_summary(output / arm)
             self.assertEqual(summary['fusion']['environment_poster']['status'], 'missing_rear_calibration')
@@ -1045,7 +1045,7 @@ class PosterWorkflowTests(unittest.TestCase):
         import test_scene
 
         from umi.reconstruction.backend_result import FusedTrajectory
-        from umi.scene.task import publish as trajectory_writers
+        from umi.scene.episode import publish as trajectory_writers
         helper = test_scene.SceneWorkflowTests('runTest')
         helper.setUp()
         self.addCleanup(helper.doCleanups)
@@ -1074,7 +1074,7 @@ def independent_poster_fixture(tag_ids=(12, 48, 88)):
     rear = dict(camera,q_xyzw=Rotation.from_matrix(T_imu_rear[:3,:3]).as_quat().tolist(),p=T_imu_rear[:3,3].tolist(),cam_time_offset_ns=30000000)
     noisy = truth.copy(); noisy[:,1,3] += .008*np.sin(times*3)
     observations = {k:(p[:3,3]/2.3,p[:3,:3]) for k,p in enumerate(noisy)}
-    board = tag_board.load()
+    board = poster_layout.load()
     board_pose = pose((.1,.08,0.),(2.5,-2.7,3.5))
     rear_times = times[1:-1:3]+.013
     sample = np.repeat(np.arange(len(rear_times)), len(tag_ids))
@@ -1095,7 +1095,7 @@ class IndependentPosterTests(unittest.TestCase):
         return fusion_solver.solve(inputs, parameters, tag_fusion_enabled=tag_fusion_enabled, log=lambda *a, **k: None)
 
     def fragmented_front(self):
-        inputs, parameters = independent_poster_fixture(tuple(tag_board.load().ids))
+        inputs, parameters = independent_poster_fixture(tuple(poster_layout.load().ids))
         front = {k: observation for k, observation in inputs.observations['front'].items() if k % 18 < 15}
         maps = {k: 'one-map' for k in front}
         return replace(inputs, observations=dict(front=front, rear={}), map_ids=dict(front=maps, rear={})), parameters
@@ -1415,7 +1415,7 @@ class IndependentPosterPipelineTests(unittest.TestCase):
             write_camera(front,inputs.camera)
             write_camera(rear,inputs.poster.measured,rear=True)
             with patch.object(poster_detection,'detect',return_value=inputs.poster.observations):
-                manifest = calibration_assets.prepare_poster(video,root/'poster',tag_board.DEFAULT_LAYOUT,rear,parameters.poster)
+                manifest = calibration_assets.prepare_poster(video,root/'poster',poster_layout.DEFAULT_LAYOUT,rear,parameters.poster)
             loaded = calibration_assets.load_poster(manifest)
             self.assertEqual(loaded.measured['cam_time_offset_ns'],30000000)
             frames,imu,times = root/'frames.csv',root/'imu.csv',root/'times.csv'
@@ -1451,7 +1451,7 @@ class IndependentPosterPipelineTests(unittest.TestCase):
         inputs,_=independent_poster_fixture()
         helper.episode.recordings['right'].write_bytes(b'synthetic container')
         rear=helper.root/'rear.json';write_camera(rear,inputs.poster.measured,rear=True)
-        helper.episode.scene.tag_layout=tag_board.DEFAULT_LAYOUT
+        helper.episode.scene.tag_layout=poster_layout.DEFAULT_LAYOUT
         helper.episode.scene.environment_tag_detection=True
         helper.episode.scene.parameters=helper.episode.scene.parameters.with_overrides({
             'scene_map.poster.tag_fusion_enabled': True})
@@ -1513,15 +1513,15 @@ class MapSelectionTests(unittest.TestCase):
 
 class AutomaticBackendChainTests(unittest.TestCase):
     def test_bimanual_output_failure_does_not_mark_candidate_succeeded(self):
-        from umi.scene.task import run as task_execution
+        from umi.scene.episode import run as task_execution
 
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
             attempt = run / 'reconstruction_attempts' / 'poster_vio'
             attempt.mkdir(parents=True)
             episode = SimpleNamespace(scene=SimpleNamespace(reconstruction_mode='auto'))
-            task = TaskInputs(episode, {}, {}, attempt, None, None, None)
-            coordinates = OutputCoordinates.from_record({})
+            task = EpisodeInputs(episode, {}, {}, attempt, None, None, None)
+            coordinates = OutputCoordinates.from_record({'scope': 'shared_scene'})
             result = BackendResult({}, {}, coordinates)
             candidate = routing.SelectedCandidate(
                 'poster_vio', routing.CandidateInputs(task, MapSelection.without_map()), result, trim=None,
@@ -1558,15 +1558,15 @@ class AutomaticBackendChainTests(unittest.TestCase):
                 self.assertIs(caught.exception, issue)
 
     def test_map_quality_then_poster_vio_quality_then_independent(self):
-        from umi.scene.task import routing as estimation
+        from umi.scene.episode import routing as estimation
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             calls = []
             console = SimpleNamespace(messages=[], write=lambda message, **_: console.messages.append(message))
             policy = SimpleNamespace(reconstruction_mode='auto', recording_trim={},
                                      auto_order=('scene_map', 'poster_vio', 'poster_independent'))
-            inputs = TaskInputs(SimpleNamespace(root=root, scene=policy), {}, {}, root, None, None, console)
-            expected = BackendResult({}, {}, OutputCoordinates.from_record({}))
+            inputs = EpisodeInputs(SimpleNamespace(root=root, scene=policy), {}, {}, root, None, None, console)
+            expected = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
 
             def scene(inputs, selection):
                 calls.append('scene_map')
@@ -1600,10 +1600,10 @@ class AutomaticBackendChainTests(unittest.TestCase):
             self.assertIn('后端选定：poster_independent', console.messages[-1])
 
     def test_last_candidate_retains_its_quality_error(self):
-        from umi.scene.task import routing as estimation
+        from umi.scene.episode import routing as estimation
         scene = SimpleNamespace(reconstruction_mode='auto', recording_trim={}, auto_order=('poster_vio',))
         with tempfile.TemporaryDirectory() as root:
-            inputs = TaskInputs(SimpleNamespace(scene=scene), {}, {}, Path(root), None, None, None)
+            inputs = EpisodeInputs(SimpleNamespace(scene=scene), {}, {}, Path(root), None, None, None)
             error = PosterVioQualityError('poster support too low')
 
             def reject(*args):
@@ -1632,7 +1632,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         doc['backend'] = dict(mode=mode, scene_map=dict(poster_constraint='joint'))
         if mode == 'auto':
             doc['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
-        doc['poster'] = dict(layout=str(tag_board.DEFAULT_LAYOUT), detection=True)
+        doc['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
         doc['tasks'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
             mode='manual', offsets_s=dict(left=0., right=0.), confirmed=confirmed,
             note='fixture common clock' if confirmed else '')))
@@ -1649,7 +1649,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
             mode='poster_independent', scene_map_priors_used=False,
             localization_fraction=1., maximum_visual_gap_s=0.,
             independent=dict(gravity_output_m_s2=[0., 0., -9.81]),
-            environment_poster=dict(status='fused', layout=tag_board.load().record(),
+            environment_poster=dict(status='fused', layout=poster_layout.load().record(),
                 observation_video_times_s=recording.video_times_s.tolist(),
                 position_support_video_times_s=recording.video_times_s.tolist())))
 
@@ -1944,12 +1944,12 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         prepared = {arm: h.prepared_recordings[path] for arm, path in h.recording_paths.items()}
         with patch.object(independent_reconstruction, 'reconstruct_with_poster', side_effect=tilted):
             poster_independent.solve_task(backend_inputs.independent_input(
-                    TaskInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
+                    EpisodeInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
             episode = replace(episode, session=replace(episode.session, scene=replace(episode.scene,
                 parameters=parameters.with_overrides({'poster_independent.maximum_gravity_difference_deg': 1.}))))
             with self.assertRaisesRegex(ValueError, '重力方向不一致'):
                 poster_independent.solve_task(backend_inputs.independent_input(
-                    TaskInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
+                    EpisodeInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
 
     def test_solve_task_rotates_tilted_board_outputs_to_unified_z_up_frame(self):
         from umi.core.geometry import poster_plane_frame_transform, relative_pose_series
@@ -1974,9 +1974,9 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         prepared = {arm: h.prepared_recordings[path] for arm, path in h.recording_paths.items()}
         with patch.object(independent_reconstruction, 'reconstruct_with_poster', side_effect=tilted_board):
             trajectories, coordinate = poster_independent.solve_task(backend_inputs.independent_input(
-                TaskInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
+                EpisodeInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
 
-        board = tag_board.load()
+        board = poster_layout.load()
         expected_transform = poster_plane_frame_transform(board.sheet_size_m, gravity_in_board=tilted_gravity)
         self.assertEqual(coordinate['axes'], 'poster_plane')
         np.testing.assert_allclose(coordinate['T_output_board'], expected_transform, atol=1e-10)
@@ -2022,7 +2022,7 @@ class PosterIndependentAdapterTests(unittest.TestCase):
         inputs, _ = independent_poster_fixture()
         h = self.helper
         h.episode.root = h.root / 'take_001'
-        h.episode.scene.tag_layout = tag_board.DEFAULT_LAYOUT
+        h.episode.scene.tag_layout = poster_layout.DEFAULT_LAYOUT
         h.episode.scene.environment_tag_detection = True
         h.episode.scene.parameters = h.episode.scene.parameters.with_overrides({
             'scene_map.poster.tag_fusion_enabled': True,
@@ -2040,7 +2040,7 @@ class PosterIndependentAdapterTests(unittest.TestCase):
         self.board_pose[:3, 3] = [1., 2., 3.]
 
     def execute(self, *, status='fused', times=True, sparse_visual=False, sparse_tags=False, weak_tags=False):
-        from umi.perception.poster import detection as environment_tags
+        from umi.perception.poster import detection as poster_detection
         h = self.helper
 
         from umi.reconstruction.local_orb import fusion_runner
@@ -2059,7 +2059,7 @@ class PosterIndependentAdapterTests(unittest.TestCase):
             (request.output / 'fuse_info.json').write_text(json.dumps(evidence))
             return output
 
-        with patch.object(environment_tags, 'detect', return_value=self.observations), \
+        with patch.object(poster_detection, 'detect', return_value=self.observations), \
                 patch.object(fusion_runner, 'execute', side_effect=fuse):
             episode = h.episode
             request = independent_reconstruction.IndependentTaskInput('scene', 'batch', 'poster_independent',

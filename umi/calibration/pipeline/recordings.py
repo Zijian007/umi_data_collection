@@ -23,6 +23,7 @@ from umi.config import operational_settings as settings
 from umi.core.frame import CROP, SRC_H, SRC_W, STEP, T0_S, crop_xywh
 from umi.devices.x3 import extraction
 from umi.infra import provenance as artifact_identity
+from umi.infra.execution import available_cpu_count
 from umi.infra.files import write_json
 
 LUMA_FORMATS = ("yuvj420p", "yuv420p")       # 8-bit planar, plane 0 = luma
@@ -34,7 +35,7 @@ def _write_png(path: Path, g: np.ndarray) -> None:
 
 
 def n_workers(requested: int | None = None) -> int:
-    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 2)
+    available = available_cpu_count(default=2)
     if requested is not None:
         if type(requested) is not int or requested < 1:
             raise ValueError('--workers 必须为正整数')

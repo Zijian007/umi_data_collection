@@ -6,6 +6,10 @@ class PosterVioQualityError(ValueError):
 
     category = 'poster_vio_quality'
 
+    def __init__(self, message: str, *, rejection_quality: dict | None = None):
+        super().__init__(message)
+        self.rejection_quality = rejection_quality
+
 
 class PosterIndependentQualityError(ValueError):
     """独立海报重建未通过可回退的质量门槛。"""

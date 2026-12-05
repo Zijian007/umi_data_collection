@@ -13,7 +13,6 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from umi.calibration.models import Kb4
 from umi.calibration.pipeline.board_detection import GridDetector
 from umi.calibration.solve import board_pnp
 from umi.config.parameter_models import (
@@ -341,7 +340,7 @@ def _max_gap_seconds(timestamps_ns: list[int]) -> float:
 
 def select_camera_imu_frames(
     euroc: Path,
-    kb4: Kb4 | None,
+    kb4: Kb4Model | None,
     grid: dict | None,
     parameters: CameraImuSelectionParameters,
     *,
@@ -739,7 +738,7 @@ def select_intrinsics_frames(
 def find_intrinsics_outlier_timestamps(
     screened_by_ts: dict[int, ScreenedFrame],
     selected_ts: list[int],
-    kb4: Kb4,
+    kb4: Kb4Model,
     grid: dict,
     *,
     board_parameters: BoardParameters | None = None,
@@ -751,7 +750,7 @@ def find_intrinsics_outlier_timestamps(
     if not selected_ts or len(selected_ts) <= minimum_frames:
         return list(selected_ts), 0
     pts3d = board_pnp.grid_points_3d(grid)
-    model = Kb4Model(*kb4)
+    model = kb4
     sector_membership: dict[int, set[int]] = {}
     sector_counts = {s: 0 for s in range(8)}
     for ts in selected_ts:

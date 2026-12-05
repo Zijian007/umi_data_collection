@@ -39,21 +39,21 @@ from umi.perception.gripper import sampling
 from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector, crop_gray
 from umi.perception.video.recording import RecordingData, RecordingPaths
 from umi.perception.poster import detection as poster_detection
-from umi.perception.poster import layout as tag_board
+from umi.perception.poster import layout as poster_layout
 from umi.perception.orb import merge as merge_frames
 from umi.perception.video import lens as make_lens_video
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
-from umi.scene.task.inputs import detections as measurements
-from umi.scene.task import routing as estimation
-from umi.scene.task.inputs import trim
-from umi.scene.task.inputs import prepare as recordings
+from umi.scene.episode.inputs import detections as measurements
+from umi.scene.episode import routing as estimation
+from umi.scene.episode.inputs import trim
+from umi.scene.episode.inputs import prepare as recordings
 from umi.scene.maps import binding as estimation_binding
 from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
 from umi.store.cache import StageCache
 from umi.reconstruction.backend_result import BackendResult
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 
 # 固定裁剪是既有标定的像素约定，简化几何实现时仍需严格保持。
 
@@ -561,9 +561,8 @@ class SharedDecodingTests(unittest.TestCase):
 
     def prepare(self, cache, *, settings=None, queries=None):
         decoder = VideoDecode(self.video)
-        sampled = sampling.SampledDetectionCache(
-            self.video, cache, self.digest, self.queries if queries is None else queries, None)
-        sampled.load(decoder=decoder)
+        sampled = sampling.SampledDetectionCache.open(
+            self.video, cache, self.digest, self.queries if queries is None else queries, None, decoder=decoder)
         poster_detection.cached(self.video, cache / 'poster', settings or self.settings, decoder=decoder)
         return decoder, sampled
 
@@ -574,8 +573,7 @@ class SharedDecodingTests(unittest.TestCase):
             decoder.run()
         self.assertEqual(opened.call_count, 1)
         independent = self.root / 'independent'
-        reference = sampling.SampledDetectionCache(self.video, independent, self.digest, self.queries, None)
-        reference.load()
+        reference = sampling.SampledDetectionCache.open(self.video, independent, self.digest, self.queries, None)
         poster_detection.cached(self.video, independent / 'poster', self.settings)
         for actual, expected in (
             (sampled.directory / 'quick.npz', reference.directory / 'quick.npz'),
@@ -665,14 +663,14 @@ class SharedDecodingTests(unittest.TestCase):
             kit='fixture', arms=['left'], map=dict(layout='shared'), backend=dict(mode='scene_map')))
         episode = SimpleNamespace(root=batch / 'take_001', recordings=dict(left=self.video),
             recording_refs=dict(left=dict(sha256=self.digest)),
-            scene=SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT,
+            scene=SimpleNamespace(tag_layout=poster_layout.DEFAULT_LAYOUT,
                                   environment_tag_detection=True,
                                   poster_vio_base_tag_enabled=False,
                                   parameters=load_reconstruction()))
         prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(tag_distance=Path('tags.json')), base_tag=None),
                                    video_times_s=self.queries, full_video_times_s=None)
         output = []
-        inputs = TaskInputs(episode, {'left': prepared}, {'left': 0.}, batch, None, None,
+        inputs = EpisodeInputs(episode, {'left': prepared}, {'left': 0.}, batch, None, None,
                             Console('场景', line_sink=output.append))
         with patch('av.open', wraps=av.open) as opened:
             snapshot, = measurements.prepare_detection_group(inputs, ('left',), parallel=True)
@@ -688,21 +686,20 @@ class SharedDecodingTests(unittest.TestCase):
         self.assertEqual(opened.call_count, 1)
         self.assertTrue(len(snapshot.observations.video_times_s))
         cache = layout.metadata(episode.root, 'cache')
-        full = sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries, None)
-        clipped = sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries[1:], None)
+        full = sampling.SampledDetectionCache.open(self.video, cache, self.digest, self.queries, None)
         with patch('av.open', side_effect=AssertionError('clipped quick scan should reuse source corners')), \
              patch.object(measurements, 'prepare_detections', side_effect=AssertionError('duplicate stage')):
             self.assertIs(measurements.prepare_task_detections(
                 replace(inputs, directory=batch / 'fallback', detections={'left': snapshot}), 'left'),
                           snapshot)
-            full.load()
-            clipped.load(quick_source=full)
+            clipped = sampling.SampledDetectionCache.open(
+                self.video, cache, self.digest, self.queries[1:], None, quick_source=full)
         np.testing.assert_array_equal(clipped.quick_corners, full.quick_corners[1:])
         np.testing.assert_array_equal(clipped.native_times_s, full.native_times_s[1:])
         with patch('av.open', side_effect=AssertionError('already prepared')):
             measurements.prepare_detections(episode, 'left', prepared)
-            sampling.SampledDetectionCache(self.video, cache, self.digest, self.queries, None).load()
-            board = tag_board.load(tag_board.DEFAULT_LAYOUT)
+            sampling.SampledDetectionCache.open(self.video, cache, self.digest, self.queries, None)
+            board = poster_layout.load(poster_layout.DEFAULT_LAYOUT)
             result = poster_detection.cached(self.video, cache / 'environment_tags/left',
                 poster_detection.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
                                        minimum_side_px=episode.scene.parameters.poster.detection.minimum_side_px,
@@ -710,12 +707,12 @@ class SharedDecodingTests(unittest.TestCase):
         self.assertTrue(result['cache_reused'])
 
     def test_scene_map_without_poster_does_not_decode_tags_before_fallback(self):
-        scene = SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT, environment_tag_detection=False,
+        scene = SimpleNamespace(tag_layout=poster_layout.DEFAULT_LAYOUT, environment_tag_detection=False,
                                 parameters=load_reconstruction())
         episode = SimpleNamespace(root=self.root / 'take_001', recordings={'left': self.video},
                                   recording_refs={'left': {'sha256': self.digest}}, scene=scene)
         recording = SimpleNamespace(camera=SimpleNamespace(files={}), video_times_s=self.times)
-        inputs = TaskInputs(episode, {'left': recording}, {'left': 0.}, self.root, None, None, None)
+        inputs = EpisodeInputs(episode, {'left': recording}, {'left': 0.}, self.root, None, None, None)
         with patch('av.open', side_effect=AssertionError('map without poster should not decode')):
             self.assertIsNone(measurements.prepare_task_detections(inputs, 'left'))
         scene.environment_tag_detection = True
@@ -821,7 +818,7 @@ class TagTrimmingTests(unittest.TestCase):
                                   recordings={arm: root / f'{arm}.insv' for arm in arms})
         recordings = {arm: SimpleNamespace(video_times_s=np.arange(101) / 10., camera=SimpleNamespace(files={}))
                       for arm in arms}
-        return TaskInputs(episode, recordings, {arm: (0. if arm == 'left' else .5) for arm in arms},
+        return EpisodeInputs(episode, recordings, {arm: (0. if arm == 'left' else .5) for arm in arms},
                           root, None, None, SimpleNamespace(write=lambda *a, **kw: None))
 
     def test_two_hands_use_sync_intersection_and_preserve_internal_missing_time(self):
@@ -849,7 +846,7 @@ class TagTrimmingTests(unittest.TestCase):
             inputs.episode.scene.recording_trim = {}
             self.assertEqual(trim.prepare(inputs), (inputs, None))
             inputs.episode.scene.recording_trim = dict(enabled=True)
-            result = BackendResult({}, {}, OutputCoordinates.from_record({}))
+            result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
             with patch.object(trim, 'prepare', side_effect=AssertionError('must not trim')), \
                  patch.dict(estimation.ESTIMATORS, scene_map=lambda *args: result):
                 self.assertIs(estimation.execute(inputs, estimation_binding.MapSelection.without_map()).result, result)
@@ -859,7 +856,7 @@ class TagTrimmingTests(unittest.TestCase):
             inputs = self.inputs(Path(temporary), mode='auto')
             recordings = {'right': object()}
             candidates = {'right': object()}
-            result = BackendResult({}, {}, OutputCoordinates.from_record({}))
+            result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
             seen = []
             def vio(current, selection):
                 seen.append(current)
@@ -887,7 +884,7 @@ class TagTrimmingTests(unittest.TestCase):
                 scene.scene_map_edge_trim = True
                 scene.scene_map_poster_constraint_enabled = constraint
                 cropped = replace(inputs, recordings={'left': object(), 'right': object()})
-                result = BackendResult({}, {}, OutputCoordinates.from_record({}))
+                result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
                 seen = {}
 
                 def scene_map(current, selection):
@@ -911,7 +908,7 @@ class TagTrimmingTests(unittest.TestCase):
         from test_scene import SceneWorkflowTests
 
         from umi.reconstruction.backend_result import FusedTrajectory
-        from umi.scene.task.publish import write_arm_trajectory
+        from umi.scene.episode.publish import write_arm_trajectory
         from umi.store.task_results import read_arm_settings, read_arm_summary
 
         fixture = SceneWorkflowTests()
@@ -937,7 +934,7 @@ class TagTrimmingTests(unittest.TestCase):
             routing=dict(requested_mode='independent', attempts=[dict(backend='scene_map', status='succeeded')]),
             arms=dict(right='right'), arm_results=dict(right=track.metadata),
             tcp_frames=dict(right=track.tcp_frame), synchronization=dict(offsets_s=dict(right=.5)),
-            inputs=dict(cameras=dict(right=dict(serial='SERIAL_right')), trajectory_parameters=dict(video={})))
+            inputs=dict(cameras=dict(right=dict(serial='SERIAL_right')), reconstruction_parameters=dict(video={})))
         expected = float(recording.video_times_s[0] + .5)
         self.assertEqual(read_arm_summary(directory, manifest)['video_time_offset_s'], expected)
         self.assertEqual(read_arm_settings(directory, manifest)['video_time_offset_s'], expected)

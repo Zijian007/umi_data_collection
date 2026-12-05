@@ -78,17 +78,17 @@ def select_holdout_frames(times, parameters):
     return held[inverse]
 
 
-def initial_selection(item):
+def initial_selection(arm_input):
     """Start with training pixels and all candidate base-tag observations."""
-    tags = training_tags(item)
-    if item.tag_initialization_mask is not None:
-        eligible = np.asarray(item.tag_initialization_mask)
-        if item.single_tag_factor_mask is not None:
-            eligible = eligible | item.single_tag_factor_mask
+    tags = training_tags(arm_input)
+    if arm_input.tag_initialization_mask is not None:
+        eligible = np.asarray(arm_input.tag_initialization_mask)
+        if arm_input.single_tag_factor_mask is not None:
+            eligible = eligible | arm_input.single_tag_factor_mask
         tags = tags & eligible
     return dict(tags=tags,
-                tracks={track_key(track): natural_training(track) for track in item.natural_tracks},
-                base_tags=np.ones(len(item.observation.base_tag_times_s), dtype=bool))
+                tracks={track_key(track): natural_training(track) for track in arm_input.natural_tracks},
+                base_tags=np.ones(len(arm_input.observation.base_tag_times_s), dtype=bool))
 
 
 def _has_natural_holdout(tracks, selection):
@@ -98,19 +98,19 @@ def _has_natural_holdout(tracks, selection):
             and len(np.unique(np.concatenate(held_nodes))) >= 2)
 
 
-def training_subset(item, selection):
+def training_subset(arm_input, selection):
     """Prepare one round of pixel factors and the existing geometric holdout priors."""
-    observation = item.observation
+    observation = arm_input.observation
     tags = selection['tags']
     base_selected = selection['base_tags']
-    held = (np.zeros(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None
-            else np.asarray(item.tag_holdout_mask, dtype=bool))
-    holdout_nodes = np.unique(item.tag_indices[held]) if np.any(held) else None
-    holdout_poses = item.seed_poses[holdout_nodes].copy() if holdout_nodes is not None else None
-    barrier_points = item.board_points_m[tags]
-    barrier_indices = item.tag_indices[tags]
+    held = (np.zeros(len(arm_input.pixels), dtype=bool) if arm_input.tag_holdout_mask is None
+            else np.asarray(arm_input.tag_holdout_mask, dtype=bool))
+    holdout_nodes = np.unique(arm_input.tag_indices[held]) if np.any(held) else None
+    holdout_poses = arm_input.seed_poses[holdout_nodes].copy() if holdout_nodes is not None else None
+    barrier_points = arm_input.board_points_m[tags]
+    barrier_indices = arm_input.tag_indices[tags]
     tracks = []
-    for track in item.natural_tracks:
+    for track in arm_input.natural_tracks:
         keep = selection['tracks'][track_key(track)]
         if np.count_nonzero(keep) >= 2:
             tracks.append(dict(track, node_indices=np.asarray(track['node_indices'])[keep],
@@ -123,19 +123,19 @@ def training_subset(item, selection):
         base_tag_times_s=observation.base_tag_times_s[base_selected],
         base_tag_ids=observation.base_tag_ids[base_selected],
         base_tag_corners_px=observation.base_tag_corners_px[base_selected])
-    return replace(item, observation=retained, board_points_m=item.board_points_m[tags],
-        tag_indices=item.tag_indices[tags], tag_holdout_mask=None, tag_initialization_mask=None,
+    return replace(arm_input, observation=retained, board_points_m=arm_input.board_points_m[tags],
+        tag_indices=arm_input.tag_indices[tags], tag_holdout_mask=None, tag_initialization_mask=None,
         single_tag_factor_mask=None, holdout_prior_nodes=holdout_nodes, holdout_prior_poses=holdout_poses,
         depth_barrier_points_m=barrier_points, depth_barrier_indices=barrier_indices)
 
 
-def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
-    threshold_px = item.parameters.poster_vio.culling.natural_threshold_px
+def _cull_natural_tracks(arm_input, selection, evidence, triangulation_poses):
+    threshold_px = arm_input.parameters.poster_vio.culling.natural_threshold_px
     tracks = {key: keep.copy() for key, keep in selection['tracks'].items()}
     invalid_projections = {key: mask.copy() for key, mask in selection.get('invalid_projections', {}).items()}
     natural = {tuple(record['key']): record for record in evidence['natural_residuals']}
     removed = []
-    for track in item.natural_tracks:
+    for track in arm_input.natural_tracks:
         key = track_key(track)
         indices = np.flatnonzero(tracks[key])
         if len(indices) < 2:
@@ -152,10 +152,10 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
         if np.count_nonzero(keep) < 2:
             keep[:] = False
         elif np.any(bad):
-            camera = item.natural_cameras.get(key[0])
-            ext = item.T_cam_imu if camera is None else camera.T_cam_imu
-            model = item.camera_model if camera is None else camera.model
-            frontend_cfg = item.parameters.poster_vio.frontend
+            camera = arm_input.natural_cameras.get(key[0])
+            ext = arm_input.T_cam_imu if camera is None else camera.T_cam_imu
+            model = arm_input.camera_model if camera is None else camera.model
+            frontend_cfg = arm_input.parameters.poster_vio.frontend
             min_parallax = float(frontend_cfg.minimum_parallax_deg)
             min_depth = float(frontend_cfg.minimum_landmark_depth_m)
             max_depth = float(frontend_cfg.maximum_landmark_depth_m)
@@ -173,9 +173,9 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
     return tracks, invalid_projections, removed
 
 
-def _cull_base_tags(item, selection, evidence):
-    observation = item.observation
-    limit = cull_threshold(item.parameters.poster)
+def _cull_base_tags(arm_input, selection, evidence):
+    observation = arm_input.observation
+    limit = cull_threshold(arm_input.parameters.poster)
     base_keep = selection['base_tags'].copy()
     active_base = np.flatnonzero(base_keep)
     base_eligible = (selection['base_tag_eligible'].copy() if 'base_tag_eligible' in selection
@@ -198,14 +198,14 @@ def _cull_base_tags(item, selection, evidence):
     return base_keep, base_eligible, removed
 
 
-def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid_projections):
-    observation = item.observation
-    poster_tags = item.parameters.poster
-    vio = item.parameters.poster_vio
-    training = training_tags(item)
+def _evaluate_cull_budgets(arm_input, tags, tracks, base_keep, base_eligible, invalid_projections):
+    observation = arm_input.observation
+    poster_tags = arm_input.parameters.poster
+    vio = arm_input.parameters.poster_vio
+    training = training_tags(arm_input)
     # The shared tag rule is applied against the ORIGINAL training set on every
     # round, so its cumulative budget and time coverage cannot reset.
-    tag_decision = cull_decision(~tags[training], item.tag_indices[training],
+    tag_decision = cull_decision(~tags[training], arm_input.tag_indices[training],
         observation.times_s[training], poster_tags, vio.minimum_training_observation_times)
     reasons = []
     if np.any(training & ~tags) and not tag_decision['allowed']:
@@ -229,7 +229,7 @@ def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid
             reasons.append(target + '_base_tag_count_budget')
     budgets, recovered_cameras = {}, []
     for camera in ('front', 'rear'):
-        original = [track for track in item.natural_tracks if track_key(track)[0] == camera]
+        original = [track for track in arm_input.natural_tracks if track_key(track)[0] == camera]
         total = sum(int(np.count_nonzero(natural_training(track))) for track in original)
         count = sum(int(np.count_nonzero(natural_training(track) & ~tracks[track_key(track)])) for track in original)
         maximum = int(np.floor(total * vio.culling.maximum_natural_fraction + 1e-12))
@@ -248,27 +248,27 @@ def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid
     return reasons, tag_decision, base_budgets, budgets, recovered_cameras
 
 
-def propose_cull(item, selection, evidence, *, poses=None):
+def propose_cull(arm_input, selection, evidence, *, poses=None):
     """Propose all outliers together; never trim a bad set to fit the budget."""
-    observation = item.observation
-    triangulation_poses = item.seed_poses if poses is None else poses
+    observation = arm_input.observation
+    triangulation_poses = arm_input.seed_poses if poses is None else poses
     tags = selection['tags'].copy()
     tag_indices = np.flatnonzero(tags)
     tag_errors = np.asarray(evidence.get('tag_observation_whitened_rms_px', evidence.get('tag_observation_rms_px')))
-    tags[tag_indices[tag_errors > cull_threshold(item.parameters.poster)]] = False
+    tags[tag_indices[tag_errors > cull_threshold(arm_input.parameters.poster)]] = False
     removed = [dict(kind='tag', observation=int(index), tag_id=int(observation.tag_ids[index]),
                     time_s=float(observation.times_s[index]), error_px=float(error))
                for index, error in zip(tag_indices, tag_errors) if not tags[index]]
     tracks, invalid_projections, natural_removed = _cull_natural_tracks(
-        item, selection, evidence, triangulation_poses)
-    base_keep, base_eligible, base_removed = _cull_base_tags(item, selection, evidence)
+        arm_input, selection, evidence, triangulation_poses)
+    base_keep, base_eligible, base_removed = _cull_base_tags(arm_input, selection, evidence)
     removed.extend(natural_removed)
     removed.extend(base_removed)
     if not removed:
         return selection, dict(status='clean', removed=[])
 
     reasons, tag_decision, base_budgets, budgets, recovered_cameras = _evaluate_cull_budgets(
-        item, tags, tracks, base_keep, base_eligible, invalid_projections)
+        arm_input, tags, tracks, base_keep, base_eligible, invalid_projections)
     return dict(tags=tags, tracks=tracks, base_tags=base_keep, base_tag_eligible=base_eligible,
                 invalid_projections=invalid_projections), dict(
         status='refine' if not reasons else 'rejected', reasons=reasons, tag_budget=tag_decision,

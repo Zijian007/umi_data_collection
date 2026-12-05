@@ -12,8 +12,8 @@ from umi.config.parameter_models import PosterParameters
 from umi.devices.calibration_assets import read_basalt
 from umi.infra import provenance
 from umi.infra.files import write_json
-from umi.perception.poster import detection as environment_tags
-from umi.perception.poster import layout as tag_board
+from umi.perception.poster import detection as poster_detection
+from umi.perception.poster import layout as poster_layout
 
 if TYPE_CHECKING:
     from umi.reconstruction.estimation.fusion.poster import FusionPosterInputs
@@ -35,18 +35,18 @@ def prepare_poster(
     expected: PosterAssetHashes | None = None,
     progress: Callable[[str], None] | None = None,
     detection_cache: Path | None = None,
-    detection_snapshot: environment_tags.DetectionSnapshot | None = None,
+    detection_snapshot: poster_detection.DetectionSnapshot | None = None,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     frozen_layout, frozen_rear = directory / 'layout.json', directory / 'rear.json'
     shutil.copyfile(layout, frozen_layout)
     shutil.copyfile(rear, frozen_rear)
-    board = tag_board.load(frozen_layout)
+    board = poster_layout.load(frozen_layout)
     if expected is not None and (
         board.asset_hash != expected.layout_sha256 or provenance.file_hash(frozen_rear) != expected.rear_sha256
     ):
         raise ValueError('海报布局或 rear 标定在预检后发生变化')
-    detection_settings = environment_tags.DetectionSettings(
+    detection_settings = poster_detection.DetectionSettings(
         border_bits=board.border_bits,
         ids=board.ids,
         dictionary=board.dictionary,
@@ -55,7 +55,7 @@ def prepare_poster(
     )
     cache_directory = detection_cache if detection_cache is not None else directory / 'detection'
     if detection_snapshot is None:
-        detection_report = environment_tags.cached(
+        detection_report = poster_detection.cached(
             video, cache_directory, detection_settings, layout=board, progress=progress
         )
     else:
@@ -100,9 +100,9 @@ def load_poster(manifest_path: Path) -> FusionPosterInputs:
     for asset_kind in ('layout', 'rear', 'observations'):
         if manifest[asset_kind] not in manifest['assets']:
             raise ValueError('海报输入未被哈希覆盖')
-    observations = environment_tags.load_observations(snapshot_directory / manifest['observations'])
+    observations = poster_detection.load_observations(snapshot_directory / manifest['observations'])
     return FusionPosterInputs(
-        tag_board.load(snapshot_directory / manifest['layout']),
+        poster_layout.load(snapshot_directory / manifest['layout']),
         observations,
         read_basalt(snapshot_directory / manifest['rear']),
     )

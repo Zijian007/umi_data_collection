@@ -6,7 +6,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import NamedTuple
+
+from umi.devices.x3.factory_geometry import Kb4Model
 
 
 @dataclass(frozen=True)
@@ -116,32 +117,17 @@ class CalibrationInputs:
     base_tag: dict | None = None
 
 
-class Kb4(NamedTuple):
-    """KB4 intrinsics (measured or factory-fitted), in 1920×1920 full half-frame pixels."""
-    fx: float
-    fy: float
-    cx: float
-    cy: float
-    k1: float
-    k2: float
-    k3: float
-    k4: float
-
-    @property
-    def principal_point(self) -> tuple[float, float]:
-        return self.cx, self.cy
-
-
 @dataclass(frozen=True)
 class IntrinsicsResult:
     calibration_json: Path
-    kb4: Kb4
+    kb4: Kb4Model
     solver_metrics: dict
     board_metrics: dict
 
     def __post_init__(self):
-        # Normalize solver values for named access throughout the pipeline.
-        object.__setattr__(self, 'kb4', Kb4(*self.kb4))
+        # Normalize tuple/sequence inputs into the canonical Kb4Model dataclass.
+        if not isinstance(self.kb4, Kb4Model):
+            object.__setattr__(self, 'kb4', Kb4Model(*self.kb4))
 
 
 @dataclass(frozen=True)

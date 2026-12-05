@@ -6,7 +6,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from umi.calibration.models import CameraImuResult, IntrinsicsResult, Kb4, RunPaths, Step
+from umi.calibration.models import CameraImuResult, IntrinsicsResult, RunPaths, Step
+from umi.devices.x3.factory_geometry import KB4_FIELDS, Kb4Model
 from umi.devices import calibration_assets as assets
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import atomic_file
@@ -81,7 +82,7 @@ def intrinsics_result(output, measurement_record):
     raw = json.loads(measurement_record['calibration_snapshot'])
     params = (raw.get('value0') or raw)['intrinsics'][0]['intrinsics']
     return IntrinsicsResult(RunPaths(Path(output)).work/'camera_intrinsics/calibration.json',
-        Kb4(*(params[key] for key in Kb4._fields)), measurement_record['solver'], measurement_record['coverage'])
+        Kb4Model(*(params[key] for key in KB4_FIELDS)), measurement_record['solver'], measurement_record['coverage'])
 
 
 def camera_imu_result(output, measurement_record):

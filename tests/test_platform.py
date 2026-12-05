@@ -548,11 +548,11 @@ class DocumentationContractsTests(unittest.TestCase):
         # 指南的明确阅读入口必须存在；解析 AST，不导入或启动求解器。
         references = {
             'scene/maps/binding.py': ('select_map',),
-            'scene/task/routing.py': ('choose',),
+            'scene/episode/routing.py': ('choose',),
             'reconstruction/backends/scene_map/task.py': ('execute_task', 'solve_arm', 'finish_task'),
             'reconstruction/backends/poster_independent/task.py': ('execute_task', 'solve_task'),
-            'scene/task/run.py': ('run_take', 'write_arm_result'),
-            'scene/task/publish.py': ('write_bimanual_trajectory', 'write_episode_result'),
+            'scene/episode/run.py': ('run_episode', 'write_arm_result'),
+            'scene/episode/publish.py': ('write_bimanual_trajectory', 'write_episode_result'),
             'scene/collection/batch.py': ('read_inputs', 'make_record', 'save_record'),
         }
         guide = (ROOT / 'umi/scene/README.md').read_text()
@@ -594,7 +594,7 @@ packages = ('umi.perception.poster', 'umi.reconstruction.estimation.fusion',
             'umi.reconstruction.backends.poster_vio',
             'umi.reconstruction.backends.poster_independent',
             'umi.reconstruction.backends.scene_map',
-            'umi.scene.maps', 'umi.perception.gripper', 'umi.scene.task.inputs',
+            'umi.scene.maps', 'umi.perception.gripper', 'umi.scene.episode.inputs',
             'umi.scene', 'umi.viewer')
 for name in packages:
     package = importlib.import_module(name)
@@ -665,7 +665,7 @@ print('lightweight')
     def test_scene_dispatch_does_not_load_poster_vio_before_selecting_it(self):
         script = (
             "import sys\n"
-            "from umi.scene.task import routing as estimation\n"
+            "from umi.scene.episode import routing as estimation\n"
             "assert 'poster_vio' in estimation.ESTIMATORS\n"
             "for name in ('poster_vio', 'poster_independent', 'scene_map'):\n"
             "    assert f'umi.reconstruction.backends.{name}' not in sys.modules, name\n"
@@ -698,7 +698,7 @@ class FileHashTests(unittest.TestCase):
         threshold = patch.object(provenance, 'LARGE_FILE_BYTES', 32)
         threshold.start()
         self.addCleanup(threshold.stop)
-        self.addCleanup(provenance._large_file_hashes.clear)
+        self.addCleanup(provenance.clear_file_hash_cache)
 
     def test_large_file_is_read_once_until_it_changes(self):
         expected = hashlib.sha256(b'a' * 64).hexdigest()

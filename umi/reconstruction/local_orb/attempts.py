@@ -135,7 +135,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
         last = tries[-1]
         reason = f'{len(tries)} 次重建均失败（最后退出码 {last["rc"]}）：{last.get("reason")}'
         return AttemptResult(tries, None, None, reason, last.get('failed_stage', last_stage) or '重建质量检查',
-                             quality_rejected=quality_only)
+                             is_quality_rejected=quality_only)
     number, fusion = best
     return AttemptResult(tries, number, context.paths.attempt(number), fusion=fusion)
 

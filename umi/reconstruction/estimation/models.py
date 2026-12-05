@@ -73,5 +73,5 @@ class AttemptResult:
     directory: Path | None
     reason: str | None = None
     failed_stage: str | None = None
-    quality_rejected: bool = False
+    is_quality_rejected: bool = False
     fusion: FusionArtifacts | None = None

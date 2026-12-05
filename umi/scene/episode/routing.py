@@ -18,14 +18,14 @@ from umi.reconstruction.backends import PosterIndependentQualityError, PosterVio
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.backend_result import BackendResult
 from umi.scene.errors import MapUnavailableError, fallback_record
-from umi.scene.task import backend_inputs
-from umi.scene.task.inputs import detections
+from umi.scene.episode import backend_inputs
+from umi.scene.episode.inputs import detections
 from umi.devices import camera_selection
-from umi.scene.task.inputs import prepare as recordings
-from umi.scene.task.inputs import trim as tag_trimming
-from umi.scene.task.inputs.prepare import ResolvedInputs
-from umi.scene.task.reuse import map_input_fields
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.episode.inputs import trim as tag_trimming
+from umi.scene.episode.inputs.prepare import ResolvedInputs
+from umi.scene.episode.reuse import map_input_fields
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.scene.maps import binding
 from umi.scene.maps.binding import MapSelection
 from umi.scene.models import Episode
@@ -40,7 +40,7 @@ class MapAttempt:
 
 @dataclass(frozen=True)
 class CandidateInputs:
-    task: TaskInputs
+    task: EpisodeInputs
     selection: MapSelection
     map_attempt: MapAttempt | None = None
 
@@ -57,15 +57,15 @@ class SelectedCandidate:
 
 @dataclass(frozen=True)
 class PartialCandidate:
-    task: TaskInputs
+    task: EpisodeInputs
     result: BackendResult
     error: Exception
 
 
-CandidatePreparation = Callable[[str, TaskInputs, MapSelection], CandidateInputs]
+CandidatePreparation = Callable[[str, EpisodeInputs, MapSelection], CandidateInputs]
 
 
-def choose(inputs: TaskInputs, resolved: ResolvedInputs, *, audit: RunAudit, cores: str,
+def choose(inputs: EpisodeInputs, resolved: ResolvedInputs, *, audit: RunAudit, cores: str,
            partials: list[PartialCandidate]) -> SelectedCandidate:
     """Run the configured candidates and return the accepted estimate."""
     def prepare(backend, task, selection):
@@ -74,7 +74,7 @@ def choose(inputs: TaskInputs, resolved: ResolvedInputs, *, audit: RunAudit, cor
     return execute(inputs, resolved.map_selection, prepare=prepare, partials=partials)
 
 
-def _run_scene_map(inputs: TaskInputs, selection: MapSelection) -> BackendResult:
+def _run_scene_map(inputs: EpisodeInputs, selection: MapSelection) -> BackendResult:
     from umi.reconstruction.backends.scene_map import task as scene_map
 
     manifest = selection.manifest
@@ -103,7 +103,7 @@ def _run_scene_map(inputs: TaskInputs, selection: MapSelection) -> BackendResult
     )
 
 
-def _run_poster_independent(inputs: TaskInputs, selection: MapSelection) -> BackendResult:
+def _run_poster_independent(inputs: EpisodeInputs, selection: MapSelection) -> BackendResult:
     from umi.reconstruction.backends.poster_independent import task as poster_independent
 
     request = backend_inputs.independent_input(inputs)
@@ -115,7 +115,7 @@ def _run_poster_independent(inputs: TaskInputs, selection: MapSelection) -> Back
                                            fallback=selection.failure)
 
 
-def _run_poster_vio(inputs: TaskInputs, selection: MapSelection) -> BackendResult:
+def _run_poster_vio(inputs: EpisodeInputs, selection: MapSelection) -> BackendResult:
     if selection.manifest is not None:
         raise ValueError('poster_vio 不接受场景地图输入')
     from umi.reconstruction.backends.poster_vio import task as poster_vio
@@ -134,7 +134,7 @@ ESTIMATORS = {'scene_map': _run_scene_map, 'poster_independent': _run_poster_ind
               'poster_vio': _run_poster_vio}
 
 
-def execute(inputs: TaskInputs, selection: MapSelection, *, prepare: CandidatePreparation | None = None,
+def execute(inputs: EpisodeInputs, selection: MapSelection, *, prepare: CandidatePreparation | None = None,
             partials: list[PartialCandidate] | None = None) -> SelectedCandidate:
     """Select a validated reconstruction. Publication is handled by the caller."""
     partials = partials if partials is not None else []
@@ -178,7 +178,7 @@ _CANDIDATE_FAILURES = (
 class _AutoRoute:
     """auto：按顺序尝试候选后端，每个候选在独立目录运行，成功者的产物移入任务目录。"""
 
-    def __init__(self, inputs: TaskInputs, selection: MapSelection, *, prepare, partials):
+    def __init__(self, inputs: EpisodeInputs, selection: MapSelection, *, prepare, partials):
         self.inputs, self.selection = inputs, selection
         self.prepare, self.partials = prepare, partials
         self.candidates = tuple(backend for backend in inputs.episode.scene.auto_order
@@ -291,7 +291,7 @@ def record_materialization(selected: SelectedCandidate, *, error: Exception | No
     return attempts
 
 
-def _prepare_candidate(backend: str, task: TaskInputs, selection: binding.MapSelection, *,
+def _prepare_candidate(backend: str, task: EpisodeInputs, selection: binding.MapSelection, *,
                        resolved: ResolvedInputs, audit: RunAudit, cores: str) -> CandidateInputs:
     """Bind and freeze the actual recordings used by an automatic candidate."""
     if backend != 'scene_map':
@@ -332,7 +332,7 @@ def _prepare_candidate(backend: str, task: TaskInputs, selection: binding.MapSel
 
 
 
-def _snapshot_recordings(task: TaskInputs) -> TaskInputs:
+def _snapshot_recordings(task: EpisodeInputs) -> EpisodeInputs:
     cameras = {arm: recording.camera for arm, recording in task.recordings.items()}
     frozen = camera_selection.snapshot_cameras(cameras, task.directory, share_identical=True)
     return replace(task, recordings={arm: replace(recording, camera=frozen[arm])

@@ -49,7 +49,7 @@ class Scene:
     parameter_sources: tuple[str, ...] = ()
 
     # 2. 后端选择与策略开关
-    environment_tags_enabled: bool = False
+    poster_detection_enabled: bool = False
     reconstruction_mode: str = 'scene_map'
     poster_vio_base_tag_enabled: bool = field(default_factory=collection_schema.poster_vio_base_tag_enabled)
     recording_trim: dict = field(default_factory=dict)
@@ -85,7 +85,7 @@ class Scene:
     @property
     def environment_tag_detection(self) -> bool:
         """是否运行环境标签检测：collection.yaml 的 poster.detection。"""
-        return self.tag_layout is not None and self.environment_tags_enabled
+        return self.tag_layout is not None and self.poster_detection_enabled
 
     @property
     def environment_tag_policy(self) -> dict[str, object]:

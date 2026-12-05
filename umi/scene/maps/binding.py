@@ -15,7 +15,7 @@ from umi.scene.collection.batch import read_batch
 from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.collection.resolve import read_collection
 from umi.scene.errors import MapCompatibilityError, MapUnavailableError, fallback_record
-from umi.scene.task.inputs import prepare as recordings
+from umi.scene.episode.inputs import prepare as recordings
 from umi.scene.collection.resolve import configuration_identity
 from umi.scene.maps import build as map_build
 from umi.scene.maps import epochs as map_epochs

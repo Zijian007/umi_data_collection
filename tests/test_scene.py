@@ -55,8 +55,8 @@ from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.terminal import Console
-from umi.perception.audio import kiwi_audio as landmark_audio
-from umi.perception.audio.specialist_audio import AUDIO_SYNC_RECIPES, AudioSyncError, AudioSyncEstimate, estimate_offset
+from umi.perception.audio import kiwi as landmark_audio
+from umi.perception.audio.specialist import AUDIO_SYNC_RECIPES, AudioSyncError, AudioSyncEstimate, estimate_offset
 from umi.perception.orb.slam import MapAtlas, OrbEngine
 from umi.perception.video.lens import LensSettings, LensVideo
 from umi.perception.video.recording import RecordingData, RecordingPaths
@@ -76,11 +76,11 @@ from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader
-from umi.scene.task.inputs import sync as synchronization
-from umi.scene.task.inputs import preflight as recording_checks
-from umi.scene.task.inputs.prepare import select_camera
-from umi.scene.task.inputs.sync import estimate_audio_sync
-from umi.scene.task.inputs.sync import load_ready_audio_sync
+from umi.scene.episode.inputs import sync as synchronization
+from umi.scene.episode.inputs import preflight as recording_checks
+from umi.scene.episode.inputs.prepare import select_camera
+from umi.scene.episode.inputs.sync import estimate_audio_sync
+from umi.scene.episode.inputs.sync import load_ready_audio_sync
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import build as map_build
 from umi.scene.maps import versions as map_repository
@@ -281,12 +281,12 @@ class SceneWorkflowTests(unittest.TestCase):
                 RecordingData({}, asset_dir / 'imu.csv'))
         self.patches = [patch('umi.devices.registry.rear_path', side_effect=lambda serial, version: self.rear_files[serial]),
             patch('umi.devices.registry.pin', side_effect=lambda serial: dict(calibration='test')),
-            patch('umi.scene.task.inputs.preflight.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
-            patch('umi.scene.task.inputs.prepare.select_camera', side_effect=self.select_camera),
-            patch('umi.scene.task.run.validate_engines', return_value=OrbEngine(self.root, self.root)),
-            patch('umi.scene.task.routing.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.scene.episode.inputs.preflight.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
+            patch('umi.scene.episode.inputs.prepare.select_camera', side_effect=self.select_camera),
+            patch('umi.scene.episode.run.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.scene.episode.routing.validate_engines', return_value=OrbEngine(self.root, self.root)),
             patch('umi.scene.maps.build.validate_engines', return_value=OrbEngine(self.root, self.root)),
-            patch('umi.scene.task.inputs.prepare.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
+            patch('umi.scene.episode.inputs.prepare.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
             patch('umi.reconstruction.orb_mapping.build', side_effect=self.build),
             patch('umi.reconstruction.orb_mapping.atlas_candidates', side_effect=lambda rec, lens, *args, **kwargs: iter([(0, self.observations(rec, lens))])),
             patch('umi.reconstruction.orb_mapping.localize', side_effect=lambda rec, lens, *args, **kwargs: self.observations(rec, lens)),
@@ -452,7 +452,7 @@ class SceneWorkflowTests(unittest.TestCase):
             loaded = catalog.load(entry['id'])
             self.assertEqual(loaded['summary']['scene']['frame_id'], result['frame_id'])
             self.assertEqual(set(loaded['tracks']), {'tcp', 'camera', 'imu'})
-            self.assertEqual(catalog.map_data(entry['id'])['maps'], [])
+            self.assertEqual(catalog.load_map_points(entry['id'])['maps'], [])
             self.assertEqual(episodes.task_status(read_task_episode(self.episode_path, verify=False))['output'], str(output))
             self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'local_skipped')
             self.assertEqual(shared.call_count, 1)
@@ -513,7 +513,7 @@ class SceneWorkflowTests(unittest.TestCase):
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene',
                           side_effect=fusion.SceneFusionQualityError('覆盖不足')), \
                 patch.object(scene_reconstruction, 'reconstruct_local_fallback', return_value=self.local_fusion_result()), \
-                patch.object(tag_distance, 'process', side_effect=measure) as process, \
+                patch.object(tag_distance, 'measure_tag_distances', side_effect=measure) as process, \
                 patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             result = workflow.run_episode(self.episode_path)
             output = Path(result['output'])
@@ -570,7 +570,7 @@ class SceneWorkflowTests(unittest.TestCase):
         catalog = RecordingCatalog(self.scene.root)
         key = catalog.scan()['recordings'][0]['id']
         self.assertIn('camera', catalog.load(key)['tracks'])
-        self.assertEqual(catalog.map_data(key)['kind'], 'umi_map_view')
+        self.assertEqual(catalog.load_map_points(key)['kind'], 'umi_map_view')
         self.assertEqual({path: path.read_bytes() for path in output.rglob('*') if path.is_file()}, before)
 
     def test_skip_preflight_is_recorded_in_compact_metadata(self):
@@ -633,7 +633,7 @@ class SceneWorkflowTests(unittest.TestCase):
             return replace(camera, measurements={'front': camera.measurements['front']},
                            files={key: path for key, path in camera.files.items() if key != 'rear'})
 
-        with patch('umi.scene.task.inputs.prepare.select_camera', side_effect=select_for_mode):
+        with patch('umi.scene.episode.inputs.prepare.select_camera', side_effect=select_for_mode):
             result = workflow.run_episode(self.episode_path)
             self.assertEqual(result['frame_id'], built['frame_id'])
             self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'skipped')
@@ -684,10 +684,10 @@ class SceneWorkflowTests(unittest.TestCase):
         rear_obs = replace(front_obs, imu_times_s=front_obs.imu_times_s-.02)
         sentinel = FusedTrajectory(np.zeros((0, 4, 4)), np.zeros(0, bool), np.zeros(0, bool), {})
         with patch.object(scene_reconstruction, 'localize_with_cache', side_effect=[front_obs, rear_obs]) as localize, patch.object(fusion, 'fuse', return_value=sentinel) as fuse:
-            from umi.scene.task.backend_inputs import scene_map_input
-            from umi.scene.task.inputs.prepare import TaskInputs
+            from umi.scene.episode.backend_inputs import scene_map_input
+            from umi.scene.episode.inputs.prepare import EpisodeInputs
 
-            inputs = scene_map_input(TaskInputs(episode, {'right': recording}, {}, self.root, None, None, None))
+            inputs = scene_map_input(EpisodeInputs(episode, {'right': recording}, {}, self.root, None, None, None))
             solved = scene_reconstruction.reconstruct_arm_in_scene(inputs, 'right', recording, self.root, manifest)
         self.assertIs(solved.trajectory.T_reference_imu, sentinel.T_reference_imu)
         self.assertIsNone(solved.poster_inputs)
@@ -791,9 +791,9 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(playback['companion_tracks'], loaded['companion_tracks'])
         self.assertEqual(playback['companion']['times'], loaded['companion']['times'])
         self.assertEqual(catalog.details(entries[0]['id'])['episode'], loaded['episode'])
-        self.assertEqual(catalog.map_data(entries[0]['id']), json.loads(shared_map.read_text()))
+        self.assertEqual(catalog.load_map_points(entries[0]['id']), json.loads(shared_map.read_text()))
         direct = RecordingCatalog(output)
-        self.assertEqual(direct.map_data(direct.scan()['recordings'][0]['id']), json.loads(shared_map.read_text()))
+        self.assertEqual(direct.load_map_points(direct.scan()['recordings'][0]['id']), json.loads(shared_map.read_text()))
 
     def test_map_version_contains_build_time_and_forced_builds_are_distinct(self):
         with patch('umi.scene.maps.build.datetime') as clock:
@@ -1040,7 +1040,7 @@ class SceneWorkflowTests(unittest.TestCase):
     def test_failed_task_prints_public_log_after_recording_diagnostic(self):
         self.build_scene()
         failure = ValueError('测试轨迹失败')
-        with patch('umi.scene.task.run.routing.choose', side_effect=failure), redirect_stderr(io.StringIO()) as terminal:
+        with patch('umi.scene.episode.run.routing.choose', side_effect=failure), redirect_stderr(io.StringIO()) as terminal:
             results = workflow.run_episodes([self.episode_path])
         self.assertEqual(results[0]['status'], 'failed')
         log = self.task_root / 'run.log'
@@ -2232,7 +2232,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.25, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files', return_value=fake) as estimate:
+            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files', return_value=fake) as estimate:
                 first = estimate_audio_sync(recordings, algorithm='specialist', output=output)
                 second = estimate_audio_sync(recordings, algorithm='specialist', output=output)
 
@@ -2254,7 +2254,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.12, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files', return_value=fake):
+            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files', return_value=fake):
                 estimate_audio_sync(recordings, algorithm='specialist', output=output)
             result = load_ready_audio_sync(output, recordings, algorithm='specialist')
             self.assertEqual(result['offsets_s'], {'left': 0., 'right': -.12})
@@ -2272,7 +2272,7 @@ class AudioSyncTests(unittest.TestCase):
             reference.write_bytes(b'left')
             other.write_bytes(b'right')
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.task.inputs.sync.estimate_offset_from_files',
+            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files',
                        side_effect=AudioSyncError('no common event')):
                 with self.assertRaisesRegex(AudioSyncError, '音频同步失败'):
                     estimate_audio_sync(recordings, algorithm='specialist', output=output)

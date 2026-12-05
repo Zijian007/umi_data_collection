@@ -36,7 +36,7 @@ from umi.scene.collection import batch as batches
 from umi.scene.collection import kit as kit_inputs
 from umi.devices.camera_selection import snapshot_cameras
 from umi.devices.gripper_assets import read_tag_sizes
-from umi.scene.task.inputs import prepare as camera_assets
+from umi.scene.episode.inputs import prepare as camera_assets
 
 """真实 KB4 投影下的中心间距、拒绝条件、尺寸配置、缓存和场景输出。"""
 
@@ -229,12 +229,12 @@ class DistancePipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
             corners, expected=projected()
-            def process(sizes=SIZES,camera=CAMERA):
+            def measure_tag_distances(sizes=SIZES,camera=CAMERA):
                 request=TagDistanceRequest(video=root/'raw.insv',recording_sha256='recording',measurement=sizes,
                     camera=camera,video_times_s=np.arange(2)/30,episode_offset_s=-.12,
                     measurement_sha256=artifact_identity.canonical_hash(sizes),camera_sha256=artifact_identity.canonical_hash(camera),
                     quality=TagPoseQuality(2.,2.))
-                return tag_distance.process(request,root)
+                return tag_distance.measure_tag_distances(request,root)
             frame = SimpleNamespace(to_ndarray=lambda **kwargs: np.zeros((1,1921),dtype=np.uint8))
             found = detection.FrameDetection(tuple(polygon[None] for polygon in corners),np.array([[0],[1]]),
                                              {tag:corners[tag].mean(axis=0) for tag in (0,1)})
@@ -242,10 +242,10 @@ class DistancePipelineTests(unittest.TestCase):
                 return iter((int(index),float(times[index]),frame) for index in indices)
             with patch.object(sampling,'sampled_frames',side_effect=frames) as decode, \
                     patch.object(FrameDetector, 'detect', return_value=found):
-                first=process()
-                again=process()
-                doubled=process(dict(tag_sizes_mm={'0':12.,'1':12.}))
-                process(camera=dict(CAMERA,fx=530.))
+                first=measure_tag_distances()
+                again=measure_tag_distances()
+                doubled=measure_tag_distances(dict(tag_sizes_mm={'0':12.,'1':12.}))
+                measure_tag_distances(camera=dict(CAMERA,fx=530.))
                 self.assertEqual(decode.call_count,1)
             self.assertEqual(len(list((root/'tag_distance').glob('*/ready.json'))),3)
             np.testing.assert_allclose(first.samples.distance_mm,expected,atol=1e-5)
@@ -254,7 +254,7 @@ class DistancePipelineTests(unittest.TestCase):
             np.testing.assert_allclose(first.samples.times_s,[-.12,1/30-.12])
             # 任一缓存篡改都不能静默当作有效距离。
             for file in (root/'tag_distance').glob('*/distances.npz'): file.write_bytes(b'tampered')
-            with self.assertRaisesRegex(ValueError,'哈希'): process()
+            with self.assertRaisesRegex(ValueError,'哈希'): measure_tag_distances()
 
     def test_viewer_uses_separate_distance_field_and_null_for_missing(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -296,7 +296,7 @@ class DistanceWorkflowTests(unittest.TestCase):
             values[2]=np.nan;source[2]='missing'
             return TagDistanceResult(TagDistanceSeries(times+offset,values,source),
                 dict(valid_fraction=float(np.isfinite(values).mean()),tag_sizes_mm=measurement['tag_sizes_mm']))
-        with patch.object(tag_distance,'process',side_effect=measure) as process, \
+        with patch.object(tag_distance,'measure_tag_distances',side_effect=measure) as process, \
                 patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             workflow.run_episode(f.episode_path)
             self.assertEqual(process.call_count,2)
@@ -695,11 +695,11 @@ class SampledTagTests(unittest.TestCase):
         patch.object(sampling, 'sampled_frames', side_effect=frames).start()
         patch.object(FrameDetector, 'detect', autospec=True, side_effect=detect).start()
 
-    def process(self, fraction=.5):
-        return tag_distance.process(replace(self.request, min_valid_fraction=fraction), self.root)
+    def measure_tag_distances(self, fraction=.5):
+        return tag_distance.measure_tag_distances(replace(self.request, min_valid_fraction=fraction), self.root)
 
     def test_scans_every_output_frame_before_accepting_exactly_fifty_percent(self):
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(self.quick_calls, [0, 1, 2, 3])
         self.assertEqual(self.recovery_calls, [])
         self.assertEqual(result.report['valid_fraction'], .5)
@@ -710,7 +710,7 @@ class SampledTagTests(unittest.TestCase):
 
     def test_recovery_stops_when_required_count_is_reached(self):
         self.quick_results = {0: found_pair()}
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 4)
         self.assertEqual(len(self.recovery_calls), 1)
         self.assertEqual(result.report['acceptance']['valid_rows'], 2)
@@ -718,15 +718,15 @@ class SampledTagTests(unittest.TestCase):
 
     def test_increasing_threshold_resumes_recovery_without_rescanning_or_repeating_frames(self):
         self.quick_results = {0: found_pair()}
-        self.process()
+        self.measure_tag_distances()
         recovered_before = list(self.recovery_calls)
-        result = self.process(.75)
+        result = self.measure_tag_distances(.75)
         self.assertEqual(len(self.quick_calls), 4)
         self.assertEqual(len(self.recovery_calls), 2)
         self.assertNotEqual(self.recovery_calls[-1], recovered_before[0])
         self.assertEqual(result.report['acceptance']['valid_rows'], 3)
         self.assertEqual(result.report['acceptance']['minimum_valid_fraction'], .75)
-        warmed = self.process(.75)
+        warmed = self.measure_tag_distances(.75)
         np.testing.assert_array_equal(warmed.samples.distance_mm, result.samples.distance_mm)
         self.assertEqual(len(self.recovery_calls), 2)
 
@@ -735,7 +735,7 @@ class SampledTagTests(unittest.TestCase):
         self.complete_result = EMPTY
         for _ in range(2):
             with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
-                self.process()
+                self.measure_tag_distances()
             self.assertEqual(raised.exception.report['valid_fraction'], 0.)
             self.assertIn('0/4', str(raised.exception))
             self.assertFalse(raised.exception.report['acceptance']['passed'])
@@ -748,7 +748,7 @@ class SampledTagTests(unittest.TestCase):
                                               np.array([[0], [0], [1]]), {1: pair.centres[1]})
         self.quick_results = {index: duplicated for index in range(4)}
         with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
-            self.process()
+            self.measure_tag_distances()
         self.assertEqual(self.recovery_calls, [])
         self.assertEqual(raised.exception.report['sources'], {'ambiguous_detection': 4})
 
@@ -760,18 +760,18 @@ class SampledTagTests(unittest.TestCase):
         self.quick_results = {index: invalid for index in range(4)}
         self.complete_result = invalid
         with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
-            self.process()
+            self.measure_tag_distances()
         self.assertEqual(raised.exception.report['acceptance']['valid_rows'], 0)
         self.assertNotIn('two_tags', raised.exception.report['sources'])
 
     def test_changed_output_times_have_a_separate_detection_cache(self):
-        self.process()
+        self.measure_tag_distances()
         self.request = replace(self.request, video_times_s=np.arange(4) / 40)
-        self.process()
+        self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 8)
 
     def test_forced_measurement_replaces_stale_completion_marker(self):
-        original = self.process()
+        original = self.measure_tag_distances()
         marker, = (self.root / 'tag_distance').glob('*/ready.json')
         os.utime(marker, (1, 1))
         distance = TagPoseEstimator.distance
@@ -781,16 +781,16 @@ class SampledTagTests(unittest.TestCase):
             return value + 1., source
 
         with recompute(), patch.object(TagPoseEstimator, 'distance', revised):
-            recalculated = self.process()
+            recalculated = self.measure_tag_distances()
 
         np.testing.assert_array_equal(recalculated.samples.distance_mm, original.samples.distance_mm + 1.)
-        np.testing.assert_array_equal(self.process().samples.distance_mm, recalculated.samples.distance_mm)
+        np.testing.assert_array_equal(self.measure_tag_distances().samples.distance_mm, recalculated.samples.distance_mm)
 
     def test_clipped_cache_only_reads_full_quick_scan_on_a_miss(self):
         full_times = self.request.video_times_s
         self.quick_results = {index: found_pair() for index in range(len(full_times))}
         self.request = replace(self.request, video_times_s=full_times[1:], detection_times_s=full_times)
-        first = self.process()
+        first = self.measure_tag_distances()
         self.assertEqual(self.quick_calls, list(range(len(full_times))))
 
         read = sampling.SampledDetectionCache._read
@@ -800,40 +800,40 @@ class SampledTagTests(unittest.TestCase):
             return read(cache, stage)
 
         with patch.object(sampling.SampledDetectionCache, '_read', read_clipped):
-            reopened = self.process()
+            reopened = self.measure_tag_distances()
         np.testing.assert_array_equal(first.samples.distance_mm, reopened.samples.distance_mm)
         self.assertEqual(first.report['acceptance'], reopened.report['acceptance'])
 
     def test_changed_roi_has_a_separate_corner_cache_and_json_safe_identity(self):
-        self.process()
+        self.measure_tag_distances()
         self.request = replace(self.request, roi_px=(550, 950, 1400, 1300))
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 8)
         self.assertEqual(result.report['inputs']['roi_px'], [550, 950, 1400, 1300])
 
     def test_tampered_quick_cache_is_rejected(self):
-        self.process()
+        self.measure_tag_distances()
         next((self.root / 'sampled_tags').glob('*/quick.npz')).write_bytes(b'tampered')
         with self.assertRaisesRegex(ValueError, '哈希'):
-            self.process()
+            self.measure_tag_distances()
 
     def test_threshold_uses_ceiling_for_odd_output_count(self):
         self.request = replace(self.request, video_times_s=np.arange(5) / 30)
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(result.report['acceptance']['valid_rows'], 3)
         self.assertEqual(result.report['valid_fraction'], .6)
 
     def test_decimal_threshold_at_exact_ratio_does_not_require_an_extra_frame(self):
         self.request = replace(self.request, video_times_s=np.arange(50) / 30, max_missing_frames=50)
         self.quick_results = {index: found_pair() for index in range(7)}
-        result = self.process(.14)
+        result = self.measure_tag_distances(.14)
         self.assertEqual(result.report['valid_fraction'], .14)
         self.assertEqual(self.recovery_calls, [])
 
     def test_coverage_pass_still_recovers_an_overlong_gap_and_stops_after_bridging_it(self):
         self.request = replace(self.request, video_times_s=np.arange(8) / 30, max_missing_frames=2)
         self.quick_results = {index: found_pair() for index in (0, 1, 6, 7)}
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 8)
         self.assertGreater(len(self.recovery_calls), 0)
         self.assertLess(len(self.recovery_calls), 4)
@@ -844,17 +844,17 @@ class SampledTagTests(unittest.TestCase):
         self.quick_results = {index: found_pair() for index in range(5)}
         self.complete_result = EMPTY
         with self.assertRaisesRegex(tag_distance.TagDistanceAcceptanceError, '连续缺失 3 帧.*上限 2 帧') as raised:
-            self.process()
+            self.measure_tag_distances()
         self.assertEqual(raised.exception.report['valid_fraction'], .625)
         self.assertEqual(raised.exception.report['acceptance']['overlong_gaps'][0]['start_row'], 5)
 
     def test_stricter_gap_limit_resumes_cached_recovery_without_fast_rescan(self):
         self.request = replace(self.request, video_times_s=np.arange(8) / 30, max_missing_frames=4)
         self.quick_results = {index: found_pair() for index in (0, 1, 6, 7)}
-        self.process()
+        self.measure_tag_distances()
         self.assertEqual(self.recovery_calls, [])
         self.request = replace(self.request, max_missing_frames=2)
-        result = self.process()
+        result = self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 8)
         self.assertGreater(len(self.recovery_calls), 0)
         self.assertTrue(result.report['acceptance']['passed'])
@@ -864,14 +864,14 @@ class SampledTagTests(unittest.TestCase):
         self.quick_results = {index: found_pair() for index in range(40)}
         self.complete_result = EMPTY
         with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
-            self.process()
+            self.measure_tag_distances()
         self.assertEqual(len(self.quick_calls), 64)
         self.assertEqual(len(self.recovery_calls), 6)
         self.assertEqual(raised.exception.report['detection']['stop_reason'], 'unrecoverable_gap')
         self.assertEqual(raised.exception.report['acceptance']['longest_missing_frames'], 24)
         # 已有补检证据已足以证明超限，重跑不再做无关补检。
         with self.assertRaises(tag_distance.TagDistanceAcceptanceError):
-            self.process()
+            self.measure_tag_distances()
         self.assertEqual(len(self.recovery_calls), 6)
 
 
@@ -993,12 +993,12 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
 
                 with patch.object(sampling, 'sampled_frames', side_effect=frames):
                     if succeeds:
-                        result = tag_distance.process(request, Path(folder))
+                        result = tag_distance.measure_tag_distances(request, Path(folder))
                         self.assertEqual(result.report['valid_fraction'], 1.)
                         self.assertTrue((result.samples.distance_mm > 20).all())
                     else:
                         with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
-                            tag_distance.process(request, Path(folder))
+                            tag_distance.measure_tag_distances(request, Path(folder))
                         self.assertEqual(raised.exception.report['acceptance']['valid_rows'], 0)
 
     def test_gap_boundaries_include_leading_trailing_and_all_missing_frames(self):
@@ -1051,7 +1051,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
                 np.full(len(times), 'two_tags')), dict(valid_fraction=1., acceptance=dict(
                     passed=True, longest_missing_frames=0, maximum_missing_frames=15)))
 
-        with patch.object(tag_distance, 'process', side_effect=measure), \
+        with patch.object(tag_distance, 'measure_tag_distances', side_effect=measure), \
                 patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             result = workflow.run_episode(fixture.episode_path)
         self.assertEqual(result['status'], 'ok')

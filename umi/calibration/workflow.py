@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from ruamel.yaml.error import YAMLError
@@ -37,6 +37,7 @@ from umi.config import loader as config
 from umi.devices import calibration_assets as assets
 from umi.devices.calibration_assets import validate_intrinsics_source as validate_source
 from umi.infra import provenance as artifact_identity
+from umi.infra.execution import available_cpu_count
 from umi.infra.files import atomic_file
 from umi.infra.execution import write_error_log
 
@@ -71,7 +72,7 @@ def _has_failed_base_tag(doc) -> bool:
 
 
 def _reuse_completed(paths, previous, resources, *, install_serial=None, configuration=None, defer_install: bool = False):
-    if not versions.finished(previous):
+    if not versions.is_finished(previous):
         return None
     if defer_install and configuration is not None and (previous.get('diagnostics') or {}).get('sibling_lens') is not None:
         code = _finish(paths, previous, configuration, cleanup_work=False, sibling_override=None, compact_on_pass=True)
@@ -499,7 +500,7 @@ def _compare_factory(source, dataset, execution, runner, identity, board, detect
             return dict(status='comparison_failed', reason=str(error), source='insv_factory',
                         method_version=factory.METHOD_VERSION, native=native)
     return runner.run(Step.FACTORY, identity, measure,
-        reusable=lambda result: factory.reusable(execution.paths.output, result))
+        reusable=lambda result: factory.is_reusable(execution.paths.output, result))
 
 
 @contextmanager
@@ -519,8 +520,14 @@ def _record_execution(paths, doc, configuration):
         doc['execution'].update(status='complete', error=None)
 
 
+@dataclass
+class _AbPrefetch:
+    prepared_b_screen: object = None
+    prepared_bag: object = None
+
+
 class _CalibrationStages:
-    """Run the recorded A/B/C/D stages and own their shared prefetch state."""
+    """Run the recorded A/B/C/D stages without implicit cross-stage attribute mutation."""
 
     def __init__(self, request, source, parameters, execution, runner, resources):
         self.request = request
@@ -533,9 +540,7 @@ class _CalibrationStages:
                            for role, video in source.recordings.items()}
         self.datasets = {role: _prepare(role, video, execution, runner, self.identities[role], request.lens)
                          for role, video in source.recordings.items()}
-        self.available = len(os.sched_getaffinity(0))
-        self.prepared_bag = None
-        self.prepared_b_screen = None
+        self.available = available_cpu_count()
 
     def _background_execution(self):
         return replace(self.execution, workers=min(self.execution.workers, self.available // 4, 8), timings={})
@@ -551,9 +556,9 @@ class _CalibrationStages:
         return pool.submit(_detect_board, self.datasets['C'], self._background_execution(), self.parameters.board,
                            'C', self.identities['C'], cancelled=cancelled, background=True)
 
-    def _start_ab_prefetch(self, directory):
+    def _start_ab_prefetch(self, directory) -> tuple[object | None, _AbPrefetch | None]:
         if self.available < 16 or self.execution.workers < 4:
-            return None
+            return None, None
         # A corners and the B bag share a background lane only during a cold A solve.
         cancelled = threading.Event()
         prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix='calibration-AB')
@@ -563,11 +568,11 @@ class _CalibrationStages:
         detection = prefetch.submit(_detect_board, directory, background, self.parameters.board,
                                     'A', self.identities['A'], cancelled=cancelled, background=True)
         b_dir = self.datasets['B']()
+        b_prefetch = _AbPrefetch()
         if self.parameters.camera_imu_selection.enabled and (b_dir / 'mav0/cam0/data.csv').is_file():
             # Prefetch B's fast screening cache instead of building an uncleaned bag that M1 would discard.
             from umi.calibration.solve import frame_selection
-            self.prepared_bag = None
-            self.prepared_b_screen = prefetch.submit(
+            b_prefetch.prepared_b_screen = prefetch.submit(
                 frame_selection.screen_euroc_frames,
                 b_dir,
                 step=1,
@@ -576,15 +581,14 @@ class _CalibrationStages:
                 source_identity=self.identities['B'],
                 cancelled=cancelled,
             )
-            self.resources.callback(self.prepared_b_screen.cancel)
+            self.resources.callback(b_prefetch.prepared_b_screen.cancel)
         else:
-            self.prepared_b_screen = None
-            self.prepared_bag = prefetch.submit(basalt.prepare_bag, b_dir, background,
-                                               name='camera_imu', log_name='camera_imu.log', cancelled=cancelled)
-            self.resources.callback(self.prepared_bag.cancel)
-        return detection
+            b_prefetch.prepared_bag = prefetch.submit(basalt.prepare_bag, b_dir, background,
+                                                      name='camera_imu', log_name='camera_imu.log', cancelled=cancelled)
+            self.resources.callback(b_prefetch.prepared_bag.cancel)
+        return detection, b_prefetch
 
-    def _solve_a(self, factory_native):
+    def _solve_a(self, factory_native) -> tuple[dict, _AbPrefetch | None]:
         directory = self.datasets['A']()
         board = self.parameters.board
         grid = self.source.grid
@@ -596,9 +600,9 @@ class _CalibrationStages:
             coverage = board_pnp.measure_board_coverage(found, solved.kb4, grid, parameters=board)
             validation = factory_solver.validate_images(found, solved.kb4, grid, self.parameters.factory)
             return dict(result_io.intrinsics_measurement(replace(solved, board_metrics=coverage)),
-                        intrinsics_source='factory', factory=origin, image_validation=validation)
+                        intrinsics_source='factory', factory=origin, image_validation=validation), None
 
-        detection = self._start_ab_prefetch(directory)
+        detection, b_prefetch = self._start_ab_prefetch(directory)
         solved = basalt.estimate_intrinsics(
             directory,
             grid,
@@ -609,20 +613,20 @@ class _CalibrationStages:
         )
         coverage = _coverage(directory, solved.calibration_json, self.execution, grid, board,
                              role='A', source_identity=self.identities['A'], detection=detection)
-        return result_io.intrinsics_measurement(replace(solved, board_metrics=coverage))
+        return result_io.intrinsics_measurement(replace(solved, board_metrics=coverage)), b_prefetch
 
-    def _solve_b(self, intrinsics):
+    def _solve_b(self, intrinsics, b_prefetch: _AbPrefetch | None = None):
         initial = result_io.intrinsics_result(self.execution.paths.output, intrinsics)
         with atomic_file(initial.calibration_json) as snapshot:
             snapshot.write_text(intrinsics['calibration_snapshot'], encoding='utf-8')
         directory = self.datasets['B']()
         bag = None
-        if self.prepared_b_screen is not None:
+        if b_prefetch is not None and b_prefetch.prepared_b_screen is not None:
             with runtime.timed(self.execution.timings, 'camera_imu.select_wait'):
-                self.prepared_b_screen.result()
-        if self.prepared_bag is not None:
+                b_prefetch.prepared_b_screen.result()
+        if b_prefetch is not None and b_prefetch.prepared_bag is not None:
             with runtime.timed(self.execution.timings, 'camera_imu.bag_wait'):
-                bag = self.prepared_bag.result()
+                bag = b_prefetch.prepared_bag.result()
         solved = basalt.estimate_camera_imu(
             directory,
             self.source.grid,
@@ -653,13 +657,19 @@ class _CalibrationStages:
                 {'factory': asdict(self.parameters.factory)})['factory'])
         else:
             a_identity['intrinsics_selection'] = asdict(self.parameters.intrinsics_selection)
-        a = runner.run(Step.INTRINSICS, a_identity, lambda: self._solve_a(factory_native))
+        b_prefetch_holder: list[_AbPrefetch | None] = [None]
+
+        def compute_a():
+            measurement, b_prefetch_holder[0] = self._solve_a(factory_native)
+            return measurement
+
+        a = runner.run(Step.INTRINSICS, a_identity, compute_a)
 
         b = runner.run(Step.CAMERA_IMU,
             dict(common, source=identities['B'], intrinsics=artifact_identity.canonical_hash(a),
                  imu=asdict(self.parameters.imu),
                  camera_imu_selection=asdict(self.parameters.camera_imu_selection)),
-            lambda: self._solve_b(a), artifacts=(paths.calibration,))
+            lambda: self._solve_b(a, b_prefetch_holder[0]), artifacts=(paths.calibration,))
         solved = result_io.camera_imu_result(paths.output, b)
         result_io.publish_candidate(paths.output, solved, source.camera_serial, request.lens, source.grid,
             recording_sources, intrinsics_source=request.intrinsics_source, factory=a.get('factory'))

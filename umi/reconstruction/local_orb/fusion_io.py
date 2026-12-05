@@ -28,29 +28,39 @@ def read_video_times(path: Path) -> np.ndarray:
         return canonical_to_video_seconds([float(row['t_canonical_s']) for row in csv.DictReader(stream)])
 
 
+def _read_lens_observations(path: Path | None, *, include: bool, collect_covariances: bool) -> tuple[dict, dict, dict]:
+    observations, map_ids, covariances = {}, {}, {}
+    if path is None or not include:
+        return observations, map_ids, covariances
+    with path.open() as stream:
+        for row in csv.DictReader(stream):
+            if row['ok'] != '1' or row.get('state', '2') != '2':
+                continue
+            frame_index = int(row['frame_idx'])
+            observations[frame_index] = (
+                np.array([float(row[column]) for column in ('tx', 'ty', 'tz')]),
+                Rot.from_quat([float(row[column]) for column in ('qx', 'qy', 'qz', 'qw')]).as_matrix(),
+            )
+            if collect_covariances and row.get('camera_information'):
+                covariance = camera_covariance(row['camera_information'])
+                if covariance is not None:
+                    covariances[frame_index] = covariance
+            if row.get('map'):
+                map_ids[frame_index] = row['map']
+    return observations, map_ids, covariances
+
+
 def load_inputs(*, front_frames: Path | None = None, rear_frames: Path | None = None, imu_csv: Path, camera_json: Path,
                 offset_ns: int, rear_quaternion: list[float], rear_lever: list[float],
                 use_rear: bool, times_csv: Path | None = None) -> FusionInputs:
     camera = read_basalt(camera_json)
     if camera['cam_time_offset_ns'] != offset_ns:
         raise ValueError('时间偏移与所选相机标定不一致')
-    observations, map_ids, front_covariances = {}, {}, {}
-    for lens, path in (('rear', rear_frames), ('front', front_frames)):
-        obs, maps = {}, {}
-        if path is not None and (lens == 'front' or use_rear):
-            with path.open() as stream:
-                for row in csv.DictReader(stream):
-                    if row['ok'] == '1' and row.get('state', '2') == '2':
-                        k = int(row['frame_idx'])
-                        obs[k] = (np.array([float(row[c]) for c in ('tx','ty','tz')]),
-                                  Rot.from_quat([float(row[c]) for c in ('qx','qy','qz','qw')]).as_matrix())
-                        if lens == 'front' and row.get('camera_information'):
-                            covariance = camera_covariance(row['camera_information'])
-                            if covariance is not None:
-                                front_covariances[k] = covariance
-                        if row.get('map'):
-                            maps[k] = row['map']
-        observations[lens], map_ids[lens] = obs, maps
+    rear_obs, rear_maps, _ = _read_lens_observations(rear_frames, include=use_rear, collect_covariances=False)
+    front_obs, front_maps, front_covariances = _read_lens_observations(
+        front_frames, include=True, collect_covariances=True)
+    observations = {'rear': rear_obs, 'front': front_obs}
+    map_ids = {'rear': rear_maps, 'front': front_maps}
     imu = read_imu_video_clock(imu_csv, offset_ns)
     times = read_video_times(times_csv) if times_csv is not None else None
     return FusionInputs(observations, map_ids, imu, times, camera,

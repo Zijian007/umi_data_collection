@@ -55,7 +55,7 @@ def sources(recordings, serial):
     return dict(recordings=result, consistent=len({v['raw'] for v in result.values()}) == 1)
 
 
-def reusable(output: Path, result: dict) -> bool:
+def is_reusable(output: Path, result: dict) -> bool:
     if (result.get('method_version') != METHOD_VERSION
             or result.get('status') not in ('ok', 'partial') or not result.get('artifacts')):
         return False
@@ -280,7 +280,7 @@ def compare(video, native, calibration, found, grid, board, output, *, lens='fro
     output = Path(output)
     directory = output/'factory'
     directory.mkdir(parents=True, exist_ok=True)
-    kb4 = Kb4Model(*board_pnp.read_kb4(calibration))
+    kb4 = board_pnp.read_kb4(calibration)
     factory = native['recordings']['C']
     lens_index = WORKING_LENS_INDEX if lens == 'front' else ENVIRONMENT_LENS_INDEX
     lens_role = 'working' if lens == 'front' else 'environment'

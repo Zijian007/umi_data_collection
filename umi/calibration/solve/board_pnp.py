@@ -15,11 +15,10 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from umi.calibration.models import Kb4
 from umi.config import loader as config
 from umi.config import parameter_models
 from umi.core.frame import SRC_H
-from umi.devices.x3.factory_geometry import Kb4Model
+from umi.devices.x3.factory_geometry import KB4_FIELDS, Kb4Model
 
 # Half the original square lens image (960 px for 1920x1920 full half-frame).
 COVERAGE_RADIUS_PX = SRC_H / 2
@@ -29,7 +28,7 @@ _PNP_SIGMA_PER_RADIUS_PX = 20.0
 FOV_BANDS_DEG = ((0.0, 40.0), (40.0, 60.0), (60.0, 75.0), (75.0, 85.0), (85.0, 95.0))
 
 
-def board_corner_sigma_px(uv: np.ndarray, kb4: Kb4) -> np.ndarray:
+def board_corner_sigma_px(uv: np.ndarray, kb4: Kb4Model) -> np.ndarray:
     """Radially growing corner sigma (px) centred at (cx, cy) to downweight outer fisheye pupil shift."""
     uv = np.asarray(uv, dtype=float)
     radius = np.hypot(uv[..., 0] - kb4.cx, uv[..., 1] - kb4.cy)
@@ -37,15 +36,15 @@ def board_corner_sigma_px(uv: np.ndarray, kb4: Kb4) -> np.ndarray:
     return np.hypot(PNP_BASE_SIGMA_PX, _PNP_SIGMA_PER_RADIUS_PX * overshoot)
 
 
-def read_kb4(calib_json: Path) -> Kb4:
+def read_kb4(calib_json: Path) -> Kb4Model:
     d = json.loads(Path(calib_json).read_text(encoding="utf-8"))
     k = (d.get("value0") or d)["intrinsics"][0]["intrinsics"]
-    return Kb4(*(float(k[name]) for name in Kb4._fields))
+    return Kb4Model(*(float(k[name]) for name in KB4_FIELDS))
 
 
-def kb4_unproject(uv: np.ndarray, kb4: Kb4) -> np.ndarray:
+def kb4_unproject(uv: np.ndarray, kb4: Kb4Model) -> np.ndarray:
     """Unit bearings, preserving theta > pi/2 and negative z (no OpenCV clipping)."""
-    return Kb4Model(*kb4).unproject(uv)
+    return kb4.unproject(uv)
 
 
 def grid_points_3d(grid: dict) -> dict:
@@ -60,7 +59,7 @@ def grid_points_3d(grid: dict) -> dict:
     return out
 
 
-def pnp_from_detections(dets: dict, kb4: Kb4, pts3d: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict | None:
+def pnp_from_detections(dets: dict, kb4: Kb4Model, pts3d: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict | None:
     """dets = {tag_id: 4x2 pixel corners (BL,BR,TR,TL)} -> camera pose in the board frame T_bc (metres)."""
     parameters = parameters or config.load("calibration").values.board
     min_tags, inlier_thresh = parameters.minimum_pnp_tags, parameters.normalized_inlier_threshold
@@ -120,7 +119,7 @@ def pnp_from_detections(dets: dict, kb4: Kb4, pts3d: dict, *, parameters: parame
     t0 = np.asarray(tvec, dtype=float).reshape(3)
     if not (np.isfinite(R0).all() and np.isfinite(t0).all()):
         return None
-    model = Kb4Model(*kb4)
+    model = kb4
     obj_inl = objk[inl]
     uv_inl = img[keep][inl]
     sigma = board_corner_sigma_px(uv_inl, kb4)[:, None]
@@ -159,7 +158,7 @@ def pnp_from_detections(dets: dict, kb4: Kb4, pts3d: dict, *, parameters: parame
             "reproj_deg_med": float(np.median(ang)), "reproj_deg_p95": float(np.percentile(ang, 95))}
 
 
-def _solve_kept_poses(found: dict, kb4: Kb4, grid: dict, parameters: parameter_models.BoardParameters) -> list[tuple[int, dict]]:
+def _solve_kept_poses(found: dict, kb4: Kb4Model, grid: dict, parameters: parameter_models.BoardParameters) -> list[tuple[int, dict]]:
     min_tags_keep = parameters.minimum_reference_tags
     pts3d = grid_points_3d(grid)
     kept: list[tuple[int, dict]] = []
@@ -171,7 +170,7 @@ def _solve_kept_poses(found: dict, kb4: Kb4, grid: dict, parameters: parameter_m
     return kept
 
 
-def board_reference(found: dict, kb4: Kb4, grid: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict:
+def board_reference(found: dict, kb4: Kb4Model, grid: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict:
     """PnP camera pose for every frame of `found` (raw board detections) with at least `min_tags_keep` decoded tags (PnP itself
     runs with minimum_pnp_tags and the pose is kept or dropped afterwards).
     Returns {"idx": frame indices, "p": Nx3 camera positions in the board frame, "reproj_deg_med": ..., "n_frames": total}."""
@@ -206,7 +205,7 @@ def corners_reaching_directions(uv: np.ndarray, radii: np.ndarray, reach_thresho
 
 def fov_band_reprojection(
     found: dict,
-    kb4: Kb4,
+    kb4: Kb4Model,
     grid: dict,
     *,
     parameters: parameter_models.BoardParameters | None = None,
@@ -216,7 +215,7 @@ def fov_band_reprojection(
     parameters = parameters or config.load("calibration").values.board
     kept = solved_poses if solved_poses is not None else _solve_kept_poses(found, kb4, grid, parameters)
     pts3d = grid_points_3d(grid)
-    model = Kb4Model(*kb4)
+    model = kb4
     all_theta_deg: list[np.ndarray] = []
     all_err_sq: list[np.ndarray] = []
     for k, r in kept:
@@ -255,7 +254,7 @@ def fov_band_reprojection(
     return bands
 
 
-def measure_board_coverage(found: dict, kb4: Kb4, grid: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict:
+def measure_board_coverage(found: dict, kb4: Kb4Model, grid: dict, *, parameters: parameter_models.BoardParameters | None = None) -> dict:
     """How well a recording shows the board (found = raw board detections).
 
     Every radius is r = corner distance from the principal point / coverage_radius_px.  Per frame the farthest corner

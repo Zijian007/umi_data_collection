@@ -29,7 +29,7 @@ from umi.infra.execution import ProcessingError
 from umi.perception.orb.slam import MapAtlas, OrbContext, OrbEngine
 from umi.perception.video.lens import LensVideo
 from umi.perception.poster import detection as poster_detection
-from umi.perception.poster import layout as tag_board
+from umi.perception.poster import layout as poster_layout
 from umi.reconstruction import orb_mapping as mapping
 from umi.reconstruction import orb_mapping as slam
 from umi.reconstruction.estimation.fixed_map import geometry, poster_scale
@@ -1174,7 +1174,7 @@ class PosterScaleIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
             board_path = Path(temporary)/'board.json'
-            board_path.write_bytes(tag_board.DEFAULT_LAYOUT.read_bytes())
+            board_path.write_bytes(poster_layout.DEFAULT_LAYOUT.read_bytes())
             write_yaml(path, dict(kit='rig', arms=['left', 'right'],
                                  description='',
                                  map=dict(layout='shared', reference_arm='left'),
@@ -1242,7 +1242,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
     def configure(self, helper, *, correction):
         declaration_path = helper.batch_root / 'collection.yaml'
         declaration = read_yaml(declaration_path)
-        declaration['poster'] = dict(layout=str(tag_board.DEFAULT_LAYOUT), detection=True)
+        declaration['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
         declaration.setdefault('map', {})['poster_scale'] = 'correct' if correction else 'diagnose'
         write_yaml(declaration_path, declaration)
         expert = helper.root / 'expert.yaml'
@@ -1256,13 +1256,13 @@ class PosterMappingWorkflowTests(unittest.TestCase):
     def detections(self, helper, *, empty=False, shifted=False):
         from test_scene import scene_motion as motion
 
-        from umi.perception.poster import detection as environment_tags
+        from umi.perception.poster import detection as poster_detection
         from umi.perception.poster import geometry as poster_pose
         times, truth, _ = motion()
         frame_indices = np.arange(0,len(times),3)
         samples = np.repeat(np.arange(len(frame_indices)),3)
         ids = np.tile([12,48,88],len(frame_indices))
-        board = tag_board.load()
+        board = poster_layout.load()
         board_pose = np.eye(4); board_pose[:3,3] = [2.5,-2.7,3.5]
         points = np.array([board.corners_m[i] for i in ids])
         model = poster_pose.camera_model(helper.cameras[helper.recording_paths['left']].measurements['rear'])
@@ -1270,7 +1270,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
         if shifted:
             pixels[len(pixels)//2:] += [80., 0.]
         sides = np.linalg.norm(pixels-np.roll(pixels,-1,axis=1),axis=2).min(axis=1)
-        return environment_tags.TagObservations(frame_indices, times[frame_indices], samples, ids, pixels, sides,
+        return poster_detection.TagObservations(frame_indices, times[frame_indices], samples, ids, pixels, sides,
             np.ones(len(ids),bool), np.full(len(ids),not empty,bool), np.zeros(len(frame_indices),int), np.zeros(len(frame_indices),int))
 
     def fake_cache(self, detections):

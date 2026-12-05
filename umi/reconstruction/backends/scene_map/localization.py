@@ -96,16 +96,6 @@ def localize_with_cache(inputs, arm, recording, lens, map_archive, map_index, ma
     cache_audit = inputs.cache_audit
     observations = _restore_localization(cache_dir, key, cache_audit)
     if observations is None:
-        legacy_cam = recording.camera.trajectory_identity()
-        if legacy_cam != scoped_cam:
-            legacy_identity = dict(identity, camera=legacy_cam)
-            legacy_key = artifact_identity.canonical_hash(legacy_identity)[:20]
-            legacy_dir = inputs.localization_cache / legacy_key
-            if ready_assets(legacy_dir) is not None:
-                observations = _restore_localization(legacy_dir, legacy_key, cache_audit)
-                if observations is not None:
-                    cache_dir = legacy_dir
-    if observations is None:
         observations = _compute_localization(recording, lens, map_archive, map_index,
             cache_dir=cache_dir, key=key, metric_scale=metric_scale,
             parameters=localization_parameters, cache_audit=cache_audit, localize_fn=localize_fn)

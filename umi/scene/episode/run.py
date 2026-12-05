@@ -22,13 +22,13 @@ from umi.perception.orb.slam import validate_engines
 from umi.reconstruction.backend_result import BackendResult, FusedTrajectory
 from umi.scene.maps import binding, versions
 from umi.scene.models import Episode, EpisodeRunResult, SceneExecutionOptions
-from umi.scene.task import measurements, routing
-from umi.scene.task import publish as output
-from umi.scene.task.inputs import preflight
-from umi.scene.task.inputs import prepare as recordings
-from umi.scene.task.inputs import sync as synchronization
-from umi.scene.task.inputs.prepare import ResolvedInputs, TaskInputs
-from umi.scene.task.reuse import (
+from umi.scene.episode import measurements, routing
+from umi.scene.episode import publish as output
+from umi.scene.episode.inputs import preflight
+from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.episode.inputs import sync as synchronization
+from umi.scene.episode.inputs.prepare import ResolvedInputs, EpisodeInputs
+from umi.scene.episode.reuse import (
     current_auto_identity,
     episode_inputs,
     publication_inputs,
@@ -41,13 +41,11 @@ from umi.store.coordinates import OutputCoordinates
 from umi.store.layout import locked
 
 
-def run_take(episode: Episode, requested_map: str | None, batch_map: binding.BatchMap | None, *,
-             console: Console, options: SceneExecutionOptions | None = None,
-             force: bool = False, cores: str = '', dry_run: bool = False, check_recordings: bool = True,
-             parallel_arms: bool = True, show_header: bool = True, verbose: bool = False) -> EpisodeRunResult:
-    if options is not None:
-        force, cores, dry_run, check_recordings = options.force, options.cores, options.dry_run, options.check_recordings
-        verbose = options.verbose
+def run_episode(episode: Episode, requested_map: str | None, batch_map: binding.BatchMap | None, *,
+                console: Console, options: SceneExecutionOptions,
+                parallel_arms: bool = True, show_header: bool = True) -> EpisodeRunResult:
+    force, cores, dry_run = options.force, options.cores, options.dry_run
+    check_recordings, verbose = options.check_recordings, options.verbose
     task_started = time.monotonic()
     name = episode.root.name
     task_console = console.child(recording=f'{episode.session.root.name}/{name}')
@@ -282,7 +280,7 @@ def _estimate_take_tracks(
     run_console: Console,
 ):
     audit.event('stage_started', stage='estimate_tracks')
-    task_inputs = TaskInputs(
+    task_inputs = EpisodeInputs(
         episode,
         prepared_recordings,
         resolved.video_offsets_s,
@@ -458,7 +456,7 @@ def materialize_candidate(candidate: routing.SelectedCandidate, run_dir: Path) -
     return replace(written, evidence=evidence, common_interval_s=interval)
 
 
-def write_backend_result(inputs: TaskInputs, result: BackendResult, *, parallel=False) -> output.EpisodeOutput:
+def write_backend_result(inputs: EpisodeInputs, result: BackendResult, *, parallel=False) -> output.EpisodeOutput:
     for arm, trajectory in result.trajectories.items():
         times = result.video_times_s[arm]
         if (len(trajectory.T_reference_imu) != len(times)
@@ -479,7 +477,7 @@ def write_backend_result(inputs: TaskInputs, result: BackendResult, *, parallel=
     return output.EpisodeOutput(tracks, tag_distance_reports, result.coordinates, result.evidence)
 
 
-def write_arm_result(inputs: TaskInputs, arm: str, fusion_result: FusedTrajectory, coordinates: OutputCoordinates):
+def write_arm_result(inputs: EpisodeInputs, arm: str, fusion_result: FusedTrajectory, coordinates: OutputCoordinates):
     """Write one solved arm and return its track plus measurement reports."""
     episode = inputs.episode
     scene = episode.scene
@@ -544,11 +542,11 @@ def _freeze_tag_layout(episode: Episode, run_dir: Path, input_identity: dict) ->
     """把海报布局复制进运行目录并核对身份；之后的计算只引用这份副本。"""
     if episode.scene.tag_layout is None:
         return episode
-    from umi.perception.poster.layout import load as load_tag_board
+    from umi.perception.poster.layout import load as load_poster_layout
     frozen_layout = run_dir / 'devices/environment_poster.json'
     frozen_layout.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(episode.scene.tag_layout, frozen_layout)
-    if load_tag_board(frozen_layout).asset_hash != input_identity['environment_tags']['asset_hash']:
+    if load_poster_layout(frozen_layout).asset_hash != input_identity['environment_tags']['asset_hash']:
         raise ValueError('海报布局在预检后发生变化，请重新运行')
     return replace(episode, session=replace(episode.session,
                    scene=replace(episode.scene, tag_layout=frozen_layout)))

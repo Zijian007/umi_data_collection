@@ -24,7 +24,7 @@ from umi.reconstruction.backends import PosterIndependentQualityError
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.reconstruction.local_orb import reconstruct as local_orb
-from umi.store.task_results import task_poster_frame
+from umi.store.coordinates import task_poster_frame
 
 if TYPE_CHECKING:
     from umi.infra.terminal import Console
@@ -148,7 +148,7 @@ def reconstruct_with_poster(inputs: IndependentTaskInput, arm: str, directory: P
             tag_fusion_enabled=True, maximum_position_support_gap_s=options.maximum_position_support_gap_s,
             progress_console=inputs.console)
     except local_orb.LocalReconstructionFailed as error:
-        if error.quality_rejected:
+        if error.is_quality_rejected:
             raise PosterIndependentQualityError(str(error)) from error
         raise
     poster = result.evidence['environment_poster']

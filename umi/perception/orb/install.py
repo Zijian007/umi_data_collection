@@ -1,5 +1,6 @@
 """ORB 安装布局、地图导出工具与二进制能力检查。"""
 
+import functools
 import json
 import os
 import subprocess
@@ -35,7 +36,14 @@ def exporter_paths(environment=None) -> tuple[Path, Path]:
     return orb_executable(orb, 'umi_export_atlas'), orb_vocabulary(orb, environment)
 
 
-_CAPABILITIES_CACHE: dict[tuple[str, int, int], dict] = {}
+@functools.lru_cache(maxsize=64)
+def _cached_capabilities_pairs(exe_str: str, mtime_ns: int, size: int, env_items: tuple[tuple[str, str], ...]) -> tuple[tuple[str, object], ...]:
+    value = _query_capabilities(Path(exe_str), dict(env_items))
+    return tuple(value.items())
+
+
+def clear_capabilities_cache() -> None:
+    _cached_capabilities_pairs.cache_clear()
 
 
 def _query_capabilities(executable: Path, environment: Mapping[str, str]) -> dict:
@@ -60,17 +68,12 @@ def orb_capabilities(orb: Path, environment: dict[str, str] | None = None) -> di
         stat = exe.stat()
     except OSError:
         return {}
-    key = (str(exe), stat.st_mtime_ns, stat.st_size)
-    cached = _CAPABILITIES_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
     env = dict(os.environ if environment is None else environment)
     try:
-        value = _query_capabilities(exe, env)
+        pairs = _cached_capabilities_pairs(str(exe), stat.st_mtime_ns, stat.st_size, tuple(sorted(env.items())))
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
-    _CAPABILITIES_CACHE[key] = dict(value)
-    return value
+    return dict(pairs)
 
 
 def require_forward_kb4(environment: Mapping[str, str] | None = None) -> dict:

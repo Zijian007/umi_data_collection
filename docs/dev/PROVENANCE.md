@@ -51,7 +51,7 @@ Authors: Benjamin C. Yang, Weiying Wang, Shenggao Li, Keming Yan,
 Sasha Wilkinson, Zelin Wang, Yip Fun Yeung, and Lingfeng Sun.
 Upstream is licensed under Apache-2.0; a copy is in [Apache-2.0 license](LICENSE.kiwi).
 
-`umi/perception/audio/kiwi_audio.py` adapts KIWI's 48 kHz signed 16-bit decoder,
+`umi/perception/audio/kiwi.py` adapts KIWI's 48 kHz signed 16-bit decoder,
 spectral landmarks, offset voting, GCC-PHAT refinement, and drift validation.
 UMI checks matching camera models from INSV metadata and matching recording
 modes before applying KIWI's zero A/V correction for a matched pair. It

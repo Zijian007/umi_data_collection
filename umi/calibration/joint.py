@@ -31,6 +31,7 @@ from umi.devices.calibration_assets import make_result, read_basalt
 from umi.devices.x3.factory_geometry import Kb4Model
 from umi.devices.x3.imu_reader import read_imu_and_meta
 from umi.devices.x3.insv_reader import inspect
+from umi.infra.execution import available_cpu_count
 from umi.infra.files import write_json
 from umi.infra.provenance import canonical_hash, file_hash
 from umi.perception.poster import layout as posters
@@ -190,9 +191,7 @@ def _optical_checks(initial, inertial, dual, offsets, models):
     return cams, board, dict(folds=folds, fit=diagnostic, **_pooled_optical_scores(folds))
 
 
-def decide(report: dict, checks) -> None:
-    """Gate joint refinement on 3-fold held-out pixels, cross-lens consistency, and C non-regression."""
-    failures: list[str] = []
+def _evaluate_optical_cross_checks(report: dict, failures: list[str]) -> None:
     scores = report['optical']['cross_pixel_rmse']
     centers = report['optical'].get('cross_front_center_rmse_mm')
     cand_center_mm = (
@@ -227,73 +226,82 @@ def decide(report: dict, checks) -> None:
             or (pooled_rig_improved and cand <= meas + _PIXEL_JITTER_TOLERANCE_PX)
         ):
             failures.append(f'{lens} 双板留出角点没有改善（{meas:.2f} → {cand:.2f} px）')
-    if isinstance(centers, dict) and 'candidate' in centers:
-        cand_center = float(centers['candidate'])
-        if cand_center > _MAX_HELDOUT_CENTER_RMSE_MM:
+    if not isinstance(centers, dict) or 'candidate' not in centers:
+        return
+    cand_center = float(centers['candidate'])
+    if cand_center > _MAX_HELDOUT_CENTER_RMSE_MM:
+        failures.append(
+            f'双板留出相机中心误差过大（{cand_center:.2f} mm > {_MAX_HELDOUT_CENTER_RMSE_MM:g} mm）'
+        )
+    elif 'measured' in centers:
+        meas_center = float(centers['measured'])
+        if cand_center > meas_center + _CENTER_JITTER_TOLERANCE_MM:
             failures.append(
-                f'双板留出相机中心误差过大（{cand_center:.2f} mm > {_MAX_HELDOUT_CENTER_RMSE_MM:g} mm）'
+                f'双板留出相机中心误差退化（{meas_center:.2f} → {cand_center:.2f} mm）'
             )
-        elif 'measured' in centers:
-            meas_center = float(centers['measured'])
-            if cand_center > meas_center + _CENTER_JITTER_TOLERANCE_MM:
-                failures.append(
-                    f'双板留出相机中心误差退化（{meas_center:.2f} → {cand_center:.2f} mm）'
-                )
 
+
+def _evaluate_cross_lens_spatial_checks(report: dict, checks, failures: list[str]) -> None:
     cross_info = report.get('cross_lens')
-    if isinstance(cross_info, dict) and 'after' in cross_info:
-        after_checks = cross_info['after'].get('checks', [])
-        before_metrics = ((cross_info.get('before') or {}).get('metrics')) or {}
-        if any(row.get('result') == 'FAIL' for row in after_checks):
-            failures.append('精修后双镜头交叉体检存在 FAIL 项')
-        else:
-            bad_spatial = []
-            for row in after_checks:
-                cid = row.get('id')
-                if row.get('result') == 'OK':
-                    continue
-                if cid == 'cross_lens.axial_baseline':
-                    after_val = row.get('value')
-                    cand_ctr = (centers or {}).get('candidate') if isinstance(centers, dict) else None
-                    # A bare 190-deg X3 fisheye (non-central MEI xi~1.95, factory tz ~26.5 mm) has a paraxial
-                    # entrance pupil ~1.5 mm/side deeper than wide-angle rays (~3.0 mm shorter baseline in dual);
-                    # accept >= 22.0 mm only when 3-fold held-out 3D center RMSE confirms <= 1.5 mm lock.
-                    paraxial_valid = (
-                        isinstance(after_val, (int, float))
-                        and _PARAXIAL_PUPIL_AXIAL_MIN_MM <= float(after_val) <= float(checks.cross_lens_axial_baseline_max_mm)
-                        and cand_ctr is not None
-                        and float(cand_ctr) <= _PARAXIAL_MAX_CENTER_RMSE_MM
-                    )
-                    if not paraxial_valid:
-                        bad_spatial.append(row)
-                elif cid in _TRANSLATION_CROSS_LENS_IDS:
-                    bad_spatial.append(row)
-                elif cid in _ANGULAR_CROSS_LENS_IDS:
-                    metric_key = 'optical_tilt_deg' if cid == 'cross_lens.optical_tilt' else 'total_rotation_deg'
-                    before_val = before_metrics.get(metric_key)
-                    after_val = row.get('value')
-                    exceeds_hard = (
-                        cid == 'cross_lens.optical_tilt'
-                        and isinstance(after_val, (int, float))
-                        and float(after_val) > _MAX_JOINT_OPTICAL_TILT_DEG
-                    )
-                    regressed = (
-                        before_val is None
-                        or (
-                            isinstance(after_val, (int, float))
-                            and float(after_val) > float(before_val) + _ANGULAR_REGRESSION_TOLERANCE_DEG
-                        )
-                    )
-                    if exceeds_hard or regressed:
-                        bad_spatial.append(row)
-            if bad_spatial:
-                details = []
-                for row in bad_spatial:
-                    label, unit = _SPATIAL_CROSS_LENS_LABELS[row['id']]
-                    limit = str(row.get('limit', '')).split('（', 1)[0].strip()
-                    details.append(f"{label} {row.get('value')} {unit}（要求 {limit}）")
-                failures.append('精修后双镜头空间交叉未达标：' + '、'.join(details))
+    if not isinstance(cross_info, dict) or 'after' not in cross_info:
+        return
+    after_checks = cross_info['after'].get('checks', [])
+    if any(row.get('result') == 'FAIL' for row in after_checks):
+        failures.append('精修后双镜头交叉体检存在 FAIL 项')
+        return
+    centers = report['optical'].get('cross_front_center_rmse_mm')
+    cand_ctr = (centers or {}).get('candidate') if isinstance(centers, dict) else None
+    before_metrics = ((cross_info.get('before') or {}).get('metrics')) or {}
+    bad_spatial = [
+        row for row in after_checks
+        if _is_bad_spatial_cross_check(row, checks, cand_ctr, before_metrics)
+    ]
+    if not bad_spatial:
+        return
+    details = []
+    for row in bad_spatial:
+        label, unit = _SPATIAL_CROSS_LENS_LABELS[row['id']]
+        limit = str(row.get('limit', '')).split('（', 1)[0].strip()
+        details.append(f"{label} {row.get('value')} {unit}（要求 {limit}）")
+    failures.append('精修后双镜头空间交叉未达标：' + '、'.join(details))
 
+
+def _is_bad_spatial_cross_check(row: dict, checks, cand_ctr, before_metrics: dict) -> bool:
+    if row.get('result') == 'OK':
+        return False
+    cid = row.get('id')
+    if cid == 'cross_lens.axial_baseline':
+        after_val = row.get('value')
+        # A bare 190-deg X3 fisheye (non-central MEI xi~1.95, factory tz ~26.5 mm) has a paraxial
+        # entrance pupil ~1.5 mm/side deeper than wide-angle rays (~3.0 mm shorter baseline in dual);
+        # accept >= 22.0 mm only when 3-fold held-out 3D center RMSE confirms <= 1.5 mm lock.
+        paraxial_valid = (
+            isinstance(after_val, (int, float))
+            and _PARAXIAL_PUPIL_AXIAL_MIN_MM <= float(after_val) <= float(checks.cross_lens_axial_baseline_max_mm)
+            and cand_ctr is not None
+            and float(cand_ctr) <= _PARAXIAL_MAX_CENTER_RMSE_MM
+        )
+        return not paraxial_valid
+    if cid in _TRANSLATION_CROSS_LENS_IDS:
+        return True
+    if cid not in _ANGULAR_CROSS_LENS_IDS:
+        return False
+    metric_key = 'optical_tilt_deg' if cid == 'cross_lens.optical_tilt' else 'total_rotation_deg'
+    before_val = before_metrics.get(metric_key)
+    after_val = row.get('value')
+    exceeds_hard = (
+        cid == 'cross_lens.optical_tilt'
+        and isinstance(after_val, (int, float))
+        and float(after_val) > _MAX_JOINT_OPTICAL_TILT_DEG
+    )
+    regressed = (
+        before_val is None
+        or (isinstance(after_val, (int, float)) and float(after_val) > float(before_val) + _ANGULAR_REGRESSION_TOLERANCE_DEG)
+    )
+    return exceeds_hard or regressed
+
+
+def _evaluate_c_replay_checks(report: dict, checks, failures: list[str]) -> None:
     for lens in ('front', 'rear'):
         c = report['C'][lens]
         if 'error' in c:
@@ -311,6 +319,13 @@ def decide(report: dict, checks) -> None:
         if not acceptance.decision(absolute).installable:
             failures.append(f'{lens} C 未通过既有标定验收门槛')
 
+
+def decide(report: dict, checks) -> None:
+    """Gate joint refinement on 3-fold held-out pixels, cross-lens consistency, and C non-regression."""
+    failures: list[str] = []
+    _evaluate_optical_cross_checks(report, failures)
+    _evaluate_cross_lens_spatial_checks(report, checks, failures)
+    _evaluate_c_replay_checks(report, checks, failures)
     report['failures'] = failures
     report['status'] = 'rejected' if failures else 'passed'
 
@@ -661,6 +676,174 @@ def _observe_worker(
     )
 
 
+def _session_result(status: str, *, reused: bool, out_dir: Path, report: dict,
+                    front_out: Path | None = None, rear_out: Path | None = None) -> dict:
+    return dict(
+        status=status,
+        reused=reused,
+        output=out_dir,
+        front_output=front_out if front_out is not None else out_dir / 'front',
+        rear_output=rear_out if rear_out is not None else out_dir / 'rear',
+        report=report,
+    )
+
+
+def _try_reuse_refined_session(out_dir: Path, report_file: Path, ident: dict) -> dict | None:
+    if not report_file.is_file():
+        return None
+    try:
+        existing = json.loads(report_file.read_text(encoding='utf-8'))
+        if existing.get('status') != 'passed' or existing.get('input_identity') != ident:
+            return None
+        result_io.load_result(out_dir / 'front', complete=True)
+        result_io.load_result(out_dir / 'rear', complete=True)
+        if not (out_dir / 'rear' / 'rear_calibration.json').is_file():
+            return None
+        runtime.console.write(f'复用已有双板联合精修结果：{out_dir}', state='复用')
+        return _session_result('passed', reused=True, out_dir=out_dir, report=existing)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _extract_session_observations(
+    *,
+    dual_path: Path,
+    videos: dict,
+    signatures: dict,
+    paths: dict[str, Path],
+    grid: dict,
+    layout,
+    board,
+    cache_dir: Path,
+    workers: int | None,
+    n_threads: int,
+    dual_target: str,
+    rear_grid: dict,
+    parallel: bool,
+) -> tuple[dict, dict[str, dict]]:
+    available_cpus = available_cpu_count(default=8)
+    obs_workers = (
+        max(1, min(n_threads, max(4, available_cpus // 3)))
+        if workers is None
+        else max(1, n_threads // 3)
+    )
+    if parallel and layout is None and available_cpus >= 6:
+        runtime.console.write(f'双板精修观测（3 进程并行）：dual {dual_path.name} · front {videos["front", "B"].name} · rear {videos["rear", "B"].name}')
+        ctx = multiprocessing.get_context('spawn')
+        with ProcessPoolExecutor(max_workers=3, mp_context=ctx) as obs_pool:
+            dual_job = obs_pool.submit(
+                _observe_worker, dual_path, signatures['dual']['sha256'], 'dual',
+                paths, grid, board, cache_dir, obs_workers, dual_target, rear_grid,
+            )
+            b_jobs = {
+                lens: obs_pool.submit(
+                    _observe_worker, videos[lens, 'B'], signatures[lens + '_B']['sha256'], lens,
+                    paths, grid, board, cache_dir, obs_workers, dual_target, rear_grid,
+                )
+                for lens in paths
+            }
+            return dual_job.result(), {lens: job.result() for lens, job in b_jobs.items()}
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix='joint-obs') as obs_pool:
+        dual_job = obs_pool.submit(
+            observe, dual_path, signatures['dual']['sha256'], 'dual',
+            paths, grid, layout, board, cache_dir, obs_workers, dual_target=dual_target, rear_grid=rear_grid,
+        )
+        b_jobs = {
+            lens: obs_pool.submit(
+                observe, videos[lens, 'B'], signatures[lens + '_B']['sha256'], lens,
+                paths, grid, layout, board, cache_dir, obs_workers, dual_target=dual_target, rear_grid=rear_grid,
+            )
+            for lens in paths
+        }
+        return dual_job.result(), {lens: job.result() for lens, job in b_jobs.items()}
+
+
+def _run_c_validations(
+    *,
+    directory: Path,
+    out_dir: Path,
+    cache_dir: Path,
+    report_file: Path,
+    report: dict,
+    videos: dict,
+    signatures: dict,
+    paths: dict[str, Path],
+    grid: dict,
+    layout,
+    board,
+    dual_target: str,
+    rear_grid: dict,
+    cams: dict,
+    trajectory,
+    n_threads: int,
+) -> None:
+    def validate(lens_name: str):
+        video_path = videos[lens_name, 'C']
+        runtime.console.write(f'双板精修观测：{lens_name} {video_path.name}')
+        ref = observe(
+            video_path, signatures[lens_name + '_C']['sha256'], lens_name,
+            paths, grid, layout, board, cache_dir, max(1, n_threads // 2),
+            dual_target=dual_target, rear_grid=rear_grid,
+        )
+        lens_paths = RunPaths(directory / lens_name / 'calibration_result')
+        return compare_c(
+            lens_name, video_path, paths, report['serial'], trajectory, ref, cams[lens_name],
+            out_dir / ('C_' + lens_name), motion_noise=None,
+            cache_dirs=[cache_dir, lens_paths.run_directory, lens_paths.work],
+            save_cache_dir=cache_dir, video_sha256=signatures[lens_name + '_C']['sha256'],
+        )
+
+    runtime.console.write('双板精修：双侧 C 段轨迹成对回放验证', state='开始')
+    with ThreadPoolExecutor(2) as pool:
+        jobs = {lens: pool.submit(validate, lens) for lens in paths}
+        for lens, job in jobs.items():
+            try:
+                report['C'][lens] = job.result()
+            except (ValueError, OSError, RuntimeError) as error:
+                report['C'][lens] = dict(error=str(error))
+            write_json(report_file, report)
+
+
+def _finalize_refined_session(
+    *,
+    directory: Path,
+    out_dir: Path,
+    report_file: Path,
+    report: dict,
+    cams: dict,
+    manifests: dict,
+    cross_before: dict,
+    cross_after: dict,
+    config_path: Path | None,
+) -> dict:
+    if report['status'] != 'passed':
+        write_json(report_file, report)
+        return _session_result('rejected', reused=False, out_dir=out_dir, report=report)
+    try:
+        front_out, rear_out = _publish_refined_results(
+            directory, out_dir, report, cams, manifests, config_path=config_path
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        for name in ('front', 'rear'):
+            shutil.rmtree(out_dir / name, ignore_errors=True)
+        report['failures'].append(f'发布标准精修产物失败：{error}')
+        report['status'] = 'rejected'
+        write_json(report_file, report)
+        return _session_result('rejected', reused=False, out_dir=out_dir, report=report)
+    write_json(report_file, report)
+    for name in ('C_front', 'C_rear'):
+        shutil.rmtree(out_dir / name, ignore_errors=True)
+    before_m, after_m = cross_before['metrics'], cross_after['metrics']
+    runtime.console.write(
+        f"双板精修通过（耗时 {report['elapsed_s']:.1f} s）："
+        f"基线 {before_m['axial_baseline_mm']:.2f} → {after_m['axial_baseline_mm']:.2f} mm · "
+        f"光轴 {before_m['optical_tilt_deg']:.2f}° → {after_m['optical_tilt_deg']:.2f}°",
+        state='完成',
+    )
+    return _session_result('passed', reused=False, out_dir=out_dir, report=report,
+                           front_out=front_out, rear_out=rear_out)
+
+
 def refine_session(
     session_dir: Path,
     dual_video: Path,
@@ -704,27 +887,10 @@ def refine_session(
     )
 
     report_file = out_dir / 'joint_report.json'
-    if not force and report_file.is_file():
-        try:
-            existing = json.loads(report_file.read_text(encoding='utf-8'))
-            if existing.get('status') == 'passed' and existing.get('input_identity') == ident:
-                result_io.load_result(out_dir / 'front', complete=True)
-                result_io.load_result(out_dir / 'rear', complete=True)
-                if (out_dir / 'rear' / 'rear_calibration.json').is_file():
-                    runtime.console.write(
-                        f'复用已有双板联合精修结果：{out_dir}',
-                        state='复用',
-                    )
-                    return dict(
-                        status='passed',
-                        reused=True,
-                        output=out_dir,
-                        front_output=out_dir / 'front',
-                        rear_output=out_dir / 'rear',
-                        report=existing,
-                    )
-        except (OSError, ValueError, KeyError):
-            pass
+    if not force:
+        reused = _try_reuse_refined_session(out_dir, report_file, ident)
+        if reused is not None:
+            return reused
 
     measured_params = {lens: read_basalt(path) for lens, path in paths.items()}
     toff_diff_ms = abs(
@@ -739,90 +905,30 @@ def refine_session(
             '联合精修固定时间偏移不修改它，请先重录异常一侧的 B 段'
         )
         rejected = dict(
-            schema_version=2,
-            status='rejected',
-            serial=signatures['dual']['serial'],
-            dual_target=dual_target,
-            extrinsics_source=extrinsics_source,
-            input_identity=ident,
-            sources=signatures,
-            grid=grid,
-            rear_grid=rear_grid,
-            failures=[failure],
+            schema_version=2, status='rejected', serial=signatures['dual']['serial'],
+            dual_target=dual_target, extrinsics_source=extrinsics_source, input_identity=ident,
+            sources=signatures, grid=grid, rear_grid=rear_grid, failures=[failure],
         )
         write_json(report_file, rejected)
-        return dict(
-            status='rejected',
-            reused=False,
-            output=out_dir,
-            front_output=out_dir / 'front',
-            rear_output=out_dir / 'rear',
-            report=rejected,
-        )
+        return _session_result('rejected', reused=False, out_dir=out_dir, report=rejected)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     _clean_stale_outputs(out_dir)
     cache_dir = Path(cache).expanduser().resolve() if cache is not None else out_dir / 'observations'
     cv2.setNumThreads(1)
 
-    def extract(lens_name: str, video_path: Path, signature: dict, *, threads: int | None = None):
-        runtime.console.write(f'双板精修观测：{lens_name} {video_path.name}')
-        return observe(
-            video_path,
-            signature['sha256'],
-            lens_name,
-            paths,
-            grid,
-            layout,
-            board,
-            cache_dir,
-            threads if threads is not None else n_threads,
-            dual_target=dual_target,
-            rear_grid=rear_grid,
-        )
-
-    available_cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 8)
-    obs_workers = (
-        max(1, min(n_threads, max(4, available_cpus // 3)))
-        if workers is None
-        else max(1, n_threads // 3)
+    dual, b_data = _extract_session_observations(
+        dual_path=dual_path, videos=videos, signatures=signatures, paths=paths, grid=grid,
+        layout=layout, board=board, cache_dir=cache_dir, workers=workers, n_threads=n_threads,
+        dual_target=dual_target, rear_grid=rear_grid, parallel=parallel,
     )
-    use_obs_processes = parallel and layout is None and available_cpus >= 6
-    if use_obs_processes:
-        runtime.console.write(f'双板精修观测（3 进程并行）：dual {dual_path.name} · front {videos["front", "B"].name} · rear {videos["rear", "B"].name}')
-        ctx = multiprocessing.get_context('spawn')
-        with ProcessPoolExecutor(max_workers=3, mp_context=ctx) as obs_pool:
-            dual_job = obs_pool.submit(
-                _observe_worker, dual_path, signatures['dual']['sha256'], 'dual',
-                paths, grid, board, cache_dir, obs_workers, dual_target, rear_grid,
-            )
-            b_jobs = {
-                lens: obs_pool.submit(
-                    _observe_worker, videos[lens, 'B'], signatures[lens + '_B']['sha256'], lens,
-                    paths, grid, board, cache_dir, obs_workers, dual_target, rear_grid,
-                )
-                for lens in paths
-            }
-            dual = dual_job.result()
-            b_data = {lens: job.result() for lens, job in b_jobs.items()}
-    else:
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix='joint-obs') as obs_pool:
-            dual_job = obs_pool.submit(extract, 'dual', dual_path, signatures['dual'], threads=obs_workers)
-            b_jobs = {
-                lens: obs_pool.submit(extract, lens, videos[lens, 'B'], signatures[lens + '_B'], threads=obs_workers)
-                for lens in paths
-            }
-            dual = dual_job.result()
-            b_data = {lens: job.result() for lens, job in b_jobs.items()}
-
     initial, models, offsets, inertial = {}, {}, {}, {}
     for lens, path in paths.items():
         measured = measured_params[lens]
         initial[lens] = np.linalg.inv(imu_from_camera(measured))
-        models[lens] = Kb4Model(*read_kb4(path))
+        models[lens] = read_kb4(path)
         offsets[lens] = int(measured['cam_time_offset_ns'])
-        bvideo = videos[lens, 'B']
-        inertial[lens] = InertialWindows(b_data[lens], read_imu_and_meta(bvideo), offsets[lens])
+        inertial[lens] = InertialWindows(b_data[lens], read_imu_and_meta(videos[lens, 'B']), offsets[lens])
 
     runtime.console.write('双板精修：联合求解空间外参与三折像素留出验证', state='开始')
     cams, T_boards, optical = _optical_checks(initial, inertial, dual, offsets, models)
@@ -831,12 +937,8 @@ def refine_session(
         candidate = out_dir / (lens + '_candidate.json')
         write_json(candidate, _candidate_document(paths[lens], cams[lens]))
         delta[lens] = dict(
-            translation_change_mm=(
-                1000.0 * (np.linalg.inv(cams[lens])[:3, 3] - np.linalg.inv(initial[lens])[:3, 3])
-            ).tolist(),
-            rotation_change_deg=float(
-                np.degrees(Rotation.from_matrix(cams[lens][:3, :3] @ initial[lens][:3, :3].T).magnitude())
-            ),
+            translation_change_mm=(1000.0 * (np.linalg.inv(cams[lens])[:3, 3] - np.linalg.inv(initial[lens])[:3, 3])).tolist(),
+            rotation_change_deg=float(np.degrees(Rotation.from_matrix(cams[lens][:3, :3] @ initial[lens][:3, :3].T).magnitude())),
             initial_sha256=file_hash(paths[lens]),
             candidate_sha256=file_hash(candidate),
         )
@@ -848,107 +950,30 @@ def refine_session(
         config.values.checks,
     )
     report = dict(
-        schema_version=2,
-        status='pending_C',
-        serial=signatures['dual']['serial'],
-        dual_target=dual_target,
-        extrinsics_source=extrinsics_source,
-        input_identity=ident,
-        sources=signatures,
-        grid=grid,
-        rear_grid=rear_grid,
+        schema_version=2, status='pending_C', serial=signatures['dual']['serial'],
+        dual_target=dual_target, extrinsics_source=extrinsics_source, input_identity=ident,
+        sources=signatures, grid=grid, rear_grid=rear_grid,
         poster_layout_sha256=layout.asset_hash if layout is not None else None,
-        calibrations=delta,
-        cross_lens=dict(before=cross_before, after=cross_after),
+        calibrations=delta, cross_lens=dict(before=cross_before, after=cross_after),
         B_motion_noise=motion_noise_report(inertial, initial),
-        T_grid_poster=T_boards.tolist(),
-        T_front_board_rear_board=T_boards.tolist(),
+        T_grid_poster=T_boards.tolist(), T_front_board_rear_board=T_boards.tolist(),
         T_rear_front=(cams['rear'] @ np.linalg.inv(cams['front'])).tolist(),
-        optical=optical,
-        C={},
-        failures=[],
+        optical=optical, C={}, failures=[],
     )
     write_json(report_file, report)
     trajectory = config.load_trajectory_validation(tag_size_m=grid['tagSize'])
-
-    def validate(lens_name: str):
-        video_path = videos[lens_name, 'C']
-        ref = extract(lens_name, video_path, signatures[lens_name + '_C'], threads=max(1, n_threads // 2))
-        lens_paths = RunPaths(directory / lens_name / 'calibration_result')
-        return compare_c(
-            lens_name,
-            video_path,
-            paths,
-            report['serial'],
-            trajectory,
-            ref,
-            cams[lens_name],
-            out_dir / ('C_' + lens_name),
-            motion_noise=None,
-            cache_dirs=[cache_dir, lens_paths.run_directory, lens_paths.work],
-            save_cache_dir=cache_dir,
-            video_sha256=signatures[lens_name + '_C']['sha256'],
-        )
-
-    runtime.console.write('双板精修：双侧 C 段轨迹成对回放验证', state='开始')
-    with ThreadPoolExecutor(2) as pool:
-        jobs = {lens: pool.submit(validate, lens) for lens in paths}
-        for lens, job in jobs.items():
-            try:
-                report['C'][lens] = job.result()
-            except (ValueError, OSError, RuntimeError) as error:
-                report['C'][lens] = dict(error=str(error))
-            write_json(report_file, report)
-
+    _run_c_validations(
+        directory=directory, out_dir=out_dir, cache_dir=cache_dir, report_file=report_file,
+        report=report, videos=videos, signatures=signatures, paths=paths, grid=grid,
+        layout=layout, board=board, dual_target=dual_target, rear_grid=rear_grid,
+        cams=cams, trajectory=trajectory, n_threads=n_threads,
+    )
     decide(report, config.values.checks)
     report['elapsed_s'] = round(time.monotonic() - started, 2)
-
-    if report['status'] == 'passed':
-        try:
-            front_out, rear_out = _publish_refined_results(
-                directory, out_dir, report, cams, manifests, config_path=config_path
-            )
-        except (OSError, ValueError, RuntimeError) as error:
-            for name in ('front', 'rear'):
-                shutil.rmtree(out_dir / name, ignore_errors=True)
-            report['failures'].append(f'发布标准精修产物失败：{error}')
-            report['status'] = 'rejected'
-            write_json(report_file, report)
-            return dict(
-                status='rejected',
-                reused=False,
-                output=out_dir,
-                front_output=out_dir / 'front',
-                rear_output=out_dir / 'rear',
-                report=report,
-            )
-        write_json(report_file, report)
-        for name in ('C_front', 'C_rear'):
-            shutil.rmtree(out_dir / name, ignore_errors=True)
-        before_m = cross_before['metrics']
-        after_m = cross_after['metrics']
-        runtime.console.write(
-            f"双板精修通过（耗时 {report['elapsed_s']:.1f} s）："
-            f"基线 {before_m['axial_baseline_mm']:.2f} → {after_m['axial_baseline_mm']:.2f} mm · "
-            f"光轴 {before_m['optical_tilt_deg']:.2f}° → {after_m['optical_tilt_deg']:.2f}°",
-            state='完成',
-        )
-        return dict(
-            status='passed',
-            reused=False,
-            output=out_dir,
-            front_output=front_out,
-            rear_output=rear_out,
-            report=report,
-        )
-    write_json(report_file, report)
-    return dict(
-        status='rejected',
-        reused=False,
-        output=out_dir,
-        front_output=out_dir / 'front',
-        rear_output=out_dir / 'rear',
-        report=report,
+    return _finalize_refined_session(
+        directory=directory, out_dir=out_dir, report_file=report_file, report=report,
+        cams=cams, manifests=manifests, cross_before=cross_before, cross_after=cross_after,
+        config_path=config_path,
     )
 
 

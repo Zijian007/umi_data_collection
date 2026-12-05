@@ -12,7 +12,7 @@
 |---|---|
 | 标定 | [标定代码指南](../../umi/calibration/README.md)：`umi/apps/calib.py` → `calibration/workflow.run()` / `verify()` |
 | 场景任务 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/scene.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
-| 任务后端 | `scene/task/run.run_take()` → `scene/task/routing.choose()` → [scene_map](../../umi/reconstruction/backends/scene_map/README.md) / [poster_independent](../../umi/reconstruction/backends/poster_independent/README.md) / [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)（`auto` 由 `_AutoRoute` 按顺序尝试） |
+| 任务后端 | `scene/episode/run.run_episode()` → `scene/episode/routing.choose()` → [scene_map](../../umi/reconstruction/backends/scene_map/README.md) / [poster_independent](../../umi/reconstruction/backends/poster_independent/README.md) / [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)（`auto` 由 `_AutoRoute` 按顺序尝试） |
 | 本地 ORB 重建 | `scene` 回退或前摄标定 C 调用 `local_orb/reconstruct.reconstruct_prepared()` → `attempts.run_attempts()`。环境检查用 `python -m umi.apps.check`。[重建指南](../../umi/reconstruction/local_orb/README.md) |
 | 共用估计与因子 | [estimation 代码指南](../../umi/reconstruction/estimation/README.md)：三个后端及 `local_orb/` 共用的惯性、初始化、对齐与因子原语 |
 | 三维查看 | [查看器代码指南](../../umi/viewer/README.md)：`viewer/server.main()` → `viewer/recordings.RecordingCatalog` → 浏览器播放状态 |
@@ -21,11 +21,11 @@
 | 相机数据 | [extraction.py](../../umi/devices/x3/extraction.py) 提取时间戳和 IMU；[frame.py](../../umi/core/frame.py) 定义录制几何、裁剪、帧率和时钟约定 |
 | 设备选择 | [registry.py](../../umi/devices/registry.py) 读取内部序列号、选择标定与夹爪并核对哈希 |
 
-`workflow.py` 展示顺序、阶段衔接与失败收尾；阶段函数返回具名结果。标定的 `acceptance.py` 决定验收，`result_io.py` 保存和校验记录，`reports.py` 只负责展示；第三方进程、依赖与日志在 `pipeline/runtime.py`，Basalt 适配在 `solve/basalt.py`。场景发布和报告在 `scene/task/publish.py`，运行审计在 `store/runs.py`，阶段缓存在 `umi/store/cache.py`；`umi/perception/video/decode.py` 一次解码向多个检测器分发帧。标定的完整数据流、状态、恢复与登记契约见[标定架构与验证](标定架构与验证.md)。
+`workflow.py` 展示顺序、阶段衔接与失败收尾；阶段函数返回具名结果。标定的 `acceptance.py` 决定验收，`result_io.py` 保存和校验记录，`reports.py` 只负责展示；第三方进程、依赖与日志在 `pipeline/runtime.py`，Basalt 适配在 `solve/basalt.py`。场景发布和报告在 `scene/episode/publish.py`，运行审计在 `store/runs.py`，阶段缓存在 `umi/store/cache.py`；`umi/perception/video/decode.py` 一次解码向多个检测器分发帧。标定的完整数据流、状态、恢复与登记契约见[标定架构与验证](标定架构与验证.md)。
 
 ## 分层结构
 
-一次采集任务从 `scene/task/run.py` 进入。场景负责批次、地图版本、候选顺序与发布。重建代码集中在 `reconstruction/`，其中 `backends/` 实现三个可选后端，`local_orb/` 从单条录像建图与定位，`prepare_recording.py` 准备原片数据，`estimation/` 提供共用的地图几何与融合。查看器通过 `store/` 读取已发布的轨迹结果。
+一次采集任务从 `scene/episode/run.py` 进入。场景负责批次、地图版本、候选顺序与发布。重建代码集中在 `reconstruction/`，其中 `backends/` 实现三个可选后端，`local_orb/` 从单条录像建图与定位，`prepare_recording.py` 准备原片数据，`estimation/` 提供共用的地图几何与融合。查看器通过 `store/` 读取已发布的轨迹结果。
 
 `umi/` 按依赖方向分层，上层可以依赖下层，下层不得依赖上层。[`.importlinter`](../../.importlinter) 声明这些层，CI 用 `lint-imports` 检查；类型标注专用导入（`if TYPE_CHECKING:`）不计入。
 

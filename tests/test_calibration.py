@@ -34,7 +34,8 @@ from umi.apps import calib as calib_cli
 from umi.calibration import acceptance, devices, reports, result_io
 from umi.calibration import devices as inventory
 from umi.calibration import workflow as calibration_workflow
-from umi.calibration.models import ExecutionOptions, IntrinsicsResult, Kb4, RunPaths, Step, TrajectoryValidation
+from umi.calibration.models import ExecutionOptions, IntrinsicsResult, RunPaths, Step, TrajectoryValidation
+from umi.devices.x3.factory_geometry import Kb4Model
 from umi.calibration.pipeline import board_detection, inputs
 from umi.calibration.pipeline import recordings as calibration_recordings
 from umi.calibration.pipeline import runtime as calibration_runtime
@@ -492,7 +493,7 @@ class SolverLogTests(unittest.TestCase):
         parameters = config.load('calibration').values.checks
         metrics = dict(corners_per_frame=100., mean_reprojection_px=0.9, rms_reprojection_px=5.0)
         rows = []
-        acceptance.solver_fit_items(rows, 'A', metrics, parameters.intrinsics_minimum_corners, parameters.intrinsics_mean_reprojection_px)
+        acceptance.solver_fit_checks(rows, 'A', metrics, parameters.intrinsics_minimum_corners, parameters.intrinsics_mean_reprojection_px)
         results = {row['check']: row['result'] for row in rows}
         self.assertEqual(results['内参：重投影误差均值 (px)'], 'OK')
         self.assertEqual(results['内参：重投影误差 RMS (px)'], 'INFO')
@@ -501,7 +502,7 @@ class SolverLogTests(unittest.TestCase):
 
 class CoverageMetricTests(unittest.TestCase):
     grid = dict(tagCols=6, tagRows=6, tagSize=.024, tagSpacing=.3)
-    kb4 = Kb4(500., 500., 720., 720., 0., 0., 0., 0.)
+    kb4 = Kb4Model(500., 500., 720., 720., 0., 0., 0., 0.)
 
     def found(self):
         # Three frames, farthest corner at r = 0.3, 0.6, 0.9 (radius 960 px), all to the right of the principal point.
@@ -519,7 +520,7 @@ class CoverageMetricTests(unittest.TestCase):
         self.assertEqual(metrics['coverage_reach_threshold'], 0.7)
         self.assertEqual(metrics['frames_reaching_by_direction'], dict(right=1, left=0, down=0, up=0))
         rows = []
-        acceptance.coverage_items(rows, metrics, 0.5)
+        acceptance.coverage_checks(rows, metrics, 0.5)
         self.assertIn('第 50 百分位', rows[0]['check'])
         self.assertIn('达到 0.7 的帧数', rows[1]['check'])
         self.assertEqual(rows[1]['value'], '1 / 0 / 0 / 0')
@@ -527,11 +528,13 @@ class CoverageMetricTests(unittest.TestCase):
 
 class Kb4Tests(unittest.TestCase):
     def test_named_access_and_json_list(self):
+        from dataclasses import astuple
+
         kb4 = board_pnp.read_kb4(SAMPLE_CAMERA_JSON)
-        self.assertIsInstance(kb4, Kb4)
+        self.assertIsInstance(kb4, Kb4Model)
         self.assertEqual(kb4.principal_point, (kb4.cx, kb4.cy))
-        self.assertEqual(json.loads(json.dumps(kb4)), list(kb4))
-        stored = IntrinsicsResult(Path('unused'), json.loads(json.dumps(kb4)), {}, {})
+        self.assertEqual(json.loads(json.dumps(list(astuple(kb4)))), list(astuple(kb4)))
+        stored = IntrinsicsResult(Path('unused'), json.loads(json.dumps(list(astuple(kb4)))), {}, {})
         self.assertEqual(stored.kb4, kb4)
         self.assertEqual(stored.kb4.fx, kb4.fx)
 
@@ -695,7 +698,7 @@ class TimeValidityTests(unittest.TestCase):
         cfg=config.load('calibration').values.checks
         for extent,expected in ((.149999,Decision.INCOMPLETE),(.15,Decision.ACCEPTED)):
             rows=[]
-            acceptance.c_items(rows,dict(status='ok',ate_se3_rmse_mm=1., scale_board_over_trajectory=1.,
+            acceptance.trajectory_checks(rows,dict(status='ok',ate_se3_rmse_mm=1., scale_board_over_trajectory=1.,
                 board_frames=100,board_extent_m=extent),'candidate',cfg)
             self.assertEqual(acceptance.decision(rows),expected)
 
@@ -706,7 +709,7 @@ class TimeValidityTests(unittest.TestCase):
                 (.9,Decision.WARNINGS),(1.1,Decision.WARNINGS),(.89999,Decision.REJECTED),(1.10001,Decision.REJECTED)):
             with self.subTest(scale=scale):
                 rows=[]
-                acceptance.c_items(rows,dict(status='ok',ate_se3_rmse_mm=1.,scale_board_over_trajectory=scale,
+                acceptance.trajectory_checks(rows,dict(status='ok',ate_se3_rmse_mm=1.,scale_board_over_trajectory=scale,
                     board_frames=100,board_extent_m=1.),'candidate',cfg)
                 self.assertEqual(acceptance.decision(rows),expected)
 
@@ -1508,7 +1511,7 @@ class AcceptanceUpgradeAndCrossLensTests(unittest.TestCase):
             coverage_reach_threshold=0.75,
             frames_reaching_by_direction=dict(right=23, left=25, down=0, up=89),
         )
-        acceptance.coverage_items(checks, metrics, 0.75, minimum_direction_frames=3)
+        acceptance.coverage_checks(checks, metrics, 0.75, minimum_direction_frames=3)
         by_id = {row['id']: row for row in checks}
         self.assertEqual(by_id['intrinsics.coverage_directions']['result'], 'WARN')
         self.assertIn('下0', by_id['intrinsics.coverage_directions']['limit'])
@@ -2037,8 +2040,8 @@ class PrecheckCliTests(unittest.TestCase):
 
 class FisheyeRefinementAndMaskTests(unittest.TestCase):
     def test_radial_weighted_pnp_resists_outer_pupil_shift(self):
-        kb4 = Kb4(520.0, 520.0, 960.0, 960.0, 0.04, 0.002, -0.001, 0.0)
-        model = board_pnp.Kb4Model(*kb4)
+        kb4 = Kb4Model(520.0, 520.0, 960.0, 960.0, 0.04, 0.002, -0.001, 0.0)
+        model = kb4
         grid = dict(tagCols=6, tagRows=6, tagSpacing=0.3, tagSize=0.04)
         pts3d = board_pnp.grid_points_3d(grid)
         # Place board close enough (z=0.12 m) and shifted so tags span paraxial center to >760 px outer rim.

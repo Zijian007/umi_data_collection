@@ -1,6 +1,6 @@
 # 夹爪测量
 
-三维中心距从 `distance.process()` 进入。它为输出时刻匹配原片曝光，计算两枚标签的三维中心，随后补检和验收。
+三维中心距从 `distance.measure_tag_distances()` 进入。它为输出时刻匹配原片曝光，计算两枚标签的三维中心，随后补检和验收。
 
 ```text
 umi/perception/gripper/

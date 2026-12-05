@@ -16,6 +16,7 @@ from ruamel.yaml.error import YAMLError
 from umi.calibration import devices, workflow
 from umi.calibration.pipeline import inputs, recordings, runtime
 from umi.config import operational_settings as settings
+from umi.infra.execution import available_cpu_count
 from umi.infra.terminal import grouped_help
 
 
@@ -168,9 +169,199 @@ def _paired_lens_workers(requested: int | None) -> int:
     """Split CPU thread budget cleanly across concurrent front + rear calibrations."""
     if requested is not None:
         return max(1, int(requested) // 2)
-    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 8)
+    available = available_cpu_count(default=8)
     budget = recordings.n_workers(None)
     return max(1, min(budget, max(4, available // 2)))
+
+
+def _run_paired_lens_sessions(
+    args: argparse.Namespace,
+    front_targets: list[Path],
+    rear_by_session: dict[Path, Path],
+    paired_sessions: set[Path],
+    *,
+    parallel: bool,
+    front_requests: dict[Path, object],
+    rear_requests: dict[Path, object],
+    outcomes: list[tuple[str, int]],
+    failed_sessions: set[Path],
+) -> None:
+    if not paired_sessions or args.dry_run:
+        return
+    per_lens_workers = _paired_lens_workers(getattr(args, 'workers', None))
+    front_cores, rear_cores = _split_paired_cores(getattr(args, 'cores', None)) if parallel else (None, None)
+    for front_target in front_targets:
+        session = front_target.expanduser().resolve().parent
+        if session not in paired_sessions:
+            continue
+        rear_target = rear_by_session[session]
+        front_req = replace(
+            inputs.parse_run_args(args, folder=front_target),
+            workers=per_lens_workers,
+            **({'cores': front_cores} if front_cores is not None else {}),
+        )
+        rear_req = replace(
+            inputs.parse_run_args(args, folder=rear_target),
+            workers=per_lens_workers,
+            **({'cores': rear_cores} if rear_cores is not None else {}),
+        )
+        front_requests[session] = front_req
+        rear_requests[session] = rear_req
+        core_hint = f'，核隔离 {front_cores} | {rear_cores}' if front_cores and rear_cores else ''
+        runtime.console.write(
+            f'并行批跑双镜头：{session.parent.name}/{session.name}（front + rear，每侧 {per_lens_workers} 线程{core_hint}）',
+            state='开始',
+        )
+        if parallel:
+            ctx = multiprocessing.get_context('spawn')
+            with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+                f_code = pool.submit(_run_lens_worker, front_req, True).result()
+                r_code = pool.submit(_run_lens_worker, rear_req, True).result()
+        else:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='calib-pair') as pool:
+                f_code = pool.submit(workflow.run, front_req, defer_install=True).result()
+                r_code = pool.submit(workflow.run, rear_req, defer_install=True).result()
+        outcomes.extend(((str(front_target), f_code), (str(rear_target), r_code)))
+        if f_code != 0 or r_code != 0:
+            failed_sessions.add(session)
+
+
+def _refine_and_evaluate_paired_sessions(
+    args: argparse.Namespace,
+    front_targets: list[Path],
+    paired_sessions: set[Path],
+    front_requests: dict[Path, object],
+    rear_requests: dict[Path, object],
+    outcomes: list[tuple[str, int]],
+    failed_sessions: set[Path],
+) -> tuple[list[Path], dict[Path, tuple[Path, Path]]]:
+    passed_paired_sessions: list[Path] = []
+    effective_outputs: dict[Path, tuple[Path, Path]] = {}
+    if args.dry_run:
+        return passed_paired_sessions, effective_outputs
+    from umi.calibration import joint
+
+    refined_sessions: set[Path] = set()
+    for target in front_targets:
+        session = target.expanduser().resolve().parent
+        if session not in paired_sessions or session in failed_sessions:
+            continue
+        effective_outputs[session] = (
+            front_requests[session].output_directory,
+            rear_requests[session].output_directory,
+        )
+        try:
+            dual_video = inputs.discover_dual_recording(session)
+        except ValueError as error:
+            runtime.console.write(f'{session.parent.name}/{session.name} · 双板输入无效：{error}', state='失败')
+            outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 2))
+            failed_sessions.add(session)
+            continue
+        if dual_video is None:
+            continue
+        if args.intrinsics_source == 'factory':
+            runtime.console.write(
+                f'检测到 {dual_video.parent}，但当前为 --intrinsics factory 模式（双板联合精修仅支持实测 measured KB4），本次跳过 dual/',
+                state='提醒',
+            )
+            continue
+        runtime.console.write(f'双板联合精修：{dual_video}', state='开始')
+        try:
+            res = joint.refine_session(
+                session, dual_video,
+                rear_tag_size_mm=args.rear_tag_size_mm, config_path=args.config, force=args.force,
+            )
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            runtime.console.write(
+                f'双板联合精修失败：{error}（单目结果未受污染；请重录或移走 {dual_video.parent} 后重试）',
+                state='失败',
+            )
+            outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 1))
+            failed_sessions.add(session)
+            continue
+        if res['status'] != 'passed':
+            reasons = joint.format_failure_summary(res.get('report'))
+            runtime.console.write(
+                f'双板联合精修未通过：{reasons}（已阻断安装，单目结果未受污染；'
+                f'重录 dual/ 后可直接执行 ./umi-calib.sh joint {session} --install，或移走 {dual_video.parent} 安装单目）',
+                state='失败',
+            )
+            outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 1))
+            failed_sessions.add(session)
+            continue
+        effective_outputs[session] = (res['front_output'], res['rear_output'])
+        refined_sessions.add(session)
+        outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 0))
+
+    for target in front_targets:
+        session = target.expanduser().resolve().parent
+        if session not in paired_sessions or session in failed_sessions:
+            continue
+        front_out, rear_out = effective_outputs[session]
+        if session in refined_sessions:
+            workflow.show_paired_summary(front_out, rear_out)
+            pair_code = 0
+        else:
+            pair_code = workflow.evaluate_pair(front_out, rear_out, config_path=args.config)
+        outcomes.append((f'{session.parent.name}/{session.name} · 双镜头成对验收', pair_code))
+        if pair_code != 0:
+            failed_sessions.add(session)
+        else:
+            passed_paired_sessions.append(session)
+    return passed_paired_sessions, effective_outputs
+
+
+def _install_paired_and_deferred_sessions(
+    args: argparse.Namespace,
+    front_targets: list[Path],
+    passed_paired_sessions: list[Path],
+    effective_outputs: dict[Path, tuple[Path, Path]],
+    front_requests: dict[Path, object],
+    deferred_e: list[Path],
+    outcomes: list[tuple[str, int]],
+    failed_sessions: set[Path],
+) -> None:
+    if not args.install or args.dry_run:
+        return
+    for session in passed_paired_sessions:
+        front_out, _ = effective_outputs[session]
+        install_code = devices.install(front_out)
+        if install_code != 0:
+            failed_sessions.add(session)
+            outcomes.append((f"{session / 'front'} (install)", install_code))
+            continue
+        e_dir = _needs_deferred_base_tag(session / 'front', front_requests[session])
+        if e_dir is not None:
+            deferred_e.append(e_dir)
+
+    if len(front_targets) >= 2 and deferred_e:
+        import shutil
+
+        for e_dir in deferred_e:
+            runtime.console.write(f'自动补跑 E 段 base_tag：{e_dir}', state='开始')
+            bt_args = argparse.Namespace(
+                inputs=[e_dir], tag_id=None, base_tag_size_mm=None,
+                tag_size_mm=getattr(args, 'tag_size_mm', None),
+                workers=getattr(args, 'workers', None), out=None, install=True,
+            )
+            code = _run_base_tag_calibration(bt_args)
+            if code == 0:
+                dest_front = effective_outputs.get(e_dir.parent.parent, (None, None))[0]
+                if dest_front is not None and dest_front.is_dir():
+                    for extra_name in ('base_tag_extrinsic.json', 'base_tag_report.json'):
+                        src_extra = e_dir / extra_name
+                        if src_extra.is_file():
+                            shutil.copyfile(src_extra, dest_front / extra_name)
+            outcomes.append((f'{e_dir} (base-tag)', code))
+
+    for session in passed_paired_sessions:
+        if session in failed_sessions:
+            continue
+        _, rear_out = effective_outputs[session]
+        install_code = devices.install(rear_out)
+        if install_code != 0:
+            failed_sessions.add(session)
+            outcomes.append((f"{session / 'rear'} (install)", install_code))
 
 
 def _run_batch_calibration(args: argparse.Namespace, targets: list[Path], *, parallel: bool = True) -> int:
@@ -178,60 +369,17 @@ def _run_batch_calibration(args: argparse.Namespace, targets: list[Path], *, par
     front_targets = [target for target in targets if target.name == 'front']
     rear_targets = [target for target in targets if target.name == 'rear']
     rear_by_session = {target.expanduser().resolve().parent: target for target in rear_targets}
-    paired_sessions = (
-        {target.expanduser().resolve().parent for target in front_targets}
-        & set(rear_by_session)
-    )
+    paired_sessions = {target.expanduser().resolve().parent for target in front_targets} & set(rear_by_session)
     outcomes: list[tuple[str, int]] = []
     failed_sessions: set[Path] = set()
     front_requests: dict[Path, object] = {}
     rear_requests: dict[Path, object] = {}
     deferred_e: list[Path] = []
 
-    if paired_sessions and not args.dry_run:
-        per_lens_workers = _paired_lens_workers(getattr(args, 'workers', None))
-        use_processes = parallel
-        front_cores, rear_cores = _split_paired_cores(getattr(args, 'cores', None)) if use_processes else (None, None)
-        for front_target in front_targets:
-            session = front_target.expanduser().resolve().parent
-            if session not in paired_sessions:
-                continue
-            rear_target = rear_by_session[session]
-            front_req = replace(
-                inputs.parse_run_args(args, folder=front_target),
-                workers=per_lens_workers,
-                **({'cores': front_cores} if front_cores is not None else {}),
-            )
-            rear_req = replace(
-                inputs.parse_run_args(args, folder=rear_target),
-                workers=per_lens_workers,
-                **({'cores': rear_cores} if rear_cores is not None else {}),
-            )
-            front_requests[session] = front_req
-            rear_requests[session] = rear_req
-            core_hint = f'，核隔离 {front_cores} | {rear_cores}' if front_cores and rear_cores else ''
-            runtime.console.write(
-                f'并行批跑双镜头：{session.parent.name}/{session.name}（front + rear，每侧 {per_lens_workers} 线程{core_hint}）',
-                state='开始',
-            )
-            if use_processes:
-                ctx = multiprocessing.get_context('spawn')
-                with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
-                    f_job = pool.submit(_run_lens_worker, front_req, True)
-                    r_job = pool.submit(_run_lens_worker, rear_req, True)
-                    f_code = f_job.result()
-                    r_code = r_job.result()
-            else:
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix='calib-pair') as pool:
-                    f_job = pool.submit(workflow.run, front_req, defer_install=True)
-                    r_job = pool.submit(workflow.run, rear_req, defer_install=True)
-                    f_code = f_job.result()
-                    r_code = r_job.result()
-            outcomes.append((str(front_target), f_code))
-            outcomes.append((str(rear_target), r_code))
-            if f_code != 0 or r_code != 0:
-                failed_sessions.add(session)
-
+    _run_paired_lens_sessions(
+        args, front_targets, rear_by_session, paired_sessions, parallel=parallel,
+        front_requests=front_requests, rear_requests=rear_requests, outcomes=outcomes, failed_sessions=failed_sessions,
+    )
     for target in front_targets:
         session = target.expanduser().resolve().parent
         is_paired = session in paired_sessions
@@ -266,129 +414,13 @@ def _run_batch_calibration(args: argparse.Namespace, targets: list[Path], *, par
         if code != 0:
             failed_sessions.add(session)
 
-    passed_paired_sessions: list[Path] = []
-    effective_outputs: dict[Path, tuple[Path, Path]] = {}
-    refined_sessions: set[Path] = set()
-    if not args.dry_run:
-        from umi.calibration import joint
-
-        for target in front_targets:
-            session = target.expanduser().resolve().parent
-            if session not in paired_sessions or session in failed_sessions:
-                continue
-            front_out = front_requests[session].output_directory
-            rear_out = rear_requests[session].output_directory
-            effective_outputs[session] = (front_out, rear_out)
-            try:
-                dual_video = inputs.discover_dual_recording(session)
-            except ValueError as error:
-                runtime.console.write(f'{session.parent.name}/{session.name} · 双板输入无效：{error}', state='失败')
-                outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 2))
-                failed_sessions.add(session)
-                continue
-            if dual_video is not None:
-                if args.intrinsics_source == 'factory':
-                    runtime.console.write(
-                        f'检测到 {dual_video.parent}，但当前为 --intrinsics factory 模式（双板联合精修仅支持实测 measured KB4），本次跳过 dual/',
-                        state='提醒',
-                    )
-                else:
-                    runtime.console.write(f'双板联合精修：{dual_video}', state='开始')
-                    try:
-                        res = joint.refine_session(
-                            session,
-                            dual_video,
-                            rear_tag_size_mm=args.rear_tag_size_mm,
-                            config_path=args.config,
-                            force=args.force,
-                        )
-                    except (OSError, ValueError, RuntimeError, KeyError) as error:
-                        runtime.console.write(
-                            f'双板联合精修失败：{error}（单目结果未受污染；请重录或移走 {dual_video.parent} 后重试）',
-                            state='失败',
-                        )
-                        outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 1))
-                        failed_sessions.add(session)
-                        continue
-                    if res['status'] != 'passed':
-                        reasons = joint.format_failure_summary(res.get('report'))
-                        runtime.console.write(
-                            f'双板联合精修未通过：{reasons}（已阻断安装，单目结果未受污染；'
-                            f'重录 dual/ 后可直接执行 ./umi-calib.sh joint {session} --install，或移走 {dual_video.parent} 安装单目）',
-                            state='失败',
-                        )
-                        outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 1))
-                        failed_sessions.add(session)
-                        continue
-                    effective_outputs[session] = (res['front_output'], res['rear_output'])
-                    refined_sessions.add(session)
-                    outcomes.append((f'{session.parent.name}/{session.name} · 双板联合精修', 0))
-
-        for target in front_targets:
-            session = target.expanduser().resolve().parent
-            if session not in paired_sessions or session in failed_sessions:
-                continue
-            front_out, rear_out = effective_outputs[session]
-            if session in refined_sessions:
-                workflow.show_paired_summary(front_out, rear_out)
-                pair_code = 0
-            else:
-                pair_code = workflow.evaluate_pair(
-                    front_out,
-                    rear_out,
-                    config_path=args.config,
-                )
-            outcomes.append((f'{session.parent.name}/{session.name} · 双镜头成对验收', pair_code))
-            if pair_code != 0:
-                failed_sessions.add(session)
-            else:
-                passed_paired_sessions.append(session)
-
-    if args.install and not args.dry_run:
-        for session in passed_paired_sessions:
-            front_out, _ = effective_outputs[session]
-            install_code = devices.install(front_out)
-            if install_code != 0:
-                failed_sessions.add(session)
-                outcomes.append((f"{session / 'front'} (install)", install_code))
-                continue
-            e_dir = _needs_deferred_base_tag(session / 'front', front_requests[session])
-            if e_dir is not None:
-                deferred_e.append(e_dir)
-
-        if len(front_targets) >= 2 and deferred_e:
-            import shutil
-
-            for e_dir in deferred_e:
-                runtime.console.write(f'自动补跑 E 段 base_tag：{e_dir}', state='开始')
-                bt_args = argparse.Namespace(
-                    inputs=[e_dir],
-                    tag_id=None,
-                    base_tag_size_mm=None,
-                    tag_size_mm=getattr(args, 'tag_size_mm', None),
-                    workers=getattr(args, 'workers', None),
-                    out=None,
-                    install=True,
-                )
-                code = _run_base_tag_calibration(bt_args)
-                if code == 0:
-                    e_session = e_dir.parent.parent
-                    dest_front = effective_outputs.get(e_session, (None, None))[0]
-                    if dest_front is not None and dest_front.is_dir():
-                        for extra_name in ('base_tag_extrinsic.json', 'base_tag_report.json'):
-                            src_extra = e_dir / extra_name
-                            if src_extra.is_file():
-                                shutil.copyfile(src_extra, dest_front / extra_name)
-                outcomes.append((f'{e_dir} (base-tag)', code))
-
-        for session in passed_paired_sessions:
-            if session in failed_sessions:
-                continue
-            _, rear_out = effective_outputs[session]
-            install_code = devices.install(rear_out)
-            if install_code != 0:
-                failed_sessions.add(session)
-                outcomes.append((f"{session / 'rear'} (install)", install_code))
+    passed_paired_sessions, effective_outputs = _refine_and_evaluate_paired_sessions(
+        args, front_targets, paired_sessions, front_requests, rear_requests, outcomes, failed_sessions,
+    )
+    _install_paired_and_deferred_sessions(
+        args, front_targets, passed_paired_sessions, effective_outputs,
+        front_requests, deferred_e, outcomes, failed_sessions,
+    )
 
     from umi.infra.terminal import badge as terminal_badge, display_path
 

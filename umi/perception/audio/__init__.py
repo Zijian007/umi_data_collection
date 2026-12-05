@@ -1,7 +1,7 @@
 """Shared synchronization primitives used by offline scene processing."""
 
-from umi.perception.audio import kiwi_audio
-from umi.perception.audio.specialist_audio import (
+from umi.perception.audio import kiwi
+from umi.perception.audio.specialist import (
     AudioSyncError,
     AudioSyncEstimate,
     estimate_offset,
@@ -13,5 +13,5 @@ __all__ = [
     "AudioSyncEstimate",
     "estimate_offset",
     "estimate_offset_from_files",
-    "kiwi_audio",
+    "kiwi",
 ]

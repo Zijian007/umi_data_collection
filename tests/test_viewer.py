@@ -26,8 +26,7 @@ from umi.viewer import video as media
 from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
 from umi.viewer.recordings import read_manifest
-from umi.viewer.server import byte_range
-from umi.viewer.server import make_handler
+from umi.viewer.server import ViewerRequestHandler, byte_range
 from umi.viewer.trajectory import derive_body_tracks
 from umi.viewer.trajectory import read_tcp_trajectory
 from umi.viewer.video import decode_frame
@@ -240,8 +239,8 @@ class ViewerDataTests(unittest.TestCase):
     def test_frame_reader_retains_poster_support_and_native_source_frame(self):
         episode, _ = _write_scene_episode(self.root / 'results')
         (episode / 'evidence/left/details/frames.csv').write_text(
-            'row,video_frame,source_video_frame,t_video_s,constraint,front_lens_tracked,position_source\n'
-            '0,0,120,0,imu,0,poster\n1,1,122,0.5,full,1,visual_and_poster\n2,2,124,1,imu,0,imu\n')
+            'row,video_frame,source_video_frame,t_video_s,t_episode_s,constraint,front_lens_tracked,position_source\n'
+            '0,0,120,0,0,imu,0,poster\n1,1,122,0.5,0.5,full,1,visual_and_poster\n2,2,124,1,1,imu,0,imu\n')
         catalog = RecordingCatalog(self.root)
         data = catalog.playback(catalog.scan()['recordings'][0]['id'])
         self.assertEqual([frame['source_video_frame'] for frame in data['frames']], [120, 122, 124])
@@ -340,10 +339,9 @@ class HTTPContractTests(unittest.TestCase):
             _, path = _write_scene_episode(root)
             catalog = RecordingCatalog(root)
             key = catalog.scan()['recordings'][0]['id']
-            handler_class = make_handler(catalog)
-
             def request(route, headers=None, head=False):
-                handler = object.__new__(handler_class)
+                handler = object.__new__(ViewerRequestHandler)
+                handler.server = SimpleNamespace(catalog=catalog)
                 handler.path = route
                 handler.command = 'HEAD' if head else 'GET'
                 handler.headers = headers or {}
@@ -356,7 +354,7 @@ class HTTPContractTests(unittest.TestCase):
             status, body = request('/api/recordings')
             self.assertEqual(status['status'], 200)
             self.assertEqual(len(json.loads(body)['recordings']), 1)
-            with patch.object(catalog, 'map_data', return_value={'maps': []}) as read_map:
+            with patch.object(catalog, 'load_map_points', return_value={'maps': []}) as read_map:
                 status, body = request(f'/api/recordings/{key}/map')
                 self.assertEqual((status['status'], json.loads(body)), (200, {'maps': []}))
                 read_map.assert_called_once_with(key)
@@ -492,7 +490,7 @@ class ViewerCacheTests(unittest.TestCase):
                 self.assertEqual(encoder.call_count, 1)
             finally:
                 release.set()
-                media._jobs[media._preview_target(self.video)].result(timeout=5)
+                media.preview_service.wait_for(self.video, timeout=5)
             state = media.preview_status(self.video)
             self.assertEqual(state['status'], 'ready')
             self.assertEqual(media.preview_file(self.video, state['version']).read_bytes(), b'\x1aE\xdf\xa3preview')
@@ -515,7 +513,7 @@ class ViewerCacheTests(unittest.TestCase):
             target = media._preview_target(self.video, clip)
             self.assertNotEqual(target, media._preview_target(self.video))
             media.preview_status(self.video, clip)
-            media._jobs[target].result(timeout=5)
+            media.preview_service.wait_for(self.video, clip, timeout=5)
             self.assertEqual(media.preview_status(self.video, clip)['status'], 'ready')
             self.assertEqual(media.preview_file(self.video, target.stem, clip), target)
 
@@ -632,7 +630,7 @@ class CompactResultTests(unittest.TestCase):
         catalog = RecordingCatalog(output)
         entry, = catalog.scan()['recordings']
         self.assertIn('camera', catalog.load(entry['id'])['tracks'])
-        self.assertEqual(catalog.map_data(entry['id'])['kind'], 'umi_map_view')
+        self.assertEqual(catalog.load_map_points(entry['id'])['kind'], 'umi_map_view')
         self.assertNotEqual(result_paths(output).run, paths.run)
         self.assertEqual(json.loads(result_paths(output).manifest.read_text())['schema_version'], 8)
 

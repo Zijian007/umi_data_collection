@@ -49,8 +49,8 @@ from umi.reconstruction.estimation.fusion.graph import (
     TrajectoryOptimizationResult,
     optimize_fused_trajectory,
 )
+from umi.core.geometry import rotation_log
 from umi.reconstruction.estimation.fusion.poster_solve import solve_poster_graph
-from umi.reconstruction.estimation.so3 import rotation_log
 
 
 def solve(inputs: FusionInputs, parameters: parameter_models.ReconstructionParameters, *, log=print,

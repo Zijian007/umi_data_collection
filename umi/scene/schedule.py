@@ -23,7 +23,7 @@ from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.errors import ITEM_FAILURES
 from umi.devices import camera_selection
 from umi.scene.maps import binding, epochs
-from umi.scene.task.run import backend_preview, preflight_recordings, run_take
+from umi.scene.episode.run import backend_preview, preflight_recordings, run_episode as execute_episode
 from umi.store import layout, retention, runs
 from umi.scene.models import Episode, EpisodeRunResult, SceneExecutionOptions
 
@@ -75,7 +75,7 @@ def run_episode(path: Path, *, options: SceneExecutionOptions | None = None,
                             map_epoch=map_epoch, overrides=overrides)
     episode = read_episode(path, overrides=opts.overrides, map_epoch_override=opts.map_epoch, allow_pending_map=True)
     requested = binding.requested_map_version(episode, opts.map_version)
-    return run_take(episode, requested, batch_map, console=console, options=opts, parallel_arms=parallel_arms)
+    return execute_episode(episode, requested, batch_map, console=console, options=opts, parallel_arms=parallel_arms)
 
 
 
@@ -146,7 +146,7 @@ def run_episodes(paths: list[Path], *, options: SceneExecutionOptions | None = N
             console.section(f'[{idx}/{batch_total}] {label} · {hands} · {task_episode.scene.reconstruction_mode}')
         try:
             task_console = console.child(quiet=True) if compact_mode else console
-            episode_result = run_take(task_episode, requested, batch_map, console=task_console, options=opts,
+            episode_result = execute_episode(task_episode, requested, batch_map, console=task_console, options=opts,
                                       parallel_arms=opts.jobs == 1, show_header=not compact_mode and task_index is None)
             result = dict(path=str(path), name=name, **episode_result)
         except ITEM_FAILURES as error:

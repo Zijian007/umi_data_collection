@@ -58,14 +58,6 @@ def load_index() -> dict:
             if not isinstance(variants, dict) or variants.keys()-{'measured', 'factory'}:
                 raise RegistryError(f'设备的 {field} 必须为 measured/factory 当前参数映射')
             for version in variants.values(): validate_id(version)
-        legacy = record.pop('calibration', None)
-        if legacy is not None and not record.get('calibration_sources'):
-            legacy = validate_id(legacy)
-            matches = [source for source, directory in iter_version_directories(serial, 'front')
-                       if directory.name == legacy]
-            if len(matches) != 1:
-                raise RegistryError(f'相机 {serial} 旧标定指针 {legacy} 无法迁移，请重新安装工作镜头标定')
-            record['calibration_sources'] = {matches[0]: legacy}
     return idx
 
 
@@ -76,7 +68,7 @@ def save_index(idx: dict) -> None:
         if record.get('serial', serial) != serial:
             raise RegistryError(f'设备键名与序列号不一致：{serial}')
         devices[serial] = {key: value for key, value in record.items()
-                           if key not in ('serial', 'note', 'calibration')}
+                           if key not in ('serial', 'note')}
     write_json(INDEX, dict(idx, devices=devices))
 
 

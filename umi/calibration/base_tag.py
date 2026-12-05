@@ -35,7 +35,7 @@ from umi.devices.x3.factory_geometry import Kb4Model
 from umi.infra.cache import read_npz_cache, write_npz_cache
 from umi.infra.files import write_json
 from umi.infra.provenance import canonical_hash, file_hash
-from umi.perception.audio import kiwi_audio
+from umi.perception.audio import kiwi
 from umi.perception.audio.media import AudioSyncError
 from umi.perception.poster.detection import DetectionSettings, PosterDetector
 from umi.perception.poster.pnp import solve_frame_candidates
@@ -269,34 +269,21 @@ def reprojection_p95_accepted(
 
 def _observer_corner_weights(obs_uv: np.ndarray, observer_kb4: Kb4Model) -> np.ndarray:
     """Normalized radial inverse-sigma weights (= 1.0 near principal point, smoothly lower near edge)."""
-    kb4_struct = board_pnp.Kb4(
-        observer_kb4.fx, observer_kb4.fy, observer_kb4.cx, observer_kb4.cy,
-        observer_kb4.k1, observer_kb4.k2, observer_kb4.k3, observer_kb4.k4,
-    )
-    sigmas = board_pnp.board_corner_sigma_px(obs_uv, kb4_struct)
+    sigmas = board_pnp.board_corner_sigma_px(obs_uv, observer_kb4)
     base_sigma = float(board_pnp.PNP_BASE_SIGMA_PX)
     return base_sigma / np.maximum(sigmas, base_sigma)
 
 
-def solve_base_tag_extrinsic(
+def _collect_base_tag_candidates(
     observations: Sequence[BaseTagFrameObservation],
     observer_kb4: Kb4Model,
-    tag_size_m: float,
+    tag_points: np.ndarray,
     *,
-    minimum_inlier_frames: int = MINIMUM_INLIER_FRAMES,
-    minimum_viewpoint_span_deg: float = MINIMUM_VIEWPOINT_SPAN_DEG,
-    maximum_reprojection_rms_px: float = MAXIMUM_REPROJECTION_RMS_PX,
-    maximum_reprojection_p95_px: float = MAXIMUM_REPROJECTION_P95_PX,
-    maximum_median_translation_dev_mm: float = MAXIMUM_MEDIAN_TRANSLATION_DEV_MM,
-    maximum_median_rotation_dev_deg: float = MAXIMUM_MEDIAN_ROTATION_DEV_DEG,
-    maximum_grazing_deg: float = MAXIMUM_BASE_TAG_GRAZING_DEG,
-) -> dict:
-    """从闭环帧观测求解并验收 T_camera_base_tag（目标前镜头坐标系 → base_tag 坐标系）。"""
-    tag_points = base_tag_corners_m(tag_size_m)
+    maximum_grazing_deg: float,
+) -> tuple[list[np.ndarray], list[tuple[int, np.ndarray]]]:
     frame_candidates: list[tuple[int, np.ndarray]] = []
     obs_from_target_list: list[np.ndarray] = []
     cos_grazing_min = float(np.cos(np.deg2rad(maximum_grazing_deg)))
-
     for idx, obs in enumerate(observations):
         T_obs_target = validate_transform(np.linalg.inv(obs.T_grid_observer) @ obs.T_grid_target_front)
         obs_from_target_list.append(T_obs_target)
@@ -316,60 +303,80 @@ def solve_base_tag_extrinsic(
             if dist_m <= 1e-3:
                 continue
             dot_nt = float(T_obs_tag[:3, 2] @ trans)
-            if dot_nt * winding >= 0.0:
-                continue
-            if abs(dot_nt) / dist_m < cos_grazing_min:
+            if dot_nt * winding >= 0.0 or abs(dot_nt) / dist_m < cos_grazing_min:
                 continue
             frame_candidates.append((idx, validate_transform(T_target_obs @ T_obs_tag)))
+    return obs_from_target_list, frame_candidates
 
+
+def _fit_base_tag_reprojection(
+    observations: Sequence[BaseTagFrameObservation],
+    obs_from_target_list: list[np.ndarray],
+    observer_kb4: Kb4Model,
+    tag_points: np.ndarray,
+    indices: list[int],
+    initial_vec: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    rels = [obs_from_target_list[i] for i in indices]
+    obs_uv = np.concatenate([observations[i].tag_corners_px for i in indices], axis=0)
+    weights = _observer_corner_weights(obs_uv, observer_kb4)[:, None]
+
+    def _project_all(params: np.ndarray) -> np.ndarray:
+        rot = Rotation.from_rotvec(params[:3]).as_matrix()
+        in_target = tag_points @ rot.T + params[3:]
+        in_obs = np.concatenate([in_target @ T[:3, :3].T + T[:3, 3] for T in rels], axis=0)
+        if np.any(in_obs[:, 2] <= 1e-4):
+            return np.full((len(in_obs), 2), np.nan)
+        return observer_kb4.project(in_obs)
+
+    def _residual(params: np.ndarray) -> np.ndarray:
+        diff = (_project_all(params) - obs_uv) * weights
+        return np.nan_to_num(diff, nan=1e4, posinf=1e4, neginf=-1e4).ravel()
+
+    solved = least_squares(_residual, initial_vec, loss='huber', f_scale=1.5, max_nfev=200)
+    if not solved.success or not np.isfinite(solved.x).all():
+        raise ValueError(f'base_tag 联合重投影优化未收敛：{solved.message}')
+    predicted = _project_all(solved.x)
+    if not np.isfinite(predicted).all():
+        raise ValueError('base_tag 精化后存在无效重投影角点')
+    return solved.x, np.linalg.norm(predicted - obs_uv, axis=1)
+
+
+def solve_base_tag_extrinsic(
+    observations: Sequence[BaseTagFrameObservation],
+    observer_kb4: Kb4Model,
+    tag_size_m: float,
+    *,
+    minimum_inlier_frames: int = MINIMUM_INLIER_FRAMES,
+    minimum_viewpoint_span_deg: float = MINIMUM_VIEWPOINT_SPAN_DEG,
+    maximum_reprojection_rms_px: float = MAXIMUM_REPROJECTION_RMS_PX,
+    maximum_reprojection_p95_px: float = MAXIMUM_REPROJECTION_P95_PX,
+    maximum_median_translation_dev_mm: float = MAXIMUM_MEDIAN_TRANSLATION_DEV_MM,
+    maximum_median_rotation_dev_deg: float = MAXIMUM_MEDIAN_ROTATION_DEV_DEG,
+    maximum_grazing_deg: float = MAXIMUM_BASE_TAG_GRAZING_DEG,
+) -> dict:
+    """从闭环帧观测求解并验收 T_camera_base_tag（目标前镜头坐标系 → base_tag 坐标系）。"""
+    tag_points = base_tag_corners_m(tag_size_m)
+    obs_from_target_list, frame_candidates = _collect_base_tag_candidates(
+        observations, observer_kb4, tag_points, maximum_grazing_deg=maximum_grazing_deg,
+    )
     if not frame_candidates:
         raise ValueError('所有观测帧均无法求得有效的 base_tag 单帧 IPPE 候选位姿')
 
     inlier_candidates_by_frame, seed_pose = _se3_consensus_cluster(frame_candidates)
     inlier_indices = sorted(inlier_candidates_by_frame)
     inlier_obs = [observations[i] for i in inlier_indices]
-
     if len(inlier_indices) < minimum_inlier_frames:
-        raise ValueError(
-            f'base_tag 有效共识内点帧数不足：{len(inlier_indices)} < {minimum_inlier_frames} 帧'
-        )
+        raise ValueError(f'base_tag 有效共识内点帧数不足：{len(inlier_indices)} < {minimum_inlier_frames} 帧')
 
     viewpoint_span_deg = _viewpoint_span_deg(inlier_obs)
     if viewpoint_span_deg < minimum_viewpoint_span_deg:
-        raise ValueError(
-            f'观测相机视角旋转激励不足：{viewpoint_span_deg:.2f}° < {minimum_viewpoint_span_deg:.1f}°'
-        )
-
-    def _run_reprojection_fit(indices: list[int], initial_vec: np.ndarray):
-        rels = [obs_from_target_list[i] for i in indices]
-        obs_uv = np.concatenate([observations[i].tag_corners_px for i in indices], axis=0)
-        weights = _observer_corner_weights(obs_uv, observer_kb4)[:, None]
-
-        def _project_all(params: np.ndarray) -> np.ndarray:
-            rot = Rotation.from_rotvec(params[:3]).as_matrix()
-            trans = params[3:]
-            in_target = tag_points @ rot.T + trans
-            in_obs = np.concatenate([in_target @ T[:3, :3].T + T[:3, 3] for T in rels], axis=0)
-            if np.any(in_obs[:, 2] <= 1e-4):
-                return np.full((len(in_obs), 2), np.nan)
-            return observer_kb4.project(in_obs)
-
-        def _residual(params: np.ndarray) -> np.ndarray:
-            predicted = _project_all(params)
-            diff = (predicted - obs_uv) * weights
-            return np.nan_to_num(diff, nan=1e4, posinf=1e4, neginf=-1e4).ravel()
-
-        solved = least_squares(_residual, initial_vec, loss='huber', f_scale=1.5, max_nfev=200)
-        if not solved.success or not np.isfinite(solved.x).all():
-            raise ValueError(f'base_tag 联合重投影优化未收敛：{solved.message}')
-        predicted = _project_all(solved.x)
-        if not np.isfinite(predicted).all():
-            raise ValueError('base_tag 精化后存在无效重投影角点')
-        errs = np.linalg.norm(predicted - obs_uv, axis=1)
-        return solved.x, errs
+        raise ValueError(f'观测相机视角旋转激励不足：{viewpoint_span_deg:.2f}° < {minimum_viewpoint_span_deg:.1f}°')
 
     seed_vec = np.r_[Rotation.from_matrix(seed_pose[:3, :3]).as_rotvec(), seed_pose[:3, 3]]
-    fit_x, corner_errors_px = _run_reprojection_fit(inlier_indices, seed_vec)
+    fit_x, corner_errors_px = _fit_base_tag_reprojection(
+        observations, obs_from_target_list, observer_kb4, tag_points, inlier_indices, seed_vec,
+    )
 
     # 第二轮重投影内点精化：剔除细白边局部截断或运动模糊造成的单帧离群角点，
     # 仅在剩余内点数与视角张角均满足硬门槛时采用精化集合。
@@ -377,18 +384,17 @@ def solve_base_tag_extrinsic(
     per_frame_rms = np.sqrt(np.mean(per_frame_errs ** 2, axis=1))
     per_frame_max = np.max(per_frame_errs, axis=1)
     refined_indices = [
-        idx
-        for idx, f_rms, f_max in zip(inlier_indices, per_frame_rms, per_frame_max)
+        idx for idx, f_rms, f_max in zip(inlier_indices, per_frame_rms, per_frame_max)
         if float(f_rms) <= REPROJECTION_INLIER_FRAME_RMS_PX and float(f_max) <= REPROJECTION_INLIER_CORNER_PX
     ]
-    if len(refined_indices) < len(inlier_indices) and len(refined_indices) >= minimum_inlier_frames:
+    if len(inlier_indices) > len(refined_indices) >= minimum_inlier_frames:
         refined_obs = [observations[i] for i in refined_indices]
         refined_span = _viewpoint_span_deg(refined_obs)
         if refined_span >= minimum_viewpoint_span_deg:
-            inlier_indices = refined_indices
-            inlier_obs = refined_obs
-            viewpoint_span_deg = refined_span
-            fit_x, corner_errors_px = _run_reprojection_fit(inlier_indices, fit_x)
+            inlier_indices, inlier_obs, viewpoint_span_deg = refined_indices, refined_obs, refined_span
+            fit_x, corner_errors_px = _fit_base_tag_reprojection(
+                observations, obs_from_target_list, observer_kb4, tag_points, inlier_indices, fit_x,
+            )
 
     T_camera_base_tag = _pose_from_rt(Rotation.from_rotvec(fit_x[:3]).as_matrix(), fit_x[3:])
     reproj_rms_px = float(np.sqrt(np.mean(corner_errors_px ** 2)))
@@ -415,7 +421,6 @@ def solve_base_tag_extrinsic(
         _rotation_distance_deg(inlier_candidates_by_frame[i][:3, :3], T_camera_base_tag[:3, :3])
         for i in inlier_indices
     ], dtype=float)
-
     median_trans_dev_mm = float(np.median(trans_devs_mm))
     median_rot_dev_deg = float(np.median(rot_devs_deg))
     mad_trans_mm = float(np.median(np.abs(trans_devs_mm - median_trans_dev_mm)))
@@ -501,7 +506,7 @@ def _extract_target_poses(
     video: Path,
     *,
     lens: str,
-    kb4: board_pnp.Kb4,
+    kb4: Kb4Model,
     grid_points: dict,
     board_params,
     workers: int,
@@ -613,7 +618,7 @@ def _extract_observer_frames(
     video: Path,
     *,
     tag_id: int,
-    kb4: board_pnp.Kb4,
+    kb4: Kb4Model,
     grid_points: dict,
     board_params,
     workers: int,
@@ -783,7 +788,7 @@ def _select_static_target_poses(
     return [target_poses[idx] for idx in indices]
 
 
-def _read_target_imu_gyro_deg_s(video: Path) -> tuple[np.ndarray, np.ndarray, float] | None:
+def _read_imu_gyro_deg_s(video: Path) -> tuple[np.ndarray, np.ndarray, float] | None:
     try:
         imu = imu_reader.read_imu_and_meta(video)
     except (OSError, ValueError, RuntimeError):
@@ -802,10 +807,6 @@ def _read_target_imu_gyro_deg_s(video: Path) -> tuple[np.ndarray, np.ndarray, fl
     else:
         summary_samples = gyro_deg_s
     return t_s, gyro_deg_s, float(np.percentile(summary_samples, 95))
-
-
-def _read_observer_imu_gyro_deg_s(video: Path) -> tuple[np.ndarray, np.ndarray, float] | None:
-    return _read_target_imu_gyro_deg_s(video)
 
 
 def _filter_observer_blur_frames(
@@ -885,8 +886,8 @@ def identify_static_target_role(
     仅当一段明显静止（< STATIC_GYRO_P95_DEG_S）且另一段明显运动（>= moving_threshold_deg_s）时才判定交换；
     否则保持传入顺序不变（兼容动态模式及无 IMU 的测试输入）。
     """
-    info_a = _read_target_imu_gyro_deg_s(video_a)
-    info_b = _read_target_imu_gyro_deg_s(video_b)
+    info_a = _read_imu_gyro_deg_s(video_a)
+    info_b = _read_imu_gyro_deg_s(video_b)
     p95_a = info_a[2] if info_a is not None else None
     p95_b = info_b[2] if info_b is not None else None
     if p95_a is not None and p95_b is not None:
@@ -899,7 +900,7 @@ def identify_static_target_role(
 
 def _estimate_observer_to_target_offset_s(target_video: Path, observer_video: Path) -> tuple[float, str]:
     try:
-        pair = kiwi_audio.RecordingPair.read(target_video, observer_video, parameters=sync_config.load('kiwi'))
+        pair = kiwi.RecordingPair.read(target_video, observer_video, parameters=sync_config.load('kiwi'))
         estimate = pair.estimate()
         # other_started_later_s > 0 表示同一事件在 observer 本地时间更晚，故 t_target = t_observer - other_started_later_s
         return -float(estimate.other_started_later_s), str(estimate.method)
@@ -950,7 +951,7 @@ def _load_target_calibration(
     serial: str,
     *,
     target_front_calib_path: Path | None = None,
-) -> tuple[str, board_pnp.Kb4, Path]:
+) -> tuple[str, Kb4Model, Path]:
     """返回 (target_calibration_id, target_front_kb4, target_json_path)。"""
     if target_front_calib_path is not None:
         front_json, front_id = resolve_calibration_json(
@@ -960,6 +961,89 @@ def _load_target_calibration(
     front_record = registry.get(serial)
     front_json = Path(front_record['json'])
     return front_record['calibration_version'], board_pnp.read_kb4(front_json), front_json
+
+
+def _extract_e_pair_frames(
+    target_video: Path,
+    observer_video: Path,
+    *,
+    tag_id: int,
+    target_grid_kb4: Kb4Model,
+    observer_kb4_model: Kb4Model,
+    grid_points: np.ndarray,
+    board_params,
+    worker_count: int,
+    imu_info,
+    e_cache_dir: Path | None,
+    parallel: bool,
+):
+    if parallel:
+        tgt_workers = max(1, worker_count // 3)
+        obs_workers = max(1, worker_count - tgt_workers)
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='e-extract') as pair_pool:
+            tgt_future = pair_pool.submit(
+                _extract_target_poses, target_video, lens='front', kb4=target_grid_kb4,
+                grid_points=grid_points, board_params=board_params, workers=tgt_workers,
+                imu_info=imu_info, cache_dir=e_cache_dir,
+            )
+            obs_future = pair_pool.submit(
+                _extract_observer_frames, observer_video, tag_id=tag_id, kb4=observer_kb4_model,
+                grid_points=grid_points, board_params=board_params, workers=obs_workers, cache_dir=e_cache_dir,
+            )
+            return tgt_future.result(), obs_future.result()
+    target_result = _extract_target_poses(
+        target_video, lens='front', kb4=target_grid_kb4, grid_points=grid_points,
+        board_params=board_params, workers=worker_count, imu_info=imu_info, cache_dir=e_cache_dir,
+    )
+    observer_frames_raw = _extract_observer_frames(
+        observer_video, tag_id=tag_id, kb4=observer_kb4_model, grid_points=grid_points,
+        board_params=board_params, workers=worker_count, cache_dir=e_cache_dir,
+    )
+    return target_result, observer_frames_raw
+
+
+def _pair_e_observations(
+    target_video: Path,
+    observer_video: Path,
+    target_times: np.ndarray,
+    target_front_poses: np.ndarray,
+    observer_frames: list,
+    *,
+    imu_info,
+    obs_imu_info,
+    target_cam_toff_s: float,
+    observer_cam_toff_s: float,
+    target_gyro_p95_deg_s: float | None,
+) -> tuple[list[BaseTagFrameObservation], str, float, bool, float]:
+    static_candidates = _select_static_target_poses(target_times, target_front_poses, imu_info)
+    static_pose, target_translation_std_m = aggregate_static_pose(static_candidates)
+    is_static = (
+        target_translation_std_m < STATIC_TRANSLATION_STD_M
+        and (target_gyro_p95_deg_s is None or target_gyro_p95_deg_s < STATIC_GYRO_P95_DEG_S)
+    )
+    if is_static:
+        observations = [
+            BaseTagFrameObservation(time_s, static_pose, T_grid_obs, corners_px)
+            for time_s, T_grid_obs, corners_px in observer_frames
+        ]
+        return observations, 'static_target_pose', 0.0, True, target_translation_std_m
+
+    sync_offset_s, sync_mode = _estimate_observer_to_target_offset_s(target_video, observer_video)
+    cam_toff_diff_s = observer_cam_toff_s - target_cam_toff_s
+    observations: list[BaseTagFrameObservation] = []
+    for time_s, T_grid_obs, corners_px in observer_frames:
+        target_time_s = time_s + sync_offset_s + cam_toff_diff_s
+        interp_target_pose = _interpolate_target_pose_at(target_times, target_front_poses, target_time_s)
+        if interp_target_pose is None:
+            continue
+        if imu_info is not None:
+            imu_t, imu_gyro_deg_s, _ = imu_info
+            if float(np.interp(target_time_s, imu_t, imu_gyro_deg_s)) > DYNAMIC_MAX_GYRO_DEG_S:
+                continue
+        observations.append(BaseTagFrameObservation(time_s, interp_target_pose, T_grid_obs, corners_px))
+    if not observations:
+        raise ValueError('动态模式下双机时间配对失败或运动角速度过高，无有效配对观测帧')
+    return observations, sync_mode, sync_offset_s, False, target_translation_std_m
 
 
 def calibrate_from_paths(
@@ -986,10 +1070,7 @@ def calibrate_from_paths(
         if report_path is not None
         else output_path.with_name(f'{output_path.stem}_report.json')
     )
-    tag_id = int(tag_id)
-    base_tag_size_mm = float(base_tag_size_mm)
-    grid_tag_size_mm = float(grid_tag_size_mm)
-
+    tag_id, base_tag_size_mm, grid_tag_size_mm = int(tag_id), float(base_tag_size_mm), float(grid_tag_size_mm)
     if not target_video.is_file():
         raise ValueError(f'目标相机录像不存在：{target_video}')
     if not observer_video.is_file():
@@ -1018,8 +1099,7 @@ def calibrate_from_paths(
         observer_record = registry.get(observer_serial)
         observer_json = Path(observer_record['json'])
         observer_calib_id = observer_record['calibration_version']
-    observer_kb4_tuple = board_pnp.read_kb4(observer_json)
-    observer_kb4_model = Kb4Model(*observer_kb4_tuple)
+    observer_kb4_model = board_pnp.read_kb4(observer_json)
     target_cam_toff_s = _read_cam_time_offset_s(target_json)
     observer_cam_toff_s = _read_cam_time_offset_s(observer_json)
 
@@ -1030,92 +1110,24 @@ def calibrate_from_paths(
     runtime.console.write(
         f'目标相机 {target_serial} (front) ← 观测相机 {observer_serial} (front)，base_tag ID={tag_id} ({base_tag_size_mm:g} mm)'
     )
-    imu_info = _read_target_imu_gyro_deg_s(target_video)
-    obs_imu_info = _read_observer_imu_gyro_deg_s(observer_video)
+    imu_info = _read_imu_gyro_deg_s(target_video)
+    obs_imu_info = _read_imu_gyro_deg_s(observer_video)
     target_gyro_p95_deg_s = imu_info[2] if imu_info is not None else None
     observer_gyro_p95_deg_s = obs_imu_info[2] if obs_imu_info is not None else None
 
-    e_cache_dir = _resolve_e_cache_dir(target_video, output_path)
-    if parallel:
-        tgt_workers = max(1, worker_count // 3)
-        obs_workers = max(1, worker_count - tgt_workers)
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='e-extract') as pair_pool:
-            tgt_future = pair_pool.submit(
-                _extract_target_poses,
-                target_video,
-                lens='front',
-                kb4=target_grid_kb4,
-                grid_points=grid_points,
-                board_params=board_params,
-                workers=tgt_workers,
-                imu_info=imu_info,
-                cache_dir=e_cache_dir,
-            )
-            obs_future = pair_pool.submit(
-                _extract_observer_frames,
-                observer_video,
-                tag_id=tag_id,
-                kb4=observer_kb4_tuple,
-                grid_points=grid_points,
-                board_params=board_params,
-                workers=obs_workers,
-                cache_dir=e_cache_dir,
-            )
-            target_times, target_front_poses = tgt_future.result()
-            observer_frames_raw = obs_future.result()
-    else:
-        target_times, target_front_poses = _extract_target_poses(
-            target_video,
-            lens='front',
-            kb4=target_grid_kb4,
-            grid_points=grid_points,
-            board_params=board_params,
-            workers=worker_count,
-            imu_info=imu_info,
-            cache_dir=e_cache_dir,
-        )
-        observer_frames_raw = _extract_observer_frames(
-            observer_video,
-            tag_id=tag_id,
-            kb4=observer_kb4_tuple,
-            grid_points=grid_points,
-            board_params=board_params,
-            workers=worker_count,
-            cache_dir=e_cache_dir,
-        )
-
-    static_candidates = _select_static_target_poses(target_times, target_front_poses, imu_info)
-    static_pose, target_translation_std_m = aggregate_static_pose(static_candidates)
-    is_static = (
-        target_translation_std_m < STATIC_TRANSLATION_STD_M
-        and (target_gyro_p95_deg_s is None or target_gyro_p95_deg_s < STATIC_GYRO_P95_DEG_S)
+    (target_times, target_front_poses), observer_frames_raw = _extract_e_pair_frames(
+        target_video, observer_video, tag_id=tag_id, target_grid_kb4=target_grid_kb4,
+        observer_kb4_model=observer_kb4_model, grid_points=grid_points, board_params=board_params,
+        worker_count=worker_count, imu_info=imu_info,
+        e_cache_dir=_resolve_e_cache_dir(target_video, output_path), parallel=parallel,
     )
     observer_frames, observer_blur_filtered = _filter_observer_blur_frames(observer_frames_raw, obs_imu_info)
-
-    sync_mode = 'static_target_pose'
-    sync_offset_s = 0.0
-    cam_toff_diff_s = observer_cam_toff_s - target_cam_toff_s
-    observations: list[BaseTagFrameObservation] = []
-    if is_static:
-        for time_s, T_grid_obs, corners_px in observer_frames:
-            observations.append(BaseTagFrameObservation(time_s, static_pose, T_grid_obs, corners_px))
-    else:
-        sync_offset_s, sync_mode = _estimate_observer_to_target_offset_s(target_video, observer_video)
-        for time_s, T_grid_obs, corners_px in observer_frames:
-            target_time_s = time_s + sync_offset_s + cam_toff_diff_s
-            interp_target_pose = _interpolate_target_pose_at(target_times, target_front_poses, target_time_s)
-            if interp_target_pose is None:
-                continue
-            if imu_info is not None:
-                imu_t, imu_gyro_deg_s, _ = imu_info
-                local_gyro = float(np.interp(target_time_s, imu_t, imu_gyro_deg_s))
-                if local_gyro > DYNAMIC_MAX_GYRO_DEG_S:
-                    continue
-            observations.append(
-                BaseTagFrameObservation(time_s, interp_target_pose, T_grid_obs, corners_px)
-            )
-        if not observations:
-            raise ValueError('动态模式下双机时间配对失败或运动角速度过高，无有效配对观测帧')
+    observations, sync_mode, sync_offset_s, is_static, target_translation_std_m = _pair_e_observations(
+        target_video, observer_video, target_times, target_front_poses, observer_frames,
+        imu_info=imu_info, obs_imu_info=obs_imu_info,
+        target_cam_toff_s=target_cam_toff_s, observer_cam_toff_s=observer_cam_toff_s,
+        target_gyro_p95_deg_s=target_gyro_p95_deg_s,
+    )
 
     solved = solve_base_tag_extrinsic(observations, observer_kb4_model, base_tag_size_mm / 1000.0)
     T_camera_base_tag = solved['T_camera_base_tag']
@@ -1129,10 +1141,7 @@ def calibrate_from_paths(
         'tag_id': tag_id,
         'tag_size_mm': base_tag_size_mm,
         'dictionary': 'DICT_4X4_100',
-        'T_camera_base_tag': {
-            'R_rows': T_camera_base_tag[:3, :3].tolist(),
-            't_m': T_camera_base_tag[:3, 3].tolist(),
-        },
+        'T_camera_base_tag': {'R_rows': T_camera_base_tag[:3, :3].tolist(), 't_m': T_camera_base_tag[:3, 3].tolist()},
         'provenance': {
             'target_calibration_id': target_calib_id,
             'observer_serial': observer_serial,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, astuple
 from pathlib import Path
 import threading
 
@@ -159,6 +159,138 @@ def _prune_managed_cache(cache: Path, *, max_entries: int = 48) -> None:
         marker.unlink(missing_ok=True)
 
 
+def _raw_detection_rows(
+    video: Path,
+    signature,
+    lens: str,
+    *,
+    grid_lens: str,
+    dual: bool,
+    dual_target: str,
+    board,
+    grid: dict,
+    effective_rear_grid: dict,
+    layout,
+    cache: Path,
+    workers: int,
+) -> list:
+    raw_identity = dict(
+        version=1,
+        video=signature,
+        lens=lens,
+        dual_target=dual_target if dual else 'aprilgrid',
+        detection_upscale=board.detection_upscale,
+        grid=grid,
+        rear_grid=effective_rear_grid if (dual and dual_target == 'aprilgrid') else None,
+        layout=layout.geometry_hash if (dual and dual_target == 'poster') else None,
+        opencv=cv2.__version__,
+    )
+    raw_path = cache / f'raw_det_{canonical_hash(raw_identity)}.npz'
+    raw_marker = raw_path.with_suffix('.json')
+    cached_raw = read_npz_cache(raw_path, raw_marker, raw_identity)
+    if cached_raw is not None:
+        return _unpack_raw_detections(cached_raw[0], dual=dual)
+
+    tls = threading.local()
+    x, y, w, h = crop_xywh(LENS_HALF[grid_lens])
+    rx, ry, rw, rh = crop_xywh(LENS_HALF['rear'])
+
+    def detect_2d(sample):
+        time_s, gray = sample
+        if not hasattr(tls, 'grid'):
+            tls.grid = GridDetector()
+            if dual and dual_target == 'poster':
+                tls.poster = PosterDetector(
+                    DetectionSettings(
+                        layout.border_bits,
+                        ids=layout.ids,
+                        dictionary=layout.dictionary,
+                        minimum_decision_margin=0.0,
+                    )
+                )
+        det_primary = detect_up(gray[y : y + h, x : x + w], tls.grid, up=board.detection_upscale)
+        if not dual:
+            return time_s, det_primary, None
+        if dual_target == 'aprilgrid':
+            det_secondary = detect_up(gray[ry : ry + rh, rx : rx + rw], tls.grid, up=board.detection_upscale)
+        else:
+            det_secondary = dict(_poster_pairs(tls.poster, gray[:, :SRC_H]))
+        return time_s, det_primary, det_secondary
+
+    with av.open(str(video)) as container, ThreadPoolExecutor(workers) as pool:
+        stream = container.streams.video[0]
+        if (stream.width, stream.height) != (SRC_W, SRC_H):
+            raise ValueError(f'双镜头联合标定需要 {SRC_W}×{SRC_H} 原片：{video}')
+        configure_decoder(stream)
+        step = max(1, round(float(stream.average_rate) / (5 if dual else 10)))
+        pending, raw_rows = deque(), []
+        for i, frame in enumerate(container.decode(stream)):
+            if i % step:
+                continue
+            if frame.format.name not in LUMA_FORMATS or frame.pts is None:
+                raise ValueError(f'{video} 图像格式或时间戳不受支持')
+            gray = np.frombuffer(frame.planes[0], np.uint8).reshape(frame.height, -1)[:, : frame.width].copy()
+            pending.append(pool.submit(detect_2d, (float(frame.pts * frame.time_base), gray)))
+            if len(pending) >= workers * 2:
+                raw_rows.append(pending.popleft().result())
+        raw_rows.extend(job.result() for job in pending)
+    cache.mkdir(parents=True, exist_ok=True)
+    write_npz_cache(raw_path, raw_marker, raw_identity, **_pack_raw_detections(raw_rows))
+    return raw_rows
+
+
+def _solve_observation_rows(
+    raw_rows: list,
+    *,
+    video: Path,
+    lens: str,
+    dual: bool,
+    dual_target: str,
+    kb: Kb4Model,
+    kb_rear: Kb4Model | None,
+    grid: dict,
+    effective_rear_grid: dict,
+    layout,
+    board,
+    workers: int,
+) -> dict:
+    geometry = grid_points_3d(grid)
+    rear_geometry = grid_points_3d(effective_rear_grid) if (dual and dual_target == 'aprilgrid') else None
+
+    def solve_row(item):
+        time_s, det_primary, det_secondary = item
+        primary = _grid_pose_from_dets(det_primary, kb, kb, geometry, board, refine_pixels=dual)
+        if primary is None:
+            return None
+        if not dual:
+            return time_s, primary[0]
+        if dual_target == 'aprilgrid':
+            posterior = _grid_pose_from_dets(
+                det_secondary, kb_rear, kb_rear, rear_geometry, board, refine_pixels=True
+            )
+        else:
+            pairs = sorted(det_secondary.items())
+            posterior = _poster_pose_from_pairs(pairs, layout, kb_rear, board.minimum_reference_tags)
+        if posterior is None:
+            return None
+        return (time_s, primary[0], posterior[0], primary[1], primary[2], posterior[1], posterior[2])
+
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        rows = [r for r in pool.map(solve_row, raw_rows) if r is not None]
+    if len(rows) < 12:
+        raise ValueError(f'{video.name} 的 {lens} 有效标定板帧不足：{len(rows)}')
+    data = dict(t=np.array([r[0] for r in rows]), poses=np.stack([r[1] for r in rows]))
+    if not np.all(np.diff(data['t']) > 0):
+        raise ValueError(f'{video} 帧时间戳未严格递增')
+    if dual:
+        data['rear'] = np.stack([r[2] for r in rows])
+        for name, index in [('front', 3), ('rear', 5)]:
+            data[name + '_ends'] = np.cumsum([len(r[index]) for r in rows])
+            data[name + '_xyz'] = np.concatenate([r[index] for r in rows])
+            data[name + '_uv'] = np.concatenate([r[index + 1] for r in rows])
+    return data
+
+
 def observe(
     video,
     signature,
@@ -185,29 +317,20 @@ def observe(
         raise ValueError('poster 模式需要提供海报布局 layout')
     grid_lens = 'front' if dual else lens
     kb = read_kb4(calibrations[grid_lens])
-    model_primary = Kb4Model(*kb)
     effective_rear_grid = rear_grid if rear_grid is not None else grid
     identity = dict(
-        version=3,
-        video=signature,
-        lens=lens,
-        grid=grid,
-        board=asdict(board),
-        kb4=list(kb),
-        opencv=cv2.__version__,
+        version=3, video=signature, lens=lens, grid=grid,
+        board=asdict(board), kb4=list(astuple(kb)), opencv=cv2.__version__,
     )
+    kb_rear = None
     if dual:
         kb_rear = read_kb4(calibrations['rear'])
-        rear_model = Kb4Model(*kb_rear)
         identity['dual_target'] = dual_target
-        identity['rear'] = asdict(rear_model)
+        identity['rear'] = asdict(kb_rear)
         if dual_target == 'aprilgrid':
             identity['rear_grid'] = effective_rear_grid
         else:
             identity['layout'] = layout.geometry_hash
-    else:
-        kb_rear = None
-        rear_model = None
     cache = Path(cache)
     path = cache / (canonical_hash(identity) + '.npz')
     marker = path.with_suffix('.json')
@@ -215,112 +338,16 @@ def observe(
     if cached is not None:
         return cached[0]
 
-    raw_identity = dict(
-        version=1,
-        video=signature,
-        lens=lens,
-        dual_target=dual_target if dual else 'aprilgrid',
-        detection_upscale=board.detection_upscale,
-        grid=grid,
-        rear_grid=effective_rear_grid if (dual and dual_target == 'aprilgrid') else None,
-        layout=layout.geometry_hash if (dual and dual_target == 'poster') else None,
-        opencv=cv2.__version__,
+    raw_rows = _raw_detection_rows(
+        video, signature, lens, grid_lens=grid_lens, dual=dual, dual_target=dual_target,
+        board=board, grid=grid, effective_rear_grid=effective_rear_grid, layout=layout,
+        cache=cache, workers=workers,
     )
-    raw_path = cache / f'raw_det_{canonical_hash(raw_identity)}.npz'
-    raw_marker = raw_path.with_suffix('.json')
-    cached_raw = read_npz_cache(raw_path, raw_marker, raw_identity)
-
-    if cached_raw is not None:
-        raw_rows = _unpack_raw_detections(cached_raw[0], dual=dual)
-    else:
-        tls = threading.local()
-        x, y, w, h = crop_xywh(LENS_HALF[grid_lens])
-        rx, ry, rw, rh = crop_xywh(LENS_HALF['rear'])
-
-        def detect_2d(sample):
-            time_s, gray = sample
-            if not hasattr(tls, 'grid'):
-                tls.grid = GridDetector()
-                if dual and dual_target == 'poster':
-                    tls.poster = PosterDetector(
-                        DetectionSettings(
-                            layout.border_bits,
-                            ids=layout.ids,
-                            dictionary=layout.dictionary,
-                            minimum_decision_margin=0.0,
-                        )
-                    )
-            det_primary = detect_up(gray[y : y + h, x : x + w], tls.grid, up=board.detection_upscale)
-            if not dual:
-                return time_s, det_primary, None
-            if dual_target == 'aprilgrid':
-                det_secondary = detect_up(gray[ry : ry + rh, rx : rx + rw], tls.grid, up=board.detection_upscale)
-            else:
-                det_secondary = dict(_poster_pairs(tls.poster, gray[:, :SRC_H]))
-            return time_s, det_primary, det_secondary
-
-        with av.open(str(video)) as container, ThreadPoolExecutor(workers) as pool:
-            stream = container.streams.video[0]
-            if (stream.width, stream.height) != (SRC_W, SRC_H):
-                raise ValueError(f'双镜头联合标定需要 {SRC_W}×{SRC_H} 原片：{video}')
-            configure_decoder(stream)
-            step = max(1, round(float(stream.average_rate) / (5 if dual else 10)))
-            pending, raw_rows = deque(), []
-            for i, frame in enumerate(container.decode(stream)):
-                if i % step:
-                    continue
-                if frame.format.name not in LUMA_FORMATS or frame.pts is None:
-                    raise ValueError(f'{video} 图像格式或时间戳不受支持')
-                gray = np.frombuffer(frame.planes[0], np.uint8).reshape(frame.height, -1)[:, : frame.width].copy()
-                pending.append(pool.submit(detect_2d, (float(frame.pts * frame.time_base), gray)))
-                if len(pending) >= workers * 2:
-                    raw_rows.append(pending.popleft().result())
-            raw_rows.extend(job.result() for job in pending)
-        cache.mkdir(parents=True, exist_ok=True)
-        write_npz_cache(raw_path, raw_marker, raw_identity, **_pack_raw_detections(raw_rows))
-
-    geometry = grid_points_3d(grid)
-    rear_geometry = grid_points_3d(effective_rear_grid) if (dual and dual_target == 'aprilgrid') else None
-
-    def solve_row(item):
-        time_s, det_primary, det_secondary = item
-        primary = _grid_pose_from_dets(det_primary, kb, model_primary, geometry, board, refine_pixels=dual)
-        if primary is None:
-            return None
-        if not dual:
-            return time_s, primary[0]
-        if dual_target == 'aprilgrid':
-            posterior = _grid_pose_from_dets(
-                det_secondary, kb_rear, rear_model, rear_geometry, board, refine_pixels=True
-            )
-        else:
-            pairs = sorted(det_secondary.items())
-            posterior = _poster_pose_from_pairs(pairs, layout, rear_model, board.minimum_reference_tags)
-        if posterior is None:
-            return None
-        return (
-            time_s,
-            primary[0],
-            posterior[0],
-            primary[1],
-            primary[2],
-            posterior[1],
-            posterior[2],
-        )
-
-    with ThreadPoolExecutor(max(1, workers)) as pool:
-        rows = [r for r in pool.map(solve_row, raw_rows) if r is not None]
-    if len(rows) < 12:
-        raise ValueError(f'{video.name} 的 {lens} 有效标定板帧不足：{len(rows)}')
-    data = dict(t=np.array([r[0] for r in rows]), poses=np.stack([r[1] for r in rows]))
-    if not np.all(np.diff(data['t']) > 0):
-        raise ValueError(f'{video} 帧时间戳未严格递增')
-    if dual:
-        data['rear'] = np.stack([r[2] for r in rows])
-        for name, index in [('front', 3), ('rear', 5)]:
-            data[name + '_ends'] = np.cumsum([len(r[index]) for r in rows])
-            data[name + '_xyz'] = np.concatenate([r[index] for r in rows])
-            data[name + '_uv'] = np.concatenate([r[index + 1] for r in rows])
+    data = _solve_observation_rows(
+        raw_rows, video=video, lens=lens, dual=dual, dual_target=dual_target,
+        kb=kb, kb_rear=kb_rear, grid=grid, effective_rear_grid=effective_rear_grid,
+        layout=layout, board=board, workers=workers,
+    )
     cache.mkdir(parents=True, exist_ok=True)
     write_npz_cache(path, marker, identity, **data)
     _prune_managed_cache(cache)

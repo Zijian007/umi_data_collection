@@ -29,12 +29,12 @@ class PosterSolveQualityError(ValueError):
     """The joint graph failed a numerical or observation quality check."""
 
 
-def natural_camera(item, camera):
-    if camera in item.natural_cameras:
-        return item.natural_cameras[camera]
+def natural_camera(arm_input, camera):
+    if camera in arm_input.natural_cameras:
+        return arm_input.natural_cameras[camera]
     if camera == 'rear':
-        return NaturalCamera(item.T_cam_imu, item.camera_model)
-    raise ValueError(f'{item.arm} poster_vio 缺少 {camera} 自然特征标定')
+        return NaturalCamera(arm_input.T_cam_imu, arm_input.camera_model)
+    raise ValueError(f'{arm_input.arm} poster_vio 缺少 {camera} 自然特征标定')
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ class ArmSolveInput:
     depth_barrier_points_m: np.ndarray | None = None
     depth_barrier_indices: np.ndarray | None = None
     single_tag_factor_mask: np.ndarray | None = None
-    recovered_inertial_seed: bool = False
+    has_recovered_inertial_seed: bool = False
     base_tag_prior_source: str = 'cross_observation_seed'
 
     @property
@@ -107,7 +107,7 @@ class PosterVioProblem:
 
     @classmethod
     def from_arms(cls, arms: tuple[ArmSolveInput, ...], *, base_tag_specs, clock_offsets_s):
-        return cls(tuple(item.arm for item in arms), tuple(item.observation for item in arms),
+        return cls(tuple(arm_input.arm for arm_input in arms), tuple(arm_input.observation for arm_input in arms),
                    base_tag_specs, clock_offsets_s)
 
 
@@ -140,9 +140,9 @@ def natural_training(track):
             else np.ones(len(track['pixels']), dtype=bool))
 
 
-def training_tags(item):
-    return (np.ones(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None
-            else ~np.asarray(item.tag_holdout_mask))
+def training_tags(arm_input):
+    return (np.ones(len(arm_input.pixels), dtype=bool) if arm_input.tag_holdout_mask is None
+            else ~np.asarray(arm_input.tag_holdout_mask))
 
 
 def _training_spans_time(times: np.ndarray, parameters: ReconstructionParameters) -> bool:
@@ -151,159 +151,159 @@ def _training_spans_time(times: np.ndarray, parameters: ReconstructionParameters
             and np.max(np.diff(times)) <= vio.maximum_observation_gap_s)
 
 
-def _validate_core_arrays(item: ArmSolveInput, times: np.ndarray, poses: np.ndarray,
+def _validate_core_arrays(arm_input: ArmSolveInput, times: np.ndarray, poses: np.ndarray,
                           imu: np.ndarray, points: np.ndarray, pixels: np.ndarray, indices: np.ndarray) -> None:
     if (times.ndim != 1 or len(times) < 3 or len(times) >= 1_000_000
             or not np.isfinite(times).all() or not np.all(np.diff(times) > 0)):
-        raise ValueError(f'{item.arm} poster_vio 时间轴必须有限、严格递增且至少有三个节点')
+        raise ValueError(f'{arm_input.arm} poster_vio 时间轴必须有限、严格递增且至少有三个节点')
     if poses.shape != (len(times), 4, 4):
-        raise ValueError(f'{item.arm} poster_vio 初始位姿必须是 [N,4,4]')
+        raise ValueError(f'{arm_input.arm} poster_vio 初始位姿必须是 [N,4,4]')
     validate_transforms(poses)
-    validate_transform(item.T_cam_imu)
+    validate_transform(arm_input.T_cam_imu)
     if (imu.ndim != 2 or imu.shape[1] < 7 or len(imu) < 2 or not np.isfinite(imu).all()
             or not np.all(np.diff(imu[:, 0]) > 0)
             or imu[0, 0] > times[0] or imu[-1, 0] < times[-1]):
-        raise ValueError(f'{item.arm} poster_vio IMU 必须完整覆盖节点时间且有限、严格递增')
+        raise ValueError(f'{arm_input.arm} poster_vio IMU 必须完整覆盖节点时间且有限、严格递增')
     if (points.ndim != 3 or points.shape[1:] != (4, 3) or not len(points)
             or not np.isfinite(points).all()):
-        raise ValueError(f'{item.arm} 海报板角点必须是有限 [M,4,3]')
+        raise ValueError(f'{arm_input.arm} 海报板角点必须是有限 [M,4,3]')
     if pixels.shape != (len(points), 4, 2) or not np.isfinite(pixels).all():
-        raise ValueError(f'{item.arm} 海报像素角点形状或数值无效')
+        raise ValueError(f'{arm_input.arm} 海报像素角点形状或数值无效')
     if (indices.shape != (len(points),) or not np.issubdtype(indices.dtype, np.integer)
             or np.any(indices < 0) or np.any(indices >= len(times))
             or len(np.unique(indices)) < 3):
-        raise ValueError(f'{item.arm} 海报观测节点索引无效或时刻不足')
+        raise ValueError(f'{arm_input.arm} 海报观测节点索引无效或时刻不足')
 
 
-def _validate_optional_priors_and_barriers(item: ArmSolveInput, node_count: int) -> None:
-    if (item.holdout_prior_nodes is None) != (item.holdout_prior_poses is None):
-        raise ValueError(f'{item.arm} 留出位姿先验输入必须成对提供')
-    if item.holdout_prior_nodes is not None:
-        prior_nodes = np.asarray(item.holdout_prior_nodes)
-        prior_poses = np.asarray(item.holdout_prior_poses)
+def _validate_optional_priors_and_barriers(arm_input: ArmSolveInput, node_count: int) -> None:
+    if (arm_input.holdout_prior_nodes is None) != (arm_input.holdout_prior_poses is None):
+        raise ValueError(f'{arm_input.arm} 留出位姿先验输入必须成对提供')
+    if arm_input.holdout_prior_nodes is not None:
+        prior_nodes = np.asarray(arm_input.holdout_prior_nodes)
+        prior_poses = np.asarray(arm_input.holdout_prior_poses)
         if (prior_nodes.ndim != 1 or not np.issubdtype(prior_nodes.dtype, np.integer)
                 or prior_poses.shape != (len(prior_nodes), 4, 4)
                 or np.any(prior_nodes < 0) or np.any(prior_nodes >= node_count)):
-            raise ValueError(f'{item.arm} 留出位姿先验形状或节点无效')
+            raise ValueError(f'{arm_input.arm} 留出位姿先验形状或节点无效')
         validate_transforms(prior_poses)
-    if (item.depth_barrier_points_m is None) != (item.depth_barrier_indices is None):
-        raise ValueError(f'{item.arm} 正深度屏障输入必须成对提供')
-    if item.depth_barrier_points_m is not None:
-        barrier_points = np.asarray(item.depth_barrier_points_m)
-        barrier_indices = np.asarray(item.depth_barrier_indices)
+    if (arm_input.depth_barrier_points_m is None) != (arm_input.depth_barrier_indices is None):
+        raise ValueError(f'{arm_input.arm} 正深度屏障输入必须成对提供')
+    if arm_input.depth_barrier_points_m is not None:
+        barrier_points = np.asarray(arm_input.depth_barrier_points_m)
+        barrier_indices = np.asarray(arm_input.depth_barrier_indices)
         if (barrier_points.ndim != 3 or barrier_points.shape[1:] != (4, 3)
                 or not len(barrier_points) or not np.isfinite(barrier_points).all()
                 or barrier_indices.shape != (len(barrier_points),)
                 or not np.issubdtype(barrier_indices.dtype, np.integer)
                 or np.any(barrier_indices < 0) or np.any(barrier_indices >= node_count)):
-            raise ValueError(f'{item.arm} 正深度屏障输入形状或数值无效')
+            raise ValueError(f'{arm_input.arm} 正深度屏障输入形状或数值无效')
 
 
-def _validate_tag_masks(item: ArmSolveInput, times: np.ndarray, points: np.ndarray, indices: np.ndarray) -> None:
-    vio = item.parameters.poster_vio
-    if item.tag_holdout_mask is not None:
-        held = np.asarray(item.tag_holdout_mask)
+def _validate_tag_masks(arm_input: ArmSolveInput, times: np.ndarray, points: np.ndarray, indices: np.ndarray) -> None:
+    vio = arm_input.parameters.poster_vio
+    if arm_input.tag_holdout_mask is not None:
+        held = np.asarray(arm_input.tag_holdout_mask)
         if held.shape != (len(points),) or held.dtype != np.bool_:
-            raise ValueError(f'{item.arm} poster_vio 留出掩膜必须是逐标签布尔数组')
+            raise ValueError(f'{arm_input.arm} poster_vio 留出掩膜必须是逐标签布尔数组')
         for node in np.unique(indices):
             if len(np.unique(held[indices == node])) != 1:
-                raise ValueError(f'{item.arm} poster_vio 必须按完整标签时刻留出')
+                raise ValueError(f'{arm_input.arm} poster_vio 必须按完整标签时刻留出')
         training_times = np.unique(times[indices[~held]])
         if len(training_times) < vio.minimum_training_observation_times:
-            raise PosterSolveQualityError(f'{item.arm} poster_vio 留出后训练标签时刻不足')
+            raise PosterSolveQualityError(f'{arm_input.arm} poster_vio 留出后训练标签时刻不足')
         if np.any(held[indices == np.min(indices)]) or np.any(held[indices == np.max(indices)]):
-            raise ValueError(f'{item.arm} poster_vio 留出必须保留首尾标签时刻用于训练')
-        if not _training_spans_time(training_times, item.parameters):
-            raise PosterSolveQualityError(f'{item.arm} poster_vio 留出后训练标签时间覆盖不足')
-    if item.tag_initialization_mask is not None:
-        kept = np.asarray(item.tag_initialization_mask)
+            raise ValueError(f'{arm_input.arm} poster_vio 留出必须保留首尾标签时刻用于训练')
+        if not _training_spans_time(training_times, arm_input.parameters):
+            raise PosterSolveQualityError(f'{arm_input.arm} poster_vio 留出后训练标签时间覆盖不足')
+    if arm_input.tag_initialization_mask is not None:
+        kept = np.asarray(arm_input.tag_initialization_mask)
         if kept.shape != (len(points),) or kept.dtype != np.bool_:
             raise ValueError('poster_vio 初始化选择必须是逐标签布尔数组')
-        training = training_tags(item)
+        training = training_tags(arm_input)
         decision = cull_decision(~kept[training], indices[training], times[indices[training]],
-                                 item.parameters.poster, vio.minimum_training_observation_times)
+                                 arm_input.parameters.poster, vio.minimum_training_observation_times)
         if np.any(~kept[training]) and not decision['allowed']:
             raise PosterSolveQualityError('poster_vio 初始化选择超过原始训练预算或时间覆盖不足')
         remaining_times = np.unique(times[indices[kept & training]])
         if (len(remaining_times) < vio.minimum_training_observation_times
-                or not _training_spans_time(remaining_times, item.parameters)):
+                or not _training_spans_time(remaining_times, arm_input.parameters)):
             raise PosterSolveQualityError('poster_vio 初始化选择的剩余训练时间覆盖不足')
-    if item.single_tag_factor_mask is not None:
-        single = np.asarray(item.single_tag_factor_mask)
+    if arm_input.single_tag_factor_mask is not None:
+        single = np.asarray(arm_input.single_tag_factor_mask)
         if (single.shape != (len(points),) or single.dtype != np.bool_
-                or item.tag_initialization_mask is None
-                or np.any(single & (item.tag_initialization_mask | ~training_tags(item)))):
+                or arm_input.tag_initialization_mask is None
+                or np.any(single & (arm_input.tag_initialization_mask | ~training_tags(arm_input)))):
             raise ValueError('poster_vio 单标签补充因子必须来自未用于初始化的训练角点')
 
 
-def _validate_initial_states_and_cameras(item: ArmSolveInput, node_count: int) -> None:
-    for name, value, shape in (('gravity', item.gravity_m_s2, (3,)),
-                               ('acc_bias', item.initial_acc_bias, (3,)),
-                               ('gyro_bias', item.initial_gyro_bias, (3,)),
-                               ('velocities', item.seed_velocities, (node_count, 3))):
+def _validate_initial_states_and_cameras(arm_input: ArmSolveInput, node_count: int) -> None:
+    for name, value, shape in (('gravity', arm_input.gravity_m_s2, (3,)),
+                               ('acc_bias', arm_input.initial_acc_bias, (3,)),
+                               ('gyro_bias', arm_input.initial_gyro_bias, (3,)),
+                               ('velocities', arm_input.seed_velocities, (node_count, 3))):
         if value is not None and (np.asarray(value).shape != shape or not np.isfinite(value).all()):
-            raise ValueError(f'{item.arm} poster_vio {name} 初值无效')
-    if item.T_imu_base_tag is not None:
-        validate_transform(item.T_imu_base_tag)
-        if item.base_tag_prior_source not in (
+            raise ValueError(f'{arm_input.arm} poster_vio {name} 初值无效')
+    if arm_input.T_imu_base_tag is not None:
+        validate_transform(arm_input.T_imu_base_tag)
+        if arm_input.base_tag_prior_source not in (
             'cross_observation_seed',
             'kit_calibrated_extrinsic',
         ):
-            raise ValueError(f'{item.arm} base tag 安装种子来源无效')
-    base_indices = np.asarray(item.base_tag_indices)
+            raise ValueError(f'{arm_input.arm} base tag 安装种子来源无效')
+    base_indices = np.asarray(arm_input.base_tag_indices)
     if (base_indices.ndim != 1 or not np.issubdtype(base_indices.dtype, np.integer)
             or np.any(base_indices < 0) or np.any(base_indices >= node_count)):
-        raise ValueError(f'{item.arm} poster_vio base tag 节点索引无效')
-    if item.gravity_m_s2 is not None and not np.isclose(
-            np.linalg.norm(item.gravity_m_s2), item.fusion_parameters.gravity_m_s2, atol=1e-6):
-        raise ValueError(f'{item.arm} poster_vio 重力模长不符合配置')
-    if set(item.natural_cameras) - {'front', 'rear'}:
+        raise ValueError(f'{arm_input.arm} poster_vio base tag 节点索引无效')
+    if arm_input.gravity_m_s2 is not None and not np.isclose(
+            np.linalg.norm(arm_input.gravity_m_s2), arm_input.fusion_parameters.gravity_m_s2, atol=1e-6):
+        raise ValueError(f'{arm_input.arm} poster_vio 重力模长不符合配置')
+    if set(arm_input.natural_cameras) - {'front', 'rear'}:
         raise ValueError('poster_vio 自然特征标定只允许 front/rear')
-    for camera in item.natural_cameras.values():
+    for camera in arm_input.natural_cameras.values():
         validate_transform(camera.T_cam_imu)
 
 
-def validate_arm_input(item: ArmSolveInput) -> None:
+def validate_arm_input(arm_input: ArmSolveInput) -> None:
     """Check numeric states and observation alignment before building the graph."""
-    times, poses, imu = map(np.asarray, (item.times_s, item.seed_poses, item.imu))
-    points, pixels, indices = map(np.asarray, (item.board_points_m, item.pixels, item.tag_indices))
-    _validate_core_arrays(item, times, poses, imu, points, pixels, indices)
-    _validate_optional_priors_and_barriers(item, len(times))
-    _validate_tag_masks(item, times, points, indices)
-    _validate_initial_states_and_cameras(item, len(times))
-    _validate_natural_tracks(item, len(times))
+    times, poses, imu = map(np.asarray, (arm_input.times_s, arm_input.seed_poses, arm_input.imu))
+    points, pixels, indices = map(np.asarray, (arm_input.board_points_m, arm_input.pixels, arm_input.tag_indices))
+    _validate_core_arrays(arm_input, times, poses, imu, points, pixels, indices)
+    _validate_optional_priors_and_barriers(arm_input, len(times))
+    _validate_tag_masks(arm_input, times, points, indices)
+    _validate_initial_states_and_cameras(arm_input, len(times))
+    _validate_natural_tracks(arm_input, len(times))
 
 
-def _validate_natural_tracks(item: ArmSolveInput, node_count: int) -> None:
+def _validate_natural_tracks(arm_input: ArmSolveInput, node_count: int) -> None:
     track_ids = set()
-    for track in item.natural_tracks:
+    for track in arm_input.natural_tracks:
         if not isinstance(track, dict):
-            raise ValueError(f'{item.arm} 自然特征轨迹必须是字典')
+            raise ValueError(f'{arm_input.arm} 自然特征轨迹必须是字典')
         try:
             track_id = track['track_id']
             nodes = np.asarray(track['node_indices'])
             track_pixels = np.asarray(track['pixels'], dtype=float)
             initial_point = np.asarray(track['initial_point_m'], dtype=float)
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f'{item.arm} 自然特征轨迹字段不完整') from error
+            raise ValueError(f'{arm_input.arm} 自然特征轨迹字段不完整') from error
         camera = track.get('camera', 'rear')
         if camera not in ('front', 'rear'):
             raise ValueError('poster_vio 自然特征相机必须是 front/rear')
         if type(track_id) is not int or not 0 <= track_id < 1_000_000 or (camera, track_id) in track_ids:
-            raise ValueError(f'{item.arm} 自然特征轨迹 ID 必须唯一且在命名空间内')
+            raise ValueError(f'{arm_input.arm} 自然特征轨迹 ID 必须唯一且在命名空间内')
         track_ids.add((camera, track_id))
         if (nodes.ndim != 1 or len(nodes) < 2 or not np.issubdtype(nodes.dtype, np.integer)
                 or np.any(np.diff(nodes) <= 0) or np.any(nodes < 0) or np.any(nodes >= node_count)):
-            raise ValueError(f'{item.arm} 自然特征轨迹节点索引无效')
+            raise ValueError(f'{arm_input.arm} 自然特征轨迹节点索引无效')
         if track_pixels.shape != (len(nodes), 2) or not np.isfinite(track_pixels).all():
-            raise ValueError(f'{item.arm} 自然特征轨迹像素形状或数值无效')
+            raise ValueError(f'{arm_input.arm} 自然特征轨迹像素形状或数值无效')
         if 'holdout_mask' in track:
             held = np.asarray(track['holdout_mask'])
             if held.shape != (len(nodes),) or held.dtype != np.bool_ or np.count_nonzero(~held) < 2:
-                raise ValueError(f'{item.arm} 自然点留出掩膜无效或训练观测不足')
+                raise ValueError(f'{arm_input.arm} 自然点留出掩膜无效或训练观测不足')
         if initial_point.shape != (3,) or not np.isfinite(initial_point).all():
-            raise ValueError(f'{item.arm} 自然特征初始三维点无效')
-        natural_camera(item, camera)
+            raise ValueError(f'{arm_input.arm} 自然特征初始三维点无效')
+        natural_camera(arm_input, camera)
 
 
 def _validate_observation(observation, arms: tuple[str, ...]) -> None:
@@ -348,7 +348,7 @@ def validate_problem(request: PosterVioProblem) -> None:
     if set(request.arms) - {'left', 'right'}:
         raise ValueError('poster_vio 只支持 left/right 使用手')
     if (len(request.observations) != len(request.arms)
-            or {item.arm for item in request.observations} != set(request.arms)):
+            or {arm_input.arm for arm_input in request.observations} != set(request.arms)):
         raise ValueError('poster_vio 每只使用手都必须提供观测对象')
     if set(request.base_tag_specs) - set(request.arms):
         raise ValueError('poster_vio base tag 配置包含未知手')

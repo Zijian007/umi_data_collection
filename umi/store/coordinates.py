@@ -32,8 +32,8 @@ class OutputCoordinates:
     @classmethod
     def from_record(cls, record: dict, *, source_map: dict | None = None) -> OutputCoordinates:
         scope = record.get('scope')
-        if scope not in ('local', 'task_poster'):
-            scope = 'shared_scene'
+        if scope not in ('shared_scene', 'task_poster', 'local'):
+            raise ValueError(f'未知输出坐标范围：{scope!r}')
         output_map = record.get('T_output_map')
         reference = None
         if scope == 'shared_scene' or (scope == 'task_poster' and output_map is not None):
@@ -67,7 +67,7 @@ class OutputCoordinates:
         }
         return {key: value for key, value in record.items() if key not in coordinate_keys}
 
-    def legacy_record(self) -> dict:
+    def to_record(self) -> dict:
         record = dict(
             frame_id=self.frame_id,
             version=self.source_map.version if self.source_map else None,

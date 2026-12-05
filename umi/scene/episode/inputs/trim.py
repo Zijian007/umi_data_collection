@@ -15,7 +15,7 @@ from umi.perception.poster.geometry import camera_model
 from umi.perception.poster.pnp import FrameCandidateCache
 from umi.perception.poster.pnp import solve_frame
 from umi.reconstruction.estimation.inertial import integrate_gyro_rotation
-from umi.scene.task.inputs import detections as measurements
+from umi.scene.episode.inputs import detections as measurements
 
 # 边界需要至少三个连续的可靠双标签时刻；内部缺口始终保留。
 STABLE_FRAMES = 3

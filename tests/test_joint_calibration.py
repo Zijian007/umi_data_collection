@@ -651,9 +651,9 @@ class DualPrecheckTests(unittest.TestCase):
         self.assertEqual(res_a['metrics']['wild_tag_frames'], 4)
         self.assertTrue(any('第二块' in tip for tip in res_a['advice']))
 
-        # acceptance.solver_fit_items upgrades A corners_per_frame < 10 to hard FAIL (non-installable).
+        # acceptance.solver_fit_checks upgrades A corners_per_frame < 10 to hard FAIL (non-installable).
         rows: list[dict] = []
-        acceptance.solver_fit_items(
+        acceptance.solver_fit_checks(
             rows, 'A', dict(corners_per_frame=3.4, mean_reprojection_px=0.73, rms_reprojection_px=0.77), 30, 1.0
         )
         by_id = {row['id']: row for row in rows}
@@ -1150,9 +1150,9 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
             board_cfg = loader.load('calibration').values.board
             grid_spec = joint.inputs.load_board(24.0)
             grid_pts = bt.board_pnp.grid_points_3d(grid_spec)
-            kb_tuple_1 = bt.board_pnp.Kb4(520.0, 520.0, 960.0, 960.0, 0.01, -0.002, 0.0, 0.0)
-            kb_tuple_2 = bt.board_pnp.Kb4(528.0, 528.0, 960.0, 960.0, 0.01, -0.002, 0.0, 0.0)
-            kb_m1 = Kb4Model(*kb_tuple_1)
+            kb_m1 = Kb4Model(520.0, 520.0, 960.0, 960.0, 0.01, -0.002, 0.0, 0.0)
+            kb_tuple_1 = kb_m1
+            kb_tuple_2 = Kb4Model(528.0, 528.0, 960.0, 960.0, 0.01, -0.002, 0.0, 0.0)
 
             T_cam_grid = transform(np.diag([1.0, -1.0, -1.0]), [0.0, 0.0, 0.35])
             synth_det = {

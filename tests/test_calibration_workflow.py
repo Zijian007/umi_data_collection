@@ -33,7 +33,6 @@ from umi.calibration.models import (
     Decision,
     GravityResult,
     IntrinsicsResult,
-    Kb4,
     RunPaths,
     Step,
     VerificationRequest,
@@ -61,7 +60,7 @@ from umi.scene.collection import batch as batches
 from umi.scene.collection import kit as batches_kit
 from umi.scene.collection import kit as kit_inputs
 from umi.devices import camera_selection
-from umi.scene.task.inputs import prepare as camera_assets
+from umi.scene.episode.inputs import prepare as camera_assets
 from umi.scene.maps import versions as map_repository
 
 """Peripheral workflow regressions; no camera recordings or solver execution required."""
@@ -203,24 +202,24 @@ class AcceptanceTests(unittest.TestCase):
         ]:
             with self.subTest(ate=ate, scale=scale):
                 rows = []
-                acceptance.c_items(rows, self.trajectory(ate, scale), "新标定下的", parameters=config.load('calibration').values.checks)
+                acceptance.trajectory_checks(rows, self.trajectory(ate, scale), "新标定下的", parameters=config.load('calibration').values.checks)
                 self.assertEqual(acceptance.decision(rows).label, expected)
 
     def test_missing_trajectory_fails(self):
         rows = []
-        acceptance.c_items(rows, {"status": "trajectory_failed", "reason": "failure"}, "test", parameters=config.load('calibration').values.checks)
+        acceptance.trajectory_checks(rows, {"status": "trajectory_failed", "reason": "failure"}, "test", parameters=config.load('calibration').values.checks)
         self.assertEqual(acceptance.decision(rows), Decision.INCOMPLETE)
 
     def test_insufficient_board_extent_blocks_acceptance(self):
         data = self.trajectory()
         data.update(board_frames=50, board_extent_m=0.1)
         rows = []
-        acceptance.c_items(rows, data, "test", parameters=config.load('calibration').values.checks)
+        acceptance.trajectory_checks(rows, data, "test", parameters=config.load('calibration').values.checks)
         self.assertEqual(acceptance.decision(rows), Decision.INCOMPLETE)
 
     def test_info_does_not_affect_verdict(self):
         rows = []
-        acceptance.item(rows, "sample comparison", 100, None, "informational", code="sample")
+        acceptance.record_check(rows, "sample comparison", 100, None, "informational", code="sample")
         self.assertEqual(rows[0]["result"], "INFO")
         self.assertEqual(acceptance.decision(rows).label, "PASS")
 
@@ -958,13 +957,13 @@ class FactoryKb4Tests(unittest.TestCase):
         rays = np.column_stack((np.sin(theta), np.zeros(len(theta)), np.cos(theta)))
         pixels = kb.project(rays)
         np.testing.assert_allclose(kb.unproject(pixels), rays, atol=1e-10)
-        actual = board_pnp.kb4_unproject(pixels, Kb4(*vars(kb).values()))
+        actual = board_pnp.kb4_unproject(pixels, kb)
         np.testing.assert_allclose(actual, rays, atol=1e-10)
         self.assertTrue((actual[4:, 2] < 0).all())
         # A tag seen entirely behind the lens cannot seed the forward PnP stage.
         grid = board_pnp.grid_points_3d(dict(tagCols=6, tagRows=6, tagSpacing=.3, tagSize=.024))
         detections = {i: kb.project(points+[.2, .1, -.2]) for i, points in grid.items()}
-        self.assertIsNone(board_pnp.pnp_from_detections(detections, Kb4(*vars(kb).values()), grid))
+        self.assertIsNone(board_pnp.pnp_from_detections(detections, kb, grid))
 
     def test_opencv_is_diagnostic_not_spherical_ground_truth(self):
         # The same model at both ends makes conversion error exactly zero,
@@ -984,7 +983,7 @@ class FactoryKb4Tests(unittest.TestCase):
         detections = {i: kb.project(points+translation) for i, points in grid.items()}
         radius = np.linalg.norm((np.concatenate(list(detections.values()))-[kb.cx, kb.cy])/[kb.fx, kb.fy], axis=1)
         self.assertGreater(radius.max(), np.pi/2)
-        pose = board_pnp.pnp_from_detections(detections, Kb4(*vars(kb).values()), grid)
+        pose = board_pnp.pnp_from_detections(detections, kb, grid)
         self.assertIsNotNone(pose)
         np.testing.assert_allclose(pose['T_bc'][:3, 3], -translation, atol=1e-7)
 
@@ -1111,7 +1110,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             for size in (1440, 1920):
                 (root/f'factory/{size}_mei_lens0_rays.png').write_bytes(b'old v1 plot')
             obs = {1920: {0: self.detections}, 1440: {0: {k: p-240 for k, p in self.detections.items()}}}
-            with patch.object(board_pnp, 'read_kb4', return_value=Kb4(*vars(self.model).values())), \
+            with patch.object(board_pnp, 'read_kb4', return_value=self.model), \
                  patch.object(factory, '_observations', return_value=(obs, {0: np.full((1920, 1920), 80, np.uint8)}, {0: 1.}, [])):
                 result = factory.compare(Path('C.insv'), dict(consistent=True, recordings=dict(C=native)),
                     calibration, {}, dict(tagCols=6, tagRows=6, tagSpacing=.3, tagSize=.024), None, root)
@@ -1120,7 +1119,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             self.assertEqual(result['fits']['lens1']['status'], 'ok')
             self.assertTrue((root/'factory/kb4_fit.json').is_file())
             self.assertEqual(calibration.read_text(), '{}')
-            self.assertTrue(factory.reusable(root, result))
+            self.assertTrue(factory.is_reusable(root, result))
             self.assertEqual(result['views']['1920']['role'], 'measured_full_view')
             self.assertEqual(result['views']['1440']['role'], 'centred_1440_subcrop')
             self.assertEqual(result['mapping_status'], 'fixed')
@@ -1131,7 +1130,7 @@ class HeldoutComparisonTests(unittest.TestCase):
                 self.assertEqual(set(view['board']['models']), {'kb4', 'mei_lens1', 'factory_fitted_kb4'})
                 self.assertAlmostEqual(view['candidates']['mei_lens1']['parameters']['fx'], 4625*1920/5952)
                 self.assertFalse((root/f'factory/{size}_mei_lens0_rays.png').exists())
-            self.assertFalse(factory.reusable(root, dict(result, method_version=1)))
+            self.assertFalse(factory.is_reusable(root, dict(result, method_version=1)))
             text = '\n'.join(reports.factory_comparison_lines(result))
             self.assertIn('不参与标定验收', text)
             self.assertIn('1920×1920', text)
@@ -1142,11 +1141,11 @@ class HeldoutComparisonTests(unittest.TestCase):
             fit_path = root/'factory/kb4_fit.json'
             original_fit = fit_path.read_bytes()
             fit_path.write_bytes(b'broken')
-            self.assertFalse(factory.reusable(root, result))
+            self.assertFalse(factory.is_reusable(root, result))
             fit_path.write_bytes(original_fit)
-            self.assertTrue(factory.reusable(root, result))
+            self.assertTrue(factory.is_reusable(root, result))
             (root/'factory/1440_mei_lens1_rays.png').write_bytes(b'broken')
-            self.assertFalse(factory.reusable(root, result))
+            self.assertFalse(factory.is_reusable(root, result))
 
     def test_fitted_parameters_survive_unavailable_board_video(self):
         native = optical.parse_offset(offset())
@@ -1154,7 +1153,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             root = Path(tmp)
             calibration = root/'calibration.json'
             calibration.write_text('{}')
-            with patch.object(board_pnp, 'read_kb4', return_value=Kb4(*vars(self.model).values())), \
+            with patch.object(board_pnp, 'read_kb4', return_value=self.model), \
                  patch.object(factory, '_observations', side_effect=ValueError('bad video')):
                 result = factory.compare(Path('C.insv'), dict(consistent=True, recordings=dict(C=native)),
                     calibration, {}, dict(tagCols=6, tagRows=6, tagSpacing=.3, tagSize=.024), None, root)
@@ -1163,7 +1162,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             self.assertEqual(result['fits']['lens1']['status'], 'ok')
             self.assertEqual(result['views']['1440']['board']['common_frames'], 0)
             self.assertIn('bad video', '\n'.join(reports.factory_comparison_lines(result)))
-            self.assertFalse(factory.reusable(root, result))
+            self.assertFalse(factory.is_reusable(root, result))
 
     def test_environment_fit_failure_does_not_remove_working_lens_board_evidence(self):
         native = optical.parse_offset(offset())
@@ -1176,7 +1175,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             stale = root/'factory/1440_lens0_kb4_fit_pixels.png'
             stale.write_bytes(b'old successful diagnostic')
             obs = {1920: {0: self.detections}, 1440: {0: {k: p-240 for k, p in self.detections.items()}}}
-            with patch.object(board_pnp, 'read_kb4', return_value=Kb4(*vars(self.model).values())), \
+            with patch.object(board_pnp, 'read_kb4', return_value=self.model), \
                  patch.object(factory, '_observations', return_value=(obs, {}, {0: 1.}, [])):
                 result = factory.compare(Path('C.insv'), dict(consistent=True, recordings=dict(C=native)),
                     calibration, {}, dict(tagCols=6, tagRows=6, tagSpacing=.3, tagSize=.024), None, root)
@@ -1185,7 +1184,7 @@ class HeldoutComparisonTests(unittest.TestCase):
             self.assertEqual(result['fits']['lens1']['status'], 'ok')
             self.assertEqual(result['views']['1440']['board']['common_frames'], 1)
             self.assertFalse(stale.exists())
-            self.assertFalse(factory.reusable(root, result))
+            self.assertFalse(factory.is_reusable(root, result))
 
 
 class AutomaticWorkflowTests(unittest.TestCase):
@@ -1291,9 +1290,8 @@ class SourceTests(unittest.TestCase):
                 record.pop('calibration_sources')
                 record['calibration'] = second['calibration_version']
                 write_json(idx, index)
-                written = idx.read_bytes()
-                self.assertEqual(registry.get('camera')['calibration_version'], second['calibration_version'])
-                self.assertEqual(idx.read_bytes(), written)
+                with self.assertRaises(registry.RegistryError):
+                    registry.get('camera')
 
     def test_factory_bundle_refuses_intrinsics_replaced_without_matching_B(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1722,9 +1720,9 @@ class BaseTagCalibrationTests(unittest.TestCase):
             obs_frames = [(obs.time_s, obs.T_grid_observer, obs.tag_corners_px) for obs in observations]
             with patch.object(bt.registry, 'read_insv_serial', side_effect=['CAM_TARGET', 'CAM_OBS']), \
                  patch.object(bt.registry, 'get', return_value=fake_record), \
-                 patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                 patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                  patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
                  patch.object(bt, '_extract_observer_frames', return_value=obs_frames):
                 code = calib_cli.main([
                     'base-tag', str(target_video), str(observer_video),
@@ -1814,11 +1812,11 @@ class BaseTagCalibrationTests(unittest.TestCase):
             fake_pair = SimpleNamespace(estimate=lambda: fake_estimate)
             with patch.object(bt.registry, 'read_insv_serial', side_effect=['CAM_TARGET', 'CAM_OBS']), \
                  patch.object(bt.registry, 'get', return_value=fake_record), \
-                 patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                 patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                  patch.object(bt, '_extract_target_poses', return_value=(target_times, moved_target_poses)), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', return_value=(target_times, np.full(len(target_times), 5.0), 5.0)), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', return_value=(target_times, np.full(len(target_times), 5.0), 5.0)), \
                  patch.object(bt, '_extract_observer_frames', return_value=moved_obs_frames), \
-                 patch.object(bt.kiwi_audio.RecordingPair, 'read', return_value=fake_pair):
+                 patch.object(bt.kiwi.RecordingPair, 'read', return_value=fake_pair):
                 document, report = bt.calibrate_from_paths(
                     target_video=target_video,
                     observer_video=observer_video,
@@ -2047,9 +2045,9 @@ class BaseTagCalibrationTests(unittest.TestCase):
                 registry.register('CAM_OBS', obs_bundle, status='active', note='observer')
                 with patch.object(registry, 'read_insv_serial', side_effect=serial_for), \
                      patch.object(bt, 'detect_base_tag_id', return_value=3), \
-                     patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                     patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                      patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
-                     patch.object(bt, '_read_target_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
+                     patch.object(bt, '_read_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
                      patch.object(bt, '_extract_observer_frames', return_value=obs_frames):
                     code = calibration_workflow.run(request)
                 self.assertEqual(code, 0)
@@ -2185,9 +2183,9 @@ class BaseTagCalibrationTests(unittest.TestCase):
                  patch.object(bt, 'detect_base_tag_id', return_value=5), \
                  patch.object(bt.registry, 'read_insv_serial', side_effect=['CAM_TARGET', 'CAM_OBS']), \
                  patch.object(bt.registry, 'get', return_value=fake_record), \
-                 patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                 patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                  patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', return_value=(target_times, np.zeros(len(target_times)), 0.1)), \
                  patch.object(bt, '_extract_observer_frames', return_value=obs_frames):
                 code = calib_cli.main(['base-tag', str(target_video), str(observer_video)])
             self.assertEqual(code, 0)
@@ -2305,9 +2303,9 @@ class BaseTagCalibrationTests(unittest.TestCase):
                  patch.object(bt, 'detect_base_tag_id', return_value=7), \
                  patch.object(bt.registry, 'read_insv_serial', side_effect=serial_for), \
                  patch.object(bt.registry, 'get', return_value=fake_record), \
-                 patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                 patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                  patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', side_effect=gyro_for), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', side_effect=gyro_for), \
                  patch.object(bt, '_extract_observer_frames', return_value=obs_frames):
                 code = calib_cli.main(['base-tag', str(moving_observer), str(static_target)])
             self.assertEqual(code, 0)
@@ -2322,7 +2320,7 @@ class BaseTagCalibrationTests(unittest.TestCase):
             req = CalibrationRequest(folder=root / 'front', recordings=None, output=root / 'out', tag_size_mm=24.0, lens='front')
             with patch.object(inputs, 'DEFAULT_GRIPPER_CONFIG', gripper_yaml), \
                  patch.object(registry, 'read_insv_serial', side_effect=serial_for), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', side_effect=gyro_for):
+                 patch.object(bt, '_read_imu_gyro_deg_s', side_effect=gyro_for):
                 with self.assertRaisesRegex(ValueError, '疑似放反了左右手录像'):
                     inputs._prepare_base_tag_inputs((moving_observer, static_target), camera_serial='CAM_OBS', request=req)
 
@@ -2330,7 +2328,7 @@ class BaseTagCalibrationTests(unittest.TestCase):
             #    so A/B/C/D runs without deadlock and without moving front/E/.
             with patch.object(inputs, 'DEFAULT_GRIPPER_CONFIG', gripper_yaml), \
                  patch.object(registry, 'read_insv_serial', side_effect=serial_for), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', side_effect=gyro_for), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', side_effect=gyro_for), \
                  patch.object(registry, 'get', side_effect=calibration_assets.CalibrationError('需要 1920x1920')):
                 deferred = inputs._prepare_base_tag_inputs(
                     (static_target, moving_observer), camera_serial='CAM_TARGET', request=req
@@ -2356,9 +2354,9 @@ class BaseTagCalibrationTests(unittest.TestCase):
                  patch.object(bt, 'detect_base_tag_id', return_value=7), \
                  patch.object(bt.registry, 'read_insv_serial', side_effect=dir_serial), \
                  patch.object(bt.registry, 'get', return_value=fake_record), \
-                 patch.object(bt.board_pnp, 'read_kb4', return_value=Kb4(*vars(kb4).values())), \
+                 patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
                  patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
-                 patch.object(bt, '_read_target_imu_gyro_deg_s', side_effect=dir_gyro), \
+                 patch.object(bt, '_read_imu_gyro_deg_s', side_effect=dir_gyro), \
                  patch.object(bt, '_extract_observer_frames', return_value=obs_frames):
                 code = calib_cli.main(['base-tag', str(e_dir)])
             self.assertEqual(code, 0)

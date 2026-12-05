@@ -42,149 +42,158 @@ def byte_range(header: str, size: int) -> tuple[int, int]:
     return start, end
 
 
-def make_handler(catalog: RecordingCatalog):
-    class ViewerHandler(BaseHTTPRequestHandler):
-        def log_message(self, message, *args):
-            if args and str(args[1] if len(args) > 1 else '').startswith(('4', '5')):
-                super().log_message(message, *args)
+class ViewerHTTPServer(ThreadingHTTPServer):
+    """HTTP server binding one RecordingCatalog for ViewerRequestHandler instances."""
 
-        def send_content_headers(self, status, content_type, length, extra=None):
-            self.send_response(status)
-            self.send_header('Content-Type', content_type)
-            if status != 304:
-                self.send_header('Content-Length', str(length))
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            if 'Cache-Control' not in (extra or {}):
-                self.send_header('Cache-Control', 'no-cache')
-            for key, value in (extra or {}).items():
-                self.send_header(key, str(value))
-            self.end_headers()
+    def __init__(self, server_address: tuple[str, int], catalog: RecordingCatalog) -> None:
+        self.catalog = catalog
+        super().__init__(server_address, ViewerRequestHandler)
 
-        def json(self, value, status=200):
-            content = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-            self.send_content_headers(status, 'application/json; charset=utf-8', len(content))
-            if self.command != 'HEAD':
-                self.wfile.write(content)
 
-        def file(self, path, video=False, immutable=False):
-            with path.open('rb') as source:
-                stat = os.fstat(source.fileno())
-                size, start, end, status = stat.st_size, 0, stat.st_size - 1, 200
-                extra = {}
-                content_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-                if video:
-                    etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
-                    extra.update({'Accept-Ranges': 'bytes', 'ETag': etag})
-                    if immutable:
-                        extra['Cache-Control'] = 'private, max-age=86400, immutable'
-                    requested = self.headers.get('Range')
-                    if not requested and self.headers.get('If-None-Match') == etag:
-                        self.send_content_headers(304, content_type, 0, extra)
+class ViewerRequestHandler(BaseHTTPRequestHandler):
+    """Serve static assets and read-only trajectory/media endpoints from ``self.server.catalog``."""
+
+    def log_message(self, message, *args):
+        if args and str(args[1] if len(args) > 1 else '').startswith(('4', '5')):
+            super().log_message(message, *args)
+
+    def send_content_headers(self, status, content_type, length, extra=None):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        if status != 304:
+            self.send_header('Content-Length', str(length))
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if 'Cache-Control' not in (extra or {}):
+            self.send_header('Cache-Control', 'no-cache')
+        for key, value in (extra or {}).items():
+            self.send_header(key, str(value))
+        self.end_headers()
+
+    def json(self, value, status=200):
+        content = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+        self.send_content_headers(status, 'application/json; charset=utf-8', len(content))
+        if self.command != 'HEAD':
+            self.wfile.write(content)
+
+    def file(self, path, video=False, immutable=False):
+        with path.open('rb') as source:
+            stat = os.fstat(source.fileno())
+            size, start, end, status = stat.st_size, 0, stat.st_size - 1, 200
+            extra = {}
+            content_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+            if video:
+                etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+                extra.update({'Accept-Ranges': 'bytes', 'ETag': etag})
+                if immutable:
+                    extra['Cache-Control'] = 'private, max-age=86400, immutable'
+                requested = self.headers.get('Range')
+                if not requested and self.headers.get('If-None-Match') == etag:
+                    self.send_content_headers(304, content_type, 0, extra)
+                    return
+                if requested and self.headers.get('If-Range', etag) == etag:
+                    try:
+                        start, end = byte_range(requested, size)
+                    except ValueError:
+                        self.send_content_headers(416, content_type, 0, {'Content-Range': f'bytes */{size}'})
                         return
-                    if requested and self.headers.get('If-Range', etag) == etag:
-                        try:
-                            start, end = byte_range(requested, size)
-                        except ValueError:
-                            self.send_content_headers(416, content_type, 0, {'Content-Range': f'bytes */{size}'})
-                            return
-                        status = 206
-                        extra['Content-Range'] = f'bytes {start}-{end}/{size}'
-                if path.suffix == '.mjs':
-                    content_type = 'text/javascript'
-                self.send_content_headers(status, content_type, max(0, end - start + 1), extra)
-                if self.command == 'HEAD':
-                    return
-                source.seek(start)
-                remaining = end - start + 1
-                while remaining > 0:
-                    block = source.read(min(256 * 1024, remaining))
-                    if not block:
-                        break
-                    self.wfile.write(block)
-                    remaining -= len(block)
-
-        def do_HEAD(self):
-            self.do_GET()
-
-        def serve_recording(self, key, media_path):
-            if media_path == '/map':
-                self.json(catalog.map_data(key))
+                    status = 206
+                    extra['Content-Range'] = f'bytes {start}-{end}/{size}'
+            if path.suffix == '.mjs':
+                content_type = 'text/javascript'
+            self.send_content_headers(status, content_type, max(0, end - start + 1), extra)
+            if self.command == 'HEAD':
                 return
-            rear = media_path.startswith('/rear/')
-            if rear:
-                source = catalog.rear_source(key)
-                if source is None:
-                    self.json({'error': '没有可用的环境镜头原片或成片'}, 404)
-                    return
-                path, clip = source
-                media_path = media_path.removeprefix('/rear')
-            else:
-                path, clip = catalog.video_path(key), None
-                if path is None:
-                    self.json({'error': '未找到工作镜头视频'}, 404)
-                    return
+            source.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                block = source.read(min(256 * 1024, remaining))
+                if not block:
+                    break
+                self.wfile.write(block)
+                remaining -= len(block)
 
-            clip_args = (clip,) if rear else ()
-            prefix = f'/api/recordings/{key}' + ('/rear' if rear else '')
-            if media_path == '/preview':
-                status = preview_status(path, *clip_args)
-                if status['status'] == 'ready':
-                    status['url'] = f'{prefix}/preview/video?v={status["version"]}'
-                self.json(status)
+    def do_HEAD(self):
+        self.do_GET()
+
+    def serve_recording(self, key, media_path):
+        catalog = self.server.catalog
+        if media_path == '/map':
+            self.json(catalog.load_map_points(key))
+            return
+        rear = media_path.startswith('/rear/')
+        if rear:
+            source = catalog.rear_source(key)
+            if source is None:
+                self.json({'error': '没有可用的环境镜头原片或成片'}, 404)
                 return
-            query = parse_qs(urlsplit(self.path).query)
-            if media_path == '/preview/video':
-                self.file(preview_file(path, query.get('v', [''])[0], *clip_args), video=True, immutable=True)
-            elif media_path == '/frame':
-                # A crop of an INSV is addressable as soon as the aligned preview exists.
-                if clip is not None:
-                    path = preview_file(path, None, clip)
-                seconds = float(query.get('t', ['0'])[0])
-                version = query.get('v', [None])[0]
-                if version is not None and version != video_version(path):
-                    raise ViewerDataError('原视频已更新，请重新选择录像。')
-                image = decode_frame(path, seconds)
-                headers = {'Cache-Control': 'private, max-age=86400, immutable'} if version else None
-                self.send_content_headers(200, 'image/jpeg', len(image), headers)
-                if self.command != 'HEAD':
-                    self.wfile.write(image)
-            elif clip is None:
-                self.file(path, video=True)
-            else:
-                self.json({'error': '环境镜头请通过预览播放'}, 404)
+            path, clip = source
+            media_path = media_path.removeprefix('/rear')
+        else:
+            path, clip = catalog.video_path(key), None
+            if path is None:
+                self.json({'error': '未找到工作镜头视频'}, 404)
+                return
 
-        def serve_static(self, route):
-            relative = 'index.html' if route == '/' else route.lstrip('/')
-            path = (STATIC / relative).resolve()
-            if not path.is_relative_to(STATIC) or not path.is_file():
-                self.json({'error': '页面不存在'}, 404)
-            else:
-                self.file(path)
+        clip_args = (clip,) if rear else ()
+        prefix = f'/api/recordings/{key}' + ('/rear' if rear else '')
+        if media_path == '/preview':
+            status = preview_status(path, *clip_args)
+            if status['status'] == 'ready':
+                status['url'] = f'{prefix}/preview/video?v={status["version"]}'
+            self.json(status)
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        if media_path == '/preview/video':
+            self.file(preview_file(path, query.get('v', [''])[0], *clip_args), video=True, immutable=True)
+        elif media_path == '/frame':
+            # A crop of an INSV is addressable as soon as the aligned preview exists.
+            if clip is not None:
+                path = preview_file(path, None, clip)
+            seconds = float(query.get('t', ['0'])[0])
+            version = query.get('v', [None])[0]
+            if version is not None and version != video_version(path):
+                raise ViewerDataError('原视频已更新，请重新选择录像。')
+            image = decode_frame(path, seconds)
+            headers = {'Cache-Control': 'private, max-age=86400, immutable'} if version else None
+            self.send_content_headers(200, 'image/jpeg', len(image), headers)
+            if self.command != 'HEAD':
+                self.wfile.write(image)
+        elif clip is None:
+            self.file(path, video=True)
+        else:
+            self.json({'error': '环境镜头请通过预览播放'}, 404)
 
-        def do_GET(self):
-            try:
-                route = unquote(urlsplit(self.path).path)
-                if route == '/api/recordings':
-                    self.json(catalog.scan())
-                elif match := re.fullmatch(r'/api/recordings/([0-9a-f]{20})(/playback|/details|/video|/frame|/map|/preview|/preview/video|/rear/(?:video|frame|preview|preview/video))?', route):
-                    key, media_path = match.groups()
-                    if media_path == '/playback':
-                        self.json(catalog.playback(key))
-                    elif media_path == '/details':
-                        self.json(catalog.details(key))
-                    elif media_path is None:
-                        self.json(catalog.load(key))
-                    else:
-                        self.serve_recording(key, media_path)
+    def serve_static(self, route):
+        relative = 'index.html' if route == '/' else route.lstrip('/')
+        path = (STATIC / relative).resolve()
+        if not path.is_relative_to(STATIC) or not path.is_file():
+            self.json({'error': '页面不存在'}, 404)
+        else:
+            self.file(path)
+
+    def do_GET(self):
+        try:
+            catalog = self.server.catalog
+            route = unquote(urlsplit(self.path).path)
+            if route == '/api/recordings':
+                self.json(catalog.scan())
+            elif match := re.fullmatch(r'/api/recordings/([0-9a-f]{20})(/playback|/details|/video|/frame|/map|/preview|/preview/video|/rear/(?:video|frame|preview|preview/video))?', route):
+                key, media_path = match.groups()
+                if media_path == '/playback':
+                    self.json(catalog.playback(key))
+                elif media_path == '/details':
+                    self.json(catalog.details(key))
+                elif media_path is None:
+                    self.json(catalog.load(key))
                 else:
-                    self.serve_static(route)
-            except (ViewerDataError, ValueError) as error:
-                self.json({'error': str(error)}, 400)
-            except OSError as error:
-                if not isinstance(error, (BrokenPipeError, ConnectionResetError)):
-                    self.json({'error': f'无法读取文件：{error}'}, 404)
-
-    return ViewerHandler
+                    self.serve_recording(key, media_path)
+            else:
+                self.serve_static(route)
+        except (ViewerDataError, ValueError) as error:
+            self.json({'error': str(error)}, 400)
+        except OSError as error:
+            if not isinstance(error, (BrokenPipeError, ConnectionResetError)):
+                self.json({'error': f'无法读取文件：{error}'}, 404)
 
 
 def parse_port(value: str) -> int:
@@ -233,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         catalog = RecordingCatalog(args.root)
         catalog.scan()
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(catalog))
+        server = ViewerHTTPServer((args.host, args.port), catalog)
     except (OSError, ValueError) as error:
         parser.exit(2, f'无法启动 UMI Trace：{error}\n')
     print(f'UMI Trace · http://{args.host if args.host != "0.0.0.0" else "127.0.0.1"}:{server.server_port}', flush=True)

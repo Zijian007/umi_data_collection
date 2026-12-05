@@ -23,7 +23,7 @@ def triangulate_track(node_indices, pixels, seed_poses, camera_from_imu, model,
 
 def triangulate_batch(tracks, poses, camera_from_imu, model, *, maximum_rms_px=3., minimum_parallax_deg=.5,
                       minimum_depth_m: float = 0.0, maximum_depth_m: float = 0.0,
-                      purify_front: bool = False):
+                      should_purify_front: bool = False):
     """Group by track length and return NaN for rejected landmarks."""
     result = np.full((len(tracks), 3), np.nan)
     groups = {}
@@ -39,18 +39,18 @@ def triangulate_batch(tracks, poses, camera_from_imu, model, *, maximum_rms_px=3
                                                         maximum_rms_px, minimum_parallax_deg,
                                                         minimum_depth_m=minimum_depth_m,
                                                         maximum_depth_m=maximum_depth_m,
-                                                        purify_front=purify_front)
+                                                        should_purify_front=should_purify_front)
     return result
 
 
 def _triangulate_equal_length(cameras, pixels, model, maximum_error_px, minimum_parallax_deg, *,
                               scalar_condition=False, minimum_depth_m: float = 0.0, maximum_depth_m: float = 0.0,
-                              purify_front: bool = False):
+                              should_purify_front: bool = False):
     count, length = pixels.shape[:2]
     rays = model.unproject(pixels.reshape(-1, 2)).reshape(count, length, 3)
     valid = np.isfinite(rays).all(axis=(1, 2)) & (rays[:, :, 2] > 0).all(axis=1)
     rays = np.nan_to_num(rays, nan=0., posinf=0., neginf=0.)
-    if purify_front:
+    if should_purify_front:
         # 剔除随夹爪/相机刚体平移的被夹持物特征：相机发生明显位移（>= 6 cm），但相机系视线几乎不动（< 0.35°）。
         unit_rays = rays / np.maximum(np.linalg.norm(rays, axis=2, keepdims=True), 1e-12)
         mean_ray = unit_rays.mean(axis=1)
@@ -92,16 +92,16 @@ def _triangulate_equal_length(cameras, pixels, model, maximum_error_px, minimum_
     errors = np.linalg.norm(predicted - pixels[good], axis=2)
     passed = np.isfinite(errors).all(axis=1) & (errors.max(axis=1) <= maximum_error_px)
     survivors, survivor_points = good[passed], points[passed]
-    if purify_front and length >= 5 and len(survivors):
+    if should_purify_front and length >= 5 and len(survivors):
         # 前后半段独立三角化静态一致性：抑制受推撞后发生短时滑动的物体（如移动篮筐/纸盒）。
         half = (length + 1) // 2
         sub_parallax = min(float(minimum_parallax_deg), 0.35)
         pts_a = _triangulate_equal_length(
             cameras[survivors, :half], pixels[survivors, :half], model, maximum_error_px, sub_parallax,
-            minimum_depth_m=minimum_depth_m, maximum_depth_m=maximum_depth_m, purify_front=False)
+            minimum_depth_m=minimum_depth_m, maximum_depth_m=maximum_depth_m, should_purify_front=False)
         pts_b = _triangulate_equal_length(
             cameras[survivors, length - half:], pixels[survivors, length - half:], model, maximum_error_px, sub_parallax,
-            minimum_depth_m=minimum_depth_m, maximum_depth_m=maximum_depth_m, purify_front=False)
+            minimum_depth_m=minimum_depth_m, maximum_depth_m=maximum_depth_m, should_purify_front=False)
         both_valid = np.isfinite(pts_a).all(axis=1) & np.isfinite(pts_b).all(axis=1)
         if np.any(both_valid):
             mean_depth = np.linalg.norm(

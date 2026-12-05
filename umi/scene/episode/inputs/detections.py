@@ -10,7 +10,7 @@ from umi.infra.execution import daemon_map
 from umi.infra.terminal import Console
 from umi.perception.gripper import distance as tag_distance
 from umi.perception.video.decode import ScanProgress
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store import layout
 from umi.scene.models import Episode
 from umi.reconstruction.prepare_recording import PreparedRecording
@@ -119,7 +119,7 @@ class DetectionSummary:
 
 
 
-def prepare_detection_group(inputs: TaskInputs, arms: tuple[str, ...], *, parallel: bool):
+def prepare_detection_group(inputs: EpisodeInputs, arms: tuple[str, ...], *, parallel: bool):
     """Precompute detections with one progress line for the whole group."""
     scene = inputs.episode.scene
     known = inputs.detections
@@ -148,7 +148,7 @@ def prepare_detection_group(inputs: TaskInputs, arms: tuple[str, ...], *, parall
 
 
 
-def _episode_base_tag_ids(inputs: TaskInputs) -> tuple[int, ...]:
+def _episode_base_tag_ids(inputs: EpisodeInputs) -> tuple[int, ...]:
     """Return unique bimanual base_tag IDs eligible to piggyback on the shared VideoDecode pass."""
     scene = inputs.episode.scene
     if len(inputs.recordings) <= 1 or not scene.poster_vio_base_tag_enabled:
@@ -161,14 +161,14 @@ def _episode_base_tag_ids(inputs: TaskInputs) -> tuple[int, ...]:
     if len(ids) != len(set(ids)) or not ids:
         return ()
     if scene.tag_layout is not None:
-        from umi.perception.poster import layout as tag_board
+        from umi.perception.poster import layout as poster_layout
 
-        if set(ids) & set(int(i) for i in tag_board.load(scene.tag_layout).ids):
+        if set(ids) & set(int(i) for i in poster_layout.load(scene.tag_layout).ids):
             return ()
     return tuple(sorted(ids))
 
 
-def prepare_task_detections(inputs: TaskInputs, arm: str, *, summary: DetectionSummary | None = None):
+def prepare_task_detections(inputs: EpisodeInputs, arm: str, *, summary: DetectionSummary | None = None):
     """Reuse each arm's completed detection across attempts and trimming."""
     if arm not in inputs.detections or (inputs.detections[arm] is None
                                         and inputs.episode.scene.environment_tag_detection):
@@ -195,8 +195,8 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
             cache_audit.record(stage='environment_tags', key=f'{arm}:none', path='', status='not_applicable',
                                reason='环境标签检测开关未开启或场景未配置布局')
         return
-    from umi.perception.poster import detection as environment_tags
-    from umi.perception.poster import layout as tag_board
+    from umi.perception.poster import detection as poster_detection
+    from umi.perception.poster import layout as poster_layout
     from umi.perception.video.decode import VideoDecode
 
     video, digest = episode.recordings[arm], episode.recording_refs[arm]['sha256']
@@ -228,25 +228,25 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
                            reason='本手未配置夹爪标签距离资产')
     snapshot = None
     if scene.environment_tag_detection:
-        board = tag_board.load(scene.tag_layout)
+        board = poster_layout.load(scene.tag_layout)
         directory = cache / 'environment_tags' / arm
 
         def receive(observations, report):
             nonlocal snapshot
-            snapshot = environment_tags.DetectionSnapshot(directory, board, observations, report)
+            snapshot = poster_detection.DetectionSnapshot(directory, board, observations, report)
 
-        environment_tags.cached(video, directory,
-            environment_tags.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
+        poster_detection.cached(video, directory,
+            poster_detection.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
                                    minimum_side_px=scene.parameters.poster.detection.minimum_side_px,
                                    minimum_decision_margin=0.0),
             layout=board, progress=progress, decoder=decoder, cache_audit=cache_audit, on_ready=receive,
             on_progress=scan_progress('poster'))
         if base_tag_ids:
             det_cfg = scene.parameters.poster.detection
-            environment_tags.cached(
+            poster_detection.cached(
                 video,
                 cache / 'base_tags' / arm,
-                environment_tags.DetectionSettings(
+                poster_detection.DetectionSettings(
                     border_bits=1,
                     frame_step=scene.parameters.video.frame_step,
                     full_frame_every=1,

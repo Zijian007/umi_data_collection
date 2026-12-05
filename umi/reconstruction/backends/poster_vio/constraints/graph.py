@@ -32,7 +32,7 @@ _HOLDOUT_POSE_PRIOR_ROTATION_SIGMA_RAD = float(np.deg2rad(5.0))
 _HOLDOUT_POSE_PRIOR_TRANSLATION_SIGMA_M = 0.05
 
 
-def _add_holdout_pose_priors(graph, keys, item):
+def _add_holdout_pose_priors(graph, keys, arm_input):
     """Keep tag-holdout nodes near their training-only inertial seed.
 
     A held tag time has no pixel factor by design.  Its state can therefore
@@ -40,10 +40,10 @@ def _add_holdout_pose_priors(graph, keys, item):
     was built from training observations before the holdout split, so this
     weak prior stabilizes the state without adding held pixels to the graph.
     """
-    if item.holdout_prior_nodes is None:
+    if arm_input.holdout_prior_nodes is None:
         return 0
-    nodes = np.asarray(item.holdout_prior_nodes, dtype=int)
-    poses = np.asarray(item.holdout_prior_poses, dtype=float)
+    nodes = np.asarray(arm_input.holdout_prior_nodes, dtype=int)
+    poses = np.asarray(arm_input.holdout_prior_poses, dtype=float)
     if not len(nodes):
         return 0
     noise = gtsam.noiseModel.Robust.Create(
@@ -79,64 +79,64 @@ class JointGraph:
         values.insert(board_key, board_pose)
         graph.add(board_prior)
         keys_by_arm = {}
-        arms = tuple(graph_input(item, graph_nodes[item.arm]) for item in arms)
-        for arm_index, item in enumerate(arms):
+        arms = tuple(graph_input(arm_input, graph_nodes[arm_input.arm]) for arm_input in arms)
+        for arm_index, arm_input in enumerate(arms):
             keys = VioKeySpace.arm_inertial(arm_index)
-            keys_by_arm[item.arm] = keys
-            _add_arm(graph, values, item, arm_index, keys, board_key, inertial_cache=inertial_cache)
+            keys_by_arm[arm_input.arm] = keys
+            _add_arm(graph, values, arm_input, arm_index, keys, board_key, inertial_cache=inertial_cache)
         base_tag_keys, base_records = base_tag.add_graph(
             request, arms, graph, values, keys_by_arm, natural_camera)
         return cls(graph, values, board_key, keys_by_arm, arms, base_tag_keys, base_records,
                    dict(request.clock_offsets_s))
 
 
-def build_arm_inertial(item: ArmSolveInput, keys: InertialGraphKeys) -> tuple[gtsam.NonlinearFactorGraph, gtsam.Values]:
+def build_arm_inertial(arm_input: ArmSolveInput, keys: InertialGraphKeys) -> tuple[gtsam.NonlinearFactorGraph, gtsam.Values]:
     """为冻结图节点网格构造单手惯性因子图与初始 Values，供跨剔除轮复用。"""
-    positions = item.seed_poses[:, :3, 3]
-    velocities = (np.gradient(positions, item.times_s, axis=0)
-                  if item.seed_velocities is None else item.seed_velocities)
+    positions = arm_input.seed_poses[:, :3, 3]
+    velocities = (np.gradient(positions, arm_input.times_s, axis=0)
+                  if arm_input.seed_velocities is None else arm_input.seed_velocities)
     return build_inertial_graph(
-        item.times_s, item.imu, Rotation.from_matrix(item.seed_poses[:, :3, :3]), positions,
-        velocities, item.fusion_parameters, pose_key_fn=keys.pose,
+        arm_input.times_s, arm_input.imu, Rotation.from_matrix(arm_input.seed_poses[:, :3, :3]), positions,
+        velocities, arm_input.fusion_parameters, pose_key_fn=keys.pose,
         velocity_key_fn=keys.velocity, bias_key_fn=keys.bias,
-        gravity_m_s2=item.gravity_m_s2, initial_acc_bias=item.initial_acc_bias,
-        initial_gyro_bias=item.initial_gyro_bias)
+        gravity_m_s2=arm_input.gravity_m_s2, initial_acc_bias=arm_input.initial_acc_bias,
+        initial_gyro_bias=arm_input.initial_gyro_bias)
 
 
-def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board_key,
+def _add_arm(graph, values, arm_input, arm_index: int, keys: InertialGraphKeys, board_key,
              *, inertial_cache: dict[str, tuple] | None = None) -> None:
-    if inertial_cache is not None and item.arm in inertial_cache:
-        arm_graph, arm_values = inertial_cache[item.arm]
+    if inertial_cache is not None and arm_input.arm in inertial_cache:
+        arm_graph, arm_values = inertial_cache[arm_input.arm]
     else:
-        arm_graph, arm_values = build_arm_inertial(item, keys)
+        arm_graph, arm_values = build_arm_inertial(arm_input, keys)
     graph.push_back(arm_graph)
     values.insert(arm_values)
     # Quiet IMU measurements also occur during constant-velocity motion.
     # VIO has no independently confirmed stationary intervals yet.
     # VIO's first version fixes measured extrinsics for both pixel factor types.
     native = factors.native_factors()
-    poster = item.parameters.poster
+    poster = arm_input.parameters.poster
     fixed_parameters = replace(
         poster, rear_rotation_refinement=replace(poster.rear_rotation_refinement, enabled=False))
     factors.add_tag_factors(
         graph, pose_key=keys.pose, board_key=board_key, rear_key=None,
-        base_ext=item.T_cam_imu, model=item.camera_model, points=item.board_points_m,
-        pixels=item.pixels, tag_indices=item.tag_indices, parameters=fixed_parameters, native=native)
-    barrier_points = (item.board_points_m if item.depth_barrier_points_m is None
-                      else item.depth_barrier_points_m)
-    barrier_indices = (item.tag_indices if item.depth_barrier_indices is None
-                       else item.depth_barrier_indices)
+        base_ext=arm_input.T_cam_imu, model=arm_input.camera_model, points=arm_input.board_points_m,
+        pixels=arm_input.pixels, tag_indices=arm_input.tag_indices, parameters=fixed_parameters, native=native)
+    barrier_points = (arm_input.board_points_m if arm_input.depth_barrier_points_m is None
+                      else arm_input.depth_barrier_points_m)
+    barrier_indices = (arm_input.tag_indices if arm_input.depth_barrier_indices is None
+                       else arm_input.depth_barrier_indices)
     if len(barrier_points):
         factors.add_tag_depth_barrier_factors(
-            graph, pose_key=keys.pose, board_key=board_key, base_ext=item.T_cam_imu,
+            graph, pose_key=keys.pose, board_key=board_key, base_ext=arm_input.T_cam_imu,
             points=barrier_points, tag_indices=barrier_indices, native=native)
-    _add_holdout_pose_priors(graph, keys, item)
-    frontend_cfg = item.parameters.poster_vio.frontend
+    _add_holdout_pose_priors(graph, keys, arm_input)
+    frontend_cfg = arm_input.parameters.poster_vio.frontend
     for camera_name in ('rear', 'front'):
-        tracks = tuple(track for track in item.natural_tracks if track.get('camera', 'rear') == camera_name)
+        tracks = tuple(track for track in arm_input.natural_tracks if track.get('camera', 'rear') == camera_name)
         if not tracks:
             continue
-        camera = natural_camera(item, camera_name)
+        camera = natural_camera(arm_input, camera_name)
         if camera_name == 'front':
             cauchy_scale = float(frontend_cfg.front_cauchy_scale)
             factors.add_natural_track_factors(
@@ -207,26 +207,26 @@ def board_pose_prior(board_seed: np.ndarray, gravity: np.ndarray, refine_tilt: b
     return gtsam.PriorFactorPose3(_BOARD_KEY, pose, gtsam.noiseModel.Gaussian.Covariance(covariance))
 
 
-def graph_indices(item):
+def graph_indices(arm_input):
     # Freeze this set BEFORE culling so an X/V/B key keeps its physical time
     # through every warm-started solve, even when observations are removed.
-    nodes = [select_keyframes(item.times_s, item.seed_poses, item.parameters),
-             item.tag_indices, item.base_tag_indices]
-    nodes += [np.asarray(track['node_indices']) for track in item.natural_tracks]
+    nodes = [select_keyframes(arm_input.times_s, arm_input.seed_poses, arm_input.parameters),
+             arm_input.tag_indices, arm_input.base_tag_indices]
+    nodes += [np.asarray(track['node_indices']) for track in arm_input.natural_tracks]
     return np.unique(np.concatenate(nodes)).astype(int)
 
 
-def graph_input(item, indices):
-    holdout_nodes = (None if item.holdout_prior_nodes is None else
-                     np.searchsorted(indices, item.holdout_prior_nodes))
-    barrier_indices = (None if item.depth_barrier_indices is None else
-                       np.searchsorted(indices, item.depth_barrier_indices))
-    return replace(item, times_s=item.times_s[indices], seed_poses=item.seed_poses[indices],
-        seed_velocities=None if item.seed_velocities is None else item.seed_velocities[indices],
-        tag_indices=np.searchsorted(indices, item.tag_indices),
-        base_tag_indices=np.searchsorted(indices, item.base_tag_indices),
+def graph_input(arm_input, indices):
+    holdout_nodes = (None if arm_input.holdout_prior_nodes is None else
+                     np.searchsorted(indices, arm_input.holdout_prior_nodes))
+    barrier_indices = (None if arm_input.depth_barrier_indices is None else
+                       np.searchsorted(indices, arm_input.depth_barrier_indices))
+    return replace(arm_input, times_s=arm_input.times_s[indices], seed_poses=arm_input.seed_poses[indices],
+        seed_velocities=None if arm_input.seed_velocities is None else arm_input.seed_velocities[indices],
+        tag_indices=np.searchsorted(indices, arm_input.tag_indices),
+        base_tag_indices=np.searchsorted(indices, arm_input.base_tag_indices),
         holdout_prior_nodes=holdout_nodes,
         depth_barrier_indices=barrier_indices,
-        observation=replace(item.observation, natural_tracks=tuple(
+        observation=replace(arm_input.observation, natural_tracks=tuple(
             dict(track, node_indices=np.searchsorted(indices, track['node_indices']))
-            for track in item.natural_tracks)))
+            for track in arm_input.natural_tracks)))

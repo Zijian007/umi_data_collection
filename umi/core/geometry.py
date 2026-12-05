@@ -168,3 +168,19 @@ def poster_plane_frame_transform(
         if origin.ndim != 1 or origin.shape != (3,) or not np.isfinite(origin).all():
             raise ValueError('原点坐标无效，无法构建海报平面坐标系')
     return transform(rotation, -rotation @ origin)
+
+
+def rotation_log(rotation: np.ndarray) -> np.ndarray:
+    """Right-local SO(3) rotation vector (log map) matching GTSAM Rot3.Logmap."""
+    return Rotation.from_matrix(rotation).as_rotvec()
+
+
+def right_jacobian_inverse(rotvec: np.ndarray) -> np.ndarray:
+    """Inverse right Jacobian Jr^{-1}(rotvec) on SO(3)."""
+    angle = np.linalg.norm(rotvec)
+    cross = skew(rotvec)
+    linear = np.eye(3) + 0.5 * cross
+    if angle < 1e-6:
+        return linear
+    coefficient = 1.0 / angle ** 2 - (1 + np.cos(angle)) / (2 * angle * np.sin(angle))
+    return linear + coefficient * cross @ cross

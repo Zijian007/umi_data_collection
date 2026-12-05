@@ -10,7 +10,6 @@ import functools
 import hashlib
 import json
 import os
-import threading
 from pathlib import Path
 
 from umi.infra.paths import PROJECT_ROOT
@@ -26,8 +25,16 @@ def canonical_hash(value: object) -> str:
 # 原片、地图和镜头视频在一次运行中会被多个阶段核对。大文件按文件系统身份
 # 记忆摘要，避免重复整读；小文件始终重读，保留对配置/标定改动的即时检测。
 LARGE_FILE_BYTES = 16 * 1024 * 1024
-_large_file_hashes: dict[tuple, str] = {}
-_large_file_lock = threading.Lock()
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_large_file_hash(path_str: str, key: tuple[int, int, int, int, int]) -> str:
+    with open(path_str, 'rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def clear_file_hash_cache() -> None:
+    _cached_large_file_hash.cache_clear()
 
 
 def file_hash(path: Path) -> str:
@@ -36,13 +43,7 @@ def file_hash(path: Path) -> str:
         if stat.st_size < LARGE_FILE_BYTES:
             return hashlib.file_digest(source, 'sha256').hexdigest()
         key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        with _large_file_lock:
-            cached = _large_file_hashes.get(key)
-        if cached is None:
-            cached = hashlib.file_digest(source, 'sha256').hexdigest()
-            with _large_file_lock:
-                _large_file_hashes[key] = cached
-        return cached
+    return _cached_large_file_hash(str(path), key)
 
 
 def artifact_hashes(directory: Path, roots: tuple[str, ...]) -> dict:

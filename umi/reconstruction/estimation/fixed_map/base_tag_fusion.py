@@ -24,7 +24,7 @@ from umi.config.parameter_models import (
 )
 from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import resample_pose_series, validate_transform
-from umi.infra.execution import daemon_map
+from umi.infra.execution import available_cpu_count, daemon_map
 from umi.perception.poster import detection
 from umi.perception.poster.geometry import camera_model
 from umi.perception.poster.quality import cull_threshold
@@ -144,7 +144,7 @@ def detect_scene_base_tags(
     if len(arms) <= 1 or not owners_by_tag_id:
         return owners_by_tag_id, {}
 
-    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    available = available_cpu_count()
     workers = max(1, min(12, available // max(1, 2 * len(arms))))
     det_cfg = parameters.poster.detection
     bt_settings = detection.DetectionSettings(

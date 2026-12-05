@@ -55,9 +55,9 @@ from umi.reconstruction.estimation.fusion.alignment import (
 )
 from umi.reconstruction.estimation.fusion.models import MapAnchor, MapPlacements
 from umi.reconstruction.estimation.inertial import camera_gyro_rotations
-from umi.scene.task import publish as trajectory_writers
-from umi.scene.task.publish import ArmTrajectory
-from umi.store.task_results import task_poster_frame
+from umi.scene.episode import publish as trajectory_writers
+from umi.scene.episode.publish import ArmTrajectory
+from umi.store.coordinates import task_poster_frame
 
 # Fixed-observation numerical regression against the pre-configuration solver.
 #

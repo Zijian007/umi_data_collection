@@ -156,14 +156,14 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
     gap_sources: dict[str, str] = {}
     parameters = load_reconstruction(gap_sources=gap_sources)
     tag_layout = None
-    environment_tags_enabled = False
+    poster_detection_enabled = False
     if 'tags' in scene_document:
-        parameters, tag_layout, environment_tags_enabled = _read_tags(scene_document['tags'], base, parameters)
+        parameters, tag_layout, poster_detection_enabled = _read_tags(scene_document['tags'], base, parameters)
     parameters = apply_overrides(parameters, overrides, gap_sources=gap_sources)
     if parameters.scene_map.poster.tag_fusion_enabled or parameters.scene_map.poster.tag_mapping_enabled:
         if tag_layout is None:
             raise ValueError('启用环境标签需要 collection.yaml 的 scene.tags.layout')
-        if not environment_tags_enabled:
+        if not poster_detection_enabled:
             raise ValueError('启用环境标签建图或融合前必须开启 scene.tags.enabled')
     parameter_sources = tuple(map(str, reconstruction.DEFAULT_PATHS))
     if overrides is not None:
@@ -171,7 +171,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
     scene = Scene(path, scene_document['name'], scene_document['mode'], scene_document['reference_arm'],
                   recordings={}, rear_calibrations={}, parameters=parameters,
                   tag_layout=tag_layout, overrides=overrides, parameter_sources=parameter_sources,
-                  environment_tags_enabled=environment_tags_enabled,
+                  poster_detection_enabled=poster_detection_enabled,
                   position_support_gap_sources=gap_sources)
     scene = apply_backend_options(scene, collection['reconstruction'], source=f'{path}:backend')
     if overrides is not None and overrides.backend is not None:
@@ -180,7 +180,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
 
             default_layout = ENVIRONMENT_POSTER_LAYOUT.expanduser().resolve()
             load_poster_layout(default_layout)
-            scene = replace(scene, tag_layout=default_layout, environment_tags_enabled=True)
+            scene = replace(scene, tag_layout=default_layout, poster_detection_enabled=True)
         scene = apply_backend_options(scene, {'backend': overrides.backend}, source='--backend')
     return scene
 

@@ -19,6 +19,7 @@ from umi.export import DEFAULT_LEROBOT_VERSION, DEFAULT_POSE_TARGET, LEROBOT_VER
 from umi.export.episode import ARMS, discover_results, load_episode
 from umi.export.frames import POSE_FRAME
 from umi.export.video import prepare_v21_episode
+from umi.infra.execution import available_cpu_count
 
 CAMERAS = dict(left='observation.images.hand_left_color', right='observation.images.hand_right_color')
 STATE_KEY = 'state.pose'
@@ -33,12 +34,6 @@ class ExportResult:
     episodes: int
     frames: int
     skipped: tuple[Path, ...]
-
-
-def _available_cpu_count() -> int:
-    if hasattr(os, 'sched_getaffinity'):
-        return max(1, len(os.sched_getaffinity(0)))
-    return max(1, os.cpu_count() or 4)
 
 
 def _episode_label(publication: Path) -> str:
@@ -206,7 +201,7 @@ def _prepare_v21_episodes(
     workers: int | None,
     output: Path,
 ) -> list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]]:
-    cpus = _available_cpu_count()
+    cpus = available_cpu_count(default=4)
     worker_count = min(len(sources), workers if workers is not None else max(1, min(16, cpus // 2)))
     encoder_threads = 2 if worker_count > 1 else min(4, cpus)
     total = len(sources)

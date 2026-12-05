@@ -38,7 +38,7 @@ from umi.reconstruction.backends.poster_vio.prepare import (
 from umi.reconstruction.estimation.constraint_quality import longest_gap, maximum_support_gap
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.store.task_results import task_poster_frame
+from umi.store.coordinates import task_poster_frame
 
 
 def execute_task(inputs: VioTaskInput, *, fallback=None, jobs=None) -> BackendResult:
@@ -50,7 +50,13 @@ def execute_task(inputs: VioTaskInput, *, fallback=None, jobs=None) -> BackendRe
     try:
         return _solve_task(inputs, request, arms, board_seed, fallback=fallback)
     except PosterVioQualityError as error:
-        bridged = augment_front_bridge(inputs, request, arms, initial_error=str(error))
+        bridged = augment_front_bridge(
+            inputs,
+            request,
+            arms,
+            initial_error=str(error),
+            rejection_quality=error.rejection_quality,
+        )
         if bridged is not None:
             request, arms = bridged
             try:
@@ -75,18 +81,18 @@ def replay_task(inputs: VioTaskInput, *, request: PosterVioRequest, arms: tuple[
 def _replay_arms(problem: PosterVioProblem, arms: tuple[ArmSolveInput, ...]) -> tuple[ArmSolveInput, ...]:
     """Join separately supplied frozen observations and numeric states at the replay boundary."""
     validate_problem(problem)
-    if tuple(item.arm for item in arms) != problem.arms:
+    if tuple(arm_input.arm for arm_input in arms) != problem.arms:
         raise ValueError('poster_vio 数值输入顺序必须与 request.arms 一致')
     observations = {observation.arm: observation for observation in problem.observations}
     aligned = []
-    for item in arms:
-        observation = observations[item.arm]
-        if item.observation is not observation:
-            if not np.array_equal(item.pixels, observation.tag_corners_px):
+    for arm_input in arms:
+        observation = observations[arm_input.arm]
+        if arm_input.observation is not observation:
+            if not np.array_equal(arm_input.pixels, observation.tag_corners_px):
                 raise ValueError('poster_vio 冻结请求与数值标签观测不一致')
-            observation = replace(observation, natural_tracks=item.natural_tracks or observation.natural_tracks)
-            item = replace(item, observation=observation)
-        aligned.append(item)
+            observation = replace(observation, natural_tracks=arm_input.natural_tracks or observation.natural_tracks)
+            arm_input = replace(arm_input, observation=observation)
+        aligned.append(arm_input)
     return base_tag.expand_nodes(problem, aligned)
 
 
@@ -94,7 +100,7 @@ def _solve_task(inputs: VioTaskInput, request, arms, board_seed, *, fallback) ->
     """校验冻结请求，求解并交付已验收的轨迹。"""
     request.validate_assets()
     if (set(request.arms) != set(inputs.arms) or set(inputs.recordings) != set(request.arms)
-            or tuple(item.arm for item in arms) != request.arms):
+            or tuple(arm_input.arm for arm_input in arms) != request.arms):
         raise ValueError('poster_vio 数值输入必须覆盖任务的全部预期使用手')
     board = _validate_frozen_request(inputs, request, arms)
 
@@ -130,23 +136,24 @@ def _solve_task(inputs: VioTaskInput, request, arms, board_seed, *, fallback) ->
 
 def _validated_solution(inputs, request, problem, arms, board_seed, quality_path, *, sheet_size_m):
     solved = _run_solver(inputs, problem, arms, board_seed)
-    write_json(quality_path, dict(
+    quality_record = dict(
         quality=asdict(solved.quality), arms=solved.arm_evidence,
-        scene_map_priors_used=False, actual_error='not_measured'))
+        scene_map_priors_used=False, actual_error='not_measured')
+    write_json(quality_path, quality_record)
     if solved.quality.status != 'solved':
         detail = _quality_rejection_detail(solved)
-        raise PosterVioQualityError(f'poster_vio 联合图质量拒绝：{detail}')
+        raise PosterVioQualityError(f'poster_vio 联合图质量拒绝：{detail}', rejection_quality=quality_record)
     gravity_board = np.mean(
-        [np.asarray(solved.arm_evidence[item.arm]['gravity_output_m_s2'], dtype=float) for item in arms],
+        [np.asarray(solved.arm_evidence[arm_input.arm]['gravity_output_m_s2'], dtype=float) for arm_input in arms],
         axis=0,
     )
     T_output_board = poster_plane_frame_transform(sheet_size_m, gravity_in_board=gravity_board)
     cross_support = _cross_position_support(arms, solved.arm_evidence)
-    results = {item.arm: _arm_trajectory(inputs, item, solved, request, T_output_board,
-                                        cross_support[item.arm]) for item in arms}
+    results = {arm_input.arm: _arm_trajectory(inputs, arm_input, solved, request, T_output_board,
+                                        cross_support[arm_input.arm]) for arm_input in arms}
     write_json(quality_path, dict(
         quality=asdict(solved.quality),
-        arms={item.arm: results[item.arm].evidence['poster_vio'] for item in arms},
+        arms={arm_input.arm: results[arm_input.arm].evidence['poster_vio'] for arm_input in arms},
         scene_map_priors_used=False, actual_error='not_measured'))
     return solved, results, T_output_board
 
@@ -158,28 +165,28 @@ def _validate_frozen_request(inputs: VioTaskInput, request, arms):
         raise ValueError('poster_vio 冻结请求的海报布局身份不匹配')
     expected_specs = assets.specifications(inputs, request.arms)
     expected_offsets = assets.clock_offsets(inputs, request.arms) if request.base_tag_specs else {}
-    for item in arms:
-        observation = item.observation
-        recording = inputs.recordings[item.arm]
-        if (request.camera_assets[item.arm].get('asset_hashes') != recording.camera.asset_hashes
-                or not np.array_equal(item.imu, recording.imu)):
+    for arm_input in arms:
+        observation = arm_input.observation
+        recording = inputs.recordings[arm_input.arm]
+        if (request.camera_assets[arm_input.arm].get('asset_hashes') != recording.camera.asset_hashes
+                or not np.array_equal(arm_input.imu, recording.imu)):
             raise ValueError('poster_vio 冻结请求的相机或 IMU 与任务输入不一致')
         try:
             points = np.array([board.corners_m[int(tag)] for tag in observation.tag_ids])
         except KeyError as error:
             raise ValueError('poster_vio 标签 ID 不在冻结布局中') from error
-        if not np.array_equal(item.board_points_m, points):
+        if not np.array_equal(arm_input.board_points_m, points):
             raise ValueError('poster_vio 数值角点与冻结布局或 ID 不一致')
         used_cameras = {track.get('camera', 'rear') for track in observation.natural_tracks}
         if len(observation.base_tag_times_s):
             used_cameras.add('front')
-        if request.base_tag_specs.get(item.arm) != expected_specs.get(item.arm):
+        if request.base_tag_specs.get(arm_input.arm) != expected_specs.get(arm_input.arm):
             raise ValueError('poster_vio base tag 配置与冻结任务资产不一致')
-        if expected_offsets and not np.isclose(request.clock_offsets_s.get(item.arm, np.nan),
-                                               expected_offsets[item.arm], rtol=0, atol=1e-9):
+        if expected_offsets and not np.isclose(request.clock_offsets_s.get(arm_input.arm, np.nan),
+                                               expected_offsets[arm_input.arm], rtol=0, atol=1e-9):
             raise ValueError('poster_vio base tag 时钟与冻结任务同步不一致')
         for lens in used_cameras:
-            calibration = natural_camera(item, lens)
+            calibration = natural_camera(arm_input, lens)
             measured = recording.camera.measurements[lens]
             expected_model = camera_model(measured)
             if (not np.allclose(calibration.T_cam_imu, np.linalg.inv(imu_from_camera(measured)), rtol=0, atol=1e-10)
@@ -299,11 +306,11 @@ def _quality_rejection_detail(solved) -> str:
 def _cross_position_support(arms, evidence, *, max_partner_dt_s: float = .5):
     """Transfer position support from directly anchored partner exposures in native IMU clocks."""
     direct = {}
-    cross = {item.arm: [] for item in arms}
-    thresholds = {item.arm: item.parameters.poster.acceptance.maximum_reprojection_rms_px
-                  for item in arms}
-    maximum_gaps = {item.arm: item.parameters.poster_vio.maximum_position_support_gap_s
-                    for item in arms}
+    cross = {arm_input.arm: [] for arm_input in arms}
+    thresholds = {arm_input.arm: arm_input.parameters.poster.acceptance.maximum_reprojection_rms_px
+                  for arm_input in arms}
+    maximum_gaps = {arm_input.arm: arm_input.parameters.poster_vio.maximum_position_support_gap_s
+                    for arm_input in arms}
     for arm, record in evidence.items():
         poster_times = [frame['video_time_s'] for frame in record['position_support']['frames']
                         if frame['position_supported']]
@@ -338,17 +345,17 @@ def _cross_position_support(arms, evidence, *, max_partner_dt_s: float = .5):
     return {arm: np.unique(times) for arm, times in cross.items()}
 
 
-def _arm_trajectory(inputs: VioTaskInput, item, solved, request, T_output_board: np.ndarray,
+def _arm_trajectory(inputs: VioTaskInput, arm_input, solved, request, T_output_board: np.ndarray,
                     cross_support_imu_times: np.ndarray) -> FusedTrajectory:
     """一只手：取工作镜头曝光时刻的优化状态，验收位置支持并整理证据。"""
-    arm = item.arm
+    arm = arm_input.arm
     recording = inputs.recordings[arm]
     output_imu_times = video_to_imu_seconds(recording.video_times_s,
         recording.camera.measurements['front']['cam_time_offset_ns'])
     # Output rows are actual optimized states, never a linear fill across keyframes.
-    indices = np.searchsorted(item.times_s, np.round(output_imu_times, 9))
-    if (np.any(indices >= len(item.times_s))
-            or not np.allclose(item.times_s[indices], output_imu_times, rtol=0, atol=1e-9)):
+    indices = np.searchsorted(arm_input.times_s, np.round(output_imu_times, 9))
+    if (np.any(indices >= len(arm_input.times_s))
+            or not np.allclose(arm_input.times_s[indices], output_imu_times, rtol=0, atol=1e-9)):
         raise PosterVioQualityError(f'{arm} poster_vio 缺少工作镜头曝光时刻的优化状态')
     arm_evidence = solved.arm_evidence[arm]
     front_offset = float(recording.camera.measurements['front']['cam_time_offset_ns']) * 1e-9

@@ -131,8 +131,6 @@ def _calibration_summary(doc: dict, *, output: Path | None = None) -> dict:
     intrinsics = (measurements.get(Step.INTRINSICS) or {}).get('data') or {}
     a_px = (intrinsics.get('solver') or {}).get('mean_reprojection_px')
     if a_px is None:
-        a_px = intrinsics.get('mean_reprojection_px')
-    if a_px is None:
         a_px = (((intrinsics.get('image_validation') or {}).get('heldout_pixels') or {}).get('rms'))
     if a_px is None:
         a_px = (((intrinsics.get('factory') or {}).get('validation') or {}).get('heldout_pixels') or {}).get('rms')
@@ -140,8 +138,6 @@ def _calibration_summary(doc: dict, *, output: Path | None = None) -> dict:
         summary['a_reproj_px'] = round(float(a_px), 3)
     cam_imu = (measurements.get(Step.CAMERA_IMU) or {}).get('data') or {}
     b_px = (cam_imu.get('solver') or {}).get('mean_reprojection_px')
-    if b_px is None:
-        b_px = cam_imu.get('mean_reprojection_px')
     if isinstance(b_px, (int, float)):
         summary['b_reproj_px'] = round(float(b_px), 3)
     toff_ns = cam_imu.get('cam_time_offset_ns')
@@ -156,8 +152,6 @@ def _calibration_summary(doc: dict, *, output: Path | None = None) -> dict:
         summary['toff_ms'] = round(float(toff_ns) / 1e6, 3)
     trajectory = (measurements.get(Step.TRAJECTORY) or {}).get('data') or {}
     c_ate = trajectory.get('ate_se3_rmse_mm')
-    if c_ate is None:
-        c_ate = trajectory.get('ate_rmse_mm')
     if isinstance(c_ate, (int, float)):
         summary['c_ate_mm'] = round(float(c_ate), 2)
     ext_src = None

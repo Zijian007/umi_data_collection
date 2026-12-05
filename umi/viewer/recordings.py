@@ -373,7 +373,7 @@ class RecordingCatalog:
 
         return rear_source(directory, self.contains, contains_raw=contains_raw)
 
-    def map_data(self, key: str) -> dict:
+    def load_map_points(self, key: str) -> dict:
         from umi.viewer import maps
         directory = self._media_directory(key)
         return maps.load(directory, self.summary(directory))

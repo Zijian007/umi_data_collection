@@ -45,7 +45,7 @@ from umi.reconstruction.prepare_recording import lock_measured_rear_rotation
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.estimation.fixed_map.poster import FixedMapPosterInputs
 from umi.reconstruction.local_orb import reconstruct as local_orb
-from umi.store.task_results import task_poster_frame
+from umi.store.coordinates import task_poster_frame
 
 if TYPE_CHECKING:
     from umi.infra.terminal import Console
@@ -120,6 +120,7 @@ def execute_task(
 ) -> BackendResult:
     """运行固定场景地图后端的完整任务求解（与 poster_vio / poster_independent 对称入口）。"""
     coordinate_record = dict(
+        scope='shared_scene',
         name=inputs.scene_name,
         session=inputs.session_name,
         version=map_manifest['version'],
@@ -474,7 +475,7 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
             raise ValueError('场景地图后端缺少已准备的海报观测')
         board = poster_detection.layout
         if diagnostic_dir is not None:
-            write_json(diagnostic_dir / 'environment_tags.json', poster_detection.report)
+            write_json(diagnostic_dir / 'poster_detection.json', poster_detection.report)
         if 'rear' not in camera.measurements:
             if inputs.options.poster.tag_fusion_enabled:
                 raise poster.PosterGeometryError('环境海报融合需要 rear 标定')

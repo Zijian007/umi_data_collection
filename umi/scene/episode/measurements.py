@@ -68,7 +68,7 @@ def measure(episode: Episode, arm: str, recording: PreparedRecording, video_offs
             recovery_batch_size=gripper_tags.recovery_batch_size,
             detection_times_s=recording.full_video_times_s,
         )
-        distance_result = gripper_distance.process(
+        distance_result = gripper_distance.measure_tag_distances(
             request,
             layout.metadata(episode.root, 'cache'),
             strict=False,

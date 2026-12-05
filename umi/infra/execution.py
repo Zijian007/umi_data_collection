@@ -30,6 +30,13 @@ class OperationCancelled(RuntimeError):
     """后台子进程因主流程中止而被主动取消。"""
 
 
+def available_cpu_count(default: int = 1) -> int:
+    """Return usable CPU count respecting OS scheduling affinity."""
+    if hasattr(os, 'sched_getaffinity'):
+        return max(1, len(os.sched_getaffinity(0)))
+    return max(1, os.cpu_count() or default)
+
+
 _CANCEL_STATE = threading.local()
 
 

@@ -45,9 +45,9 @@ class VioKeySpace:
         # stay banded instead of inducing a dense fill-in clique across the second arm.
         offsets = clock_offsets or {}
         timeline = [
-            (float(item.times_s[index]) + float(offsets.get(item.arm, 0.0)), arm_order, index, item.arm)
-            for arm_order, item in enumerate(arms)
-            for index in range(len(item.times_s))
+            (float(arm_input.times_s[index]) + float(offsets.get(arm_input.arm, 0.0)), arm_order, index, arm_input.arm)
+            for arm_order, arm_input in enumerate(arms)
+            for index in range(len(arm_input.times_s))
         ]
         timeline.sort()
         for _, _, index, arm in timeline:

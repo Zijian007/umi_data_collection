@@ -459,10 +459,10 @@ def apply_scene_map_poster_policy(scene):
     enabled = scene.scene_map_poster_constraint_enabled
     detection = scene.scene_map_tag_detection_enabled
     if detection is None:
-        detection = scene.environment_tags_enabled
-    if enabled == scene.parameters.scene_map.poster.tag_fusion_enabled and detection == scene.environment_tags_enabled:
+        detection = scene.poster_detection_enabled
+    if enabled == scene.parameters.scene_map.poster.tag_fusion_enabled and detection == scene.poster_detection_enabled:
         return scene
-    return replace(scene, environment_tags_enabled=detection,
+    return replace(scene, poster_detection_enabled=detection,
                    parameters=scene.parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': enabled}))
 
 
@@ -485,8 +485,8 @@ def apply_task_backend(scene, disabled_poster_switches=()):
     for field in disabled_poster_switches:
         raise ValueError(f'{mode} 与 poster.{field}: false 冲突；省略开关即可')
     # Auto needs poster capabilities only after a map candidate without its own poster constraint.
-    map_detection = scene.environment_tags_enabled if mode == 'auto' and map_constraint is False else None
-    return replace(scene, environment_tags_enabled=True,
+    map_detection = scene.poster_detection_enabled if mode == 'auto' and map_constraint is False else None
+    return replace(scene, poster_detection_enabled=True,
                    scene_map_tag_detection_enabled=map_detection,
                    mode='shared_front' if mode in ('poster_independent', 'poster_vio') else scene.mode,
                    parameters=scene.parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': True}))

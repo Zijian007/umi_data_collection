@@ -37,7 +37,7 @@ from umi.infra.execution import ProcessingError
 from umi.infra.files import write_json
 from umi.perception.orb import settings as orb_settings
 from umi.perception.orb import slam as visual_slam
-from umi.perception.poster import layout as tag_board
+from umi.perception.poster import layout as poster_layout
 from umi.perception.video import lens as make_lens_video
 from umi.perception.video.lens import LensVideo, prepare_lens_settings, prepare_lens_videos, prepare_mask
 from umi.perception.video.recording import RecordingData
@@ -47,7 +47,7 @@ from umi.reconstruction.local_orb import attempts as reconstruction
 from umi.reconstruction.local_orb import attempts as runtime
 from umi.reconstruction.local_orb import fusion_runner
 from umi.scene.models import Scene
-from umi.scene.task.inputs import prepare as camera_assets
+from umi.scene.episode.inputs import prepare as camera_assets
 
 
 class ReconstructionTests(unittest.TestCase):
@@ -846,7 +846,7 @@ class RearFallbackTests(unittest.TestCase):
             {},
             load_reconstruction(None),
             {'camera': dict(calibration='front-version')},
-            tag_layout=tag_board.DEFAULT_LAYOUT,
+            tag_layout=poster_layout.DEFAULT_LAYOUT,
         )
         with patch.object(registry, 'read_insv_serial', return_value='camera'), \
              patch.object(registry, 'get', return_value=record), \

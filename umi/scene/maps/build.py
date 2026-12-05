@@ -22,7 +22,7 @@ from umi.reconstruction import orb_mapping as mapping
 from umi.store import retention
 from umi.scene.errors import MapBuildQualityError
 from umi.devices import camera_selection
-from umi.scene.task.inputs import prepare as recordings
+from umi.scene.episode.inputs import prepare as recordings
 from umi.scene.maps import versions as repository
 from umi.store.cache import CacheAudit, StageCache
 from umi.scene.models import BuildSceneResult
@@ -57,13 +57,13 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
     if not scene.parameters.scene_map.poster.tag_mapping_enabled:
         return scene, {}
 
-    from umi.perception.poster import detection as environment_tags
-    from umi.perception.poster import layout as tag_board
+    from umi.perception.poster import detection as poster_detection
+    from umi.perception.poster import layout as poster_layout
 
     frozen_layout = map_dir / 'devices/environment_poster.json'
     frozen_layout.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(scene.tag_layout, frozen_layout)
-    board = tag_board.load(frozen_layout)
+    board = poster_layout.load(frozen_layout)
     expected_hash = input_identity['definition']['environment_poster']['layout']['asset_hash']
     if board.asset_hash != expected_hash:
         raise ValueError('海报布局在建图预检后发生变化，请重新运行')
@@ -77,9 +77,9 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
             continue
         recording_hash = input_identity['recordings'][arm]['sha256']
         detection_dir = scene.map_root / 'cache/environment_tags' / recording_hash
-        environment_tags.cached(
+        poster_detection.cached(
             scene.recordings[arm], detection_dir,
-            environment_tags.DetectionSettings(
+            poster_detection.DetectionSettings(
                 border_bits=board.border_bits,
                 ids=board.ids,
                 dictionary=board.dictionary,
@@ -93,7 +93,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
         snapshot.mkdir(parents=True, exist_ok=True)
         for asset_name in ('observations.npz', 'detection.json', 'report.json'):
             shutil.copyfile(detection_dir / asset_name, snapshot / asset_name)
-        detections = environment_tags.load_observations(snapshot / 'observations.npz')
+        detections = poster_detection.load_observations(snapshot / 'observations.npz')
         poster_data[arm] = (board, detections)
     return frozen_scene, poster_data
 

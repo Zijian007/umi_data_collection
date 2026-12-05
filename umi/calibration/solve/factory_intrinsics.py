@@ -6,7 +6,7 @@ from dataclasses import asdict
 
 import numpy as np
 
-from umi.calibration.models import IntrinsicsResult, Kb4
+from umi.calibration.models import IntrinsicsResult
 from umi.calibration.solve import board_pnp
 from umi.calibration.validation import factory_comparison as diagnostics
 from umi.core.frame import CROP
@@ -59,7 +59,7 @@ def generate(source, lens, execution, imu, parameters, *, native=None):
     write_json(path, initial_calibration(fit['kb4'], imu))
     evidence['b_intrinsics_sha256'] = optical_hash(assets.read_basalt(path))
     write_json(directory/'intrinsics.json', evidence)
-    return IntrinsicsResult(path, Kb4(**fit['kb4']), {}, {}), evidence
+    return IntrinsicsResult(path, Kb4Model(**fit['kb4']), {}, {}), evidence
 
 
 def validate_images(found, kb4, grid, parameters):
@@ -68,7 +68,7 @@ def validate_images(found, kb4, grid, parameters):
                 if eligible else [])
     observations = {k: found['dets'][k] for k in selected}
     report, _, _ = diagnostics.board_comparison(observations,
-        {'selected_kb4': Kb4Model(*kb4)}, board_pnp.grid_points_3d(grid), CROP)
+        {'selected_kb4': kb4}, board_pnp.grid_points_3d(grid), CROP)
     pixels = report['models']['selected_kb4']['heldout_pixels']
     return dict(method='heldout_tags_fixed_intrinsics', common_frames=report['common_frames'],
                 heldout_pixels=pixels, sampled_frames=report['sampled_frames'],

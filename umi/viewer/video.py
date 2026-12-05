@@ -24,33 +24,71 @@ from umi.store.task_results import SCENE_RESULT_VERSION
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import is_published_arm
 
-_jobs = {}
-_jobs_lock = threading.Lock()
+class PreviewService:
+    """Owns the preview encoder pool, decoder concurrency budget and pending jobs."""
+
+    def __init__(self) -> None:
+        self._jobs: dict = {}
+        self._jobs_lock = threading.Lock()
+        self._resource_lock = threading.Lock()
+        self._resource_pair = None
+
+    @property
+    def is_active(self) -> bool:
+        with self._resource_lock:
+            return self._resource_pair is not None
+
+    def resources(self):
+        with self._resource_lock:
+            if self._resource_pair is None:
+                config = settings.values('viewer')
+                self._resource_pair = (
+                    threading.BoundedSemaphore(config['decode_concurrency']),
+                    ThreadPoolExecutor(max_workers=config['preview_workers'], thread_name_prefix='umi-preview'),
+                )
+            return self._resource_pair
+
+    def shutdown(self) -> None:
+        # Called after the HTTP server has joined its request threads.
+        with self._resource_lock:
+            resources, self._resource_pair = self._resource_pair, None
+        if resources is not None:
+            resources[1].shutdown(wait=True, cancel_futures=True)
+        with self._jobs_lock:
+            self._jobs.clear()
+
+    def status(self, video: Path, clip: RearClip | None = None) -> dict:
+        target = _preview_target(video, clip)
+        if _valid_preview(target):
+            return dict(status='ready', version=target.stem)
+        with self._jobs_lock:
+            future = self._jobs.get(target)
+            if future is None or (future.done() and future.exception() is None):
+                if sum(not job.done() for job in self._jobs.values()) >= settings.values('viewer')['preview_pending']:
+                    return dict(status='preparing')
+                for old, job in list(self._jobs.items()):
+                    if job.done() and old != target:
+                        del self._jobs[old]
+                args = (video.resolve(), target) + ((clip,) if clip is not None else ())
+                future = self.resources()[1].submit(_encode_preview, *args)
+                self._jobs[target] = future
+            if future.done() and future.exception() is not None:
+                return dict(status='failed', note=str(future.exception()))
+        return dict(status='preparing')
+
+    def wait_for(self, video: Path, clip: RearClip | None = None, *, timeout: float | None = 5.0) -> None:
+        target = _preview_target(video, clip)
+        with self._jobs_lock:
+            future = self._jobs.get(target)
+        if future is not None:
+            future.result(timeout=timeout)
 
 
-_resource_lock = threading.Lock()
-_resource_pair = None
-
-
-def _resources():
-    global _resource_pair
-    with _resource_lock:
-        if _resource_pair is None:
-            config = settings.values('viewer')
-            _resource_pair = (threading.BoundedSemaphore(config['decode_concurrency']),
-                ThreadPoolExecutor(max_workers=config['preview_workers'], thread_name_prefix='umi-preview'))
-        return _resource_pair
+preview_service = PreviewService()
 
 
 def shutdown():
-    global _resource_pair
-    # Called after the HTTP server has joined its request threads.
-    with _resource_lock:
-        resources, _resource_pair = _resource_pair, None
-    if resources is not None:
-        resources[1].shutdown(wait=True, cancel_futures=True)
-    with _jobs_lock:
-        _jobs.clear()
+    preview_service.shutdown()
 
 
 @dataclass(frozen=True)
@@ -123,7 +161,7 @@ def _decode_cached(video: Path, identity: tuple, seconds: float) -> bytes:
 
 def _decode(video: Path, seconds: float) -> bytes:
     config = settings.values('viewer')
-    decoders, _ = _resources()
+    decoders, _ = preview_service.resources()
     if not decoders.acquire(timeout=config['decode_wait_s']):
         raise ViewerDataError('视频解码忙，请稍后重试。')
     try:
@@ -185,23 +223,7 @@ def _encode_preview(video: Path, target: Path, clip: RearClip | None = None) -> 
 
 def preview_status(video: Path, clip: RearClip | None = None) -> dict:
     """立即返回状态；同一视频只启动一份任务，后台并发与排队总数由 viewer.yaml 限制。"""
-    target = _preview_target(video, clip)
-    if _valid_preview(target):
-        return dict(status='ready', version=target.stem)
-    with _jobs_lock:
-        future = _jobs.get(target)
-        if future is None or (future.done() and future.exception() is None):
-            if sum(not job.done() for job in _jobs.values()) >= settings.values('viewer')['preview_pending']:
-                return dict(status='preparing')
-            for old, job in list(_jobs.items()):
-                if job.done() and old != target:
-                    del _jobs[old]
-            args = (video.resolve(), target) + ((clip,) if clip is not None else ())
-            future = _resources()[1].submit(_encode_preview, *args)
-            _jobs[target] = future
-        if future.done() and future.exception() is not None:
-            return dict(status='failed', note=str(future.exception()))
-    return dict(status='preparing')
+    return preview_service.status(video, clip)
 
 
 def cached_preview(video: Path) -> Path | None:

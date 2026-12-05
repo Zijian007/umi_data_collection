@@ -67,7 +67,7 @@ class FeatureCameraInput:
     feature_mask: np.ndarray | None = None
     excluded_polygons: dict = field(default_factory=dict)
     minimum_track_length: int | None = None
-    purify_front: bool = False
+    should_purify_front: bool = False
 
 
 @dataclass
@@ -88,34 +88,34 @@ class _ActiveTrack:
 
 
 class _FeatureTracker:
-    def __init__(self, item, *, max_features, maximum_tracks, minimum_track_length, maximum_track_length,
+    def __init__(self, camera_input, *, max_features, maximum_tracks, minimum_track_length, maximum_track_length,
                  parameters, maximum_observations_per_track=None):
-        self.item = item
+        self.camera_input = camera_input
         self.parameters = parameters
-        frames, times, nodes = map(np.asarray, (item.source_frames, item.video_times_s, item.node_indices))
-        if (item.camera not in LENS_HALF or frames.ndim != 1 or times.ndim != 1 or nodes.ndim != 1
+        frames, times, nodes = map(np.asarray, (camera_input.source_frames, camera_input.video_times_s, camera_input.node_indices))
+        if (camera_input.camera not in LENS_HALF or frames.ndim != 1 or times.ndim != 1 or nodes.ndim != 1
                 or len(frames) != len(times) or len(frames) != len(nodes)
                 or not np.issubdtype(frames.dtype, np.integer) or np.any(frames < 0)
                 or not np.issubdtype(nodes.dtype, np.integer)
-                or np.any(nodes < 0) or np.any(nodes >= len(item.seed_poses))
+                or np.any(nodes < 0) or np.any(nodes >= len(camera_input.seed_poses))
                 or np.any(np.diff(frames) <= 0) or not np.isfinite(times).all()
                 or np.any(np.diff(times) <= 0) or np.any(np.diff(nodes) <= 0)):
             raise ValueError('poster_vio 自然特征相机、源帧、时间和节点必须有效且一一对应')
-        if item.camera == 'front' and item.feature_mask is None:
+        if camera_input.camera == 'front' and camera_input.feature_mask is None:
             raise ValueError('poster_vio front 自然特征必须使用冻结遮手图')
-        if item.feature_mask is not None and (
-                item.feature_mask.shape != (CROP, CROP) or item.feature_mask.dtype != np.uint8):
+        if camera_input.feature_mask is not None and (
+                camera_input.feature_mask.shape != (CROP, CROP) or camera_input.feature_mask.dtype != np.uint8):
             raise ValueError('poster_vio 自然特征遮手图必须匹配标定裁切和灰度格式')
-        cx = round(float(item.model.cx), 2)
-        cy = round(float(item.model.cy), 2)
+        cx = round(float(camera_input.model.cx), 2)
+        cy = round(float(camera_input.model.cy), 2)
         disc_mask = _valid_fisheye_disc_mask(cx, cy)
-        self.mask = (disc_mask.copy() if item.feature_mask is None
-                     else cv2.bitwise_and(item.feature_mask, disc_mask))
+        self.mask = (disc_mask.copy() if camera_input.feature_mask is None
+                     else cv2.bitwise_and(camera_input.feature_mask, disc_mask))
         self.frames, self.times, self.nodes = frames, times, nodes
-        self.crop = crop_xywh(LENS_HALF[item.camera])
-        self.camera_from_imu_inverse = np.linalg.inv(item.camera_from_imu)
+        self.crop = crop_xywh(LENS_HALF[camera_input.camera])
+        self.camera_from_imu_inverse = np.linalg.inv(camera_input.camera_from_imu)
         self.max_features = max_features
-        effective_min_len = item.minimum_track_length if item.minimum_track_length is not None else minimum_track_length
+        effective_min_len = camera_input.minimum_track_length if camera_input.minimum_track_length is not None else minimum_track_length
         if type(effective_min_len) is not int or not 2 <= effective_min_len <= maximum_track_length:
             raise ValueError('poster_vio 自然特征相机最短轨迹长度无效')
         if maximum_observations_per_track is not None and maximum_observations_per_track < effective_min_len:
@@ -138,15 +138,15 @@ class _FeatureTracker:
         self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING) if parameters.revisit.enabled else None
 
     @property
-    def done(self):
+    def is_done(self):
         return self.selected_index == len(self.frames)
 
     def consume(self, source_index, gray, timestamp):
-        if self.done or source_index != self.frames[self.selected_index]:
+        if self.is_done or source_index != self.frames[self.selected_index]:
             return
         frame_time = self.times[self.selected_index]
         if timestamp is None or not np.isclose(timestamp, frame_time, rtol=0, atol=1e-7):
-            raise ValueError(f'poster_vio {self.item.camera} 原片时间戳与冻结观测不一致')
+            raise ValueError(f'poster_vio {self.camera_input.camera} 原片时间戳与冻结观测不一致')
         x, y, width, height = self.crop
         current = np.ascontiguousarray(gray[y:y + height, x:x + width])
         mask = self._frame_mask(source_index)
@@ -162,7 +162,7 @@ class _FeatureTracker:
         self.selected_index += 1
 
     def _frame_mask(self, source_index):
-        polygons = self.item.excluded_polygons.get(int(source_index), ())
+        polygons = self.camera_input.excluded_polygons.get(int(source_index), ())
         if not polygons:
             return self.mask
         mask = self.mask.copy()
@@ -175,12 +175,12 @@ class _FeatureTracker:
         predicted, keep = self._flow_matches(current, points)
         candidates = np.flatnonzero(keep)
         if len(candidates):
-            consistent = bearing_inliers(points[candidates], predicted[candidates], self.item.model,
+            consistent = bearing_inliers(points[candidates], predicted[candidates], self.camera_input.model,
                 self._camera_pose(self.nodes[self.selected_index - 1]), self._camera_pose(node),
                 threshold_px=self.parameters.frontend.geometric_threshold_px,
-                seed=int(source_index) * 2 + int(self.item.camera == 'front'),
+                seed=int(source_index) * 2 + int(self.camera_input.camera == 'front'),
                 max_half_angle_deg=self.parameters.frontend.feature_max_half_angle_deg,
-                use_essential_ransac=not self.item.purify_front)
+                use_essential_ransac=not self.camera_input.should_purify_front)
             self.stats['geometric_rejections'] += int(np.count_nonzero(~consistent))
             keep[candidates] &= consistent
 
@@ -207,7 +207,7 @@ class _FeatureTracker:
         return points, np.zeros(len(points), dtype=bool)
 
     def _camera_pose(self, node):
-        return self.item.seed_poses[node] @ self.camera_from_imu_inverse
+        return self.camera_input.seed_poses[node] @ self.camera_from_imu_inverse
 
     def _detect_tracks(self, current, mask, node, frame_time):
         if self.active:
@@ -227,7 +227,7 @@ class _FeatureTracker:
             gap = revisit.maximum_gap_s
             # Use the frozen video time at both ends to avoid rounding at an exposure.
             self.bank = {key: track for key, track in self.bank.items() if frame_time - track['last_time_s'] <= gap}
-            matches = match_revisits(points, descriptors, self.bank, self._camera_pose(node), self.item.model,
+            matches = match_revisits(points, descriptors, self.bank, self._camera_pose(node), self.camera_input.model,
                 frame_time, maximum_gap_s=gap, ratio=revisit.match_ratio,
                 maximum_reprojection_px=revisit.maximum_reprojection_px,
                 matcher=self._matcher)
@@ -257,7 +257,7 @@ class _FeatureTracker:
         nodes, pixels = zip(*track.history)
         nodes, pixels = subsample_observations(nodes, pixels, self.maximum_observations_per_track)
         self.pending.append(dict(track_id=track_id, node_indices=nodes, pixels=pixels,
-            camera=self.item.camera, descriptor=track.descriptor, revisit_count=track.revisit_count))
+            camera=self.camera_input.camera, descriptor=track.descriptor, revisit_count=track.revisit_count))
 
     def flush(self):
         if not self.pending:
@@ -274,10 +274,10 @@ class _FeatureTracker:
         min_parallax = float(self.parameters.frontend.minimum_parallax_deg)
         min_depth = float(self.parameters.frontend.minimum_landmark_depth_m)
         max_depth = float(self.parameters.frontend.maximum_landmark_depth_m)
-        points = triangulate_batch(training, self.item.seed_poses, self.item.camera_from_imu, self.item.model,
+        points = triangulate_batch(training, self.camera_input.seed_poses, self.camera_input.camera_from_imu, self.camera_input.model,
                                    minimum_parallax_deg=min_parallax,
                                    minimum_depth_m=min_depth, maximum_depth_m=max_depth,
-                                   purify_front=bool(self.item.purify_front))
+                                   should_purify_front=bool(self.camera_input.should_purify_front))
         self.stats['triangulation_batches'] += 1
         for track, point in zip(candidates, points):
             if not np.isfinite(point).all():
@@ -299,8 +299,8 @@ class _FeatureTracker:
             self.bank.pop(next(iter(self.bank)))
 
     def finish(self):
-        if not self.done:
-            raise ValueError(f'poster_vio 原片截断或缺少 {self.item.camera} 自然特征源帧')
+        if not self.is_done:
+            raise ValueError(f'poster_vio 原片截断或缺少 {self.camera_input.camera} 自然特征源帧')
         for track_id in list(self.active):
             self._retire(track_id)
         self.flush()
@@ -325,22 +325,22 @@ def track_frames(cameras: tuple[FeatureCameraInput, ...], read_frames: FrameRead
             and (type(maximum_observations_per_track) is not int
                  or maximum_observations_per_track < minimum_track_length)):
         raise ValueError('poster_vio 自然特征观测上限必须为整数且不少于最短轨迹长度')
-    if not cameras or len({item.camera for item in cameras}) != len(cameras):
+    if not cameras or len({camera_input.camera for camera_input in cameras}) != len(cameras):
         raise ValueError('poster_vio 自然特征需要不重复的相机输入')
-    trackers = [_FeatureTracker(item, max_features=max_features, maximum_tracks=maximum_tracks,
+    trackers = [_FeatureTracker(camera_input, max_features=max_features, maximum_tracks=maximum_tracks,
                 minimum_track_length=minimum_track_length, maximum_track_length=maximum_track_length,
                 maximum_observations_per_track=maximum_observations_per_track, parameters=parameters)
-                for item in cameras]
+                for camera_input in cameras]
     selected_frames = {int(index) for tracker in trackers for index in tracker.frames}
     if selected_frames:
         with read_frames(selected_frames) as frames:
             _dispatch_frames(frames, trackers)
-    result = {tracker.item.camera: tracker.finish() for tracker in trackers}
+    result = {tracker.camera_input.camera: tracker.finish() for tracker in trackers}
     if diagnostics is not None:
-        diagnostics.update({tracker.item.camera: dict(
+        diagnostics.update({tracker.camera_input.camera: dict(
             tracker.stats,
-            retained_tracks=len(result[tracker.item.camera]),
-            retained_observations=sum(len(track['node_indices']) for track in result[tracker.item.camera]),
+            retained_tracks=len(result[tracker.camera_input.camera]),
+            retained_observations=sum(len(track['node_indices']) for track in result[tracker.camera_input.camera]),
             maximum_observations_per_track=tracker.maximum_observations_per_track)
                             for tracker in trackers})
     return result

@@ -26,7 +26,7 @@ from umi.reconstruction.backends.scene_map import task as scene_reconstruction
 from umi.reconstruction import orb_mapping as mapping
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.backend_result import BackendResult
-from umi.scene.task import routing as estimation
+from umi.scene.episode import routing as estimation
 from umi.scene import schedule as processing
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batches
@@ -47,7 +47,7 @@ from umi.scene.maps.binding import requested_map_version
 from umi.scene.maps.epochs import MapEpochError
 from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import result_paths
 
 # 场景元数据与专家算法配置的边界。
@@ -888,8 +888,8 @@ class TaskConfigurationTests(unittest.TestCase):
         document['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
         write_yaml(self.collection, document)
         episode = read_episode(self.helper.episode_path, verify=False)
-        inputs = TaskInputs(episode, {}, {}, self.helper.task_root, None, None, None)
-        result = BackendResult({}, {}, OutputCoordinates.from_record({}))
+        inputs = EpisodeInputs(episode, {}, {}, self.helper.task_root, None, None, None)
+        result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
 
         def run_map(current, solved, manifest):
             self.assertFalse(current.options.poster.tag_fusion_enabled)
@@ -1293,7 +1293,7 @@ class CurrentConfigurationTests(unittest.TestCase):
 
         with patch.object(mapping, 'build_maps',
                 side_effect=AssertionError('tag_distance-only change must not rebuild map')), \
-                patch.object(tag_distance, 'process', side_effect=measure), \
+                patch.object(tag_distance, 'measure_tag_distances', side_effect=measure), \
                 patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, version)

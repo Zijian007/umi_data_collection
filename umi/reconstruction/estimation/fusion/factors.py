@@ -14,8 +14,7 @@ import numpy as np
 from gtsam.symbol_shorthand import X
 from scipy.spatial.transform import Rotation as Rot
 
-from umi.core.geometry import skew
-from umi.reconstruction.estimation.so3 import right_jacobian_inverse, rotation_log
+from umi.core.geometry import right_jacobian_inverse, rotation_log, skew
 
 
 def make_lens_pose_factor(

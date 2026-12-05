@@ -37,7 +37,7 @@ def _relative_pose_errors(reference, measured) -> dict:
     rotation = np.degrees(Rotation.from_matrix(reference[:3, :3].T @ measured[:, :3, :3]).magnitude())
 
     def metrics(errors):
-        return dict(rms=float(np.sqrt(np.mean(errors**2))), p95=float(np.percentile(errors, 95)),
+        return dict(rmse=float(np.sqrt(np.mean(errors**2))), p95=float(np.percentile(errors, 95)),
                     maximum=float(errors.max()))
 
     return dict(position_error_m=metrics(position), rotation_error_deg=metrics(rotation), alignment='none')

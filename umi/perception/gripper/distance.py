@@ -111,7 +111,7 @@ def prepare_scan(video: Path, cache: Path, recording_sha256: str, query_times_s:
                  progress: ProgressCallback | None = None,
                  on_progress: Callable[[ScanProgress], None] | None = None) -> None:
     """为共用解码注册轨迹时刻上的原始角点检测。"""
-    SampledDetectionCache(
+    SampledDetectionCache.open(
         video, cache, recording_sha256, query_times_s, progress,
         roi_px=roi_px,
         full_search_interval=full_search_interval,
@@ -119,10 +119,11 @@ def prepare_scan(video: Path, cache: Path, recording_sha256: str, query_times_s:
         recovery_candidate_limit=recovery_candidate_limit,
         recovery_batch_size=recovery_batch_size,
         on_progress=on_progress,
-    ).load(decoder=decoder)
+        decoder=decoder,
+    )
 
 
-def process(request: TagDistanceRequest, cache: Path, *,
+def measure_tag_distances(request: TagDistanceRequest, cache: Path, *,
             progress: ProgressCallback | None = None, strict: bool = True) -> TagDistanceResult:
     """按输出曝光求三维间距，补检并验收最终序列。"""
     started = time.monotonic()
@@ -166,14 +167,12 @@ def _load_samples(request: TagDistanceRequest, cache: Path, progress: ProgressCa
         recovery_candidate_limit=request.recovery_candidate_limit,
         recovery_batch_size=request.recovery_batch_size,
     )
-    samples = SampledDetectionCache(request.video, cache, request.recording_sha256,
-                                    request.video_times_s, progress, **detector_kwargs)
-    full = None
-    if request.detection_times_s is not None:
-        full = SampledDetectionCache(request.video, cache, request.recording_sha256,
-                                     request.detection_times_s, None, **detector_kwargs)
-    samples.load(quick_source=full)
-    return samples
+    return SampledDetectionCache.open(
+        request.video, cache, request.recording_sha256,
+        request.video_times_s, progress,
+        quick_source_times_s=request.detection_times_s,
+        **detector_kwargs,
+    )
 
 
 def _valid_distances(distances, sources):

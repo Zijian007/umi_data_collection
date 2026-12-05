@@ -65,7 +65,7 @@ class FixedMapPosterInputs:
     fusion_parameters: FusionParameters
     zupt_parameters: ZuptParameters
     parameters: ReconstructionParameters
-    detections: object  # environment_tags.TagObservations
+    detections: object  # poster_detection.TagObservations
     board: object  # tag_board 布局
     measured: dict  # rear 镜头实测参数
     front_time_offset_ns: int = 0

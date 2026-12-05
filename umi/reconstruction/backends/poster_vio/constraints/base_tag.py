@@ -49,8 +49,8 @@ def expand_nodes(request: PosterVioProblem, arms: tuple[ArmSolveInput, ...]) -> 
     """Add exact cross-observation times to both chains before graph selection."""
     if not any(len(obs.base_tag_times_s) for obs in request.observations):
         return tuple(arms)
-    by_arm = {item.arm: item for item in arms}
-    extra: dict[str, list[float]] = {item.arm: [] for item in arms}
+    by_arm = {arm_input.arm: arm_input for arm_input in arms}
+    extra: dict[str, list[float]] = {arm_input.arm: [] for arm_input in arms}
     for obs in request.observations:
         for target, time_s in zip(obs.base_tag_target_arms, obs.base_tag_times_s):
             observer = by_arm[obs.arm]
@@ -63,11 +63,11 @@ def expand_nodes(request: PosterVioProblem, arms: tuple[ArmSolveInput, ...]) -> 
                     extra[obs.arm].append(float(time_s))
                     extra[target].append(float(owner_time))
     result: list[ArmSolveInput] = []
-    for item in arms:
-        source_times = np.round(item.times_s, 9)
+    for arm_input in arms:
+        source_times = np.round(arm_input.times_s, 9)
         if np.any(np.diff(source_times) <= 0):
             raise ValueError('base tag 原始状态时刻在纳秒舍入后不唯一')
-        candidates = np.unique(np.round(extra[item.arm], 9))
+        candidates = np.unique(np.round(extra[arm_input.arm], 9))
         added: list[float] = []
         for candidate in candidates:
             t_val = float(candidate)
@@ -81,26 +81,26 @@ def expand_nodes(request: PosterVioProblem, arms: tuple[ArmSolveInput, ...]) -> 
             np.unique([matching_node(times, float(t)) for t in candidates]).astype(int)
             if len(candidates) else np.empty(0, dtype=int)
         )
-        if np.array_equal(times, item.times_s) and np.array_equal(base_indices, item.base_tag_indices):
-            result.append(item)
+        if np.array_equal(times, arm_input.times_s) and np.array_equal(base_indices, arm_input.base_tag_indices):
+            result.append(arm_input)
             continue
-        seeds = resample_pose_series(source_times, item.seed_poses, times)
+        seeds = resample_pose_series(source_times, arm_input.seed_poses, times)
         velocities = (
-            None if item.seed_velocities is None else np.column_stack([
-                np.interp(times, source_times, item.seed_velocities[:, axis]) for axis in range(3)
+            None if arm_input.seed_velocities is None else np.column_stack([
+                np.interp(times, source_times, arm_input.seed_velocities[:, axis]) for axis in range(3)
             ])
         )
         result.append(replace(
-            item,
+            arm_input,
             times_s=times,
             seed_poses=seeds,
             seed_velocities=velocities,
-            tag_indices=np.searchsorted(times, source_times[item.tag_indices]),
+            tag_indices=np.searchsorted(times, source_times[arm_input.tag_indices]),
             observation=replace(
-                item.observation,
+                arm_input.observation,
                 natural_tracks=tuple(
                     dict(track, node_indices=np.searchsorted(times, source_times[track['node_indices']]))
-                    for track in item.natural_tracks
+                    for track in arm_input.natural_tracks
                 ),
             ),
             base_tag_indices=base_indices,
@@ -134,11 +134,11 @@ class BaseTagMountError(PosterVioQualityError):
         super().__init__(f'{arm} base tag 安装拟合失败：{reason}')
 
 
-def _train_anchor_times(item: ArmSolveInput) -> np.ndarray:
-    keep = training_tags(item)
-    if item.tag_initialization_mask is not None:
-        keep = keep & item.tag_initialization_mask
-    return np.unique(item.times_s[item.tag_indices[keep]])
+def _train_anchor_times(arm_input: ArmSolveInput) -> np.ndarray:
+    keep = training_tags(arm_input)
+    if arm_input.tag_initialization_mask is not None:
+        keep = keep & arm_input.tag_initialization_mask
+    return np.unique(arm_input.times_s[arm_input.tag_indices[keep]])
 
 
 def _cross_observations_for_owner(
@@ -150,7 +150,7 @@ def _cross_observations_for_owner(
     max_support_dt_s: float,
 ) -> tuple:
     """收集双方时间范围内、两端都有直接海报锚点的跨手观测。"""
-    anchors = {item.arm: _train_anchor_times(item) for item in solve_inputs}
+    anchors = {arm_input.arm: _train_anchor_times(arm_input) for arm_input in solve_inputs}
     entries = []
     for obs_index, observer in enumerate(solve_inputs):
         if observer.arm == owner_item.arm or 'front' not in observer.natural_cameras:
@@ -197,18 +197,18 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
     solve_inputs = list(solve_inputs)
     owners = active_owners(problem, solve_inputs)
     evidence_by_arm: dict[str, dict | None] = {}
-    for index, item in enumerate(solve_inputs):
-        if item.arm not in owners:
-            evidence_by_arm[item.arm] = None
+    for index, arm_input in enumerate(solve_inputs):
+        if arm_input.arm not in owners:
+            evidence_by_arm[arm_input.arm] = None
             continue
-        spec = problem.base_tag_specs[item.arm]
+        spec = problem.base_tag_specs[arm_input.arm]
         if spec.get('T_camera_base_tag') is not None:
-            front = item.natural_cameras['front']
+            front = arm_input.natural_cameras['front']
             T_camera_base_tag = validate_transform(np.asarray(spec['T_camera_base_tag'], dtype=float))
             T_imu_cam_front = validate_transform(np.linalg.inv(front.T_cam_imu))
             mount = validate_transform(T_imu_cam_front @ T_camera_base_tag)
-            solve_inputs[index] = replace(item, T_imu_base_tag=mount, base_tag_prior_source='kit_calibrated_extrinsic')
-            evidence_by_arm[item.arm] = dict(
+            solve_inputs[index] = replace(arm_input, T_imu_base_tag=mount, base_tag_prior_source='kit_calibrated_extrinsic')
+            evidence_by_arm[arm_input.arm] = dict(
                 status='calibrated',
                 prior_source='kit_calibrated_extrinsic',
                 independent_mount_measurement=True,
@@ -216,9 +216,9 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
                 T_imu_base_tag=mount.tolist(),
             )
             continue
-        poster = item.parameters.poster
-        config = item.parameters.base_tag
-        size = problem.base_tag_specs[item.arm]['size_m']
+        poster = arm_input.parameters.poster
+        config = arm_input.parameters.base_tag
+        size = problem.base_tag_specs[arm_input.arm]['size_m']
         fit_options = dict(
             poster_parameters=poster,
             maximum_rms_px=poster.acceptance.maximum_reprojection_rms_px,
@@ -227,7 +227,7 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
         cross = _cross_observations_for_owner(
             problem,
             solve_inputs,
-            item,
+            arm_input,
             max_support_dt_s=config.anchor_support_max_dt_s,
             maximum_samples=max(48, config.minimum_cross_frames),
         )
@@ -244,13 +244,13 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
             )
             evidence.update(anchor_owner_imu_times_s=sorted(row[6] for row in cross))
         except ValueError as error:
-            evidence_by_arm[item.arm] = dict(
+            evidence_by_arm[arm_input.arm] = dict(
                 status='rejected',
                 anchored_cross_frames=len(cross),
                 prior_source='cross_observation_seed',
                 reason=str(error),
             )
-            raise BaseTagMountError(item.arm, str(error), evidence_by_arm) from error
-        solve_inputs[index] = replace(item, T_imu_base_tag=mount, base_tag_prior_source='cross_observation_seed')
-        evidence_by_arm[item.arm] = evidence
+            raise BaseTagMountError(arm_input.arm, str(error), evidence_by_arm) from error
+        solve_inputs[index] = replace(arm_input, T_imu_base_tag=mount, base_tag_prior_source='cross_observation_seed')
+        evidence_by_arm[arm_input.arm] = evidence
     return solve_inputs, evidence_by_arm

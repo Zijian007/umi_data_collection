@@ -28,7 +28,7 @@ def _matching_record(directory: Path, identity: dict) -> dict:
             return {}
         if doc['execution']['status'] == 'complete':
             Decision(doc['evaluation']['decision'])
-        if finished(doc):
+        if is_finished(doc):
             result_io.validate_evidence(directory, doc, complete=True)
             if provenance.canonical_hash(doc['evaluation']['configuration']) != provenance.canonical_hash(
                     identity['computation']['configuration']):
@@ -85,10 +85,10 @@ def output_plan(base: Path, identity: dict, *, recompute: bool) -> dict:
 
 
 def _action(previous: dict) -> str:
-    return 'reuse' if finished(previous) else 'resume'
+    return 'reuse' if is_finished(previous) else 'resume'
 
 
-def finished(doc: dict) -> bool:
+def is_finished(doc: dict) -> bool:
     evaluation = doc.get('evaluation')
     return (doc.get('execution', {}).get('status') == 'complete' and isinstance(evaluation, dict)
             and evaluation.get('decision') in (Decision.ACCEPTED, Decision.WARNINGS, Decision.REJECTED))
@@ -105,7 +105,7 @@ def open_run(base: Path, identity: dict, *, recompute: bool):
             if previous:
                 runtime.console.write(f'结果目录：{base}', state='复用' if _action(previous) == 'reuse' else '继续')
                 paths = RunPaths(base)
-                if not finished(previous):
+                if not is_finished(previous):
                     paths.logs.mkdir(parents=True, exist_ok=True)
                 yield paths, previous
                 return

@@ -159,6 +159,9 @@ no additional video resize occurs here. It is a recorded mapping hypothesis.
                cy=lens['cy']*scale-margin)
 
 
+KB4_FIELDS = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4')
+
+
 @dataclass(frozen=True)
 class Kb4Model:
     """Spherical KB4: atan2 projection and unit-bearing inversion beyond 180° FOV."""
@@ -170,6 +173,10 @@ class Kb4Model:
     k2: float
     k3: float
     k4: float
+
+    @property
+    def principal_point(self) -> tuple[float, float]:
+        return self.cx, self.cy
 
     def project(self, points):
         p = np.asarray(points, float).reshape(-1, 3)

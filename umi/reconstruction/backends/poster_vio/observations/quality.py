@@ -36,30 +36,30 @@ class _TagEvidence:
     rejected: bool
 
 
-def evaluate_tag_training(item, poses, world_from_board) -> _TagEvidence:
+def evaluate_tag_training(arm_input, poses, world_from_board) -> _TagEvidence:
     """Evaluate retained tag pixels and pose support from the same projection."""
-    tag_poses = poses[item.tag_indices]
+    tag_poses = poses[arm_input.tag_indices]
     prediction, camera_points = project_observations(
-        world_from_board, tag_poses @ np.linalg.inv(item.T_cam_imu),
-        item.board_points_m, item.camera_model)
-    metrics = residual_metrics(prediction, item.pixels)
-    poster = item.parameters.poster
+        world_from_board, tag_poses @ np.linalg.inv(arm_input.T_cam_imu),
+        arm_input.board_points_m, arm_input.camera_model)
+    metrics = residual_metrics(prediction, arm_input.pixels)
+    poster = arm_input.parameters.poster
     observation_whitened_rms, whitened_rms = whitened_tag_rms_px(
-        prediction, item.pixels, item.camera_model, poster)
+        prediction, arm_input.pixels, arm_input.camera_model, poster)
     metrics['whitened_rms_px'] = whitened_rms
-    depth = _tag_depth_diagnostics(item, camera_points[:, :, 2])
+    depth = _tag_depth_diagnostics(arm_input, camera_points[:, :, 2])
     position_support = position_support_metrics(
-        tag_poses, world_from_board, item.T_cam_imu, item.board_points_m,
-        item.pixels, item.camera_model, item.times_s[item.tag_indices], item.parameters.poster,
+        tag_poses, world_from_board, arm_input.T_cam_imu, arm_input.board_points_m,
+        arm_input.pixels, arm_input.camera_model, arm_input.times_s[arm_input.tag_indices], arm_input.parameters.poster,
         projected=(prediction, camera_points), whiten_reprojection=True)
-    observation_rms = np.sqrt(np.mean(np.sum((prediction - item.pixels) ** 2, axis=-1), axis=-1))
+    observation_rms = np.sqrt(np.mean(np.sum((prediction - arm_input.pixels) ** 2, axis=-1), axis=-1))
     rejected = (depth['invalid_depth_observations'] > 0
                 or whitened_rms > poster.acceptance.maximum_reprojection_rms_px)
     return _TagEvidence(metrics, depth, position_support, observation_rms.tolist(),
                         observation_whitened_rms.tolist(), rejected)
 
 
-def _tag_depth_diagnostics(item, tag_depths: np.ndarray) -> dict:
+def _tag_depth_diagnostics(arm_input, tag_depths: np.ndarray) -> dict:
     """标签角点在相机前方的深度分布；任何非正深度都使结果被拒绝。"""
     invalid_tag_depths = tag_depths <= 0
     return dict(
@@ -68,8 +68,8 @@ def _tag_depth_diagnostics(item, tag_depths: np.ndarray) -> dict:
         min_m=float(np.min(tag_depths)), p01_m=float(np.percentile(tag_depths, 1)),
         median_m=float(np.median(tag_depths)), max_m=float(np.max(tag_depths)),
         positive_fraction=float(np.mean(tag_depths > 0)),
-        invalid_details=[dict(observation=int(row), node=int(item.tag_indices[row]),
-            imu_time_s=float(item.times_s[item.tag_indices[row]]),
+        invalid_details=[dict(observation=int(row), node=int(arm_input.tag_indices[row]),
+            imu_time_s=float(arm_input.times_s[arm_input.tag_indices[row]]),
             invalid_corner_indices=np.flatnonzero(invalid_tag_depths[row]).astype(int).tolist(),
             depths_m=np.asarray(tag_depths[row], dtype=float).tolist())
             for row in np.flatnonzero(np.any(invalid_tag_depths, axis=1))])
@@ -97,14 +97,14 @@ def _natural_pixel_error(pose, point, camera, observed):
     return _INVALID_NATURAL_RESIDUAL_PX, True
 
 
-def evaluate_natural_training(item, poses, landmark) -> _NaturalEvidence:
+def evaluate_natural_training(arm_input, poses, landmark) -> _NaturalEvidence:
     """自然点重投影：按镜头批量投影，保持逐观测残差、各镜头 RMS 与位置支持节点等价。"""
     per_camera = {name: dict(errors=[], nodes=[], tracks=0, invalid_depth_observations=0)
                   for name in ('front', 'rear')}
-    n_tracks = len(item.natural_tracks)
+    n_tracks = len(arm_input.natural_tracks)
     natural_residuals = [None] * n_tracks
     grouped = {'front': [], 'rear': []}
-    for track_index, track in enumerate(item.natural_tracks):
+    for track_index, track in enumerate(arm_input.natural_tracks):
         camera_name = track.get('camera', 'rear')
         per_camera[camera_name]['tracks'] += 1
         nodes = np.asarray(track['node_indices'], dtype=int)
@@ -112,12 +112,12 @@ def evaluate_natural_training(item, poses, landmark) -> _NaturalEvidence:
         point = np.asarray(landmark(camera_name, track['track_id']), dtype=float)
         grouped[camera_name].append((track_index, track, nodes, pixels, point))
 
-    max_rms = item.parameters.poster.acceptance.maximum_reprojection_rms_px
+    max_rms = arm_input.parameters.poster.acceptance.maximum_reprojection_rms_px
     for camera_name in ('front', 'rear'):
         entries = grouped[camera_name]
         if not entries:
             continue
-        camera = natural_camera(item, camera_name)
+        camera = natural_camera(arm_input, camera_name)
         camera_evidence = per_camera[camera_name]
         all_nodes = np.concatenate([entry[2] for entry in entries])
         all_pixels = np.concatenate([entry[3] for entry in entries])
@@ -172,12 +172,12 @@ def evaluate_natural_training(item, poses, landmark) -> _NaturalEvidence:
         supported_nodes.extend(nodes.tolist())
         by_camera[camera_name] = dict(tracks=camera_evidence['tracks'], observations=len(errors),
             invalid_depth_observations=camera_evidence['invalid_depth_observations'],
-            reprojection_rms_px=rms, support_imu_times_s=item.times_s[nodes].tolist())
+            reprojection_rms_px=rms, support_imu_times_s=arm_input.times_s[nodes].tolist())
     return _NaturalEvidence(len(natural_errors), natural_rms, natural_residuals, by_camera,
                             np.unique(supported_nodes).astype(int), camera_rms_values, bool(rejected))
 
 
-def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
+def _vet_holdout_observations(arm_input, held: np.ndarray) -> tuple[np.ndarray, int]:
     """Filter out-of-FOV and intra-frame planar-board false-positive tags within the cull budget.
 
     Uses only each held-out frame's own pixels, the static board layout and rear intrinsics,
@@ -195,15 +195,15 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
     rows = np.flatnonzero(held)
     if not len(rows):
         return held, 0
-    nodes = item.tag_indices[rows]
-    points = item.board_points_m[rows]
-    pixels = item.pixels[rows]
-    model = item.camera_model
+    nodes = arm_input.tag_indices[rows]
+    points = arm_input.board_points_m[rows]
+    pixels = arm_input.pixels[rows]
+    model = arm_input.camera_model
     cos_fov_limit = float(np.cos(np.deg2rad(85.0)))
     rays = model.unproject(pixels.reshape(-1, 2)).reshape(len(rows), 4, 3)
     in_fov = np.isfinite(rays).all(axis=(1, 2)) & (rays[:, :, 2] > cos_fov_limit).all(axis=1)
     outlier = ~in_fov
-    cull_limit = cull_threshold(item.parameters.poster)
+    cull_limit = cull_threshold(arm_input.parameters.poster)
     for node in np.unique(nodes):
         local = np.flatnonzero(nodes == node)
         local_usable = in_fov[local]
@@ -211,33 +211,33 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
         if len(valid_indices) >= 2 and len(valid_indices) * 2 > len(local):
             candidates, prefix_poses, prefix_lens = evaluate_hypothesis_groups(
                 [valid_indices], points[local], pixels[local], rays[local], local_usable,
-                model, item.parameters, solve_frame_candidates, True,
+                model, arm_input.parameters, solve_frame_candidates, True,
                 cull_limit=cull_limit, minimum_seed_tags=2)
             pose, inliers = None, None
             if candidates:
                 pose, inliers, _, _ = select_frame_consensus(
                     candidates, np.zeros(len(candidates)), None,
-                    points[local], pixels[local], model, item.parameters)
+                    points[local], pixels[local], model, arm_input.parameters)
             if (len(valid_indices) > 2
-                    and item.parameters.poster_vio.initialization.maximum_hypotheses > 1
+                    and arm_input.parameters.poster_vio.initialization.maximum_hypotheses > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < len(valid_indices))):
-                pair_groups = build_hypothesis_groups(valid_indices, item.parameters, minimum_seed_tags=2)[1:]
+                pair_groups = build_hypothesis_groups(valid_indices, arm_input.parameters, minimum_seed_tags=2)[1:]
                 candidates, _, _ = evaluate_hypothesis_groups(
                     pair_groups, points[local], pixels[local], rays[local], local_usable,
-                    model, item.parameters, solve_frame_candidates, True,
+                    model, arm_input.parameters, solve_frame_candidates, True,
                     cull_limit=cull_limit, minimum_seed_tags=2,
                     prefix_poses=prefix_poses, prefix_lens=prefix_lens)
                 if candidates:
                     pose, inliers, _, _ = select_frame_consensus(
                         candidates, np.zeros(len(candidates)), None,
-                        points[local], pixels[local], model, item.parameters)
+                        points[local], pixels[local], model, arm_input.parameters)
                 else:
                     pose = None
             if pose is not None:
                 outlier[local[~inliers]] = True
     if not np.any(outlier):
         return held, 0
-    decision = cull_decision(outlier, nodes, item.times_s[nodes], item.parameters.poster, 2)
+    decision = cull_decision(outlier, nodes, arm_input.times_s[nodes], arm_input.parameters.poster, 2)
     if not decision['allowed']:
         return held, 0
     vetted = held.copy()
@@ -245,14 +245,14 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
     return vetted, int(np.count_nonzero(outlier))
 
 
-def evaluate_tag_holdout(item, solved):
+def evaluate_tag_holdout(arm_input, solved):
     """留出的标签帧（未参与初始化和求解）的重投影与深度验收；返回 (证据, 是否拒绝, RMS 或 None)。"""
     failed, rms = False, None
-    raw_held = (np.zeros(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None else item.tag_holdout_mask)
-    held, consensus_removed = _vet_holdout_observations(item, raw_held) if np.any(raw_held) else (raw_held, 0)
-    frames = len(np.unique(item.tag_indices[held]))
-    holdout_cfg = item.parameters.poster_vio.holdout
-    holdout = dict(status=('not_prepared' if item.tag_holdout_mask is None else
+    raw_held = (np.zeros(len(arm_input.pixels), dtype=bool) if arm_input.tag_holdout_mask is None else arm_input.tag_holdout_mask)
+    held, consensus_removed = _vet_holdout_observations(arm_input, raw_held) if np.any(raw_held) else (raw_held, 0)
+    frames = len(np.unique(arm_input.tag_indices[held]))
+    holdout_cfg = arm_input.parameters.poster_vio.holdout
+    holdout = dict(status=('not_prepared' if arm_input.tag_holdout_mask is None else
                           'disabled' if not holdout_cfg.stride else 'insufficient_evidence'),
         independent_frames=frames, observations=int(np.count_nonzero(held)),
         consensus_outliers_removed=consensus_removed,
@@ -261,18 +261,18 @@ def evaluate_tag_holdout(item, solved):
         depth_summary=None,
         depth_barrier=dict(z_min_m=1e-3, transition_m=2e-4, sigma_m=1e-4,
                            uses_pixels=False),
-        initialization_and_graph_excluded=item.tag_holdout_mask is not None,
+        initialization_and_graph_excluded=arm_input.tag_holdout_mask is not None,
         independent_physical_accuracy=False,
         maximum_rms_px=holdout_cfg.maximum_rms_px)
     if np.any(held):
         prediction, points = project_observations(np.eye(4),
-            solved.trajectories[item.arm][item.tag_indices[held]] @ np.linalg.inv(item.T_cam_imu),
-            item.board_points_m[held], item.camera_model)
+            solved.trajectories[arm_input.arm][arm_input.tag_indices[held]] @ np.linalg.inv(arm_input.T_cam_imu),
+            arm_input.board_points_m[held], arm_input.camera_model)
         if not np.isfinite(prediction).all() or not np.isfinite(points).all():
-            raise PosterSolveQualityError(f'{item.arm} poster_vio 留出投影出现非有限值')
-        metrics = residual_metrics(prediction, item.pixels[held])
+            raise PosterSolveQualityError(f'{arm_input.arm} poster_vio 留出投影出现非有限值')
+        metrics = residual_metrics(prediction, arm_input.pixels[held])
         _, whitened_rms = whitened_tag_rms_px(
-            prediction, item.pixels[held], item.camera_model, item.parameters.poster)
+            prediction, arm_input.pixels[held], arm_input.camera_model, arm_input.parameters.poster)
         metrics['whitened_rms_px'] = whitened_rms
         holdout['whitened_rms_px'] = whitened_rms
         depths = points[:, :, 2]
@@ -282,10 +282,10 @@ def evaluate_tag_holdout(item, solved):
             p01_m=float(np.percentile(depths, 1)), median_m=float(np.median(depths)),
             max_m=float(np.max(depths)), positive_fraction=float(np.mean(depths > 0)))
         held_rows = np.flatnonzero(held)
-        tag_ids = np.asarray(item.observation.tag_ids)
+        tag_ids = np.asarray(arm_input.observation.tag_ids)
         holdout['invalid_depth_details'] = [dict(
-            observation=int(row), node=int(item.tag_indices[row]),
-            imu_time_s=float(item.times_s[item.tag_indices[row]]),
+            observation=int(row), node=int(arm_input.tag_indices[row]),
+            imu_time_s=float(arm_input.times_s[arm_input.tag_indices[row]]),
             tag_id=int(tag_ids[row]),
             invalid_corner_indices=np.flatnonzero(invalid_mask[index]).astype(int).tolist(),
             depths_m=np.asarray(depths[index], dtype=float).tolist())
@@ -293,18 +293,18 @@ def evaluate_tag_holdout(item, solved):
         holdout['invalid_depth_observations'] = invalid_depth_observations
         failed = bool(invalid_depth_observations
                       or whitened_rms > holdout_cfg.maximum_rms_px)
-        holdout.update(metrics=metrics, imu_times_s=np.unique(item.times_s[item.tag_indices[held]]).tolist(),
+        holdout.update(metrics=metrics, imu_times_s=np.unique(arm_input.times_s[arm_input.tag_indices[held]]).tolist(),
                        status='rejected' if failed else 'passed' if frames >= 2 else 'insufficient_evidence')
         if np.isfinite(whitened_rms):
             rms = whitened_rms
     return holdout, failed, rms
 
 
-def _vet_natural_holdout_observations(natural_holdout: list[dict], item) -> tuple[list[dict], int]:
+def _vet_natural_holdout_observations(natural_holdout: list[dict], arm_input) -> tuple[list[dict], int]:
     """剔除各镜头累计剔除预算内的稀疏动态/光流滑移留出外点；超预算或破坏覆盖时原样保留以拒绝。"""
     if not natural_holdout:
         return natural_holdout, 0
-    cull_cfg = item.parameters.poster_vio.culling
+    cull_cfg = arm_input.parameters.poster_vio.culling
     threshold_px = float(cull_cfg.natural_threshold_px)
     max_fraction = float(cull_cfg.maximum_natural_fraction)
     if max_fraction <= 0.0 or threshold_px <= 0.0:
@@ -335,13 +335,13 @@ def row_is_invalid(row: dict) -> bool:
     return bool(row.get('invalid', False)) or not np.isfinite(row['error_px'])
 
 
-def evaluate_natural_holdout(item, solved, landmark, world_from_board):
+def evaluate_natural_holdout(arm_input, solved, landmark, world_from_board):
     """留出的自然点像素按冻结地标重投影验收；返回 (证据, 是否拒绝, RMS 或 None)。"""
     failed, rms = False, None
     raw_natural_holdout, skipped = [], []
     invalid_natural_holdout = 0
     board_from_world = np.linalg.inv(world_from_board)
-    for track in item.natural_tracks:
+    for track in arm_input.natural_tracks:
         held = ~natural_training(track)
         if not np.any(held):
             continue
@@ -351,9 +351,9 @@ def evaluate_natural_holdout(item, solved, landmark, world_from_board):
             skipped.append(list(track_key(track)))
             continue
         point = (board_from_world @ np.r_[world_point, 1.])[:3]
-        calibration = natural_camera(item, camera_name)
+        calibration = natural_camera(arm_input, camera_name)
         for node, pixel in zip(np.asarray(track['node_indices'])[held], np.asarray(track['pixels'])[held]):
-            pose = solved.trajectories[item.arm][node]
+            pose = solved.trajectories[arm_input.arm][node]
             error, invalid = _natural_pixel_error(pose, point, calibration, pixel)
             if invalid:
                 invalid_natural_holdout += 1
@@ -364,15 +364,15 @@ def evaluate_natural_holdout(item, solved, landmark, world_from_board):
     natural_holdout = raw_natural_holdout
     outliers_removed = 0
     if invalid_natural_holdout == 0:
-        natural_holdout, outliers_removed = _vet_natural_holdout_observations(raw_natural_holdout, item)
+        natural_holdout, outliers_removed = _vet_natural_holdout_observations(raw_natural_holdout, arm_input)
     metrics = residual_summary([row['error_px'] for row in natural_holdout])
     by_camera = {camera: residual_summary([row['error_px'] for row in natural_holdout
                                                     if row['camera'] == camera]) for camera in ('front', 'rear')}
     natural_frames = len({row['node'] for row in natural_holdout})
-    prepared = any('holdout_mask' in track for track in item.natural_tracks)
-    holdout_cfg = item.parameters.poster_vio.holdout
+    prepared = any('holdout_mask' in track for track in arm_input.natural_tracks)
+    holdout_cfg = arm_input.parameters.poster_vio.holdout
     status = ('disabled' if not holdout_cfg.natural_stride else
-              'not_prepared' if item.natural_tracks and not prepared else 'insufficient_evidence')
+              'not_prepared' if arm_input.natural_tracks and not prepared else 'insufficient_evidence')
     if len(natural_holdout) >= 3 and natural_frames >= 2:
         status = 'passed'
     if metrics['rms_px'] is not None:

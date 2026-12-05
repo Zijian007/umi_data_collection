@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from umi.config.collection_schema import require_poster
 from umi.scene.models import Episode
-from umi.scene.task.inputs.prepare import TaskInputs
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store import layout
 
 
-def scene_map_input(inputs: TaskInputs):
+def scene_map_input(inputs: EpisodeInputs):
     from umi.reconstruction.backends.scene_map.task import SceneMapInput
 
     episode = inputs.episode
@@ -34,7 +34,7 @@ def scene_map_input(inputs: TaskInputs):
     )
 
 
-def independent_input(inputs: TaskInputs):
+def independent_input(inputs: EpisodeInputs):
     from umi.reconstruction.backends.poster_independent.task import IndependentTaskInput
 
     episode = inputs.episode
@@ -51,7 +51,7 @@ def independent_input(inputs: TaskInputs):
     )
 
 
-def vio_input(inputs: TaskInputs):
+def vio_input(inputs: EpisodeInputs):
     from umi.reconstruction.backends.poster_vio.prepare import VioTaskInput
 
     episode = inputs.episode

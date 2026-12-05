@@ -24,7 +24,7 @@ umi/scene/
 │   ├── versions.py          地图定义、校验和导入
 │   └── epochs.py            读计划、选 epoch、写回版本
 └── task/
-    ├── run.py               run_take() 单任务主线
+    ├── run.py               run_episode() 单任务主线
     ├── routing.py           候选选择、尝试记录与回退
     ├── backend_inputs.py    构造后端请求
     ├── reuse.py             计算身份并校验已有发布结果
@@ -65,7 +65,7 @@ umi-scene.sh run → schedule.run()
     batch.prepare_for_run()             准备批次与登记原片
     collection.task.read_episode()     读取已登记任务与原片引用
     schedule.run_episodes()                  按并发上限调度任务
-    task.run.run_take()          同步、预检、解析输入和复用
+    episode.run.run_episode()          同步、预检、解析输入和复用
         resolve_inputs()               相机、输入指纹、显式固定地图
         reuse.reuse_episode()         校验并复用已发布结果
         _run_prepared_take()              冻结标定与录像时间轴
@@ -150,7 +150,7 @@ umi-scene.sh run → schedule.run()
 
 `umi/reconstruction/estimation/fixed_map/poster.py` 的单双手路径共用 `_tag_geometry()`、`_remap_map_observations()` 和 `_support_evidence()`。每只手在本轮求解内复用自己的镜头模型与标签几何，异常剔除后的重试重新准备观测；原地图先验只在原输出时刻采样，再重编号到含海报时刻的节点，不给新节点复制额外地图证据。公共组图因子及质量门槛继续使用原实现。
 
-`umi/scene/task/publish.py` 从一次 `quality_summary()` 取坐标范围和公共指标；帧约束区间计算一次后用于分类及视觉/IMU 视图。逐帧来源仍保存在报告中，字段与 `frames.csv` 引用保持当前协议。
+`umi/scene/episode/publish.py` 从一次 `quality_summary()` 取坐标范围和公共指标；帧约束区间计算一次后用于分类及视觉/IMU 视图。逐帧来源仍保存在报告中，字段与 `frames.csv` 引用保持当前协议。
 
 1. `Scene.role(arm, lens)` 选择固定地图：`shared_front` 两手使用同一工作镜头地图；`dual` 使用各自工作镜头地图与共享环境镜头地图。
 2. `VisualObservations.placed(..., reference_frame='scene')` 把 `T_map_cam` 转入场景系：位置为 `R (s p_map) + t`，朝向为 `R R_map_cam`。
@@ -159,7 +159,7 @@ umi-scene.sh run → schedule.run()
 
 求解节点时间为 `t_video + cam_time_offset`，处于该相机本机 IMU 时钟。输出时间为 `t_video + 跨相机偏移`。手动同步直接来自任务配置。双手 `audio_auto` 以第一路录像为参考，`sync.algorithm` 选择 `specialist` 的音量包络互相关或 `kiwi` 的频谱指纹投票与 GCC-PHAT 精对齐。两者都将同一常量偏移作用于视频、IMU 和曝光时间轴。`publish.write_bimanual_trajectory()` 裁取已经应用偏移后的共同区间并插值。地图系结果的 `frame_id` 来自固定地图版本。三个后端的海报系结果使用 `poster:<原片与布局摘要>`，单手局部回退使用 `local:<run_id>`。
 
-`umi/scene/task/inputs/sync.py` 负责 `run` 的音频同步：算法选择、原片和算法版本校验以及 `sync.json` 读写。
+`umi/scene/episode/inputs/sync.py` 负责 `run` 的音频同步：算法选择、原片和算法版本校验以及 `sync.json` 读写。
 
 时间转换统一调用 `umi/core/timing.py`；EuRoC 文件的人工 +1 秒在读入准备数据时去掉，算法中不混入文件时钟。任务时间列统一为 `t_episode_s`。
 
@@ -167,7 +167,7 @@ umi-scene.sh run → schedule.run()
 
 `gripper.tag_distance` 启用独立的夹爪标签中心三维间距，按输出时间点采样并缓存角点，KB4 内参和各夹爪标签实测边长用于位姿解算；结果写入同一 CSV 的 `tag_distance_*` 三列，报告汇入 `episode.json`。尺寸资产不进入地图/相机几何身份，单独进入任务输入指纹；修改边长或质量门限重用角点，重算三维值，缺失不插值填充。环境海报由批次 `poster` 与 `config/algorithms/reconstruction/common.yaml` 中的海报参数管理。
 
-`umi/scene/task/inputs/detections.py` 在各手重建前准备海报观测。启用环境海报且配置了夹爪标签测距时，未命中的检测共用一次原片顺序解码；未启用海报时由测量步骤按需检测。中心距补检仍按需执行。
+`umi/scene/episode/inputs/detections.py` 在各手重建前准备海报观测。启用环境海报且配置了夹爪标签测距时，未命中的检测共用一次原片顺序解码；未启用海报时由测量步骤按需检测。中心距补检仍按需执行。
 
 ## 单手独立回退
 
@@ -221,4 +221,4 @@ kit 的 `intrinsics.front/rear` 是唯一来源选择，由 `collection.kit.vali
 
 ### 海报后端首尾裁剪
 
-`backend.edge_trim` 默认关闭。开启时，`umi/scene/task/inputs/trim.py` 在首个适用的后端前计算同步后的保留区间，供两个海报后端和启用海报约束的 `scene_map` 共用。边界由可靠多标签 PnP 和局部陀螺仪连续性确定，内部缺口保留。裁剪视图保留原片时钟与完整 IMU，按帧区间缓存镜头编码与地图定位。各候选复用任务内的环境标签观测，夹爪中心距补检和验收使用保留区间。裁剪与 VIO 初始化复用输入相同的 PnP 候选。`PreparedRecording.source_frame_start` 将前镜头特征和结果帧表映射回 INSV。每手结果的 `video_time_offset_s` 记录发布视频起点在任务时钟中的位置。裁剪规则纳入任务配置指纹。
+`backend.edge_trim` 默认关闭。开启时，`umi/scene/episode/inputs/trim.py` 在首个适用的后端前计算同步后的保留区间，供两个海报后端和启用海报约束的 `scene_map` 共用。边界由可靠多标签 PnP 和局部陀螺仪连续性确定，内部缺口保留。裁剪视图保留原片时钟与完整 IMU，按帧区间缓存镜头编码与地图定位。各候选复用任务内的环境标签观测，夹爪中心距补检和验收使用保留区间。裁剪与 VIO 初始化复用输入相同的 PnP 候选。`PreparedRecording.source_frame_start` 将前镜头特征和结果帧表映射回 INSV。每手结果的 `video_time_offset_s` 记录发布视频起点在任务时钟中的位置。裁剪规则纳入任务配置指纹。

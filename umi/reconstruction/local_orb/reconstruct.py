@@ -23,9 +23,9 @@ from umi.reconstruction.prepare_recording import PreparedRecording, lock_measure
 
 
 class LocalReconstructionFailed(ValueError):
-    def __init__(self, reason: str, quality_rejected: bool):
+    def __init__(self, reason: str, is_quality_rejected: bool):
         super().__init__(reason)
-        self.quality_rejected = quality_rejected
+        self.is_quality_rejected = is_quality_rejected
 
 
 def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: Path,
@@ -78,7 +78,7 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
                     shutil.copy2(video.path, linked)
     write_json(directory/'attempts.json', dict(chosen=attempt.chosen, attempts=attempt.attempts, reason=attempt.reason))
     if attempt.reason:
-        raise LocalReconstructionFailed(f'独立模式也失败：{attempt.reason}', attempt.quality_rejected)
+        raise LocalReconstructionFailed(f'独立模式也失败：{attempt.reason}', attempt.is_quality_rejected)
     assert attempt.fusion is not None
     output = attempt.fusion.result
     times_s, evidence = output.video_times_s, output.evidence

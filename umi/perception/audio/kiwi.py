@@ -22,7 +22,7 @@ from umi.config.audio_sync import AUDIO_SYNC_RECIPES
 from umi.config.audio_sync import KiwiParameters as SyncParams
 from umi.devices.x3.insv_reader import metadata_summary, read_metadata
 from umi.perception.audio.media import AudioSyncError, mono_pcm, probe
-from umi.perception.audio.specialist_audio import AudioSyncEstimate, estimate_offset_from_files as specialist_from_files
+from umi.perception.audio.specialist import AudioSyncEstimate, estimate_offset_from_files as specialist_from_files
 
 
 class LandmarkMatchError(AudioSyncError):

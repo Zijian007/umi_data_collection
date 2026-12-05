@@ -48,7 +48,7 @@ from umi.perception.gripper.detection import MarkerDetector
 from umi.perception.video.lens import prepare_mask
 from umi.reconstruction.estimation.models import FusionArtifacts
 from umi.reconstruction.local_orb import attempts as reconstruction
-from umi.scene.task.inputs import prepare as recordings
+from umi.scene.episode.inputs import prepare as recordings
 from umi.config.parameter_models import reconstruction_leaf_paths
 
 # Configuration boundaries, precedence, provenance and safe workflow behavior.
@@ -613,7 +613,7 @@ class OperationalSettingsTests(unittest.TestCase):
         self.overlay('viewer', frame_cache_entries=1, preview_workers=2, preview_pending=3,
                      decode_concurrency=3)
         with ThreadPoolExecutor(max_workers=8) as threads:
-            bundles = list(threads.map(lambda _: media._resources(), range(20)))
+            bundles = list(threads.map(lambda _: media.preview_service.resources(), range(20)))
         self.assertTrue(all(bundle is bundles[0] for bundle in bundles))
         semaphore, executor = bundles[0]
         self.assertEqual(executor._max_workers, 2)
@@ -650,12 +650,12 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(report['effective']['preview_workers'], 2)
         self.assertEqual(report['map_export']['timeout_s'], 180)
         self.assertEqual(report['configuration']['origins']['port'], 'command_line:--port')
-        self.assertIsNone(media._resource_pair)
+        self.assertFalse(media.preview_service.is_active)
         catalog.assert_not_called()
 
     def test_invalid_config_is_reported_before_listen_and_help_still_works(self):
         self.overlay('viewer', port='oops')
-        with patch.object(server, 'ThreadingHTTPServer') as listen, redirect_stderr(io.StringIO()) as output:
+        with patch.object(server, 'ViewerHTTPServer') as listen, redirect_stderr(io.StringIO()) as output:
             with self.assertRaises(SystemExit) as error:
                 server.main([])
         self.assertEqual(error.exception.code, 2)

@@ -15,7 +15,6 @@ from umi.store.coordinates import (
     POSTER_PLANE_AXES,
     MapReference,
     OutputCoordinates,
-    task_poster_frame as task_poster_frame,
     validate_poster_placement,
 )
 
@@ -192,7 +191,7 @@ def _scene_record(manifest: dict, coordinates: OutputCoordinates) -> dict:
     routing = result_routing(manifest)
     explicit = routing.get('requested_mode') != 'auto'
     evidence = {key: routing[key] for key in _ROUTING_FIELDS if key in routing and (key != 'attempts' or not explicit)}
-    return {**manifest.get('estimate', {}), **evidence, **coordinates.legacy_record(), 'name': manifest['scene_name']}
+    return {**manifest.get('estimate', {}), **evidence, **coordinates.to_record(), 'name': manifest['scene_name']}
 
 
 def _manifest(directory: Path, manifest: dict | None) -> dict:
@@ -247,12 +246,11 @@ def read_arm_settings(directory: Path, manifest: dict | None = None) -> dict:
     arm = directory.name
     arm_metadata = manifest['arm_results'][arm]
     inputs = manifest['inputs']
+    recon_parameters = inputs['reconstruction_parameters']
     video_parameters = (
-        inputs['reconstruction_parameters']['video']
-        if 'reconstruction_parameters' in inputs and 'video' in inputs['reconstruction_parameters']
-        else inputs['reconstruction_parameters']['recording']['video']
-        if 'reconstruction_parameters' in inputs
-        else inputs['trajectory_parameters']['video']
+        recon_parameters['video']
+        if 'video' in recon_parameters
+        else recon_parameters['recording']['video']
     )
     return dict(scene=scene_reference(manifest), camera=inputs['cameras'][arm],
         measurements=arm_metadata['measurements'], cad_status=arm_metadata['cad_status'],

@@ -23,7 +23,7 @@ from umi.scene.models import Scene
 if TYPE_CHECKING:
     from umi.infra.terminal import Console
     from umi.scene.maps.binding import BatchMap, MapSelection
-    from umi.scene.task.inputs.preflight import EpisodeCheckReport
+    from umi.scene.episode.inputs.preflight import EpisodeCheckReport
     from umi.perception.poster.detection import DetectionSnapshot
     from umi.store.cache import CacheAudit
 
@@ -43,7 +43,7 @@ class ResolvedInputs:
 
 
 @dataclass(frozen=True)
-class TaskInputs:
+class EpisodeInputs:
     """场景层准备候选与生成轨迹使用的任务输入。"""
     episode: Episode
     recordings: dict[str, PreparedRecording]
