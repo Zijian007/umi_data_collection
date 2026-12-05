@@ -115,11 +115,11 @@ class CoordinateContractTests(unittest.TestCase):
             np.testing.assert_allclose(rot @ g, [0.0, 0.0, -np.linalg.norm(g)], atol=1e-10)
 
     def test_poster_plane_frame_transform_option_a_and_validation(self):
-        # 1.0 x 1.5 m landscape wall mounting: +X_board is up (-g along +X_board), +Y_board is operator-left, -Z_board is forward
+        # 1.0 x 1.5 m landscape wall mounting: +X is forward (-Z_board), +Y is operator-left (+Y_board), +Z is up (+X_board)
         T = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([-9.81, 0.0, 0.0]))
         expected_R = np.array([
-            [0.0, -1.0, 0.0],
             [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],
         ])
         np.testing.assert_allclose(T[:3, :3], expected_R, atol=1e-12)
@@ -127,18 +127,18 @@ class CoordinateContractTests(unittest.TestCase):
         np.testing.assert_allclose((T @ [0.5, 0.75, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
         corners_board = np.array([[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.5, 0.0, 1.0], [0.0, 1.5, 0.0, 1.0]])
         corners_out = (T @ corners_board.T).T[:, :3]
-        np.testing.assert_allclose(corners_out[:, 1], np.zeros(4), atol=1e-12)
-        np.testing.assert_allclose(np.sort(np.unique(np.round(corners_out[:, 0], 6))), [-0.75, 0.75])
+        np.testing.assert_allclose(corners_out[:, 0], np.zeros(4), atol=1e-12)
+        np.testing.assert_allclose(np.sort(np.unique(np.round(corners_out[:, 1], 6))), [-0.75, 0.75])
         np.testing.assert_allclose(np.sort(np.unique(np.round(corners_out[:, 2], 6))), [-0.5, 0.5])
 
         # Flipped landscape mounting: +X_board points down
         T_flip = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([9.81, 0.0, 0.0]))
-        np.testing.assert_allclose(T_flip[:3, :3], [[0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]], atol=1e-12)
+        np.testing.assert_allclose(T_flip[:3, :3], [[0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]], atol=1e-12)
         self.assertAlmostEqual(float(np.linalg.det(T_flip[:3, :3])), 1.0, places=12)
 
-        # Wide sheet (width=1.5 > height=1.0): short edge is board +Y; y × z determines right-handed +X
+        # Wide sheet (width=1.5 > height=1.0): short edge is board +Y; z × x determines right-handed +Y
         T_wide = poster_plane_frame_transform((1.5, 1.0), gravity_in_board=np.array([0.0, -9.81, 0.0]))
-        np.testing.assert_allclose(T_wide[:3, :3], [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], atol=1e-12)
+        np.testing.assert_allclose(T_wide[:3, :3], [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], atol=1e-12)
         self.assertAlmostEqual(float(np.linalg.det(T_wide[:3, :3])), 1.0, places=12)
         np.testing.assert_allclose((T_wide @ [0.75, 0.5, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
 

@@ -143,7 +143,7 @@ def poster_plane_frame_transform(
     gravity_in_board: np.ndarray | None = None,
     origin_in_board: np.ndarray | None = None,
 ) -> np.ndarray:
-    """构建贴合海报平面的右手 4×4 变换（+Z 在纸面内垂直长边向上，+Y 垂直海报正面朝外指向工作区，+X = +Y × +Z 沿长边指向操作者右侧）。"""
+    """构建贴合海报平面的右手 4×4 变换（+Z 在纸面内垂直长边向上，+X 垂直海报正面朝外指向工作区，+Y = +Z × +X 沿长边指向操作者左侧，与机器人 base_link 对齐）。"""
     if len(sheet_size_m) != 2:
         raise ValueError('海报尺寸无效，无法构建海报平面坐标系')
     width, height = float(sheet_size_m[0]), float(sheet_size_m[1])
@@ -158,8 +158,8 @@ def poster_plane_frame_transform(
             raise ValueError('重力向量无效，无法确定海报 +Z 朝向')
         sign = 1.0 if float((-gravity) @ u_short) >= 0.0 else -1.0
     z = sign * u_short
-    y = np.array([0.0, 0.0, -1.0])
-    x = np.cross(y, z)
+    x = np.array([0.0, 0.0, -1.0])
+    y = np.cross(z, x)
     rotation = np.vstack((x, y, z))
     if origin_in_board is None:
         origin = np.array([width * 0.5, height * 0.5, 0.0])

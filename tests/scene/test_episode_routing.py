@@ -558,14 +558,14 @@ class SharedPosterExecutionTests(unittest.TestCase):
         self.assertEqual(calls, [('left', True), ('right', True)])
         shared.assert_called_once_with([inputs['left'], inputs['right']])
         for arm in refined:
-            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [2.75, 3., -1.5])
+            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [3., -2.75, -1.5])
         self.assertEqual(result.tracks, {'left': 'left-track', 'right': 'right-track'})
         self.assertEqual(result.coordinates.scope, 'task_poster')
 
     def test_one_observing_hand_places_both_trajectories(self):
         result, _, written, *_ = self.run_arms(tag_fusion_enabled=True, observed=('left',))
         self.assertEqual(result.coordinates.scope, 'task_poster')
-        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [2.75, 3., -1.5])
+        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [3., -2.75, -1.5])
         self.assertEqual(written['right'].evidence['environment_poster']['status'], 'not_observed_shared_board')
 
     def test_missing_alignment_rejects_map_candidate(self):
@@ -641,7 +641,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
         w, h = board_layout.sheet_size_m
         corners_board = np.array([[0., 0., 0., 1.], [w, 0., 0., 1.], [w, h, 0., 1.], [0., h, 0., 1.]])
         corners_out = (expected_board @ corners_board.T).T[:, :3]
-        np.testing.assert_allclose(corners_out[:, 1], np.zeros(4), atol=1e-10)
+        np.testing.assert_allclose(corners_out[:, 0], np.zeros(4), atol=1e-10)
         for arm in ('left', 'right'):
             np.testing.assert_allclose(written[arm].T_reference_imu[0], expected_map, atol=1e-10)
 
