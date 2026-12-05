@@ -189,10 +189,8 @@ class _AutoRoute:
         self.map_attempt: MapAttempt | None = None
 
     def message(self, text: str, *, state: str | None = None) -> None:
-        console = getattr(self.inputs, 'console', None)
-        if console is not None:
-            recording = getattr(getattr(self.inputs, 'episode', None), 'root', None)
-            console.write(text, recording=getattr(recording, 'name', None), step=(2, 3), state=state)
+        if self.inputs.console is not None:
+            self.inputs.console.write(text, recording=self.inputs.episode.root.name, step=(2, 3), state=state)
 
     def run(self) -> SelectedCandidate:
         self.message('自动后端路由：' + ' → '.join(self.candidates))
@@ -288,7 +286,7 @@ def record_materialization(selected: SelectedCandidate, *, error: Exception | No
         message = f'后端终止：{backend} · fatal · {error}'
     _write_attempts(task.directory.parent, attempts, selected_backend=backend if error is None else None)
     if task.console is not None:
-        task.console.write(message, recording=getattr(getattr(task.episode, 'root', None), 'name', None),
+        task.console.write(message, recording=task.episode.root.name,
                            step=(2, 3), state=None if error is None else '失败')
     return attempts
 

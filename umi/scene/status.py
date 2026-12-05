@@ -53,9 +53,6 @@ def batch_maps(batch: Path) -> dict:
     return result
 
 
-_batch_maps = batch_maps
-
-
 def _inspect_epochs(scene, epoch_plan_path: Path) -> dict:
     plan = epochs.read_plan(epoch_plan_path)
     epoch_maps = []

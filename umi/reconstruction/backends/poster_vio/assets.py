@@ -60,30 +60,33 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
     """复用已缓存的夹爪双指标签检测结果，构造逐帧双指间夹持腔及被夹持物包络多边形。"""
     if not len(front_selection):
         return {}
-    cache_root = getattr(inputs, 'gripper_tag_cache', None)
-    if cache_root is None and getattr(inputs, 'base_tag_cache', None) is not None:
+    cache_root = inputs.gripper_tag_cache
+    if cache_root is None and inputs.base_tag_cache is not None:
         cache_root = inputs.base_tag_cache.parent
-    camera_files = getattr(getattr(recording, 'camera', None), 'files', None) or {}
+    camera_files = recording.camera.files
     if (cache_root is None or 'tag_distance' not in camera_files
-            or arm not in getattr(inputs, 'videos', {})
-            or arm not in getattr(inputs, 'recording_hashes', {})):
+            or arm not in inputs.videos
+            or arm not in inputs.recording_hashes):
         return {}
-    try:
-        from umi.perception.gripper.sampling import SampledDetectionCache
+    from umi.perception.gripper.sampling import SampledDetectionCache
 
-        full_times = getattr(recording, 'full_video_times_s', None)
-        query_times = np.asarray(recording.video_times_s if full_times is None else full_times, dtype=float)
-        if query_times.ndim != 1 or not len(query_times) or not np.all(np.diff(query_times) > 0):
-            return {}
-        roi_px = tuple(inputs.parameters.measurements.gripper_tags.roi_px)
-        sample_cache = SampledDetectionCache(
-            inputs.videos[arm], cache_root, inputs.recording_hashes[arm], query_times, None, roi_px=roi_px)
-        if not (sample_cache.directory / 'quick.json').is_file():
-            return {}
-        sample_cache.load()
-        corners = sample_cache.corners
-    except Exception:
+    full_times = recording.full_video_times_s
+    query_times = np.asarray(recording.video_times_s if full_times is None else full_times, dtype=float)
+    if query_times.ndim != 1 or not len(query_times) or not np.all(np.diff(query_times) > 0):
+        raise ValueError(f'{arm} 夹爪测距查询时间轴无效，无法构造工作镜头双指遮罩')
+    gripper_tags = inputs.parameters.measurements.gripper_tags
+    sample_cache = SampledDetectionCache(
+        inputs.videos[arm], cache_root, inputs.recording_hashes[arm], query_times, None,
+        roi_px=tuple(gripper_tags.roi_px),
+        full_search_interval=gripper_tags.full_search_interval,
+        candidate_limit=gripper_tags.candidate_limit,
+        recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
+        recovery_batch_size=gripper_tags.recovery_batch_size,
+    )
+    if not (sample_cache.directory / 'quick.json').is_file():
         return {}
+    sample_cache.load()
+    corners = sample_cache.corners
 
     valid_tags = np.isfinite(corners).all(axis=(2, 3))
     both_valid = valid_tags[:, 0] & valid_tags[:, 1]
@@ -122,7 +125,7 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
         jaw_quads[int(q_idx)] = np.clip(quad, 0.0, float(CROP - 1))
 
     video_times = np.asarray(recording.video_times_s, dtype=float)
-    source_start = int(getattr(recording, 'source_frame_start', 0))
+    source_start = int(recording.source_frame_start)
     polygons_by_source: dict[int, list[np.ndarray]] = {}
     for sel in np.asarray(front_selection, dtype=int):
         t_vid = float(video_times[sel])
@@ -199,8 +202,7 @@ def specifications(inputs: VioTaskInput, arms: tuple[str, ...]) -> dict[str, dic
     """套件声明的各手夹爪基座标签；批次关闭基座标签时为空。"""
     specs = {}
     for arm in arms:
-        spec = (getattr(inputs.recordings[arm].camera, 'base_tag', None)
-                if inputs.base_tag_enabled else None)
+        spec = inputs.recordings[arm].camera.base_tag if inputs.base_tag_enabled else None
         if spec is not None:
             entry = dict(id=int(spec['id']), size_m=float(spec['size_mm']) / 1000.,
                          dictionary=spec.get('dictionary', 'DICT_4X4_100'))

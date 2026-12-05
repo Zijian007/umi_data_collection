@@ -88,7 +88,7 @@ class _JointGraph:
         base_tag_keys, base_records = base_tag.add_graph(
             request, arms, graph, values, keys_by_arm, natural_camera)
         return cls(graph, values, board_key, keys_by_arm, arms, base_tag_keys, base_records,
-                   dict(getattr(request, 'clock_offsets_s', {}) or {}))
+                   dict(request.clock_offsets_s))
 
 
 def _build_arm_inertial(item, keys: InertialGraphKeys):
@@ -139,13 +139,13 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
             continue
         camera = natural_camera(item, camera_name)
         if camera_name == 'front':
-            cauchy_scale = float(getattr(frontend_cfg, 'front_cauchy_scale', 4.0))
+            cauchy_scale = float(frontend_cfg.front_cauchy_scale)
             factors.add_natural_track_factors(
                 graph, values, pose_key_fn=keys.pose,
                 point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
                     _point_key(arm_index, camera_name, track_id),
                 T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
-                sigma_px=float(getattr(frontend_cfg, 'front_sigma_px', 2.0)),
+                sigma_px=float(frontend_cfg.front_sigma_px),
                 cauchy=cauchy_scale if cauchy_scale > 0.0 else None,
                 sigma_per_radius_px=poster.corners.sigma_per_radius_px)
         else:
@@ -172,7 +172,7 @@ def _lm_parameters(joint: _JointGraph, *, warm, initial_lambda, maximum_iteratio
         for key in values.keys():
             if warm.exists(key):
                 kind = chr(gtsam.Symbol(key).chr())
-                value = (warm.atPose3(key) if kind in ('x', 'l', 't', 'm') else warm.atConstantBias(key) if kind == 'b'
+                value = (warm.atPose3(key) if kind in ('x', 'l', 't') else warm.atConstantBias(key) if kind == 'b'
                          else warm.atPoint3(key) if kind == 'p' else warm.atVector(key))
                 values.update(key, value)
     solver.setOrderingType('METIS')

@@ -179,9 +179,9 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
             ext = item.T_cam_imu if camera is None else camera.T_cam_imu
             model = item.camera_model if camera is None else camera.model
             frontend_cfg = item.parameters.backends.poster_vio.frontend
-            min_parallax = float(getattr(frontend_cfg, 'minimum_parallax_deg', 0.5))
-            min_depth = float(getattr(frontend_cfg, 'minimum_landmark_depth_m', 0.15))
-            max_depth = float(getattr(frontend_cfg, 'maximum_landmark_depth_m', 6.0))
+            min_parallax = float(frontend_cfg.minimum_parallax_deg)
+            min_depth = float(frontend_cfg.minimum_landmark_depth_m)
+            max_depth = float(frontend_cfg.maximum_landmark_depth_m)
             if triangulate_track(np.asarray(track['node_indices'])[keep], np.asarray(track['pixels'])[keep],
                     triangulation_poses, ext, model,
                     maximum_rms_px=threshold_px, minimum_parallax_deg=min_parallax,

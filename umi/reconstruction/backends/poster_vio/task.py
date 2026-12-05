@@ -183,8 +183,7 @@ def _validate_frozen_request(inputs: VioTaskInput, request, arms):
             measured = recording.camera.measurements[lens]
             expected_model = camera_model(measured)
             if (not np.allclose(calibration.T_cam_imu, np.linalg.inv(imu_from_camera(measured)), rtol=0, atol=1e-10)
-                    or any(getattr(calibration.model, name, None) != getattr(expected_model, name)
-                           for name in ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4'))):
+                    or calibration.model != expected_model):
                 raise ValueError(f'poster_vio {lens} 自然特征标定与冻结任务资产不一致')
     return board
 

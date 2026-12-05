@@ -94,7 +94,7 @@ def supports_keypoint_mask(context: OrbContext) -> bool:
 
 
 def _merge_localized_maps(lens_dir: Path, lens: str, maps: tuple[AtlasMap, ...],
-                          context: OrbContext, directory: Path) -> LensLocalization:
+                          directory: Path) -> LensLocalization:
     merged = lens_dir / 'loc/frames.csv'
     merged.parent.mkdir(parents=True, exist_ok=True)
     log = directory / 'logs' / f'{lens}_merge.log'
@@ -166,7 +166,7 @@ def relocalize_all_maps(atlases: tuple[MapAtlas, ...], context: OrbContext,
             if item.index != 0:
                 localize_map(atlas, item.index, lens_dir / f'loc_m{item.index}', context, directory,
                              pose_priors=priors.get(item.index), information_stride=stride)
-        merged = _merge_localized_maps(lens_dir, atlas.video.lens, maps, context, directory)
+        merged = _merge_localized_maps(lens_dir, atlas.video.lens, maps, directory)
         results.append(merged)
     return tuple(results)
 
@@ -195,7 +195,7 @@ def build_and_localize_maps(videos: tuple[LensVideo, ...], context: OrbContext, 
             video, context, directory, localize_after_mapping=True,
             information_stride=front_information_stride if video.lens == 'front' else 0)
         atlases.append(atlas)
-        localizations.append(_merge_localized_maps(directory / video.lens, video.lens, maps, context, directory))
+        localizations.append(_merge_localized_maps(directory / video.lens, video.lens, maps, directory))
     return tuple(atlases), tuple(localizations)
 
 

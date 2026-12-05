@@ -1155,7 +1155,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
         from umi.perception.poster import layout as tag_board
 
         scene = SimpleNamespace(name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
-                                reconstruction_mode='scene_map',
+                                reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
                                 localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
                                 parameters=load_reconstruction().with_overrides({
                                     'backends.scene_map.poster.tag_fusion_enabled': tag_fusion_enabled}))
@@ -1234,7 +1234,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
         board_layout = tag_board.load()
         scene = SimpleNamespace(
             name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
-            reconstruction_mode='scene_map',
+            reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
             localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
             parameters=load_reconstruction().with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
         )

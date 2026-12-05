@@ -7,17 +7,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import MISSING, asdict, fields
+from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 
 from ruamel.yaml.error import YAMLError
 
-from umi.config.parameter_models import (
-    PosterDetectionParameters, PosterVioBaseTagOptions, PosterVioFrontendOptions,
-    ReconstructionParameters, SceneMapFusionOptions, reconstruction_leaf_paths,
-)
+from umi.config.parameter_models import ReconstructionParameters, reconstruction_leaf_paths
 from umi.core.frame import validate_roi, validate_video_parameters
 from umi.infra.files import read_yaml
 from umi.infra.paths import CONFIG_ROOT
@@ -60,16 +57,6 @@ _TRAJECTORY_PATHS = frozenset(
 )
 _SCENE_ONLY = YAML_LEAF_PATHS - _TRAJECTORY_PATHS
 
-_DATACLASS_DEFAULTS = {
-    (*prefix, field.name): field.default
-    for prefix, cls in (
-        (('shared', 'poster', 'detection'), PosterDetectionParameters),
-        (('backends', 'poster_vio', 'base_tag'), PosterVioBaseTagOptions),
-        (('backends', 'poster_vio', 'frontend'), PosterVioFrontendOptions),
-        (('backends', 'scene_map', 'fusion'), SceneMapFusionOptions),
-    )
-    for field in fields(cls) if field.default is not MISSING
-}
 # 这两个字段省略时继承 shared.poster.acceptance.maximum_position_support_gap_s。
 OPTIONAL = frozenset({
     ('backends', 'poster_independent', 'maximum_position_support_gap_s'),
@@ -86,7 +73,6 @@ GAP_SOURCE_FIELDS = frozenset({
     'backends.poster_vio.maximum_position_support_gap_s',
     'backends.scene_map.localization.maximum_visual_gap_s',
 })
-_SCENE_GAP_SOURCE_KEY = 'backends.scene_map.localization.maximum_visual_gap_s'
 
 _ZERO_ALLOWED = frozenset({
     'recording.video.crf',
@@ -196,13 +182,11 @@ def validate_overlay(
     document: dict,
     *,
     label: str,
-    scene_overrides: bool = False,
     trajectory_only: bool = False,
     gap_sources: dict[str, str] | None = None,
 ) -> dict:
     """校验公开重构配置覆盖表，按入口检查作用域并展开共享默认值字段。"""
     leaves = _leaves(document, label)
-    del scene_overrides
     if trajectory_only:
         scene_paths = sorted('.'.join(path) for path in _SCENE_ONLY & leaves.keys())
         if scene_paths:
@@ -215,7 +199,7 @@ def _read_default_fields(path: Path, expected_fields, *, prefix=()) -> dict:
     leaves = _leaves(read_yaml(path), str(path), prefix=prefix, require_version=not prefix)
     if unexpected := sorted('.'.join(key) for key in leaves.keys() - expected_fields):
         raise ValueError(f'{path} 含不属于此文件的字段：{"、".join(unexpected)}')
-    required = expected_fields - OPTIONAL - _DATACLASS_DEFAULTS.keys()
+    required = expected_fields - OPTIONAL
     if missing := sorted('.'.join(key) for key in required - leaves.keys()):
         raise ValueError(f'{path} 缺少字段：{"、".join(missing)}')
     return leaves
@@ -227,8 +211,7 @@ def _common_document() -> dict:
     common_keys = {key for key in YAML_LEAF_PATHS if key[0] != 'backends'}
     if unexpected := sorted('.'.join(key) for key in leaves.keys() - common_keys):
         raise ValueError(f'{COMMON_PATH} 含不属于此文件的字段：{"、".join(unexpected)}')
-    required = common_keys - _DATACLASS_DEFAULTS.keys()
-    if missing := sorted('.'.join(key) for key in required - leaves.keys()):
+    if missing := sorted('.'.join(key) for key in common_keys - leaves.keys()):
         raise ValueError(f'{COMMON_PATH} 缺少字段：{"、".join(missing)}')
     return leaves
 
@@ -264,7 +247,7 @@ def _default_tree_cached() -> tuple[dict, MappingProxyType]:
         leaves.update(backend)
         origins.update({key: f'{file}:{".".join(key[2:])}' for key in backend})
     sources: dict[str, str] = {}
-    tree = _build_tree({**_DATACLASS_DEFAULTS, **leaves}, origins=origins, gap_sources=sources)
+    tree = _build_tree(leaves, origins=origins, gap_sources=sources)
     tree['schema_version'] = SCHEMA_VERSION
     tree['backends']['scene_map']['poster'] = dict(POSTER_POLICY_DEFAULTS)
     return tree, MappingProxyType(sources)
@@ -403,7 +386,6 @@ def _decode(values: dict) -> ReconstructionParameters:
     gripper_tags = measurements['gripper_tags']
     roi = list(validate_roi(gripper_tags['roi_px']))
     normalized = dict(values, measurements=dict(measurements, gripper_tags=dict(gripper_tags, roi_px=roi)))
-    normalized = loader.merge_dict_trees(_build_tree(_DATACLASS_DEFAULTS), normalized)
     parameters = loader.decode_dataclass(ReconstructionParameters, normalized)
     return validate_reconstruction(parameters)
 
@@ -424,7 +406,6 @@ def load_reconstruction(
     path: Path | None = None,
     *,
     overrides: dict | None = None,
-    scene_overrides: bool = False,
     trajectory_only: bool = False,
     gap_sources: dict[str, str] | None = None,
 ) -> ReconstructionParameters:
@@ -440,7 +421,6 @@ def load_reconstruction(
             overlay = validate_overlay(
                 read_yaml(path),
                 label=str(path),
-                scene_overrides=scene_overrides,
                 trajectory_only=trajectory_only,
                 gap_sources=gap_sources,
             )
@@ -449,7 +429,6 @@ def load_reconstruction(
             normalized_override = validate_overlay(
                 overrides,
                 label='parameters',
-                scene_overrides=scene_overrides,
                 trajectory_only=trajectory_only,
                 gap_sources=gap_sources,
             )

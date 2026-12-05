@@ -177,7 +177,7 @@ def add_map_pose_priors(graph, sampled, T_cam_imu, parameters: ReconstructionPar
 
     pose_key_fn = pose_key_fn or X
     front_sigma = parameters.backends.scene_map.fusion.front_position_sigma_m
-    period_s = float(getattr(parameters.backends.scene_map.fusion, 'visual_factor_period_s', 0.0))
+    period_s = float(parameters.backends.scene_map.fusion.visual_factor_period_s)
     max_gap_s = float(parameters.backends.scene_map.mapping.alignment.maximum_gap_s)
     map_pose = parameters.shared.visual.map_pose
 

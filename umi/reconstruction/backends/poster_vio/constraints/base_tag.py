@@ -138,12 +138,12 @@ def effective_cross_sigma_px(observer_item, owner_item, obs_time_s: float, owner
     """Cross-hand corner noise σ (px): base depth-of-field σ plus angular-velocity shutter blur."""
     cfg = observer_item.parameters.backends.poster_vio.base_tag
     base_sigma = float(cfg.cross_reproj_sigma_px)
-    gyro_gain = float(getattr(cfg, 'cross_gyro_sigma_px_per_rad_s', 0.0))
+    gyro_gain = float(cfg.cross_gyro_sigma_px_per_rad_s)
     if gyro_gain <= 0.0:
         return base_sigma
     omega_sum = (
-        _imu_gyro_norm_at(getattr(observer_item, 'imu', None), float(obs_time_s))
-        + _imu_gyro_norm_at(getattr(owner_item, 'imu', None), float(owner_time_s))
+        _imu_gyro_norm_at(observer_item.imu, float(obs_time_s))
+        + _imu_gyro_norm_at(owner_item.imu, float(owner_time_s))
     )
     return float(np.hypot(base_sigma, gyro_gain * omega_sum))
 

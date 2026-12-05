@@ -106,8 +106,8 @@ class _FeatureTracker:
         if item.feature_mask is not None and (
                 item.feature_mask.shape != (CROP, CROP) or item.feature_mask.dtype != np.uint8):
             raise ValueError('poster_vio 自然特征遮手图必须匹配标定裁切和灰度格式')
-        cx = round(float(getattr(item.model, 'cx', CROP / 2.0)), 2)
-        cy = round(float(getattr(item.model, 'cy', CROP / 2.0)), 2)
+        cx = round(float(item.model.cx), 2)
+        cy = round(float(item.model.cy), 2)
         disc_mask = _valid_fisheye_disc_mask(cx, cy)
         self.mask = (disc_mask.copy() if item.feature_mask is None
                      else cv2.bitwise_and(item.feature_mask, disc_mask))
@@ -179,7 +179,7 @@ class _FeatureTracker:
                 self._camera_pose(self.nodes[self.selected_index - 1]), self._camera_pose(node),
                 threshold_px=self.parameters.frontend.geometric_threshold_px,
                 seed=int(source_index) * 2 + int(self.item.camera == 'front'),
-                max_half_angle_deg=getattr(self.parameters.frontend, 'feature_max_half_angle_deg', 75.0),
+                max_half_angle_deg=self.parameters.frontend.feature_max_half_angle_deg,
                 use_essential_ransac=not self.item.purify_front)
             self.stats['geometric_rejections'] += int(np.count_nonzero(~consistent))
             keep[candidates] &= consistent
@@ -271,9 +271,9 @@ class _FeatureTracker:
             track['holdout_mask'] = held
             candidates.append(track)
             training.append(dict(node_indices=track['node_indices'][~held], pixels=track['pixels'][~held]))
-        min_parallax = float(getattr(self.parameters.frontend, 'minimum_parallax_deg', 0.5))
-        min_depth = float(getattr(self.parameters.frontend, 'minimum_landmark_depth_m', 0.15))
-        max_depth = float(getattr(self.parameters.frontend, 'maximum_landmark_depth_m', 6.0))
+        min_parallax = float(self.parameters.frontend.minimum_parallax_deg)
+        min_depth = float(self.parameters.frontend.minimum_landmark_depth_m)
+        max_depth = float(self.parameters.frontend.maximum_landmark_depth_m)
         points = triangulate_batch(training, self.item.seed_poses, self.item.camera_from_imu, self.item.model,
                                    minimum_parallax_deg=min_parallax,
                                    minimum_depth_m=min_depth, maximum_depth_m=max_depth,

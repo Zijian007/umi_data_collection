@@ -1565,7 +1565,7 @@ class AutomaticBackendChainTests(unittest.TestCase):
             console = SimpleNamespace(messages=[], write=lambda message, **_: console.messages.append(message))
             policy = SimpleNamespace(reconstruction_mode='auto', recording_trim={},
                                      auto_order=('scene_map', 'poster_vio', 'poster_independent'))
-            inputs = TaskInputs(SimpleNamespace(scene=policy), {}, {}, root, None, None, console)
+            inputs = TaskInputs(SimpleNamespace(root=root, scene=policy), {}, {}, root, None, None, console)
             expected = BackendResult({}, {}, OutputCoordinates.from_record({}))
 
             def scene(inputs, selection):

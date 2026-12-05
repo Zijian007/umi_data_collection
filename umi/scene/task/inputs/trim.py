@@ -124,7 +124,7 @@ def crop_recording(recording, begin, end, *, directory=None):
 
 def prepare(inputs):
     """Find one synchronized interval for task backends using poster edge trim."""
-    policy = getattr(inputs.episode.scene, 'recording_trim', {})
+    policy = inputs.episode.scene.recording_trim
     if not policy.get('enabled', False):
         return inputs, None
     episode = inputs.episode
@@ -180,7 +180,7 @@ def prepare(inputs):
     # Save the chosen window before preparing the cropped time tables.
     report['status'] = 'selected'
     write_json(report_path, report)
-    work = getattr(inputs, 'work_directory', None)
+    work = inputs.work_directory
     recordings = {arm: crop_recording(recording, *ranges[arm],
                                      directory=work / arm / 'tag_trim' if work is not None else None)
                   for arm, recording in inputs.recordings.items()}

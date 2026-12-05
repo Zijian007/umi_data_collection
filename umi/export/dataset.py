@@ -25,7 +25,6 @@ STATE_KEY = 'state.pose'
 ACTION_KEY = 'action.pose'
 POSE_SIDE_FIELDS = ('x', 'y', 'z', *(f'rot6d_{i}' for i in range(6)), 'gripper')
 POSE_NAMES = [f'{arm}_{field}' for arm in ARMS for field in POSE_SIDE_FIELDS]
-STATE_NAMES = POSE_NAMES
 
 
 @dataclass(frozen=True)

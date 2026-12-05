@@ -210,7 +210,7 @@ def _freeze_and_publish_map(scene: Scene, maps, map_dir: Path, version: str,
         timings=cache.timings,
         cache_audit=map_cache_audit.snapshot(),
         retry=retry_report,
-        reconstruction_parameters=scene.parameters.public_dict(for_scene=True),
+        reconstruction_parameters=scene.parameters.public_dict(),
         parameter_sources=list(scene.parameter_sources),
         actual_error='not_measured',
     )

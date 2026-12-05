@@ -20,7 +20,7 @@ from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import resample_pose_series
 from umi.core.timing import video_to_imu_seconds
-from umi.perception.poster.geometry import skew_batch, transform_points
+from umi.perception.poster.geometry import skew_batch
 from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
 from umi.perception.poster.quality import (
     corner_sigma_px, cull_decision, cull_threshold, whitened_tag_rms_px,

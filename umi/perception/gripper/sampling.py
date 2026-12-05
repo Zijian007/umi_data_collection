@@ -115,7 +115,12 @@ class QuickDetection:
 
     def __init__(self, cache: SampledDetectionCache):
         self.cache = cache
-        self.detector = FrameDetector(cache.roi_px, mode='fast', inner_black_border=True)
+        self.detector = FrameDetector(
+            cache.roi_px, mode='fast',
+            candidate_limit=cache.candidate_limit,
+            full_search_interval=cache.full_search_interval,
+            inner_black_border=True,
+        )
         self.selection = NearestFrames(cache.query_times_s, np.arange(len(cache.query_times_s)))
         self.progress = DetectionProgress('快速检测', len(cache.query_times_s), cache.progress)
         self.completed = 0
@@ -150,15 +155,29 @@ class SampledDetectionCache:
     def __init__(self, video: Path, cache: Path, recording_sha256: str,
                  query_times_s: np.ndarray, progress: ProgressCallback | None, *,
                  roi_px: tuple[int, int, int, int] | None = None,
+                 full_search_interval: int | None = None,
+                 candidate_limit: int | None = None,
+                 recovery_candidate_limit: int | None = None,
+                 recovery_batch_size: int | None = None,
                  on_progress: Callable[[ScanProgress], None] | None = None):
 
         self.video, self.progress, self.on_progress = video, progress, on_progress
         self.roi_px = default_tag_roi() if roi_px is None else validate_roi(roi_px)
+        self.full_search_interval = full_search_interval
+        self.candidate_limit = candidate_limit
+        self.recovery_candidate_limit = recovery_candidate_limit
+        self.recovery_batch_size = recovery_batch_size
         self.query_times_s = np.asarray(query_times_s, dtype=float)
         if (self.query_times_s.ndim != 1 or not len(self.query_times_s)
                 or not np.isfinite(self.query_times_s).all() or not np.all(np.diff(self.query_times_s) > 0)):
             raise ValueError('标签检测输出时间轴必须非空、有限且严格递增')
-        self.inputs = dict(recording_sha256=recording_sha256, detector=distance_detector_identity(),
+        detector_id = distance_detector_identity(
+            full_search_interval=full_search_interval,
+            candidate_limit=candidate_limit,
+            recovery_candidate_limit=recovery_candidate_limit,
+            recovery_batch_size=recovery_batch_size,
+        )
+        self.inputs = dict(recording_sha256=recording_sha256, detector=detector_id,
                            roi_px=list(self.roi_px),
                            query_times_s=self.query_times_s.tolist())
         self.directory = cache / 'sampled_tags' / artifact_identity.canonical_hash(self.inputs)[:20]

@@ -44,7 +44,7 @@ try:  # 纯 Python ROS1 bag 写入
     from rosbags.typesys import get_typestore as _get_typestore
 
     BAG_BACKEND = f"rosbags {_pkg_version('rosbags')}"
-except Exception as _e:  # noqa: BLE001
+except ImportError as _e:
     _BagWriter = None
     BAG_BACKEND = None
     _BACKEND_ERR = repr(_e)

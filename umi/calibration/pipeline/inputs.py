@@ -197,13 +197,13 @@ _DURATION_HINTS = {
 
 
 def _video_duration_s(path: Path) -> float | None:
-    try:
-        import av
+    import av
 
+    try:
         with av.open(str(path)) as container:
             if container.duration is not None and container.duration > 0:
                 return float(container.duration) / float(av.time_base)
-    except Exception:
+    except (av.FFmpegError, OSError, ValueError):
         return None
     return None
 

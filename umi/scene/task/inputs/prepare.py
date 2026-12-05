@@ -51,7 +51,7 @@ class TaskInputs:
     directory: Path
     arm_cpu_sets: dict[str, str] | None
     cache_audit: CacheAudit | None
-    console: Console
+    console: Console | None
     detections: dict[str, DetectionSnapshot | None] = field(default_factory=dict)
     poster_pnp_candidates: dict[str, Callable] = field(default_factory=dict)
     work_directory: Path | None = None
@@ -76,7 +76,7 @@ def shared_interval(recordings: dict[str, PreparedRecording], offsets_s: dict[st
 def prepare_episode_recordings(episode: Episode, cameras: dict[str, CalibratedCamera],
                                video_offsets_s: dict[str, float], *, work_dir: Path, cores: str = '',
                                arm_cores: dict[str, str] | None = None, cache_audit=None,
-                               console: Console | None = None) -> dict[str, PreparedRecording]:
+                               console: Console | None | None = None) -> dict[str, PreparedRecording]:
     """准备各手录像并检查共同时间区间；不估计跨相机时间偏移。"""
     scene = episode.scene
     cache_root = layout.metadata(episode.root, 'cache')

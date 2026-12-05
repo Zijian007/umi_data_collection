@@ -81,7 +81,7 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
     document = read_yaml(episode.scene.path)
     collection = normalize_collection(document)
     current_configuration = configuration_identity(episode.session.root, collection=collection)
-    parameters = episode.scene.parameters.public_dict(for_scene=True)
+    parameters = episode.scene.parameters.public_dict()
     uses_independent = (episode.scene.reconstruction_mode == 'poster_independent' or
                         episode.scene.reconstruction_mode == 'auto' and 'poster_independent' in episode.scene.auto_order)
     policies: dict[str, str] = {}
@@ -158,7 +158,7 @@ def _backend_inputs(backend, scene, identity):
             policy=asdict(eff.backends.scene_map.poster),
             shared=asdict(eff.shared.poster),
         )
-    scene_base_tag = bool(getattr(scene, 'poster_vio_base_tag_enabled', False) and scene_map.fusion.base_tag_enabled)
+    scene_base_tag = bool(scene.poster_vio_base_tag_enabled and scene_map.fusion.base_tag_enabled)
     if scene_base_tag:
         poster_shared = asdict(options.shared.poster)
         poster_shared.pop('rear_rotation_refinement', None)

@@ -24,9 +24,9 @@ def scene_map_input(inputs: TaskInputs):
         parameters=scene.parameters,
         directory=inputs.directory, localization_cache=layout.metadata(episode.root, 'cache/localization'),
         console=inputs.console, cache_audit=inputs.cache_audit,
-        offsets_s=dict(getattr(inputs, 'offsets_s', None) or {}),
+        offsets_s=dict(inputs.offsets_s),
         base_tag_enabled=bool(
-            getattr(scene, 'poster_vio_base_tag_enabled', False)
+            scene.poster_vio_base_tag_enabled
             and scene.parameters.backends.scene_map.fusion.base_tag_enabled
         ),
         frame_step=scene.parameters.recording.video.frame_step,

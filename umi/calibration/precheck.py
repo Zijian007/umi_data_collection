@@ -1128,7 +1128,6 @@ def check_dual_segment(
 
 
 def _evaluate_dual_session(
-    session: Path,
     dual_video: Path,
     *,
     expected_serial: str,
@@ -1211,7 +1210,6 @@ def run_precheck(
                     session_hashes.setdefault(artifact_identity.file_hash(path), []).append(f'{lens_name}/{stage}')
         reports.append(
             _evaluate_dual_session(
-                session,
                 dual_video,
                 expected_serial=pair['front']['serial'],
                 session_hashes=session_hashes,

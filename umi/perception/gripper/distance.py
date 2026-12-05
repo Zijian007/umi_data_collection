@@ -56,12 +56,20 @@ class TagDistanceRequest:
     roi_px: tuple[int, int, int, int] = field(default_factory=default_tag_roi)
     detection_times_s: NDArray[np.float64] | None = None
     verified_gap_recovery: bool = False
+    full_search_interval: int | None = None
+    candidate_limit: int | None = None
+    recovery_candidate_limit: int | None = None
+    recovery_batch_size: int | None = None
 
     def __post_init__(self) -> None:
         if not np.isfinite(self.min_valid_fraction) or not 0 < self.min_valid_fraction <= 1:
             raise ValueError('夹爪标签中心距最低有效比例必须在 (0, 1] 内')
         if type(self.max_missing_frames) is not int or self.max_missing_frames < 0:
             raise ValueError('夹爪标签中心距最大连续缺失帧数必须为非负整数')
+        for field_name in ('full_search_interval', 'candidate_limit', 'recovery_candidate_limit', 'recovery_batch_size'):
+            value = getattr(self, field_name)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f'夹爪标签测距 {field_name} 必须为正整数')
         validate_roi(self.roi_px)
 
 
@@ -82,18 +90,36 @@ class TagDistanceResult:
     report: dict
 
 
-def identity() -> dict:
+def identity(*, full_search_interval: int | None = None, candidate_limit: int | None = None,
+             recovery_candidate_limit: int | None = None, recovery_batch_size: int | None = None) -> dict:
     """测距缓存的检测设置；不含代码或依赖版本。"""
-    return dict(detector=detection.identity(), border_mode='inner_black_v1')
+    return dict(
+        detector=detection.identity(
+            full_search_interval=full_search_interval,
+            candidate_limit=candidate_limit,
+            recovery_candidate_limit=recovery_candidate_limit,
+            recovery_batch_size=recovery_batch_size,
+        ),
+        border_mode='inner_black_v1',
+    )
 
 
 def prepare_scan(video: Path, cache: Path, recording_sha256: str, query_times_s: np.ndarray, *,
                  decoder: VideoDecode, roi_px: tuple[int, int, int, int],
+                 full_search_interval: int | None = None, candidate_limit: int | None = None,
+                 recovery_candidate_limit: int | None = None, recovery_batch_size: int | None = None,
                  progress: ProgressCallback | None = None,
                  on_progress: Callable[[ScanProgress], None] | None = None) -> None:
     """为共用解码注册轨迹时刻上的原始角点检测。"""
-    SampledDetectionCache(video, cache, recording_sha256, query_times_s, progress,
-                          roi_px=roi_px, on_progress=on_progress).load(decoder=decoder)
+    SampledDetectionCache(
+        video, cache, recording_sha256, query_times_s, progress,
+        roi_px=roi_px,
+        full_search_interval=full_search_interval,
+        candidate_limit=candidate_limit,
+        recovery_candidate_limit=recovery_candidate_limit,
+        recovery_batch_size=recovery_batch_size,
+        on_progress=on_progress,
+    ).load(decoder=decoder)
 
 
 def process(request: TagDistanceRequest, cache: Path, *,
@@ -109,6 +135,9 @@ def process(request: TagDistanceRequest, cache: Path, *,
     stop_reason = recovery.recover_conventional(
         detections, estimator.distance, distances, sources, valid,
         min_valid_fraction=request.min_valid_fraction, max_missing_frames=request.max_missing_frames,
+        batch_size=request.recovery_batch_size,
+        recovery_candidate_limit=request.recovery_candidate_limit,
+        full_search_interval=request.full_search_interval,
         progress=progress)
     # 几何缓存跟随常规角点的内容；复核角点有自己的缓存和记录。
     inputs['detections'] = dict(detections.hashes)
@@ -119,19 +148,30 @@ def process(request: TagDistanceRequest, cache: Path, *,
         verified = recovery.recover_verified(
             detections, estimator.distance, distances, sources, valid,
             stop_reason=stop_reason, max_missing_frames=request.max_missing_frames,
-            fingerprint=inputs, progress=progress)
+            fingerprint=inputs,
+            batch_size=request.recovery_batch_size,
+            recovery_candidate_limit=request.recovery_candidate_limit,
+            full_search_interval=request.full_search_interval,
+            progress=progress)
 
     return _result(request, detections, inputs, distances, sources, valid, stop_reason, verified,
                    started=started, progress=progress, strict=strict)
 
 
 def _load_samples(request: TagDistanceRequest, cache: Path, progress: ProgressCallback | None) -> SampledDetectionCache:
+    detector_kwargs = dict(
+        roi_px=request.roi_px,
+        full_search_interval=request.full_search_interval,
+        candidate_limit=request.candidate_limit,
+        recovery_candidate_limit=request.recovery_candidate_limit,
+        recovery_batch_size=request.recovery_batch_size,
+    )
     samples = SampledDetectionCache(request.video, cache, request.recording_sha256,
-                                    request.video_times_s, progress, roi_px=request.roi_px)
+                                    request.video_times_s, progress, **detector_kwargs)
     full = None
     if request.detection_times_s is not None:
         full = SampledDetectionCache(request.video, cache, request.recording_sha256,
-                                     request.detection_times_s, None, roi_px=request.roi_px)
+                                     request.detection_times_s, None, **detector_kwargs)
     samples.load(quick_source=full)
     return samples
 
@@ -141,13 +181,19 @@ def _valid_distances(distances, sources):
 
 
 def _measurement_inputs(request: TagDistanceRequest, detections: SampledDetectionCache) -> dict:
+    code = identity(
+        full_search_interval=request.full_search_interval,
+        candidate_limit=request.candidate_limit,
+        recovery_candidate_limit=request.recovery_candidate_limit,
+        recovery_batch_size=request.recovery_batch_size,
+    )
     return dict(
         recording_sha256=request.recording_sha256,
         measurement_sha256=request.measurement_sha256,
         camera_sha256=request.camera_sha256,
         measurement=request.measurement,
         camera={name: request.camera[name] for name in ('camera_type', 'resolution', 'fx', 'fy', 'cx', 'cy', 'k')},
-        policy=asdict(request.quality), roi_px=list(request.roi_px), code=identity(), detections=dict(detections.hashes))
+        policy=asdict(request.quality), roi_px=list(request.roi_px), code=code, detections=dict(detections.hashes))
 
 
 def _cache_paths(cache: Path, inputs: dict) -> tuple[Path, Path]:

@@ -218,8 +218,8 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
                         reference_arm=manifest.get('mapping_reference_arm', next(iter(frozen_mapping))))
     audio_algorithm = collection['audio_sync_algorithm']
     audio_parameters, audio_sources = sync_config.load_with_sources(audio_algorithm)
-    effective_tree = scene.parameters.public_dict(for_scene=True)
-    default_tree = load_reconstruction().public_dict(for_scene=True)
+    effective_tree = scene.parameters.public_dict()
+    default_tree = load_reconstruction().public_dict()
     return dict(
         target=str(task_root or directory), scope='task' if task_root else 'batch', sources=dict(
             defaults=list(DEFAULT_SOURCES),

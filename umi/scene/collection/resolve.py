@@ -242,7 +242,7 @@ class SceneOverrides:
     def _build(cls, path: Path | None, digest: str, declaration: dict, *, backend: str | None = None) -> SceneOverrides:
         label = '<cli>' if path is None else str(path)
         gap_sources: dict[str, str] = {}
-        overlay = reconstruction.validate_overlay(declaration, label=label, scene_overrides=True, gap_sources=gap_sources)
+        overlay = reconstruction.validate_overlay(declaration, label=label, gap_sources=gap_sources)
         return cls(path, digest, deepcopy(declaration), overlay, gap_sources, backend=backend)
 
     @property

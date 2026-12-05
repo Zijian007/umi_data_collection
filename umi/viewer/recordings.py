@@ -351,18 +351,9 @@ class RecordingCatalog:
             return arms['left'] if 'left' in arms else arms['right']
         return directory
 
-    def _front_video(self, directory: Path, summary: dict) -> Path | None:
-        del summary
-        path = directory / 'front.mp4'
-        return path if path.is_file() and self.contains(path) else None
-
     def video_path(self, key: str) -> Path | None:
-        directory = self._media_directory(key)
-        try:
-            summary = self.summary(directory)
-        except (OSError, ValueError, TypeError):
-            summary = {}
-        return self._front_video(directory, summary)
+        path = self._media_directory(key) / 'front.mp4'
+        return path if path.is_file() and self.contains(path) else None
 
     def rear_source(self, key: str):
         directory = self.directory(key)
@@ -428,7 +419,8 @@ class RecordingCatalog:
             tracks.update(derive_body_tracks(times, tcp, read_arm_settings(directory, manifest)))
         except (OSError, ValueError, KeyError, TypeError) as error:
             notes.append(f'相机/IMU 显示轨迹未重建：{error}')
-        video = self._front_video(directory, summary)
+        front_path = directory / 'front.mp4'
+        video = front_path if front_path.is_file() and self.contains(front_path) else None
         urls = video_urls(f'/api/recordings/{key}', video)
         return dict(id=key, name=directory.name, path=str(directory),
                     summary=_playback_summary(summary) if playback_only else summary, times=times,

@@ -961,6 +961,22 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
                 build_parser().parse_args([command, 'raw.insv'])
             self.assertEqual(error.exception.code, 2)
 
+    def test_expert_gripper_tag_settings_override_runtime_detector_and_cache_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            default_cache = sampling.SampledDetectionCache(
+                Path('raw.insv'), root, 'recording', np.arange(2) / 30, None
+            )
+            custom_cache = sampling.SampledDetectionCache(
+                Path('raw.insv'), root, 'recording', np.arange(2) / 30, None,
+                full_search_interval=10, candidate_limit=48,
+                recovery_candidate_limit=12, recovery_batch_size=8,
+            )
+            self.assertNotEqual(default_cache.directory, custom_cache.directory)
+            quick = sampling.QuickDetection(custom_cache)
+            self.assertEqual(quick.detector.detector._candidate_limit, 48)
+            self.assertEqual(quick.detector.detector._full_search_interval, 10)
+
     def test_actual_quick_and_recovery_search_do_not_escape_configured_roi(self):
         from test_perception import bright_markers
         for positions, succeeds in [(((0, 700, 1050), (1, 1000, 1050), (0, 100, 100)), True),

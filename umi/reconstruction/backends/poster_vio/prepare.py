@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -336,27 +337,27 @@ def _build_front_stream(inputs: VioTaskInput, arm: str, frame_step: int, recordi
         for w0, w1 in imu_windows:
             keep |= (selected_imu >= w0 - 1e-9) & (selected_imu <= w1 + 1e-9)
         front_selection = front_selection[keep]
-        min_len = int(getattr(frontend_cfg, 'front_minimum_track_length', frontend_cfg.minimum_track_length))
+        min_len = int(frontend_cfg.front_minimum_track_length)
         if len(front_selection) < min_len:
             return None
     else:
         if not len(front_selection):
             return None
         min_len = min(
-            int(getattr(frontend_cfg, 'front_minimum_track_length', frontend_cfg.minimum_track_length)),
+            int(frontend_cfg.front_minimum_track_length),
             max(int(frontend_cfg.minimum_track_length), min(len(front_selection), 5)),
         )
         if len(front_selection) < int(frontend_cfg.minimum_track_length):
             min_len = max(2, len(front_selection))
 
-    scale = float(getattr(frontend_cfg, 'front_base_tag_mask_scale', 3.5))
+    scale = float(frontend_cfg.front_base_tag_mask_scale)
     excluded = assets.inflate_polygons(base_polygons, scale)
     jaw_polys = assets.gripper_jaw_polygons(inputs, arm, recording, frame_step, front_selection)
     for frame_idx, polys in jaw_polys.items():
         excluded.setdefault(int(frame_idx), []).extend(polys)
 
     return FeatureCameraInput(
-        'front', getattr(recording, 'source_frame_start', 0) + front_selection * frame_step,
+        'front', recording.source_frame_start + front_selection * frame_step,
         np.asarray(recording.video_times_s)[front_selection],
         front_nodes_all[front_selection],
         seed, front.T_cam_imu, front.model,
@@ -384,7 +385,7 @@ def _feature_streams(inputs: VioTaskInput, arm: str, frame_step, recording, dete
         detections.video_times_s[rear_samples], rear_nodes[rear_selection],
         seed, rear.T_cam_imu, rear.model, excluded_polygons=frame_polygons,
     )
-    if not getattr(parameters.backends.poster_vio.frontend, 'use_front_natural', False):
+    if not parameters.backends.poster_vio.frontend.use_front_natural:
         return (rear_stream,)
     front_stream = _build_front_stream(
         inputs, arm, frame_step, recording, output_times, node_times, seed, front,
@@ -400,11 +401,7 @@ def _recover_partner_coverage(inputs, prepared_arms, tracked, observations, boar
     if not any('recovery_trigger' in item.initial.inertial for item in prepared_arms):
         return
     maximum_gap = inputs.options.maximum_position_support_gap_s
-    clock_offsets = (
-        assets.clock_offsets(inputs, tuple(inputs.arms))
-        if len(prepared_arms) > 1 and hasattr(inputs, 'offsets_s') and hasattr(inputs, 'arms')
-        else {}
-    )
+    clock_offsets = assets.clock_offsets(inputs, tuple(inputs.arms)) if len(prepared_arms) > 1 else {}
     for index, (item, (tracks, _)) in enumerate(zip(prepared_arms, tracked)):
         if 'recovery_trigger' in item.initial.inertial:
             continue
@@ -511,18 +508,14 @@ def _bridge_pre_solve_front_gaps(inputs: VioTaskInput, prepared_arms: list[_Prep
                                  tracked: list, tracking: PosterVioOptions) -> dict | None:
     """Tier 2A：若求解前已确认 rear 存在超出上限的位置盲区，仅在盲区外扩窗口提取净化版 front 特征。"""
     frontend = tracking.frontend
-    if frontend.use_front_natural or not getattr(frontend, 'front_natural_fallback', True):
+    if frontend.use_front_natural or not frontend.front_natural_fallback:
         return None
     maximum_gap = float(inputs.options.maximum_position_support_gap_s)
-    margin_s = float(getattr(frontend, 'front_bridge_margin_s', 1.5))
-    clock_offsets = (
-        assets.clock_offsets(inputs, tuple(inputs.arms))
-        if len(prepared_arms) > 1 and hasattr(inputs, 'offsets_s') and hasattr(inputs, 'arms')
-        else {}
-    )
+    margin_s = float(frontend.front_bridge_margin_s)
+    clock_offsets = assets.clock_offsets(inputs, tuple(inputs.arms)) if len(prepared_arms) > 1 else {}
     arm_records = {}
     for index, (item, (tracks_by_camera, frontend_diag)) in enumerate(zip(prepared_arms, tracked)):
-        camera_files = getattr(item.recording.camera, 'files', None) or {}
+        camera_files = item.recording.camera.files
         if 'mask' not in camera_files:
             continue
         events = _support_events(item, tracks_by_camera, prepared_arms=prepared_arms, clock_offsets=clock_offsets)
@@ -577,28 +570,21 @@ def _bridge_pre_solve_front_gaps(inputs: VioTaskInput, prepared_arms: list[_Prep
 def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
                          arms: tuple[ArmSolveInput, ...], *, initial_error: str):
     """Tier 2B：当纯 rear 求解因位置支持缺口或盲区邻域留出漂移被拒时，按需增量提取净化版 front 特征桥接重算。"""
-    import json
-
     frontend = inputs.options.frontend
-    if frontend.use_front_natural or not getattr(frontend, 'front_natural_fallback', True):
+    if frontend.use_front_natural or not frontend.front_natural_fallback:
         return None
     quality_path = inputs.directory / 'poster_vio' / 'quality.json'
-    quality_data = None
-    if quality_path.is_file():
-        try:
-            quality_data = json.loads(quality_path.read_text(encoding='utf-8'))
-        except Exception:
-            quality_data = None
+    quality_data = json.loads(quality_path.read_text(encoding='utf-8')) if quality_path.is_file() else None
 
-    min_gap_s = float(getattr(frontend, 'front_bridge_minimum_gap_s', 0.8))
-    margin_s = float(getattr(frontend, 'front_bridge_margin_s', 1.5))
+    min_gap_s = float(frontend.front_bridge_minimum_gap_s)
+    margin_s = float(frontend.front_bridge_margin_s)
     updated_arms = list(arms)
     arm_records = dict((request.front_natural_selection or {}).get('arms') or {})
     added_any = False
 
     for index, item in enumerate(arms):
         recording = inputs.recordings[item.arm]
-        camera_files = getattr(recording.camera, 'files', None) or {}
+        camera_files = recording.camera.files
         if 'mask' not in camera_files:
             continue
         t_min, t_max = float(item.times_s[0]), float(item.times_s[-1])
@@ -706,21 +692,18 @@ def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
     new_hashes = assets._write_numerical_inputs(inputs, updated_tuple)
     inputs_json_path = directory / 'inputs.json'
     if inputs_json_path.is_file():
-        try:
-            saved_inputs = json.loads(inputs_json_path.read_text(encoding='utf-8'))
-            saved_inputs['assets'] = new_hashes
-            saved_inputs['front_natural_selection'] = selection
-            for item in updated_tuple:
-                arm_d = (saved_inputs.get('diagnostics') or {}).get(item.arm)
-                if isinstance(arm_d, dict):
-                    arm_d['feature_tracks'] = len(item.natural_tracks)
-                    arm_d['feature_tracks_by_camera'] = {
-                        lens: sum(1 for t in item.natural_tracks if t.get('camera', 'rear') == lens)
-                        for lens in ('front', 'rear')
-                    }
-            write_json(inputs_json_path, saved_inputs)
-        except Exception:
-            pass
+        saved_inputs = json.loads(inputs_json_path.read_text(encoding='utf-8'))
+        saved_inputs['assets'] = new_hashes
+        saved_inputs['front_natural_selection'] = selection
+        for item in updated_tuple:
+            arm_d = (saved_inputs.get('diagnostics') or {}).get(item.arm)
+            if isinstance(arm_d, dict):
+                arm_d['feature_tracks'] = len(item.natural_tracks)
+                arm_d['feature_tracks_by_camera'] = {
+                    lens: sum(1 for t in item.natural_tracks if t.get('camera', 'rear') == lens)
+                    for lens in ('front', 'rear')
+                }
+        write_json(inputs_json_path, saved_inputs)
     write_json(directory / 'front_natural_selection.json', selection)
     return updated_request, updated_tuple
 

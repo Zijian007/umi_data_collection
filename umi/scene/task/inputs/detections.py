@@ -151,17 +151,16 @@ def prepare_detection_group(inputs: TaskInputs, arms: tuple[str, ...], *, parall
 def _episode_base_tag_ids(inputs: TaskInputs) -> tuple[int, ...]:
     """Return unique bimanual base_tag IDs eligible to piggyback on the shared VideoDecode pass."""
     scene = inputs.episode.scene
-    if len(inputs.recordings) <= 1 or not getattr(scene, 'poster_vio_base_tag_enabled', False):
+    if len(inputs.recordings) <= 1 or not scene.poster_vio_base_tag_enabled:
         return ()
     ids: list[int] = []
     for rec in inputs.recordings.values():
-        camera = getattr(rec, 'camera', None)
-        spec = getattr(camera, 'base_tag', None) if camera is not None else None
+        spec = rec.camera.base_tag
         if isinstance(spec, dict) and 'id' in spec:
             ids.append(int(spec['id']))
     if len(ids) != len(set(ids)) or not ids:
         return ()
-    if getattr(scene, 'tag_layout', None) is not None:
+    if scene.tag_layout is not None:
         from umi.perception.poster import layout as tag_board
 
         if set(ids) & set(int(i) for i in tag_board.load(scene.tag_layout).ids):
@@ -213,11 +212,17 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
 
     progress = write_progress if summary is None else None
     if 'tag_distance' in camera.files:
-        full_times = getattr(recording, 'full_video_times_s', None)
+        full_times = recording.full_video_times_s
         times = recording.video_times_s if full_times is None else full_times
+        gripper_tags = scene.parameters.measurements.gripper_tags
         tag_distance.prepare_scan(
             video, cache, digest, times, decoder=decoder, progress=progress,
-            roi_px=tuple(scene.parameters.measurements.gripper_tags.roi_px), on_progress=scan_progress('gripper'))
+            roi_px=tuple(gripper_tags.roi_px),
+            full_search_interval=gripper_tags.full_search_interval,
+            candidate_limit=gripper_tags.candidate_limit,
+            recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
+            recovery_batch_size=gripper_tags.recovery_batch_size,
+            on_progress=scan_progress('gripper'))
     elif cache_audit is not None:
         cache_audit.record(stage='tag_distance', key=f'{arm}:none', path='', status='not_applicable',
                            reason='本手未配置夹爪标签距离资产')

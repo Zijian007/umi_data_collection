@@ -1035,10 +1035,10 @@ class ReconstructionSchemaTests(unittest.TestCase):
 
     def test_old_expert_paths_and_schema_are_rejected(self):
         with self.assertRaisesRegex(ValueError, 'schema_version: 4'):
-            reconstruction_config.validate_overlay(dict(schema_version=3), label='expert', scene_overrides=True)
+            reconstruction_config.validate_overlay(dict(schema_version=3), label='expert')
         for path in ('video', 'fusion', 'poster', 'mapping', 'localization'):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, f'{path} 是未知字段'):
-                reconstruction_config.validate_overlay({path: {}}, label='expert', scene_overrides=True)
+                reconstruction_config.validate_overlay({path: {}}, label='expert')
 
     def test_shared_poster_fields_reach_both_engines(self):
         parameters = reconstruction_config.load_reconstruction(

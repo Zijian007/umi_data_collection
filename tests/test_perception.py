@@ -667,9 +667,10 @@ class SharedDecodingTests(unittest.TestCase):
             recording_refs=dict(left=dict(sha256=self.digest)),
             scene=SimpleNamespace(tag_layout=tag_board.DEFAULT_LAYOUT,
                                   environment_tag_detection=True,
+                                  poster_vio_base_tag_enabled=False,
                                   parameters=load_reconstruction()))
-        prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(tag_distance=Path('tags.json'))),
-                                   video_times_s=self.queries)
+        prepared = SimpleNamespace(camera=SimpleNamespace(files=dict(tag_distance=Path('tags.json')), base_tag=None),
+                                   video_times_s=self.queries, full_video_times_s=None)
         output = []
         inputs = TaskInputs(episode, {'left': prepared}, {'left': 0.}, batch, None, None,
                             Console('场景', line_sink=output.append))

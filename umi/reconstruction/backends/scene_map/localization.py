@@ -8,6 +8,8 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
+
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import mark_used
 from umi.infra.files import write_json
@@ -110,6 +112,3 @@ def localize_with_cache(inputs, arm, recording, lens, map_archive, map_index, ma
     if diagnostic_path is not None:
         write_json(diagnostic_path, json.loads((cache_dir / 'recovery.json').read_text()))
     return observations
-
-
-import numpy as np  # noqa: E402

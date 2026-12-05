@@ -62,6 +62,10 @@ def measure(episode: Episode, arm: str, recording: PreparedRecording, video_offs
             max_missing_frames=parameters.gripper_tags.maximum_missing_frames,
             verified_gap_recovery=parameters.gripper_tags.verified_gap_recovery,
             roi_px=tuple(parameters.gripper_tags.roi_px),
+            full_search_interval=parameters.gripper_tags.full_search_interval,
+            candidate_limit=parameters.gripper_tags.candidate_limit,
+            recovery_candidate_limit=parameters.gripper_tags.recovery_candidate_limit,
+            recovery_batch_size=parameters.gripper_tags.recovery_batch_size,
             detection_times_s=recording.full_video_times_s,
         )
         distance_result = gripper_distance.process(

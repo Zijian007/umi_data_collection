@@ -158,6 +158,7 @@ class MarkerDetector:
 
     def __init__(self, roi: tuple[int, int, int, int] | None = None, *, fast: bool = False,
                  contrast: float = 1., candidate_limit: int | None = None,
+                 full_search_interval: int | None = None,
                  inner_black_border: bool = False) -> None:
         import cv2
 
@@ -194,7 +195,9 @@ class MarkerDetector:
         self._contrast = contrast
         detection_defaults = reconstruction.gripper_tag_detection_defaults()
         self._candidate_limit = candidate_limit if candidate_limit is not None else detection_defaults['candidate_limit']
-        self._full_search_interval = detection_defaults['full_search_interval']
+        self._full_search_interval = (
+            full_search_interval if full_search_interval is not None else detection_defaults['full_search_interval']
+        )
 
     def detect(self, gray: np.ndarray) -> FrameDetection:
         if self._frame_shape != gray.shape:
@@ -457,12 +460,14 @@ class FrameDetector:
 
     def __init__(self, roi: tuple[int, int, int, int], *, mode: Literal['full', 'fast'] = 'full',
                  contrast: float = 1., candidate_limit: int | None = None,
+                 full_search_interval: int | None = None,
                  inner_black_border: bool = False):
         self.roi = validate_roi(roi)
         left, top, right, bottom = self.roi
         local_roi = (0, 0, right - left, bottom - top)
         self.detector = MarkerDetector(local_roi, fast=mode == 'fast', contrast=contrast,
                                        candidate_limit=candidate_limit,
+                                       full_search_interval=full_search_interval,
                                        inner_black_border=inner_black_border)
         self.converter = av.video.reformatter.VideoReformatter()
 
@@ -471,13 +476,32 @@ class FrameDetector:
         return self.detector.detect(gray).translated(self.roi[:2])
 
 
-def identity() -> dict:
+def identity(*, full_search_interval: int | None = None, candidate_limit: int | None = None,
+             recovery_candidate_limit: int | None = None, recovery_batch_size: int | None = None) -> dict:
     """检测缓存的数据输入：检测设置与源画面几何；不含代码或依赖版本。"""
     parameters = dict(reconstruction.gripper_tag_detection_defaults())
     roi = parameters.pop('roi_px')
+    overrides = {
+        'full_search_interval': full_search_interval,
+        'candidate_limit': candidate_limit,
+        'recovery_candidate_limit': recovery_candidate_limit,
+        'recovery_batch_size': recovery_batch_size,
+    }
+    for key, value in overrides.items():
+        if value is not None:
+            parameters[key] = value
     return dict(settings=parameters, source_size=[SRC_W, SRC_H], lens_half='right', default_roi_px=list(roi))
 
 
-def distance_detector_identity() -> dict:
+def distance_detector_identity(*, full_search_interval: int | None = None, candidate_limit: int | None = None,
+                               recovery_candidate_limit: int | None = None, recovery_batch_size: int | None = None) -> dict:
     """3D 中心距专用检测身份：在原配置之上隔离内黑框检测策略。"""
-    return dict(identity(), border_mode='inner_black_v1')
+    return dict(
+        identity(
+            full_search_interval=full_search_interval,
+            candidate_limit=candidate_limit,
+            recovery_candidate_limit=recovery_candidate_limit,
+            recovery_batch_size=recovery_batch_size,
+        ),
+        border_mode='inner_black_v1',
+    )

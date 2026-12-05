@@ -1747,8 +1747,9 @@ class PosterVioWorkflowTests(unittest.TestCase):
             mask = self.root / f'{arm}_mask.png'
             cv2.imwrite(str(mask), np.zeros((1920, 1920), dtype=np.uint8))
             camera = SimpleNamespace(measurements=dict(front=front, rear=rear),
-                asset_hashes={'rear': arm + '-sha'}, files={'mask': mask})
-            recordings[arm] = SimpleNamespace(camera=camera, video_times_s=times, imu=imu.copy())
+                asset_hashes={'rear': arm + '-sha'}, files={'mask': mask}, base_tag=None)
+            recordings[arm] = SimpleNamespace(camera=camera, video_times_s=times,
+                full_video_times_s=None, source_frame_start=0, imu=imu.copy())
             body = self.poses(arm, detections.imu_times_s(rear['cam_time_offset_ns']))
             points = np.array([board.corners_m[int(tag)] for tag in detections.tag_ids])
             pixels, _ = geometry.project_observations(board_pose, body @ np.linalg.inv(ext), points,
@@ -3061,7 +3062,7 @@ class PosterVioNumericalParityTests(unittest.TestCase):
 
         # 4. Vectorized position_support_metrics matches per-sighting reference.
         params = SharedPosterParameters(
-            PosterDetectionParameters(12., 3),
+            PosterDetectionParameters(12., 3, 880., 8.),
             PosterCornerParameters(1., 10., 1.345),
             PosterAcceptanceParameters(5., 0.05, 5., 1.0),
             PosterCullingParameters(0.15, 0.7),

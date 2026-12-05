@@ -545,7 +545,7 @@ def episode_paths(paths: list[Path], *, exclude: Iterable[Path] = ()) -> list[Pa
             path = layout.owner(path)
         if not path.is_dir():
             raise ValueError(f'任务路径不存在：{path}')
-        for current, children, files in os.walk(path):
+        for current, children, _ in os.walk(path):
             children[:] = sorted(name for name in children if not name.startswith('.')
                                  and name not in layout.INTERNAL_DIRECTORIES
                                  and Path(current) / name not in excluded)

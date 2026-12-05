@@ -12,13 +12,30 @@ try:
     from ruamel.yaml.error import YAMLError
     from umi.infra.files import read_yaml as _read_yaml
 except ModuleNotFoundError:
+    # 导出专用环境（如外部 LeRobot venv）可能仅安装了 PyYAML，未装 ruamel.yaml；仍须严格拒绝重复键。
     import yaml
 
     YAMLError = yaml.YAMLError
 
+    class _StrictSafeLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping_no_duplicates(loader, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ValueError(f'YAML 存在重复键：{key!r}')
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping_no_duplicates
+    )
+
     def _read_yaml(path: Path) -> dict:
         with path.open(encoding='utf-8') as stream:
-            document = yaml.safe_load(stream)
+            document = yaml.load(stream, Loader=_StrictSafeLoader)
         if not isinstance(document, dict):
             raise ValueError(f'{path} 需要 YAML 映射（键: 值）；空内容请写 {{}}')
         return document

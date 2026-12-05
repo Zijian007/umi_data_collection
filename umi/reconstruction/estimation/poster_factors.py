@@ -17,7 +17,6 @@ from umi.perception.poster.geometry import (
     PosterGeometryError,
     residual_and_jacobians,
     rotation_correction_jacobian,
-    skew_batch,
     tag_camera_points,
     tag_pose_jacobians,
     transform_points,

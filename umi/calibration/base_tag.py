@@ -847,14 +847,9 @@ def _filter_observer_blur_frames(
     return observer_frames, 0
 
 
-def _read_cam_time_offset_s(json_path: Path | None) -> float:
-    if json_path is None or not Path(json_path).is_file():
-        return 0.0
-    try:
-        measured = calibration_assets.read_basalt(Path(json_path))
-        return float(measured.get('cam_time_offset_ns', 0)) * 1e-9
-    except Exception:
-        return 0.0
+def _read_cam_time_offset_s(json_path: Path) -> float:
+    measured = calibration_assets.read_basalt(Path(json_path))
+    return float(measured['cam_time_offset_ns']) * 1e-9
 
 
 def _interpolate_target_pose_at(

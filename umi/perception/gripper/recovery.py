@@ -62,6 +62,9 @@ def _recovery_batch(pending: np.ndarray, quick_corners: np.ndarray, gaps: np.nda
 def recover_conventional(detections: SampledDetectionCache, measure: MeasureDistance,
                          distances_mm: np.ndarray, sources: np.ndarray, valid: np.ndarray, *,
                          min_valid_fraction: float, max_missing_frames: int,
+                         batch_size: int | None = None,
+                         recovery_candidate_limit: int | None = None,
+                         full_search_interval: int | None = None,
                          progress: ProgressCallback | None) -> str:
     frame_count = len(valid)
     if progress:
@@ -80,11 +83,18 @@ def recover_conventional(detections: SampledDetectionCache, measure: MeasureDist
                         detail=f'，当前有效 {valid_count}/{frame_count} 帧（{valid_count / frame_count:.1%}）')
 
     def read_candidates(rows, *, is_needed):
-        return _recover_samples(detections, rows, is_needed=is_needed)
+        return _recover_samples(
+            detections, rows, is_needed=is_needed,
+            candidate_limit=recovery_candidate_limit,
+            full_search_interval=full_search_interval,
+        )
 
+    effective_batch_size = (
+        batch_size if batch_size is not None else reconstruction.gripper_tag_detection_defaults()['recovery_batch_size']
+    )
     stop_reason = _recover_missing(detections.quick_corners, pending, read_candidates, measure,
                                    distances_mm, sources, valid, min_valid_fraction, max_missing_frames,
-                                   reconstruction.gripper_tag_detection_defaults()['recovery_batch_size'], on_recovered)
+                                   effective_batch_size, on_recovered)
     if recovered_count:
         reporter.total = recovered_count
         reporter.update(recovered_count, force=True)
@@ -139,14 +149,19 @@ class VerifiedRecovery:
 def recover_verified(detections: SampledDetectionCache, measure: MeasureDistance,
                      distances_mm: np.ndarray, sources: np.ndarray, valid: np.ndarray, *,
                      stop_reason: str, max_missing_frames: int, fingerprint: dict,
+                     batch_size: int | None = None,
+                     recovery_candidate_limit: int | None = None,
+                     full_search_interval: int | None = None,
                      progress: ProgressCallback | None) -> VerifiedRecovery:
     """先复核超限缺口，再补短缺口。每个阶段保留自己的接受规则。"""
     gap_reports = []
     if stop_reason != 'accepted':
         gaps = missing_runs(valid)
         overlong = gaps[gaps[:, 1] - gaps[:, 0] > max_missing_frames]
-        gap_reports = _recover_long(detections, overlong, valid, measure, distances_mm, sources,
-                                    fingerprint, progress)
+        gap_reports = _recover_long(
+            detections, overlong, valid, measure, distances_mm, sources, fingerprint, progress,
+            candidate_limit=recovery_candidate_limit, full_search_interval=full_search_interval,
+        )
         if gap_reports:
             stop_reason = 'verified_gaps_insufficient'
 
@@ -157,10 +172,15 @@ def recover_verified(detections: SampledDetectionCache, measure: MeasureDistance
             eligible[begin:end] = False
     short_report = None
     if len(short_rows := np.flatnonzero(eligible)):
-        budget = reconstruction.gripper_tag_detection_defaults()['recovery_batch_size']
+        budget = (
+            batch_size if batch_size is not None
+            else reconstruction.gripper_tag_detection_defaults()['recovery_batch_size']
+        )
         ordered = recovery_order(short_rows, detections.corners)
-        short_report = _recover_short(detections, np.sort(ordered[:budget]), valid, measure,
-                                      distances_mm, sources, fingerprint, progress)
+        short_report = _recover_short(
+            detections, np.sort(ordered[:budget]), valid, measure, distances_mm, sources, fingerprint, progress,
+            candidate_limit=recovery_candidate_limit, full_search_interval=full_search_interval,
+        )
     return VerifiedRecovery(stop_reason, gap_reports, short_report)
 
 
@@ -200,15 +220,23 @@ def _conventional_detector(roi_px, quick_corners, *, candidate_limit, search_int
     return detect
 
 
-def _native_detector(roi_px, quick_corners):
+def _native_detector(roi_px, quick_corners, *, candidate_limit=None, full_search_interval=None):
     parameters = reconstruction.gripper_tag_detection_defaults()
-    return _conventional_detector(roi_px, quick_corners, candidate_limit=parameters['recovery_candidate_limit'],
-                                  search_interval=parameters['full_search_interval'])
+    return _conventional_detector(
+        roi_px, quick_corners,
+        candidate_limit=parameters['recovery_candidate_limit'] if candidate_limit is None else candidate_limit,
+        search_interval=parameters['full_search_interval'] if full_search_interval is None else full_search_interval,
+    )
 
 
 def _recover_samples(cache: SampledDetectionCache, indices: np.ndarray, *,
-            is_needed: Callable[[int], bool]) -> Iterator[tuple[int, np.ndarray]]:
-    detect = _native_detector(cache.roi_px, cache.quick_corners)
+                     is_needed: Callable[[int], bool],
+                     candidate_limit: int | None = None,
+                     full_search_interval: int | None = None) -> Iterator[tuple[int, np.ndarray]]:
+    detect = _native_detector(
+        cache.roi_px, cache.quick_corners,
+        candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+    )
     try:
         for index, native_time, frame in sampling.sampled_frames(cache.video, cache.query_times_s, indices):
             if not is_needed(index):
@@ -288,11 +316,15 @@ def _compatible(reference, candidate):
 
 
 class _DirectDetector:
-    def __init__(self, roi, measure):
+    def __init__(self, roi, measure, *, candidate_limit: int | None = None, full_search_interval: int | None = None):
         left, top, right, bottom = roi
         self.origin = np.float32([left, top])
         self.measure = measure
-        self.detector = MarkerDetector((0, 0, right - left, bottom - top), fast=True, inner_black_border=True)
+        self.detector = MarkerDetector(
+            (0, 0, right - left, bottom - top), fast=True,
+            candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+            inner_black_border=True,
+        )
         self.contrast = cv2.createCLAHE(3, (10, 4))
         self.grids = tuple(cells > 0 for cells in _tag_grids())
 
@@ -441,14 +473,17 @@ def _reanchor_tracker(
 
 
 def _measure_gap(observations: _VerifiedObservations, exposures: _ReadExposures, conventional,
-                 begin, end, anchors, measure):
+                 begin, end, anchors, measure, *, candidate_limit=None, full_search_interval=None):
     """Use two bounded-memory sweeps. Rows [begin, end) exclude both anchors."""
     left, top, _, _ = observations.roi_px
     origin = np.float32([left, top])
     indices = np.arange(begin - 1, end + 1)
     forward = _Tracker(anchors[0] - origin)
     backward = _Tracker(anchors[1] - origin)
-    detector = _DirectDetector(observations.roi_px, measure)
+    detector = _DirectDetector(
+        observations.roi_px, measure,
+        candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+    )
     result = np.full((end - begin, 2, 4, 2), np.nan, np.float32)
     methods = np.full(end - begin, 'missing', dtype='<U16')
     evidence: dict[int, _GapEvidence] = {}
@@ -522,15 +557,22 @@ def _verified_observations(cache: SampledDetectionCache) -> _VerifiedObservation
                                  cache.attempted, cache.blocked)
 
 
-def _verify_gap(cache, begin, end, anchors, measure):
+def _verify_gap(cache, begin, end, anchors, measure, *, candidate_limit=None, full_search_interval=None):
     observations = _verified_observations(cache)
-    conventional = _native_detector(observations.roi_px, observations.quick_corners)
+    conventional = _native_detector(
+        observations.roi_px, observations.quick_corners,
+        candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+    )
     exposures = sampling.verified_exposures(
         cache, allow_unmatched=True, mismatch='双向补检与原始检测的曝光时刻不一致')
-    return _measure_gap(observations, exposures, conventional, begin, end, anchors, measure)
+    return _measure_gap(
+        observations, exposures, conventional, begin, end, anchors, measure,
+        candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+    )
 
 
-def _recover_long(cache, gaps, valid, measure, distances, sources, fingerprint, progress):
+def _recover_long(cache, gaps, valid, measure, distances, sources, fingerprint, progress, *,
+                  candidate_limit=None, full_search_interval=None):
     """Cache verified native corners separately from all conventional detections."""
     reports = []
     corners = cache.corners
@@ -541,7 +583,11 @@ def _recover_long(cache, gaps, valid, measure, distances, sources, fingerprint, 
         anchors = corners[[begin - 1, end]]
         inputs = dict(method=RECIPE, base=fingerprint, rows=[begin, end])
         recovered, methods, cache_key = sampling.verified_candidates(
-            cache.directory / 'verified_gaps', inputs, lambda: _verify_gap(cache, begin, end, anchors, measure),
+            cache.directory / 'verified_gaps', inputs,
+            lambda b=begin, e=end, a=anchors: _verify_gap(
+                cache, b, e, a, measure,
+                candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+            ),
             mismatch='双向夹爪补检缓存不一致', progress=progress, message=f'双向夹爪标签补检：第 {begin}–{end - 1} 帧')
         _apply_candidates(range(begin, end), recovered, methods, measure, distances, sources, valid,
                           accepted_methods=(*_DIRECT_METHODS, 'template'))
@@ -558,8 +604,12 @@ def _recover_long(cache, gaps, valid, measure, distances, sources, fingerprint, 
     return reports
 
 
-def _measure_direct_rows(observations: _VerifiedObservations, exposures: _ReadExposures, rows, measure):
-    detector = _DirectDetector(observations.roi_px, measure)
+def _measure_direct_rows(observations: _VerifiedObservations, exposures: _ReadExposures, rows, measure, *,
+                         candidate_limit=None, full_search_interval=None):
+    detector = _DirectDetector(
+        observations.roi_px, measure,
+        candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+    )
     recovered, methods = [], []
     for row, _, gray in exposures(rows):
         references = [FrameDetection.from_target_corners(observations.quick_corners[row])]
@@ -571,13 +621,17 @@ def _measure_direct_rows(observations: _VerifiedObservations, exposures: _ReadEx
     return np.asarray(recovered), np.asarray(methods)
 
 
-def _recover_short(cache, rows, valid, measure, distances, sources, fingerprint, progress):
+def _recover_short(cache, rows, valid, measure, distances, sources, fingerprint, progress, *,
+                   candidate_limit=None, full_search_interval=None):
     inputs = dict(method=RECIPE, base=fingerprint, short_rows=rows.tolist())
 
     def compute():
         exposures = sampling.verified_exposures(
             cache, allow_unmatched=False, mismatch='夹爪短缺口补检与原始检测的曝光时刻不一致')
-        return _measure_direct_rows(_verified_observations(cache), exposures, rows, measure)
+        return _measure_direct_rows(
+            _verified_observations(cache), exposures, rows, measure,
+            candidate_limit=candidate_limit, full_search_interval=full_search_interval,
+        )
 
     recovered, methods, cache_key = sampling.verified_candidates(
         cache.directory / 'short_gaps', inputs, compute,

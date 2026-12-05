@@ -17,6 +17,6 @@ if [ -n "${UMI_EXPORT_PYTHON:-}" ]; then
 else
   HELPER_PY=${UMI_DEPS:-$PROJECT_ROOT/.deps}/env/bin/python
   [ -x "$HELPER_PY" ] || HELPER_PY=python3
-  EXPORT_PYTHON=$("$HELPER_PY" -c 'from umi.config.operational_settings import resolve_export_python; print(resolve_export_python().python)')
+  EXPORT_PYTHON=$("$HELPER_PY" -c "from umi.config.operational_settings import load, resolve_export_python; print(resolve_export_python(load('export').values['python']))")
 fi
 exec "$EXPORT_PYTHON" -m umi.apps.export "$@"

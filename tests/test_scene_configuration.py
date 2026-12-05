@@ -1107,7 +1107,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report['scope'], 'configuration_only')
         self.assertEqual(report['configuration'][0]['effective']['reconstruction'],
-                         reconstruction_config.load_reconstruction().public_dict(for_scene=True))
+                         reconstruction_config.load_reconstruction().public_dict())
         self.assertEqual(report['configuration'][0]['effective']['changed_from_defaults'], {})
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
 

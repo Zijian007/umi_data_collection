@@ -182,7 +182,7 @@ def board_comparison(observations, models, grid, size):
     return summary, results, common
 
 
-def _observations(video, found, board, lens='front'):
+def _observations(video, found, lens='front'):
     eligible = [k for k in sorted(found['dets']) if len(found['dets'][k]) >= 6]
     selected = [eligible[i] for i in np.unique(np.linspace(0, len(eligible)-1, min(MAX_BOARD_FRAMES, len(eligible))).astype(int))] if eligible else []
     observations = {1440: {}, 1920: {}}
@@ -289,7 +289,7 @@ def compare(video, native, calibration, found, grid, board, output, *, lens='fro
     fits = _fit_lenses(native, output, artifacts)
     decode_error = None
     try:
-        observations, images, times, skipped = _observations(video, found, board, lens)
+        observations, images, times, skipped = _observations(video, found, lens)
     except (OSError, ValueError, av.FFmpegError) as error:
         decode_error = str(error)
         observations, images, times = {1440: {}, 1920: {}}, {}, {}
