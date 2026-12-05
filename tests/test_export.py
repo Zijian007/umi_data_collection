@@ -584,11 +584,11 @@ class ExportTests(unittest.TestCase):
         report = json.loads(stdout_buf.getvalue())
         self.assertEqual(report['program'], 'umi-export')
         self.assertEqual(report['effective']['fps'], 15)
-        self.assertEqual(report['effective']['image_size'], 224)
+        self.assertEqual(report['effective']['image_size_px'], 224)
         self.assertEqual(report['effective']['output'].endswith('exports/test_shelf_20261109_002'), True)
         self.assertEqual(report['effective']['repo_id'], 'local/test_shelf_20261109_002')
         self.assertEqual(report['configuration']['origins']['fps'], 'command_line:--fps')
-        self.assertEqual(report['configuration']['origins']['image_size'], 'command_line:--image-size')
+        self.assertEqual(report['configuration']['origins']['image_size_px'], 'command_line:--image-size')
 
         with self.assertRaisesRegex(ValueError, '输入路径不存在'):
             default_export_output([self.root / 'missing'], out_root)
@@ -628,4 +628,4 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(tuple(dataset.meta.info['features'][camera]['shape']), (16, 16, 3))
                 np.testing.assert_allclose(sample[camera].mean(), 20 / 255, atol=5 / 255)
         provenance = json.loads((output / 'meta/umi_export.json').read_text())
-        self.assertEqual(provenance['image_size'], 16)
+        self.assertEqual(provenance['image_size_px'], 16)

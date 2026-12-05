@@ -65,7 +65,7 @@ def yaml_text(calib_info: dict, *, size_px: int | None = None, video=None) -> st
 
 def slam_settings_text(calib_info: dict, parameters, *, rear: bool = False) -> str:
     """Measured camera geometry + this run's algorithm parameters -> ORB YAML."""
-    video_params = parameters.recording.video
+    video_params = parameters.video
     size = video_params.size_px
     validate_video_size(size)
     if rear:
@@ -89,7 +89,7 @@ def slam_settings_text(calib_info: dict, parameters, *, rear: bool = False) -> s
     # Video encoding and fusion retain their exact fractional rate and timestamps.
     nominal_fps = max(1, round(output_frame_rate(video_params.frame_step)))
     txt = _replace_scalars(txt, {'Camera.fps': nominal_fps})
-    orb_params = parameters.shared.orb
+    orb_params = parameters.orb
     knobs = {
         'ORBextractor.nFeatures': orb_params.features,
         'ORBextractor.scaleFactor': orb_params.scale_factor,

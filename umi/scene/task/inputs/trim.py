@@ -119,7 +119,7 @@ def crop_recording(recording, begin, end, *, directory=None):
     return replace(recording, paths=paths, frame_count=end - begin,
         data=replace(recording.data, manifest=manifest, imu_csv=imu_path, times_csv=None),
         lens_videos=(), video_times_s=recording.video_times_s[begin:end], full_video_times_s=full_times,
-        source_frame_start=recording.source_frame_start + begin * recording.parameters.recording.video.frame_step)
+        source_frame_start=recording.source_frame_start + begin * recording.parameters.video.frame_step)
 
 
 def prepare(inputs):
@@ -148,7 +148,7 @@ def prepare(inputs):
         if snapshot is None:
             raise reject(f'{arm} 首尾裁剪缺少环境标签检测结果')
         pnp_candidates[arm] = FrameCandidateCache()
-        times, rejected = reliable_times(snapshot.observations, snapshot.layout, recording, scene.parameters.shared.poster,
+        times, rejected = reliable_times(snapshot.observations, snapshot.layout, recording, scene.parameters.poster,
                                         solve_candidates=pnp_candidates[arm])
         report['arms'][arm] = dict(reliable_frames=len(times), rejected=rejected)
         try:

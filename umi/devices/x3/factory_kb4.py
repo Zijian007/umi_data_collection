@@ -14,11 +14,12 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.devices.x3.factory_geometry import Kb4Model
 
 FIT_VERSION = 2
 FIT_VIEW_PX = 1920
-FIT_RADIUS_PX = 880.
+FIT_RADIUS_PX = MAX_FISHEYE_RADIUS_HALF_PX
 FIT_SIDE = 65
 VALIDATION_SIDE = 193
 SENSOR_RADIUS = 960.

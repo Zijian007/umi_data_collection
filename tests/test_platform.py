@@ -409,7 +409,7 @@ class InterpreterSelectionTests(unittest.TestCase):
                 prepared = lens.prepare_lens_settings(
                     {'UMI_PY': sys.executable}, lens_settings={'front': 'settings'},
                     front_mask=directory / 'input.png', output=directory / 'settings',
-                    video=load_reconstruction().recording.video)
+                    video=load_reconstruction().video)
             self.assertTrue(prepared.front_settings.is_file())
 
     def test_project_interpreter_is_explicit(self):

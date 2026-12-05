@@ -175,11 +175,11 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
     # Freeze the gap decision before holdout and culling thin the observation grid.
     # A single shared board must stay fixed if any arm has continuous coverage.
     gaps = {item.arm: float(np.diff(np.unique(item.times_s[item.tag_indices])).max()) for item in arms}
-    refine_tilt = all(0 < item.parameters.backends.poster_vio.board_tilt_minimum_gap_s <= gaps[item.arm]
+    refine_tilt = all(0 < item.parameters.poster_vio.board_tilt_minimum_gap_s <= gaps[item.arm]
                       for item in arms)
     gravity = arms[0].gravity_m_s2 if arms[0].gravity_m_s2 is not None else np.array([0., 0., -1.])
     board_prior = _board_pose_prior(board_seed, gravity, refine_tilt)
-    max_rounds = min(item.parameters.backends.poster_vio.culling.maximum_rounds for item in arms)
+    max_rounds = min(item.parameters.poster_vio.culling.maximum_rounds for item in arms)
     if progress is not None:
         progress('solve')
     refinement = _refine(
@@ -207,7 +207,7 @@ def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementRes
     for item in arms:
         evidence = solved.arm_evidence[item.arm]
         evidence['board_tilt'] = dict(applied=refine_tilt, correction_deg=tilt_deg,
-            observation_gap_s=gaps[item.arm], minimum_gap_s=item.parameters.backends.poster_vio.board_tilt_minimum_gap_s)
+            observation_gap_s=gaps[item.arm], minimum_gap_s=item.parameters.poster_vio.board_tilt_minimum_gap_s)
         evidence['refinement'] = _refinement_summary(item, refinement.selections[item.arm],
                                                      refinement.records[item.arm], max_rounds)
         evidence['holdout'], failed, rms = evaluate_tag_holdout(item, solved)
@@ -246,7 +246,7 @@ def _refine(request, arms, board_seed, *, board_prior, max_rounds: int, progress
         item.recovered_inertial_seed or item.T_imu_base_tag is not None
         for item in arms)
     initial_iterations = (full_iterations if needs_full_initial
-                          else min(full_iterations, arms[0].parameters.backends.poster_vio.culling.precull_iterations))
+                          else min(full_iterations, arms[0].parameters.poster_vio.culling.precull_iterations))
     if progress is not None:
         progress('graph_size', arms={item.arm: (len(graph_nodes[item.arm]), len(item.pixels), len(item.natural_tracks))
                                      for item in arms})

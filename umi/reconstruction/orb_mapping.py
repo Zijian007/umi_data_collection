@@ -190,7 +190,7 @@ def read_visual_observations(path: Path, video_times: np.ndarray, offset_ns: int
 def orb_context(recording: PreparedRecording) -> OrbContext:
     lens = recording.lens_settings
     engine = recording.orb_engine or visual_slam.resolve_engine(lens.environment)
-    return OrbContext(engine, lens.environment, recording.parameters.shared.orb,
+    return OrbContext(engine, lens.environment, recording.parameters.orb,
                       recording.frame_count, recording.cores)
 
 
@@ -199,7 +199,7 @@ def _visual_inputs(recording: PreparedRecording, lens: str) -> dict:
     return dict(video=artifact_identity.file_hash(video.path),
                 settings=artifact_identity.file_hash(video.settings),
                 frames=recording.frame_count, lens=lens,
-                orb=asdict(recording.parameters.shared.orb))
+                orb=asdict(recording.parameters.orb))
 
 
 def build(recording: PreparedRecording, lens: str, directory: Path, *,

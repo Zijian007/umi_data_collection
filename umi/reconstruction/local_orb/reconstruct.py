@@ -50,7 +50,7 @@ def reconstruct_prepared(source: Path, recording: PreparedRecording, directory: 
         else:
             from umi.reconstruction.local_orb import environment_assets as calibration_assets
             manifest = calibration_assets.prepare_poster(source, directory/'environment_poster',
-                poster_layout, recording.camera.files['rear'], parameters.shared.poster,
+                poster_layout, recording.camera.files['rear'], parameters.poster,
                 progress=active.write,
                 detection_snapshot=poster_detection, detection_cache=detection_cache)
             settings = replace(settings,poster_manifest=manifest)

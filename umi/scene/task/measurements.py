@@ -40,7 +40,7 @@ def measure(episode: Episode, arm: str, recording: PreparedRecording, video_offs
     """Measure each hand and report whether the gripper channel met its coverage criteria."""
     active = console or globals()['console']
     hand = arm_label(arm)
-    parameters = episode.scene.parameters.measurements
+    gripper_tags = episode.scene.parameters.gripper_tags
     camera = recording.camera
     distance_result = None
     if 'tag_distance' in camera.files:
@@ -55,17 +55,17 @@ def measure(episode: Episode, arm: str, recording: PreparedRecording, video_offs
             measurement_sha256=camera.asset_hashes['tag_distance'],
             camera_sha256=camera.asset_hashes['front'],
             quality=TagPoseQuality(
-                parameters.gripper_tags.maximum_reprojection_error_px,
-                parameters.gripper_tags.maximum_center_ambiguity_mm,
+                gripper_tags.maximum_reprojection_error_px,
+                gripper_tags.maximum_center_ambiguity_mm,
             ),
-            min_valid_fraction=parameters.gripper_tags.minimum_valid_fraction,
-            max_missing_frames=parameters.gripper_tags.maximum_missing_frames,
-            verified_gap_recovery=parameters.gripper_tags.verified_gap_recovery,
-            roi_px=tuple(parameters.gripper_tags.roi_px),
-            full_search_interval=parameters.gripper_tags.full_search_interval,
-            candidate_limit=parameters.gripper_tags.candidate_limit,
-            recovery_candidate_limit=parameters.gripper_tags.recovery_candidate_limit,
-            recovery_batch_size=parameters.gripper_tags.recovery_batch_size,
+            min_valid_fraction=gripper_tags.minimum_valid_fraction,
+            max_missing_frames=gripper_tags.maximum_missing_frames,
+            verified_gap_recovery=gripper_tags.verified_gap_recovery,
+            roi_px=tuple(gripper_tags.roi_px),
+            full_search_interval=gripper_tags.full_search_interval_frames,
+            candidate_limit=gripper_tags.candidate_limit,
+            recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
+            recovery_batch_size=gripper_tags.recovery_batch_size,
             detection_times_s=recording.full_video_times_s,
         )
         distance_result = gripper_distance.process(

@@ -186,7 +186,7 @@ def run_poster_vio_core(scene: SyntheticScene, parameters, scene_parameters) -> 
     )
     values.insert(VioKeySpace.BOARD_KEY, gtsam.Pose3())
     graph.add(gtsam.NonlinearEqualityPose3(VioKeySpace.BOARD_KEY, gtsam.Pose3()))
-    poster = scene_parameters.shared.poster
+    poster = scene_parameters.poster
     poster_params = replace(poster, rear_rotation_refinement=replace(poster.rear_rotation_refinement, enabled=False))
     poster_factors.add_tag_factors(
         graph, pose_key=keys.pose, board_key=VioKeySpace.BOARD_KEY, rear_key=None,
@@ -238,9 +238,8 @@ def run_poster_independent_core(scene: SyntheticScene, parameters) -> dict:
         rear_lever=scene.T_cam_imu[:3, 3],
     )
     traj_params = parameters.with_overrides({
-        'shared.alignment.step_frames': 12,
-        'shared.imu.gravity_m_s2': scene.gravity_m_s2,
-        'shared.alignment.chains.split_rotation_deg': 25.0,
+        'alignment.step_frames': 12,
+        'alignment.chains.split_rotation_deg': 25.0,
     })
     aligned = align_recording(inputs, traj_params, log=lambda *a, **kw: None)
     est_scale = float(aligned.estimates['front']['chains'][0]['scale'])
@@ -283,7 +282,7 @@ def run_scene_map_core(scene: SyntheticScene, parameters, scene_parameters) -> d
         {'front': obs},
         {'front': scene.T_cam_imu},
         replace(parameters.fusion, gravity_m_s2=scene.gravity_m_s2),
-        replace(parameters.shared.zupt, enabled=False),
+        replace(parameters.zupt, enabled=False),
         scene_parameters,
     )
     pos_rmse_m, rot_rmse_deg = _trajectory_errors(fused.T_reference_imu, T_scene_imu_gt)

@@ -74,7 +74,7 @@ def run_attempts(videos: tuple[LensVideo, ...], run_inputs: RecordingData,
                                  alignment_failures=alignment_failures,
                                  front_gyro_rotations=front_gyro_rotations, usable_inputs=usable_inputs,
                                  progress_console=active)
-            quality = assess_try(fusion, retry, context.parameters.shared.poster,
+            quality = assess_try(fusion, retry, context.parameters.poster,
                                  tag_fusion_enabled=context.tag_fusion_enabled,
                                  maximum_position_support_gap_s=context.maximum_position_support_gap_s,
                                  require_poster_support=require_poster_support)
@@ -338,7 +338,7 @@ def _start_run(directory: Path, context: ReconstructionContext, recording_name: 
 
 
 def assess_try(fusion: FusionArtifacts, parameters: parameter_models.SegmentEngineRetryParameters,
-               poster_parameters: parameter_models.SharedPosterParameters, *,
+               poster_parameters: parameter_models.PosterParameters, *,
                tag_fusion_enabled: bool = False,
                maximum_position_support_gap_s: float | None = None,
                require_poster_support: bool = False) -> dict:
@@ -377,7 +377,7 @@ def reconstruction_settings(environment: dict[str, str], *, camera_json: Path, f
     if rear_measurement is not None:
         lens_settings['rear'] = slam_settings_text(rear_measurement, parameters)
     lens = prepare_lens_settings(environment, lens_settings=lens_settings,
-        front_mask=front_mask, output=output, video=parameters.recording.video)
+        front_mask=front_mask, output=output, video=parameters.video)
     parameters_file = output / 'parameters.json'
     parameters_file.write_text(json.dumps(parameters.record()), encoding='utf-8')
     rear_q_ic, rear_lever = None, None

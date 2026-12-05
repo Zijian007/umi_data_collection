@@ -9,6 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import imu_from_camera
 from umi.perception.poster.geometry import (
     PosterGeometryError,
@@ -38,16 +39,16 @@ class PosterScaleConflict(ValueError):
 def estimate_scale(observations, map_lens_measurement, rear_measurement, detections, board, initial_scale, parameters: ReconstructionParameters,
                    *, _allow_cull=True):
     """标签只使用连续地图段内的插值；镜头间米制杆臂不能跟地图一起缩放。"""
-    scale_options = parameters.backends.scene_map.mapping.poster_scale
-    maximum_gap_s = parameters.backends.scene_map.mapping.alignment.maximum_gap_s
-    tags = parameters.shared.poster
+    scale_options = parameters.scene_map.mapping_poster_scale
+    maximum_gap_s = parameters.scene_map.mapping_alignment.maximum_gap_s
+    tags = parameters.poster
     detections.validate()
     if (isinstance(rear_measurement, dict) and 'cx' in rear_measurement and 'cy' in rear_measurement
             and hasattr(detections, 'with_principal_disc')):
         detections = detections.with_principal_disc(
             rear_measurement['cx'],
             rear_measurement['cy'],
-            max_radius_px=tags.detection.max_radius_half_px,
+            max_radius_px=MAX_FISHEYE_RADIUS_HALF_PX,
             minimum_side_px=tags.detection.minimum_side_px,
         )
     evidence = dict(status='insufficient_observations', layout=board.record(), actual_error='not_measured')
@@ -143,7 +144,7 @@ def estimate_scale(observations, map_lens_measurement, rear_measurement, detecti
 
 
 def combine_scales(imu_scale, imu_std, tag_scale, tag_std, parameters: ReconstructionParameters):
-    scale_options = parameters.backends.scene_map.mapping.poster_scale
+    scale_options = parameters.scene_map.mapping_poster_scale
     values = np.array([imu_scale, imu_std, tag_scale, tag_std])
     if not np.isfinite(values).all() or min(imu_scale, tag_scale) <= 0 or min(imu_std, tag_std) < 0:
         raise ValueError('尺度与统计不确定度必须有限且有效')

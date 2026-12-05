@@ -17,7 +17,7 @@ from scipy.spatial.transform import Rotation
 from umi.calibration.pipeline.board_detection import GridDetector, detect_up
 from umi.calibration.pipeline.recordings import LUMA_FORMATS
 from umi.calibration.solve.board_pnp import grid_points_3d, pnp_from_detections, read_kb4
-from umi.core.frame import CROP, LENS_HALF, SRC_H, SRC_W, crop_xywh
+from umi.core.frame import CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, SRC_H, SRC_W, crop_xywh
 from umi.devices.x3.factory_geometry import Kb4Model
 from umi.infra.cache import read_npz_cache, write_npz_cache
 from umi.infra.provenance import canonical_hash
@@ -63,7 +63,7 @@ def _poster_pairs(detector, half):
         (int(i), np.asarray(p - margin, dtype=float))
         for i, p in detections
         if np.all((p >= margin) & (p < margin + CROP))
-        and np.all(np.linalg.norm(p - SRC_H / 2.0, axis=1) <= 880.0)
+        and np.all(np.linalg.norm(p - SRC_H / 2.0, axis=1) <= MAX_FISHEYE_RADIUS_HALF_PX)
     ]
 
 
@@ -92,7 +92,7 @@ def _grid_pose_from_dets(det: dict, kb, model, geometry, board, *, refine_pixels
     xyz = np.concatenate([geometry[i] for i in ids])
     uv = np.concatenate([det[i] for i in ids])
     bearings = model.unproject(uv)
-    in_disc = np.linalg.norm(uv - SRC_H / 2.0, axis=1) <= 880.0
+    in_disc = np.linalg.norm(uv - SRC_H / 2.0, axis=1) <= MAX_FISHEYE_RADIUS_HALF_PX
     keep = np.isfinite(bearings).all(axis=1) & (bearings[:, 2] > board.minimum_bearing_z) & in_disc
     if int(keep.sum()) < 4 * board.minimum_reference_tags:
         return None

@@ -54,7 +54,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
     pipeline. This stage only handles the fixed environment poster observed by
     cameras that have a calibrated rear lens.
     """
-    if not scene.parameters.backends.scene_map.poster.tag_mapping_enabled:
+    if not scene.parameters.scene_map.poster.tag_mapping_enabled:
         return scene, {}
 
     from umi.perception.poster import detection as environment_tags
@@ -72,7 +72,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
     poster_data = {}
     for arm, camera in cameras.items():
         if 'rear' not in camera.measurements:
-            if scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled:
+            if scene.parameters.scene_map.poster.tag_mapping_scale_enabled:
                 raise ValueError('海报尺度修正需要环境镜头完整标定')
             continue
         recording_hash = input_identity['recordings'][arm]['sha256']
@@ -83,8 +83,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
                 border_bits=board.border_bits,
                 ids=board.ids,
                 dictionary=board.dictionary,
-                minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px,
-                max_radius_half_px=scene.parameters.shared.poster.detection.max_radius_half_px,
+                minimum_side_px=scene.parameters.poster.detection.minimum_side_px,
                 minimum_decision_margin=0.0,
             ),
             layout=board,
@@ -117,7 +116,7 @@ def _build_maps_with_retries(scene: Scene, prepared_recordings: dict, work_dir: 
     errors = []
     quality_only = True
     max_tries = scene.parameters.segment_engine.retry.maximum_tries
-    poster_policy = scene.parameters.backends.scene_map.poster
+    poster_policy = scene.parameters.scene_map.poster
     for attempt in range(1, max_tries + 1):
         try:
             maps = mapping.build_maps(
@@ -255,7 +254,7 @@ def build_version(scene: Scene, *, force=False, keep_work=False, cores='', dry_r
     if not scene.recordings:
         raise ValueError('尚未登记建图录像，请将原片放入批次 mapping/；dual 使用 mapping/left/、right/')
     cameras = recordings.select_cameras(scene.recordings, scene, scene.recording_serials)
-    if scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled and any('rear' not in camera.measurements for camera in cameras.values()):
+    if scene.parameters.scene_map.poster.tag_mapping_scale_enabled and any('rear' not in camera.measurements for camera in cameras.values()):
         raise ValueError('海报尺度修正需要建图设备的环境镜头完整标定')
     validate_engines(dict(os.environ))
 

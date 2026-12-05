@@ -96,8 +96,8 @@ def plan_episodes(recording_infos: list[RecordingMetadata], arms: dict[str, str]
     for left in by_arm['left']:
         for right in by_arm['right']:
             if (left.started_at_unix_s is not None and right.started_at_unix_s is not None
-                    and abs(left.started_at_unix_s - right.started_at_unix_s) <= parameters.recording.pairing.start_tolerance_s
-                    and abs(left.duration_s - right.duration_s) <= parameters.recording.pairing.duration_tolerance_s):
+                    and abs(left.started_at_unix_s - right.started_at_unix_s) <= parameters.recording_pairing.start_tolerance_s
+                    and abs(left.duration_s - right.duration_s) <= parameters.recording_pairing.duration_tolerance_s):
                 candidates.setdefault(left.sha256, []).append(right)
                 candidates.setdefault(right.sha256, []).append(left)
     paired, used = [], set()

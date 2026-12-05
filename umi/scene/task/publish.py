@@ -402,7 +402,7 @@ def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
 
 
 def _write_frame_provenance(path, recording, result, times, support):
-    frame_step = recording.parameters.recording.video.frame_step
+    frame_step = recording.parameters.video.frame_step
     support_fields = tuple(support)
     frame_fields = ('row', 'video_frame', 'source_video_frame', 't_video_s', 't_episode_s',
                     'constraint', 'visual_lens', 'visual_lenses', 'map_role', 'map_index',
@@ -435,7 +435,7 @@ def _write_frame_provenance(path, recording, result, times, support):
 def _arm_metadata(directory, recording, result, times, tcp_poses, support, tag_distance, localization_lenses):
     camera = recording.camera
     geometry = camera.selected.geometry
-    video_parameters = recording.parameters.recording.video
+    video_parameters = recording.parameters.video
     length = float(np.linalg.norm(np.diff(tcp_poses[:, :3, 3], axis=0), axis=1).sum())
     metadata = dict(
         rows=len(times), duration_s=float(times[-1] - times[0]), path_length_m=length,

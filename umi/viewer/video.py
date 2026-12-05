@@ -71,15 +71,15 @@ class RearClip:
 def _preview_options(clip: RearClip | None = None) -> tuple:
     config = settings.values('viewer')
     prefix = clip.filter() if clip is not None else ''
-    return ('-vf', f"{prefix}scale=w='min({config['preview_width']},iw)':h=-2,setpts=PTS-STARTPTS",
+    return ('-vf', f"{prefix}scale=w='min({config['preview_width_px']},iw)':h=-2,setpts=PTS-STARTPTS",
             '-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '12', '-lag-in-frames', '0',
             '-b:v', f"{config['preview_bitrate_kbps']}k", '-crf', str(config['preview_crf']),
-            '-g', str(config['preview_gop']), '-pix_fmt', 'yuv420p')
+            '-g', str(config['preview_gop_frames']), '-pix_fmt', 'yuv420p')
 
 
 def _frame_options() -> tuple:
     config = settings.values('viewer')
-    return ('-frames:v', '1', '-vf', f"scale={config['frame_width']}:-2", '-threads', '1',
+    return ('-frames:v', '1', '-vf', f"scale={config['frame_width_px']}:-2", '-threads', '1',
             '-q:v', str(config['frame_quality']), '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1')
 
 

@@ -747,7 +747,7 @@ class DiagnosticTests(unittest.TestCase):
                 result = trajectory.trajectory_check(video, {}, execution, grid={}, board=self.board,
                     trajectory_configuration=config.load('calibration').load_trajectory_validation(tag_size_m=.0357),
                     calibration_json=SAMPLE_CAMERA_JSON, bundle='factory', tag='candidate')
-            self.assertEqual(prep.call_args.args[2].shared.orb.initial_tag.size_m, .0357)
+            self.assertEqual(prep.call_args.args[2].orb.initial_tag.size_m, .0357)
             self.assertEqual(result['status'], 'trajectory_failed')
             self.assertIn('scale divergence', result['reason'])
             self.assertEqual(result['map_selection'], dict(index=None, rejected=rejected))
@@ -1876,7 +1876,7 @@ class PrecheckCliTests(unittest.TestCase):
                 lens_settings={'rear': 'rear-yaml'},
                 front_mask=None,
                 output=root / 'settings',
-                video=load_reconstruction().recording.video,
+                video=load_reconstruction().video,
             )
             self.assertIsNone(settings.front_settings)
             self.assertIsNone(settings.front_mask)
@@ -2092,7 +2092,7 @@ class FisheyeRefinementAndMaskTests(unittest.TestCase):
                 lens_settings={'rear': 'rear-yaml'},
                 rear_mask=ring_path,
                 output=root / 'settings',
-                video=load_reconstruction().recording.video,
+                video=load_reconstruction().video,
             )
             rear_vid = settings.for_video('rear', root / 'rear.mp4')
             self.assertIsNotNone(rear_vid.mask)

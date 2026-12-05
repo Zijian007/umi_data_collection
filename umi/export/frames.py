@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from umi.config.operational_settings import (
+    DEFAULT_EXPORT_POSE_TARGET as DEFAULT_POSE_TARGET,
+    EXPORT_POSE_TARGETS as POSE_TARGETS,
+)
 from umi.core.arms import ARMS
 
-DEFAULT_POSE_TARGET = 'g2_flange'
-POSE_TARGETS = ('g2_flange', 'tcp')
 POSE_FRAME = 'world'
 G2_OMNIPICKER_TCP_CONVENTION = 'genie_omnipicker_axes_v1'
 G2_END_TO_TCP_Z_M = 0.14918

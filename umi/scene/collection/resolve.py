@@ -109,7 +109,7 @@ def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[
     if not isinstance(scale, dict):
         raise ValueError('scene.tags.mapping.scale 必须是配置表')
     require_keys(scale, {'enabled'}, set(), 'scene.tags.mapping.scale')
-    method = fusion.get('method', parameters.backends.scene_map.poster.tag_fusion_method)
+    method = fusion.get('method', parameters.scene_map.poster.tag_fusion_method)
     validate_fusion_method(method, 'scene.tags.fusion.method')
     values = {
         'enabled': tags['enabled'],
@@ -124,10 +124,10 @@ def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[
     if values['scale'] and not values['mapping']:
         raise ValueError('启用 scene.tags.mapping.scale.enabled 前必须开启 scene.tags.mapping.enabled')
     parameters = parameters.with_overrides({
-        'backends.scene_map.poster.tag_mapping_enabled': values['mapping'],
-        'backends.scene_map.poster.tag_mapping_scale_enabled': values['scale'],
-        'backends.scene_map.poster.tag_fusion_enabled': values['fusion'],
-        'backends.scene_map.poster.tag_fusion_method': method,
+        'scene_map.poster.tag_mapping_enabled': values['mapping'],
+        'scene_map.poster.tag_mapping_scale_enabled': values['scale'],
+        'scene_map.poster.tag_fusion_enabled': values['fusion'],
+        'scene_map.poster.tag_fusion_method': method,
     })
     tag_layout = resolve_path(base, tags['layout'])
     load(tag_layout)  # 在创建运行目录或清理旧结果之前验证几何资产。
@@ -160,7 +160,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
     if 'tags' in scene_document:
         parameters, tag_layout, environment_tags_enabled = _read_tags(scene_document['tags'], base, parameters)
     parameters = apply_overrides(parameters, overrides, gap_sources=gap_sources)
-    if parameters.backends.scene_map.poster.tag_fusion_enabled or parameters.backends.scene_map.poster.tag_mapping_enabled:
+    if parameters.scene_map.poster.tag_fusion_enabled or parameters.scene_map.poster.tag_mapping_enabled:
         if tag_layout is None:
             raise ValueError('启用环境标签需要 collection.yaml 的 scene.tags.layout')
         if not environment_tags_enabled:

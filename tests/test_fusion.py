@@ -166,7 +166,7 @@ def zupt_motion_fixture():
 class VisualZuptTests(unittest.TestCase):
     def test_same_chain_visual_confirmation_filters_imu_candidates(self):
         aligned, placements, frame_rate, _, phases = zupt_motion_fixture()
-        parameters = load_reconstruction().shared.zupt
+        parameters = load_reconstruction().zupt
         candidates = fusion_graph._detect_zero_velocity_frames(
             aligned.video_times_s, aligned.imu_video_times_s, aligned.gyro, aligned.acc,
             aligned.initial_gyro_bias, parameters)
@@ -185,10 +185,10 @@ class VisualZuptTests(unittest.TestCase):
         from gtsam.symbol_shorthand import V, X
 
         aligned, placements, _, velocity, phases = zupt_motion_fixture()
-        parameters = load_reconstruction().with_overrides({'shared.solver.node_stride': 3})
+        parameters = load_reconstruction().with_overrides({'solver.node_stride': 3})
         quiet = lambda *args, **kwargs: None
         off = fusion_graph.optimize_fused_trajectory(aligned, placements,
-            parameters.with_overrides({'shared.zupt.enabled': False}), log=quiet)
+            parameters.with_overrides({'zupt.enabled': False}), log=quiet)
         imu_only = fusion_graph.optimize_fused_trajectory(aligned, placements, parameters, log=quiet)
         visual = fusion_graph.optimize_fused_trajectory(aligned, placements, parameters, log=quiet,
                                                        confirm_zupt_visually=True)
@@ -420,7 +420,7 @@ class FusionRegressionTests(unittest.TestCase):
             for index, row in enumerate(selected):
                 writer.writerow(dict(row, frame_idx=index))
         # 保持原有一秒对齐窗口，并保证短测试录像有足够的位姿对。
-        parameters = load_reconstruction(overrides={'recording': {'video': {'frame_step': 4}}, 'shared': {'alignment': {'step_frames': 15}}})
+        parameters = load_reconstruction(overrides={'video': {'frame_step': 4}, 'alignment': {'step_frames': 15}})
         trajectory, info = self.solve(parameters)
         self.assertEqual(trajectory.shape, (121, 8))
         np.testing.assert_allclose(trajectory[:, 0], 1+np.arange(121)/(15000/1001), atol=1e-8)
@@ -428,9 +428,9 @@ class FusionRegressionTests(unittest.TestCase):
 
     def test_changed_config_and_explicit_camera_reach_the_real_solver(self):
         parameters = load_reconstruction().with_overrides({
-            'shared.solver.node_stride': 3,
-            'shared.imu.noise.gyro_bias_rw': .00003,
-            'shared.zupt.enabled': False,
+            'solver.node_stride': 3,
+            'imu.noise.gyro_bias_rw': .00003,
+            'zupt.enabled': False,
         })
         camera = json.loads(SAMPLE_CAMERA_JSON.read_text())
         camera['value0']['T_imu_cam'][0]['px'] += .001
@@ -454,7 +454,7 @@ class FusionRegressionTests(unittest.TestCase):
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
         quiet = lambda *args, **kwargs: None
         first = solve(inputs, parameters, log=quiet)
-        changed = parameters.with_overrides({'shared.solver.node_stride': 3})
+        changed = parameters.with_overrides({'solver.node_stride': 3})
         self.assertEqual(solve(inputs, changed, log=quiet).evidence['nodes'], 81)
         again = solve(inputs, parameters, log=quiet)
         np.testing.assert_array_equal(first.T_world_imu, again.T_world_imu)
@@ -720,7 +720,7 @@ class SamplingStabilityTests(unittest.TestCase):
 
 class PosterSupportTests(unittest.TestCase):
     def test_culling_budget_cannot_erase_a_large_fraction_or_the_time_span(self):
-        parameters = load_reconstruction().shared.poster
+        parameters = load_reconstruction().poster
         frames, times = np.arange(20), np.arange(20)/10.
         mask = frames < 4
         self.assertEqual(cull_decision(mask, frames, times, parameters)['reason'], 'count_budget')
@@ -736,7 +736,7 @@ class PosterSupportTests(unittest.TestCase):
             replace(parameters, culling=replace(parameters.culling, maximum_fraction=.95)))['reason'], 'remaining_frames')
 
     def geometry(self, *, depth=1., collapsed=False, sigma=1.):
-        parameters = load_reconstruction().shared.poster
+        parameters = load_reconstruction().poster
         parameters = replace(parameters, corners=replace(parameters.corners, sigma_px=sigma))
         model = camera_model(dict(camera_type='kb4', resolution=[1920, 1920],
                                   fx=520., fy=520., cx=960., cy=960., k=[0.]*4))
@@ -844,7 +844,7 @@ class SharedAlignmentTests(unittest.TestCase):
         result = self.solve(obs)
         self.assertAlmostEqual(result['scale'], 2.3, delta=.01)
         evidence = result['evidence']
-        self.assertLess(evidence['relative_scale_std'], self.parameters.backends.scene_map.mapping.alignment.maximum_scale_relative_std)
+        self.assertLess(evidence['relative_scale_std'], self.parameters.scene_map.mapping_alignment.maximum_scale_relative_std)
         self.assertGreater(evidence['alignment']['chain_splits']['front']['rot'], 100)
         reliable = [item for item in evidence['alignment']['segments']['chains'] if item['good']]
         self.assertTrue(reliable)
@@ -876,7 +876,7 @@ class SharedAlignmentTests(unittest.TestCase):
             self.solve(obs)
         evidence = caught.exception.diagnostics
         self.assertTrue(any(item['good'] for item in evidence['segments']['chains']))
-        self.assertTrue(any(item['status'] == 'inconsistent' and item['rms_m'] > self.parameters.backends.scene_map.mapping.alignment.maximum_rms_m
+        self.assertTrue(any(item['status'] == 'inconsistent' and item['rms_m'] > self.parameters.scene_map.mapping_alignment.maximum_rms_m
                             for item in evidence['fixed_map_validation']))
 
     def test_fixed_map_validation_reports_short_chain_as_insufficient(self):
@@ -1018,7 +1018,7 @@ class CoordinateContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '场景坐标'):
             defaults = load_reconstruction(None)
             fusion.fuse(times, np.zeros((3, 7)), dict(front=obs), dict(front=np.eye(4)),
-                        defaults.fusion, defaults.shared.zupt, defaults)
+                        defaults.fusion, defaults.zupt, defaults)
 
     def test_bimanual_result_rejects_two_different_scene_frames(self):
         track = ArmTrajectory(np.arange(3.), np.tile(np.eye(4), (3, 1, 1)), 'scene:first', {})

@@ -40,7 +40,7 @@ def solve_poster_graph(inputs: FusionInputs, aligned: AlignmentResult, placement
                 raise fusion_poster.PosterGeometryError('独立海报优化后异常观测未在有限轮次内消除',
                                                        metrics=step) from request
             stages.append(step)
-            poster_params = parameters.shared.poster
+            poster_params = parameters.poster
             selected, times = fusion_poster.eligible_sightings(inputs, seed.video_times_s, poster_params)
             total = cumulative_culling_record(stages, selected, observations.sample_indices[selected],
                                               observations.tag_ids[selected], times, poster_params)

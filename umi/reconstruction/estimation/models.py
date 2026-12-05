@@ -55,7 +55,7 @@ class ReconstructionContext:
 
     def orb_context(self) -> OrbContext:
         lens = self.settings.lens
-        return OrbContext(self.settings.engine, lens.environment, self.parameters.shared.orb, self.frame_count, self.cores)
+        return OrbContext(self.settings.engine, lens.environment, self.parameters.orb, self.frame_count, self.cores)
 
 
 @dataclass(frozen=True)

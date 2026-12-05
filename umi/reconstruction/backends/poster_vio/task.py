@@ -300,9 +300,9 @@ def _cross_position_support(arms, evidence, *, max_partner_dt_s: float = .5):
     """Transfer position support from directly anchored partner exposures in native IMU clocks."""
     direct = {}
     cross = {item.arm: [] for item in arms}
-    thresholds = {item.arm: item.parameters.shared.poster.acceptance.maximum_reprojection_rms_px
+    thresholds = {item.arm: item.parameters.poster.acceptance.maximum_reprojection_rms_px
                   for item in arms}
-    maximum_gaps = {item.arm: item.parameters.backends.poster_vio.maximum_position_support_gap_s
+    maximum_gaps = {item.arm: item.parameters.poster_vio.maximum_position_support_gap_s
                     for item in arms}
     for arm, record in evidence.items():
         poster_times = [frame['video_time_s'] for frame in record['position_support']['frames']
@@ -371,7 +371,7 @@ def _arm_trajectory(inputs: VioTaskInput, item, solved, request, T_output_board:
     # Reporting uses nearest output cells; acceptance keeps exact exposure times.
     gap = maximum_support_gap(recording.video_times_s, np.zeros(len(tracked), dtype=bool),
                               np.r_[natural_times, supported_times, cross_times])
-    if (support['supported_frames'] < inputs.parameters.shared.poster.detection.minimum_pose_observation_times
+    if (support['supported_frames'] < inputs.parameters.poster.detection.minimum_pose_observation_times
             or gap > inputs.options.maximum_position_support_gap_s):
         raise PosterVioQualityError(f'{arm} poster_vio 海报几何支持不足或共同位置支持缺口过长：{gap:.3f} s')
     gravity_board = np.asarray(arm_evidence['gravity_output_m_s2'], dtype=float)

@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import resample_pose_series
 from umi.perception.poster.geometry import (
     PosterGeometryError,
@@ -71,7 +72,7 @@ class FixedMapPosterInputs:
 
     @property
     def method(self) -> str:
-        return self.parameters.backends.scene_map.poster.tag_fusion_method
+        return self.parameters.scene_map.poster.tag_fusion_method
 
 
 def observation_nodes(times, rear_times):
@@ -119,7 +120,7 @@ def _align_detections_disc(detections, measured, parameters):
         return detections.with_principal_disc(
             measured['cx'],
             measured['cy'],
-            max_radius_px=parameters.detection.max_radius_half_px,
+            max_radius_px=MAX_FISHEYE_RADIUS_HALF_PX,
             minimum_side_px=parameters.detection.minimum_side_px,
         )
     return detections
@@ -195,7 +196,7 @@ def _solve_single_arm_poster_graph(inputs: FixedMapPosterInputs, seed: np.ndarra
     import gtsam
     from gtsam.symbol_shorthand import L, X
 
-    tags = inputs.parameters.shared.poster
+    tags = inputs.parameters.poster
     node_times, output_indices, tag_indices = observation_nodes(inputs.times, used_times)
     seeds = resample_pose_series(inputs.times, seed, node_times)
     graph, values = build_inertial_graph(
@@ -206,7 +207,7 @@ def _solve_single_arm_poster_graph(inputs: FixedMapPosterInputs, seed: np.ndarra
     # 原地图先验只重编号，不在新增标签时刻额外插值地图证据。
     remapped = _remap_map_observations(
         inputs.observations, inputs.times, output_indices,
-        inputs.parameters.backends.scene_map.mapping.alignment.maximum_gap_s)
+        inputs.parameters.scene_map.mapping_alignment.maximum_gap_s)
     fusion.add_map_pose_priors(graph, remapped, inputs.T_cam_imu, inputs.parameters)
     zero_nodes = fusion.add_zero_velocity(graph, node_times, inputs.imu, inputs.zupt_parameters)
     board_key = L(0)
@@ -247,10 +248,10 @@ def fuse_poster(inputs: FixedMapPosterInputs, *, _allow_cull=True) -> FusedTraje
     """
     baseline, times, T_cam_imu = inputs.baseline, inputs.times, inputs.T_cam_imu
     parameters, detections, board, measured = inputs.parameters, inputs.detections, inputs.board, inputs.measured
-    tags = parameters.shared.poster
+    tags = parameters.poster
     minimum_frames = tags.detection.minimum_pose_observation_times
     maximum_rms_px = tags.acceptance.maximum_reprojection_rms_px
-    enabled = parameters.backends.scene_map.poster.tag_fusion_enabled
+    enabled = parameters.scene_map.poster.tag_fusion_enabled
     detections.validate()
     detections = _align_detections_disc(detections, measured, tags)
     evidence = dict(layout=board.record(), method=inputs.method, enabled=enabled,
@@ -359,7 +360,7 @@ def _prepare_shared_poster_arms(contexts: list[FixedMapPosterInputs], *, allow_c
     for arm_index, context in enumerate(contexts):
         detections = context.detections
         measured = context.measured
-        tags = context.parameters.shared.poster
+        tags = context.parameters.poster
         minimum_frames = tags.detection.minimum_pose_observation_times
         detections.validate()
         sighting_times, selected = _usable_sightings(detections, measured, context.times, tags)
@@ -430,7 +431,7 @@ def refine_shared_poster_pose(contexts: list[FixedMapPosterInputs]):
                     detections = source['context'].detections
                     total = cumulative_culling_record([audits[arm], audit], ids, detections.sample_indices[ids],
                                                      detections.tag_ids[ids], source['used_times'],
-                                                     context.parameters.shared.poster)
+                                                     context.parameters.poster)
                     audit = dict(audits[arm], **total)
                 audits[arm] = audit
                 context = replace(context, detections=change['detections'])
@@ -469,7 +470,7 @@ def _solve_shared_poster(contexts, active, *, allow_cull):
     final_board = optimized.atPose3(board_key).matrix()
     cull_plan = {}
     for item in solved:
-        plan = _measure_shared_arm(item, optimized, final_board, item['context'].parameters.shared.poster, allow_cull=allow_cull)
+        plan = _measure_shared_arm(item, optimized, final_board, item['context'].parameters.poster, allow_cull=allow_cull)
         if plan is not None:
             cull_plan[item['context'].arm] = plan
     # 先完成所有手的剔除计划，再做最终门槛；坏观测不能在剔除前触发全图 RMS 拒绝。
@@ -517,7 +518,7 @@ def _shared_poster_graph(active: list[dict], board_pose: np.ndarray):
         pose_key, velocity_key, bias_key = graph_keys.pose, graph_keys.velocity, graph_keys.bias
         rear_key = gtsam.symbol('s', arm_index)
         base_ext = context.T_cam_imu['rear']
-        tags = context.parameters.shared.poster
+        tags = context.parameters.poster
         arm_graph, arm_values = build_inertial_graph(
             node_times, context.imu, rotations, positions, velocities,
             context.fusion_parameters,
@@ -526,7 +527,7 @@ def _shared_poster_graph(active: list[dict], board_pose: np.ndarray):
         values.insert(arm_values)
         add_rear_seat(graph, values, rear_key, tags)
         remapped = _remap_map_observations(context.observations, context.times,
-                                           output_indices, parameters.backends.scene_map.mapping.alignment.maximum_gap_s)
+                                           output_indices, parameters.scene_map.mapping_alignment.maximum_gap_s)
         fusion.add_map_pose_priors(graph, remapped, context.T_cam_imu, parameters, pose_key_fn=pose_key)
         zero_nodes = fusion.add_zero_velocity(graph, node_times, context.imu,
                                                context.zupt_parameters,
@@ -578,14 +579,14 @@ def _accept_shared_arm(item: dict, contexts, first: FixedMapPosterInputs, seed_i
                        initial_error: float, final_error: float) -> FusedTrajectory:
     """最终门槛（剔除预算、正深度、重投影、地图一致性）与证据整理。"""
     parameters, board = first.parameters, first.board
-    tags = parameters.shared.poster
+    tags = parameters.poster
     context = item['context']
     poses, final_ext, rear_correction_deg = item['poses'], item['final_ext'], item['rear_correction_deg']
     metrics, camera_points = item['metrics'], item['camera_points']
     if np.any(item['cull_mask']):
         raise PosterGeometryError(f'{context.arm} 共享海报优化后仍有 {int(item["cull_mask"].sum())} 条超限观测', metrics=dict(metrics,
             culling=cull_decision(item['cull_mask'], context.detections.sample_indices[item['selected']],
-                                 item['used_times'], context.parameters.shared.poster)))
+                                 item['used_times'], context.parameters.poster)))
     if (not np.isfinite(poses).all() or not np.isfinite(metrics['rms_px'])
             or metrics['rms_px'] > tags.acceptance.maximum_reprojection_rms_px
             or np.any(camera_points[:, :, 2] <= 0)):
@@ -608,7 +609,7 @@ def _accept_shared_arm(item: dict, contexts, first: FixedMapPosterInputs, seed_i
         initial_reprojection_metrics=seed_item['initial_metrics'],
         T_scene_board=final_board.tolist(), final_reprojection_rms_px=metrics['rms_px'],
         rear_rotation_correction_deg=rear_correction_deg,
-        rear_rotation_refinement=rear_rotation_evidence(rear_correction_deg, context.parameters.shared.poster),
+        rear_rotation_refinement=rear_rotation_evidence(rear_correction_deg, context.parameters.poster),
         final_reprojection_metrics=metrics, nodes=len(item['node_times']),
         added_nodes=len(item['node_times'])-len(context.times),
         initial_error=initial_error, final_error=final_error,

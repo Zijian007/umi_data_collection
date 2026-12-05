@@ -136,7 +136,7 @@ def _imu_gyro_norm_at(imu: np.ndarray | None, time_s: float, *, half_window_s: f
 
 def effective_cross_sigma_px(observer_item, owner_item, obs_time_s: float, owner_time_s: float) -> float:
     """Cross-hand corner noise σ (px): base depth-of-field σ plus angular-velocity shutter blur."""
-    cfg = observer_item.parameters.backends.poster_vio.base_tag
+    cfg = observer_item.parameters.base_tag
     base_sigma = float(cfg.cross_reproj_sigma_px)
     gyro_gain = float(cfg.cross_gyro_sigma_px_per_rad_s)
     if gyro_gain <= 0.0:
@@ -149,7 +149,7 @@ def effective_cross_sigma_px(observer_item, owner_item, obs_time_s: float, owner
 
 
 def _mount_prior_and_limits(item):
-    config = item.parameters.backends.poster_vio.base_tag
+    config = item.parameters.base_tag
     if item.base_tag_prior_source == 'kit_calibrated_extrinsic':
         return (config.calibrated_prior_rotation_sigma_rad, config.calibrated_prior_translation_sigma_m,
                 config.calibrated_maximum_rotation_correction_deg, config.calibrated_maximum_translation_correction_m)
@@ -191,8 +191,8 @@ def add_graph(request, arms, graph, values, keys, camera_for):
             spec = request.base_tag_specs[target]
             record.update(pixels=pixels, size_m=spec['size_m'], tag_key=tag_keys[target],
                           camera=camera, owner_imu_time_s=float(owner_time))
-            params = dict(size_m=spec['size_m'], scene=observer.parameters.shared.poster)
-            base_sigma = float(observer.parameters.shared.poster.corners.sigma_px)
+            params = dict(size_m=spec['size_m'], scene=observer.parameters.poster)
+            base_sigma = float(observer.parameters.poster.corners.sigma_px)
             cross_sigma = effective_cross_sigma_px(observer, owner, float(time), float(owner_time))
             params['sigma_scale'] = cross_sigma / max(base_sigma, 1e-12)
             observer_node = matching_node(observer.times_s, time)
@@ -255,13 +255,13 @@ def evaluate(arms, tag_keys, records, optimized):
         errors = np.linalg.norm(pixels - record['pixels'], axis=1) if valid else np.full(4, np.inf)
         obs_params = params_by_arm[record['observer']]
         whitened = (whitened_corner_errors_px(pixels, record['pixels'], camera.model,
-                    obs_params.shared.poster) if valid else errors)
+                    obs_params.poster) if valid else errors)
         if valid:
             eff_cross_sigma = float(record.get(
                 'effective_cross_sigma_px',
-                obs_params.backends.poster_vio.base_tag.cross_reproj_sigma_px,
+                obs_params.base_tag.cross_reproj_sigma_px,
             ))
-            cross_scale = eff_cross_sigma / max(float(obs_params.shared.poster.corners.sigma_px), 1e-12)
+            cross_scale = eff_cross_sigma / max(float(obs_params.poster.corners.sigma_px), 1e-12)
             whitened = whitened / max(cross_scale, 1e-12)
         # Invalid geometry is a hard rejection, not a removable outlier.
         rejected |= not valid
@@ -272,7 +272,7 @@ def evaluate(arms, tag_keys, records, optimized):
         result['cross_errors'].extend(errors)
         result['cross_whitened_errors'].extend(whitened)
     for arm, result in evidence.items():
-        threshold = params_by_arm[arm].shared.poster.acceptance.maximum_reprojection_rms_px
+        threshold = params_by_arm[arm].poster.acceptance.maximum_reprojection_rms_px
         errors = result.pop('cross_errors')
         whitened = result.pop('cross_whitened_errors')
         metrics = residual_summary(errors)
@@ -573,8 +573,8 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
                 T_imu_base_tag=mount.tolist(),
             )
             continue
-        poster = item.parameters.shared.poster
-        config = item.parameters.backends.poster_vio.base_tag
+        poster = item.parameters.poster
+        config = item.parameters.base_tag
         size = problem.base_tag_specs[item.arm]['size_m']
         fit_options = dict(poster_parameters=poster,
                            maximum_rms_px=poster.acceptance.maximum_reprojection_rms_px,

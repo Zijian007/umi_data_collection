@@ -376,7 +376,7 @@ def _frame_provenance(inputs: SceneMapInput, arm: str, observations: dict, imu_t
     """每个融合节点的视觉来源；多镜头按 localization_lenses 顺序取主来源，无视觉先验标为 imu。"""
     sampled_indices = {
         lens: set(fusion.sample_observations(observed, imu_times,
-                                             inputs.options.mapping.alignment.maximum_gap_s).indices.tolist())
+                                             inputs.options.mapping_alignment.maximum_gap_s).indices.tolist())
         for lens, observed in observations.items()
     }
     provenance = []
@@ -449,7 +449,7 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
     imu_times = video_to_imu_seconds(recording.video_times_s, camera.measurements['front']['cam_time_offset_ns'])
     try:
         baseline = fusion.fuse(imu_times, recording.imu, observations, T_cam_imu,
-                               parameters.fusion, parameters.shared.zupt, parameters)
+                               parameters.fusion, parameters.zupt, parameters)
         baseline = replace(baseline, evidence=dict(baseline.evidence, frame_provenance=_frame_provenance(
             inputs, arm, observations, imu_times, map_manifest)))
         front_measured = camera.measurements.get('front')
@@ -483,7 +483,7 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
                                         layout=board.record(), actual_error='not_measured'))),
                 fixed_map_context=fixed_ctx)
         posterior = FixedMapPosterInputs(arm, baseline, imu_times, recording.imu, observations, T_cam_imu,
-                              parameters.fusion, parameters.shared.zupt,
+                              parameters.fusion, parameters.zupt,
                               parameters, poster_detection.observations, board,
                               camera.measurements['rear'],
                               front_time_offset_ns=camera.measurements['front']['cam_time_offset_ns'])
@@ -502,7 +502,7 @@ def reconstruct_arm_in_scene(inputs: SceneMapInput, arm: str, recording: Prepare
                     recording.video_times_s,
                     indices,
                     diagnostic_dir / 'no_visual',
-                    minimum_gap_s=inputs.options.mapping.alignment.maximum_gap_s,
+                    minimum_gap_s=inputs.options.mapping_alignment.maximum_gap_s,
                     context_s=0.5,
                 )
                 if clips:

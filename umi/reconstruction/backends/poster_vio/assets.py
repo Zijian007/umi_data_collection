@@ -74,11 +74,11 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
     query_times = np.asarray(recording.video_times_s if full_times is None else full_times, dtype=float)
     if query_times.ndim != 1 or not len(query_times) or not np.all(np.diff(query_times) > 0):
         raise ValueError(f'{arm} 夹爪测距查询时间轴无效，无法构造工作镜头双指遮罩')
-    gripper_tags = inputs.parameters.measurements.gripper_tags
+    gripper_tags = inputs.parameters.gripper_tags
     sample_cache = SampledDetectionCache(
         inputs.videos[arm], cache_root, inputs.recording_hashes[arm], query_times, None,
         roi_px=tuple(gripper_tags.roi_px),
-        full_search_interval=gripper_tags.full_search_interval,
+        full_search_interval=gripper_tags.full_search_interval_frames,
         candidate_limit=gripper_tags.candidate_limit,
         recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
         recovery_batch_size=gripper_tags.recovery_batch_size,
@@ -240,9 +240,8 @@ def detect_base_tags(inputs: VioTaskInput, arms: tuple[str, ...], board, base_ta
             full_frame_every=1,
             ids=tuple(sorted(owners_by_tag_id)),
             lens='front',
-            minimum_side_px=inputs.parameters.shared.poster.detection.minimum_side_px,
-            max_radius_half_px=inputs.parameters.shared.poster.detection.max_radius_half_px,
-            minimum_decision_margin=inputs.parameters.shared.poster.detection.minimum_decision_margin,
+            minimum_side_px=inputs.parameters.poster.detection.minimum_side_px,
+            minimum_decision_margin=inputs.parameters.poster.detection.minimum_decision_margin,
             thin_border_fallback=True,
         )
 

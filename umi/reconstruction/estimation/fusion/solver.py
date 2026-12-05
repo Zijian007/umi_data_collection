@@ -147,7 +147,7 @@ def _recover_poster_solution(initial, optimized, parameters, *, maximum_position
         raise ValueError('独立海报融合输出非有限位姿')
     if initial.aligned.initial_lens == 'poster':
         natural_visual = frame_constraints(result.evidence, len(result.video_times_s)) == 'full'
-        poster = parameters.shared.poster
+        poster = parameters.poster
         max_gap_s = (poster.acceptance.maximum_position_support_gap_s
                      if maximum_position_support_gap_s is None else maximum_position_support_gap_s)
         support, failure = assess_required_poster_support(

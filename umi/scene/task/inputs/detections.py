@@ -214,11 +214,11 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
     if 'tag_distance' in camera.files:
         full_times = recording.full_video_times_s
         times = recording.video_times_s if full_times is None else full_times
-        gripper_tags = scene.parameters.measurements.gripper_tags
+        gripper_tags = scene.parameters.gripper_tags
         tag_distance.prepare_scan(
             video, cache, digest, times, decoder=decoder, progress=progress,
             roi_px=tuple(gripper_tags.roi_px),
-            full_search_interval=gripper_tags.full_search_interval,
+            full_search_interval=gripper_tags.full_search_interval_frames,
             candidate_limit=gripper_tags.candidate_limit,
             recovery_candidate_limit=gripper_tags.recovery_candidate_limit,
             recovery_batch_size=gripper_tags.recovery_batch_size,
@@ -237,24 +237,22 @@ def prepare_detections(episode: Episode, arm: str, recording: PreparedRecording,
 
         environment_tags.cached(video, directory,
             environment_tags.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
-                                   minimum_side_px=scene.parameters.shared.poster.detection.minimum_side_px,
-                                   max_radius_half_px=scene.parameters.shared.poster.detection.max_radius_half_px,
+                                   minimum_side_px=scene.parameters.poster.detection.minimum_side_px,
                                    minimum_decision_margin=0.0),
             layout=board, progress=progress, decoder=decoder, cache_audit=cache_audit, on_ready=receive,
             on_progress=scan_progress('poster'))
         if base_tag_ids:
-            det_cfg = scene.parameters.shared.poster.detection
+            det_cfg = scene.parameters.poster.detection
             environment_tags.cached(
                 video,
                 cache / 'base_tags' / arm,
                 environment_tags.DetectionSettings(
                     border_bits=1,
-                    frame_step=scene.parameters.recording.video.frame_step,
+                    frame_step=scene.parameters.video.frame_step,
                     full_frame_every=1,
                     ids=tuple(sorted(base_tag_ids)),
                     lens='front',
                     minimum_side_px=det_cfg.minimum_side_px,
-                    max_radius_half_px=det_cfg.max_radius_half_px,
                     minimum_decision_margin=det_cfg.minimum_decision_margin,
                     thin_border_fallback=True,
                 ),

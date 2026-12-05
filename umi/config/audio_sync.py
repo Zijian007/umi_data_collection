@@ -56,7 +56,7 @@ class SpecialistParameters:
 class KiwiParameters:
     """Typed parameters for the KIWI 0.1.0 audio recipe."""
 
-    sample_rate: int
+    sample_rate_hz: int
     refine_window_s: float
     min_votes: int
     vote_margin: float
@@ -65,12 +65,12 @@ class KiwiParameters:
     onset_tol_s: float
     silence_peak_frac: float
     clip_frac_max: float
-    nfft: int
-    hop: int
+    nfft_samples: int
+    hop_samples: int
     fan: int
-    dt_min: int
-    dt_max: int
-    df_max: int
+    dt_min_frames: int
+    dt_max_frames: int
+    df_max_bins: int
     vote_bin_s: float
     peak_neighborhood: tuple[int, int]
     peak_floor: float
@@ -91,11 +91,11 @@ class KiwiParameters:
     refine_windows: int
 
     def __post_init__(self) -> None:
-        for name in ('sample_rate', 'refine_window_s', 'min_votes', 'duration_tol_s', 'onset_count',
-                     'hop', 'fan', 'vote_bin_s', 'max_hash_pairs', 'analysis_block_frames', 'refine_windows'):
+        for name in ('sample_rate_hz', 'refine_window_s', 'min_votes', 'duration_tol_s', 'onset_count',
+                     'hop_samples', 'fan', 'vote_bin_s', 'max_hash_pairs', 'analysis_block_frames', 'refine_windows'):
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} 必须大于 0')
-        for name in ('onset_tol_s', 'dt_min', 'df_max', 'min_vote_span_s', 'min_overlap_s',
+        for name in ('onset_tol_s', 'dt_min_frames', 'df_max_bins', 'min_vote_span_s', 'min_overlap_s',
                      'drift_min_duration_s', 'max_drift_ppm', 'max_drift_error_s'):
             if getattr(self, name) < 0:
                 raise ValueError(f'{name} 必须是非负数')
@@ -103,15 +103,15 @@ class KiwiParameters:
                      'min_support_coverage', 'drift_min_coverage'):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f'{name} 必须在 [0, 1] 内')
-        if self.nfft < 2 or self.drift_min_windows < 2:
-            raise ValueError('nfft 和 drift_min_windows 必须至少为 2')
-        if self.dt_max < self.dt_min or any(size < 1 for size in self.peak_neighborhood):
-            raise ValueError('dt_max 须大于等于 dt_min，peak_neighborhood 的两个维度必须为正整数')
+        if self.nfft_samples < 2 or self.drift_min_windows < 2:
+            raise ValueError('nfft_samples 和 drift_min_windows 必须至少为 2')
+        if self.dt_max_frames < self.dt_min_frames or any(size < 1 for size in self.peak_neighborhood):
+            raise ValueError('dt_max_frames 须大于等于 dt_min_frames，peak_neighborhood 的两个维度必须为正整数')
         if self.vote_margin < 1:
             raise ValueError('vote_margin 必须至少为 1')
-        if min(self.refine_max_duration_s, self.drift_window_s) * self.sample_rate < 2:
+        if min(self.refine_max_duration_s, self.drift_window_s) * self.sample_rate_hz < 2:
             raise ValueError('refine_max_duration_s 和 drift_window_s 必须至少覆盖两个音频采样点')
-        if self.drift_hop_s * self.sample_rate < 1:
+        if self.drift_hop_s * self.sample_rate_hz < 1:
             raise ValueError('drift_hop_s 必须至少覆盖一个音频采样点')
 
 

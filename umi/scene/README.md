@@ -121,7 +121,7 @@ umi-scene.sh run → schedule.run()
 
 `umi.store.task_results` 提供结果清单的序列化和读取适配。查看器读取 v5–v8。v5/v6 的任务结果在下次运行时按需重算，旧发布目录继续保留。查看器校验地图路径、版本、固定坐标与内容身份后直接加载共享地图。
 
-地图资产错误由 `scene.errors.MapUnavailableError` 表示，兼容失败由其子类 `MapCompatibilityError` 表示；`PosterVioQualityError` 只表示 poster_vio 的质量不足。`auto` 只接收这些结构化地图/质量失败，普通输入、引擎和程序异常继续抛出；每次候选写入 `reconstruction_attempts/attempts.json`，并在独立目录中运行，不混用失败轨迹。无地图的支持缺口和双手重力夹角使用 `backends.poster_independent` 独立阈值，见[配置说明](../../config/README.md)。
+地图资产错误由 `scene.errors.MapUnavailableError` 表示，兼容失败由其子类 `MapCompatibilityError` 表示；`PosterVioQualityError` 只表示 poster_vio 的质量不足。`auto` 只接收这些结构化地图/质量失败，普通输入、引擎和程序异常继续抛出；每次候选写入 `reconstruction_attempts/attempts.json`，并在独立目录中运行，不混用失败轨迹。无地图的支持缺口和双手重力夹角使用 `poster_independent` 独立阈值，见[配置说明](../../config/README.md)。
 
 `maps.versions.validate_manifest()` 只校验已读入清单的结构、版本、坐标、地图条目、尺度和放置变换，不访问文件或查询引擎。`load_published()` 负责指针解析、文件读取、哈希与当前场景兼容检查，各类错误仍在原边界转换。
 
@@ -217,7 +217,7 @@ kit 的 `intrinsics.front/rear` 是唯一来源选择，由 `collection.kit.vali
 
 后续 run 从 kit 重新解析，变化清除不匹配的地图绑定；已开始任务和已有成果继续使用冻结参数。设备查询默认只检查当前选择，已有结果校验自己的参数副本；kit 不填写版本号。
 
-运行预算统一在 `config/operations/runtime.yaml`，单次运行用 `--cores`、`--jobs` 或环境变量调整；夹爪标签检测参数位于 `config/algorithms/reconstruction/common.yaml` 的 `measurements.gripper_tags`。`--show-config` 同时展示配置来源与实际 CPU/线程预算，启动终端输出精简摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。
+运行预算统一在 `config/operations/runtime.yaml`，单次运行用 `--cores`、`--jobs` 或环境变量调整；夹爪标签检测参数位于 `config/algorithms/reconstruction/common.yaml` 的 `gripper_tags`。`--show-config` 同时展示配置来源与实际 CPU/线程预算，启动终端输出精简摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。
 
 ### 海报后端首尾裁剪
 

@@ -11,6 +11,7 @@ import numpy as np
 
 from umi.calibration.models import GravityResult
 from umi.calibration.pipeline import runtime
+from umi.core.frame import GRAVITY_M_S2
 from umi.infra import provenance as artifact_identity
 
 
@@ -27,7 +28,7 @@ def validate_gravity(dataset: Path, calibration_json: Path, parameters, executio
                 '--euroc', dataset,
                 '--window-s', str(p.window_s), '--gyro-max-dps', str(p.maximum_gyro_deg_s),
                 '--acc-std-max', str(p.maximum_acc_norm_std_m_s2), '--min-window-samples', str(p.minimum_samples),
-                '--gravity', str(p.gravity_m_s2), '--distinct-dir-cos', str(p.distinct_direction_cosine),
+                '--gravity', str(GRAVITY_M_S2), '--distinct-dir-cos', str(p.distinct_direction_cosine),
                 '--min-window-span-fraction', str(p.minimum_window_span_fraction), '--out', destination],
                execution.paths.logs / 'gravity_check.log', cwd=runtime.REPO)
     path = destination / 'imu_calib_physical_check.json'
@@ -39,7 +40,7 @@ def validate_gravity(dataset: Path, calibration_json: Path, parameters, executio
     provenance = evidence.get('provenance', {})
     expected_parameters = dict(window_s=p.window_s, gyro_max_dps=p.maximum_gyro_deg_s,
         acc_std_max=p.maximum_acc_norm_std_m_s2, min_window_samples=p.minimum_samples,
-        gravity=p.gravity_m_s2, max_gravity_residual=None, distinct_dir_cos=p.distinct_direction_cosine,
+        gravity=GRAVITY_M_S2, max_gravity_residual=None, distinct_dir_cos=p.distinct_direction_cosine,
         minimum_span_fraction=p.minimum_window_span_fraction)
     if (provenance.get('calibration_sha256') != calibration_hash
             or artifact_identity.file_hash(calibration_json) != calibration_hash

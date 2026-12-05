@@ -248,7 +248,9 @@ def read_arm_settings(directory: Path, manifest: dict | None = None) -> dict:
     arm_metadata = manifest['arm_results'][arm]
     inputs = manifest['inputs']
     video_parameters = (
-        inputs['reconstruction_parameters']['recording']['video']
+        inputs['reconstruction_parameters']['video']
+        if 'reconstruction_parameters' in inputs and 'video' in inputs['reconstruction_parameters']
+        else inputs['reconstruction_parameters']['recording']['video']
         if 'reconstruction_parameters' in inputs
         else inputs['trajectory_parameters']['video']
     )

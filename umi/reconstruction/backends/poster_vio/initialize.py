@@ -176,7 +176,7 @@ def _build_hypothesis_groups(valid_indices: np.ndarray, parameters, *, minimum_s
     if len(valid_indices) > minimum_seed_tags:
         groups += [np.array([valid_indices[i], valid_indices[j]]) for i in range(len(valid_indices))
                    for j in range(i + 1, len(valid_indices))]
-    maximum = parameters.backends.poster_vio.initialization.maximum_hypotheses
+    maximum = parameters.poster_vio.initialization.maximum_hypotheses
     if len(groups) > maximum:
         chosen = np.unique(np.linspace(0, len(groups) - 1, maximum).astype(int))
         groups = [groups[i] for i in chosen]
@@ -196,7 +196,7 @@ def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable
             # External four-argument solvers retain their existing contract.
             arguments = (local_points[group].reshape(-1, 3), local_pixels[group].reshape(-1, 2), model)
             group_candidates = (solve_candidates(*arguments, rays=rays[group].reshape(-1, 3))
-                                if reuse_rays else solve_candidates(*arguments, parameters.shared.poster.acceptance.maximum_reprojection_rms_px))
+                                if reuse_rays else solve_candidates(*arguments, parameters.poster.acceptance.maximum_reprojection_rms_px))
         except ValueError:
             continue
         group_len = len(group)
@@ -218,7 +218,7 @@ def _evaluate_hypothesis_groups(groups, local_points, local_pixels, rays, usable
         return [], raw_poses, raw_group_lens
 
     with np.errstate(over='ignore', invalid='ignore'):
-        errors, _ = whitened_tag_rms_px(predicted, local_pixels, model, parameters.shared.poster)
+        errors, _ = whitened_tag_rms_px(predicted, local_pixels, model, parameters.poster)
     inlier_masks = (usable[None] & np.isfinite(errors) & (errors <= cull_limit)
                     & (camera_points[:, :, :, 2] > 0).all(axis=2))
     inlier_counts = inlier_masks.sum(axis=1)
@@ -258,8 +258,8 @@ def _select_frame_consensus(candidates, errors, max_rotation_step_deg,
         predicted = model.project(camera_points.reshape(-1, 3)).reshape(-1, 4, 2)
         residual = predicted - local_pixels[inliers]
         rms = float(np.sqrt(np.mean(np.sum(residual ** 2, axis=2))))
-        _, whitened_rms = whitened_tag_rms_px(predicted, local_pixels[inliers], model, parameters.shared.poster)
-        if not np.isfinite(whitened_rms) or whitened_rms > parameters.shared.poster.acceptance.maximum_reprojection_rms_px:
+        _, whitened_rms = whitened_tag_rms_px(predicted, local_pixels[inliers], model, parameters.poster)
+        if not np.isfinite(whitened_rms) or whitened_rms > parameters.poster.acceptance.maximum_reprojection_rms_px:
             raise ValueError('PnP 共识内点重投影误差超限')
     except ValueError:
         return None, empty_inliers, None, 'ambiguous_or_high_residual'
@@ -269,9 +269,9 @@ def _select_frame_consensus(candidates, errors, max_rotation_step_deg,
 def _validate_initialization_budget(keep, tag_indices, times, retained_times,
                                     rejection_counts, minimum_seed_tags, parameters) -> dict:
     """校验初始化保留量是否满足累计剔除预算、最少时刻、时间跨度与最大间隔门限。"""
-    vio = parameters.backends.poster_vio
+    vio = parameters.poster_vio
     minimum_frames = vio.minimum_training_observation_times
-    decision = cull_decision(~keep, tag_indices, times[tag_indices], parameters.shared.poster, minimum_frames)
+    decision = cull_decision(~keep, tag_indices, times[tag_indices], parameters.poster, minimum_frames)
     failure_reasons = []
     if np.any(~keep) and not decision['allowed']:
         failure_reasons.append(f'观测剔除预算/覆盖={decision["reason"]}')
@@ -327,7 +327,7 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
         return np.degrees(Rotation.from_matrix(predicted.T @ poses[:, :3, :3]).magnitude())
 
     max_rotation_step_deg = None if max_rotation_step_deg is None else float(max_rotation_step_deg)
-    cull_limit = cull_threshold(parameters.shared.poster)
+    cull_limit = cull_threshold(parameters.poster)
     cos_fov_limit = float(np.cos(np.deg2rad(85)))
     # 预先按帧下标分组，避免每帧扫描整个 tag_indices 数组。
     frame_order = np.argsort(tag_indices, kind='mergesort')
@@ -354,7 +354,7 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
                     candidates, continuity_errors(candidates, float(time)), max_rotation_step_deg,
                     local_points, local_pixels, model, parameters)
             if (usable_count > minimum_seed_tags
-                    and parameters.backends.poster_vio.initialization.maximum_hypotheses > 1
+                    and parameters.poster_vio.initialization.maximum_hypotheses > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < usable_count)):
                 pair_groups = _build_hypothesis_groups(valid_indices, parameters, minimum_seed_tags=minimum_seed_tags)[1:]
                 candidates, _, _ = _evaluate_hypothesis_groups(
@@ -664,7 +664,7 @@ def reject_single_tag_geometry(single_tag_mask, points, pixels, ids, raw_times, 
     """单标签因子候选按初值几何复核；不合格者从掩码中移除并返回原因（就地修改掩码）。"""
     rejected = []
     imu_from_rear_rotation = ext[:3, :3].T
-    cull_limit = cull_threshold(parameters.shared.poster)
+    cull_limit = cull_threshold(parameters.poster)
     for row in np.flatnonzero(single_tag_mask):
         reason = single_tag_geometry(points[row], pixels[row],
             tag_seeds[row, :3, :3] @ imu_from_rear_rotation, model, cull_limit)
@@ -684,7 +684,7 @@ def _fit_tail_start(times, poses, velocities, imu, gravity, gyro_bias, acc_bias,
     graph, values = build_inertial_graph(times[indices], imu, Rotation.from_matrix(anchors[:, :3, :3]),
         anchors[:, :3, 3], velocities[indices], fusion, gravity_m_s2=gravity,
         initial_acc_bias=acc_bias, initial_gyro_bias=gyro_bias)
-    map_pose = parameters.shared.visual.map_pose
+    map_pose = parameters.visual.map_pose
     sigmas = np.repeat([np.deg2rad(map_pose.rotation_sigma_deg), map_pose.rear_position_sigma_m], 3)
     noise = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(map_pose.huber),
                                            gtsam.noiseModel.Diagonal.Sigmas(sigmas))

@@ -159,8 +159,8 @@ class ProcessingTests(unittest.TestCase):
         from umi.scene.collection.resolve import SceneOverrides
         override_path = self.f.root/'override.yaml'
         write_yaml(override_path, dict(
-            backends=dict(scene_map=dict(mapping=dict(alignment=dict(maximum_scale_relative_std=.2)))),
-            measurements=dict(gripper_tags=dict(maximum_missing_frames=20))))
+            scene_map=dict(mapping_alignment=dict(maximum_scale_relative_std=.2)),
+            gripper_tags=dict(maximum_missing_frames=20)))
         originals = {path: path.read_bytes() for path in (self.f.scene_path, self.batch/'collection.yaml', kit_inputs.KITS/'rig/kit.yaml')}
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(['run', str(self.batch), '--expert-config', str(override_path), '--jobs', '2', '--json']), 0)
@@ -168,15 +168,15 @@ class ProcessingTests(unittest.TestCase):
         batch = batch_inputs.read_batch(self.batch)
         map_path = batch.scene.map_root/'versions'/batch.map_version/'manifest.json'
         manifest = json.loads(map_path.read_text())
-        self.assertEqual(manifest['reconstruction_parameters']['backends']['scene_map']['mapping']['alignment']['maximum_scale_relative_std'], .2)
+        self.assertEqual(manifest['reconstruction_parameters']['scene_map']['mapping_alignment']['maximum_scale_relative_std'], .2)
         self.assertEqual(manifest['runtime_overrides']['path'], str(override_path))
         result_path = self.batch/'take_001/results/episode.json'
         result = json.loads(result_path.read_text())
-        self.assertEqual(result['inputs']['reconstruction_parameters']['measurements']['gripper_tags']['maximum_missing_frames'], 20)
+        self.assertEqual(result['inputs']['reconstruction_parameters']['gripper_tags']['maximum_missing_frames'], 20)
         self.assertNotIn('poster_vio_per_tag_huber',
                          result['inputs']['reuse_identity']['parameters']['scene_map']['parameters'])
         frozen_overrides = result['runtime_overrides']['values']
-        self.assertEqual(frozen_overrides['backends']['scene_map']['mapping']['alignment']['maximum_scale_relative_std'], .2)
+        self.assertEqual(frozen_overrides['scene_map']['mapping_alignment']['maximum_scale_relative_std'], .2)
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
         # Equivalent YAML at a different path does not invalidate computed results.
         equivalent_path = self.f.root/'equivalent.yaml'
@@ -189,12 +189,12 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(json.loads(result_path.read_text())['runtime_overrides']['values'], equivalent.values)
         # A task-only parameter rebuilds the task, preserving the existing map.
         write_yaml(override_path, dict(
-            backends=dict(scene_map=dict(mapping=dict(alignment=dict(maximum_scale_relative_std=.2)))),
-            measurements=dict(gripper_tags=dict(maximum_missing_frames=25))))
+            scene_map=dict(mapping_alignment=dict(maximum_scale_relative_std=.2)),
+            gripper_tags=dict(maximum_missing_frames=25)))
         self.assertEqual(processing.run([self.batch], overrides=SceneOverrides.load(override_path))[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, batch.map_version)
         self.assertEqual(
-            json.loads(result_path.read_text())['inputs']['reconstruction_parameters']['measurements']['gripper_tags']['maximum_missing_frames'],
+            json.loads(result_path.read_text())['inputs']['reconstruction_parameters']['gripper_tags']['maximum_missing_frames'],
             25,
         )
         report = effective_report([layout.metadata(self.batch / 'take_001', 'episode.yaml')])
@@ -206,8 +206,8 @@ class ProcessingTests(unittest.TestCase):
         command = ['run', str(self.batch), '--expert-config', str(override_path), '--json']
         previous = None
         for threshold in (.2, .3):
-            write_yaml(override_path, dict(backends=dict(scene_map=dict(mapping=dict(
-                alignment=dict(maximum_scale_relative_std=threshold))))))
+            write_yaml(override_path, dict(scene_map=dict(
+                mapping_alignment=dict(maximum_scale_relative_std=threshold))))
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main([*command, '--force']), 0)
             self.assertEqual(json.loads(output.getvalue())[0]['status'], 'ok')
@@ -216,7 +216,7 @@ class ProcessingTests(unittest.TestCase):
             previous = batch.map_version
             manifest_path = batch.scene.map_root / 'versions' / batch.map_version / 'manifest.json'
             self.assertEqual(
-                json.loads(manifest_path.read_text())['reconstruction_parameters']['backends']['scene_map']['mapping']['alignment']['maximum_scale_relative_std'],
+                json.loads(manifest_path.read_text())['reconstruction_parameters']['scene_map']['mapping_alignment']['maximum_scale_relative_std'],
                 threshold,
             )
             with redirect_stdout(io.StringIO()) as output:
@@ -1158,7 +1158,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
                                 reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
                                 localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
                                 parameters=load_reconstruction().with_overrides({
-                                    'backends.scene_map.poster.tag_fusion_enabled': tag_fusion_enabled}))
+                                    'scene_map.poster.tag_fusion_enabled': tag_fusion_enabled}))
         episode = SimpleNamespace(expected_arms=('left', 'right'), session=SimpleNamespace(name='batch'),
                                   scene=scene, root=Path('take'), recordings={'left': Path('left.insv'), 'right': Path('right.insv')},
                                   recording_refs={'left': {'sha256': 'a'}, 'right': {'sha256': 'b'}})
@@ -1236,7 +1236,7 @@ class SharedPosterExecutionTests(unittest.TestCase):
             name='scene', environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
             reconstruction_mode='scene_map', poster_vio_base_tag_enabled=False,
             localization_lenses=lambda arm: ('front',), role=lambda arm, lens: 'shared_front',
-            parameters=load_reconstruction().with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+            parameters=load_reconstruction().with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
         )
         episode = SimpleNamespace(
             expected_arms=('left', 'right'), session=SimpleNamespace(name='batch'),
@@ -1406,8 +1406,8 @@ class SceneSchedulingTests(unittest.TestCase):
         self.assertEqual(bound[0][1], bound[1][1])
         first_scene, second_scene = (item[0].scene for item in bound)
         self.assertEqual(first_scene.reconstruction_mode, 'scene_map')
-        self.assertEqual(first_scene.parameters.backends.scene_map.poster.tag_fusion_method, 'joint')
-        self.assertTrue(first_scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertEqual(first_scene.parameters.scene_map.poster.tag_fusion_method, 'joint')
+        self.assertTrue(first_scene.parameters.scene_map.poster.tag_fusion_enabled)
         self.assertTrue(first_scene.recording_trim['enabled'])
         self.assertEqual(second_scene.reconstruction_mode, 'auto')
         self.assertFalse(second_scene.scene_map_poster_constraint_enabled)

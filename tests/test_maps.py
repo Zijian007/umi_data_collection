@@ -676,8 +676,8 @@ class MapReuseTests(unittest.TestCase):
         tcp.write_text(json.dumps(measurement))
         self.assertEqual(self.fixture.build_scene()['version'], first['version'])
         tuned = replace(self.fixture.scene, parameters=self.fixture.scene.parameters.with_overrides({
-            'backends.scene_map.mapping.alignment.maximum_condition':
-                self.fixture.scene.parameters.backends.scene_map.mapping.alignment.maximum_condition * 2,
+            'scene_map.mapping_alignment.maximum_condition':
+                self.fixture.scene.parameters.scene_map.mapping_alignment.maximum_condition * 2,
         }))
         self.assertNotEqual(map_build.build_version(tuned)['version'], first['version'])
         camera = self.fixture.cameras[self.fixture.recording_paths['left']]
@@ -689,14 +689,14 @@ class MapReuseTests(unittest.TestCase):
         scene = self.fixture.scene
         source = self.fixture.recording_paths['left']
         camera = self.fixture.cameras[source]
-        original = preparation_inputs(source, camera, scene.parameters.recording.video)
+        original = preparation_inputs(source, camera, scene.parameters.video)
         tuned = replace(scene, parameters=scene.parameters.with_overrides({
-            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .4,
-            'shared.orb.features': 999,
+            'scene_map.mapping_alignment.maximum_scale_relative_std': .4,
+            'orb.features': 999,
         }))
-        self.assertEqual(preparation_inputs(source, camera, tuned.parameters.recording.video), original)
-        resized = replace(scene, parameters=scene.parameters.with_overrides({'recording.video.size_px': 640}))
-        self.assertNotEqual(preparation_inputs(source, camera, resized.parameters.recording.video), original)
+        self.assertEqual(preparation_inputs(source, camera, tuned.parameters.video), original)
+        resized = replace(scene, parameters=scene.parameters.with_overrides({'video.size_px': 640}))
+        self.assertNotEqual(preparation_inputs(source, camera, resized.parameters.video), original)
 
     def test_preparation_ignores_calibration_and_code(self):
         source = self.fixture.recording_paths['left']
@@ -812,7 +812,7 @@ def observations(indices, *, shift=0., rotation=0.):
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.parameters = load_reconstruction().backends.scene_map.localization.reverse_fill
+        self.parameters = load_reconstruction().scene_map.reverse_fill
 
     def merge(self, forward, reverse, scale=1.):
         return relocalization.merge(forward, reverse, metric_scale=scale, parameters=self.parameters)
@@ -893,7 +893,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_policy_rejects_insufficient_overlap_and_invalid_boolean(self):
         def reverse_fill(payload):
-            return dict(backends=dict(scene_map=dict(localization=dict(reverse_fill=payload))))
+            return dict(scene_map=dict(reverse_fill=payload))
 
         for data in (
             reverse_fill(dict(minimum_overlap_frames=2)),
@@ -1002,7 +1002,7 @@ class ReverseRuntimeTests(unittest.TestCase):
             root = Path(temp)
             (root/'logs').mkdir()
             context = OrbContext(OrbEngine(root, root/'vocab'), {},
-                                 load_reconstruction().shared.orb, frame_count=10, cores='')
+                                 load_reconstruction().orb, frame_count=10, cores='')
             video = SimpleNamespace(lens='front', settings=root/'settings', path=root/'input.mp4')
             for case, reverse, indices in [('warm', True, [5,4,3]), ('reverse', True, [5,4,3]), ('forward', False, [3,4,5]),
                                            ('renumbered', True, [2,1,0]), ('missing', True, [5,3])]:
@@ -1033,7 +1033,7 @@ class ReverseRuntimeTests(unittest.TestCase):
             root = Path(temp)
             (root/'logs').mkdir()
             context = OrbContext(OrbEngine(root, root/'vocab'), {},
-                                 load_reconstruction().shared.orb, frame_count=3, cores='')
+                                 load_reconstruction().orb, frame_count=3, cores='')
             video = SimpleNamespace(lens='front', settings=root/'settings', path=root/'input.mp4')
             for case, indices in [('valid', [2,1,0]), ('wrong_order', [0,1,2]), ('missing', [2,0])]:
                 output = root/case
@@ -1069,7 +1069,7 @@ def scale_fixture():
     rear_pose = np.linalg.inv(data[4]['rear'])
     rear = dict(data[9], p=rear_pose[:3,3].tolist(), q_xyzw=Rotation.from_matrix(rear_pose[:3,:3]).as_quat().tolist())
     front = dict(rear, p=[0.,0.,0.], q_xyzw=[0.,0.,0.,1.], cam_time_offset_ns=0)
-    parameters = data[6].with_overrides({'backends.scene_map.poster.tag_mapping_enabled': True})
+    parameters = data[6].with_overrides({'scene_map.poster.tag_mapping_enabled': True})
     return obs, front, rear, data[7], data[8], 2.1, parameters
 
 
@@ -1129,8 +1129,8 @@ class PosterScaleNumericalTests(unittest.TestCase):
         self.assertGreater(report['relative_scale_std'], 0.)
         self.assertFalse(poster_scale.combine_scales(2., 1., 3., 1., p)['compatible'])
         strict = p.with_overrides({
-            'backends.scene_map.mapping.poster_scale.imu_std_floor': .001,
-            'backends.scene_map.mapping.poster_scale.poster_std_floor': .001,
+            'scene_map.mapping_poster_scale.imu_std_floor': .001,
+            'scene_map.mapping_poster_scale.poster_std_floor': .001,
         })
         self.assertFalse(poster_scale.combine_scales(2., 0., 2.05, 0., strict)['compatible'])
 
@@ -1155,18 +1155,18 @@ class PosterScaleNumericalTests(unittest.TestCase):
         recording = SimpleNamespace(camera=SimpleNamespace(measurements=dict(front=front,rear=rear)))
         placement = dict(scale=2.3, T_scene_metric_map=np.eye(4).tolist(), evidence=dict(relative_scale_std=.02))
         actual = correct_poster_placement(placement, observations, 'front', recording, scene.parameters, (board,detections),
-            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.scene_map.poster.tag_mapping_scale_enabled)
         self.assertEqual(actual['scale'], placement['scale'])
         self.assertEqual(actual['evidence']['environment_poster']['status'], 'diagnostics_only')
         self.assertNotIn('environment_poster', placement['evidence'])
         conflict = copy.deepcopy(placement); conflict['scale'] = 3.5
         diagnosed = correct_poster_placement(conflict, observations, 'front', recording, scene.parameters, (board,detections),
-            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.scene_map.poster.tag_mapping_scale_enabled)
         self.assertEqual(diagnosed['evidence']['environment_poster']['status'], 'conflict')
-        scene.parameters = parameters.with_overrides({'backends.scene_map.poster.tag_mapping_scale_enabled': True})
+        scene.parameters = parameters.with_overrides({'scene_map.poster.tag_mapping_scale_enabled': True})
         with self.assertRaises(geometry.MapAlignmentError):
             correct_poster_placement(conflict, observations, 'front', recording, scene.parameters, (board,detections),
-            scale_parameters=scene.parameters, apply_scale=scene.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)
+            scale_parameters=scene.parameters, apply_scale=scene.parameters.scene_map.poster.tag_mapping_scale_enabled)
 
 
 class PosterScaleIdentityTests(unittest.TestCase):
@@ -1183,14 +1183,14 @@ class PosterScaleIdentityTests(unittest.TestCase):
             scene = scene_inputs.read_scene(path)
             before = map_repository.definition(scene)
             scene = replace(scene, parameters=scene.parameters.with_overrides({
-                'backends.scene_map.poster.tag_fusion_enabled': True}))
+                'scene_map.poster.tag_fusion_enabled': True}))
             self.assertNotEqual(map_repository.definition(scene), before)
             scene = replace(scene, parameters=scene.parameters.with_overrides({
-                'backends.scene_map.poster.tag_mapping_enabled': True}))
+                'scene_map.poster.tag_mapping_enabled': True}))
             enabled = map_repository.definition(scene)
             self.assertNotEqual(enabled, before)
             changed = replace(scene, parameters=scene.parameters.with_overrides({
-                'backends.scene_map.poster.tag_mapping_scale_enabled': True}))
+                'scene_map.poster.tag_mapping_scale_enabled': True}))
             self.assertNotEqual(map_repository.definition(changed), enabled)
             doc = json.loads(board_path.read_text())
             for marker in doc['markers']:
@@ -1220,7 +1220,7 @@ class PosterScaleIdentityTests(unittest.TestCase):
     def test_scale_requires_diagnostics_and_layout(self):
         with self.assertRaisesRegex(ValueError, 'tag_mapping_enabled'):
             validate_reconstruction(
-                load_reconstruction().with_overrides({'backends.scene_map.poster.tag_mapping_scale_enabled': True}))
+                load_reconstruction().with_overrides({'scene_map.poster.tag_mapping_scale_enabled': True}))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
             write_yaml(path, dict(kit='rig', arms=['left'],
@@ -1246,7 +1246,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
         declaration.setdefault('map', {})['poster_scale'] = 'correct' if correction else 'diagnose'
         write_yaml(declaration_path, declaration)
         expert = helper.root / 'expert.yaml'
-        write_yaml(expert, dict(backends=dict(scene_map=dict(mapping=dict(poster_scale=dict(minimum_observation_times=6))))))
+        write_yaml(expert, dict(scene_map=dict(mapping_poster_scale=dict(minimum_observation_times=6))))
         helper.scene_overrides = SceneOverrides.load(expert)
         helper.scene = batch_inputs.read_batch(helper.session_path, overrides=helper.scene_overrides).scene
         for video, camera in list(helper.cameras.items()):

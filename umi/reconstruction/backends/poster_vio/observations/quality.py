@@ -43,14 +43,14 @@ def evaluate_tag_training(item, poses, world_from_board) -> _TagEvidence:
         world_from_board, tag_poses @ np.linalg.inv(item.T_cam_imu),
         item.board_points_m, item.camera_model)
     metrics = residual_metrics(prediction, item.pixels)
-    poster = item.parameters.shared.poster
+    poster = item.parameters.poster
     observation_whitened_rms, whitened_rms = whitened_tag_rms_px(
         prediction, item.pixels, item.camera_model, poster)
     metrics['whitened_rms_px'] = whitened_rms
     depth = _tag_depth_diagnostics(item, camera_points[:, :, 2])
     position_support = position_support_metrics(
         tag_poses, world_from_board, item.T_cam_imu, item.board_points_m,
-        item.pixels, item.camera_model, item.times_s[item.tag_indices], item.parameters.shared.poster,
+        item.pixels, item.camera_model, item.times_s[item.tag_indices], item.parameters.poster,
         projected=(prediction, camera_points), whiten_reprojection=True)
     observation_rms = np.sqrt(np.mean(np.sum((prediction - item.pixels) ** 2, axis=-1), axis=-1))
     rejected = (depth['invalid_depth_observations'] > 0
@@ -112,7 +112,7 @@ def evaluate_natural_training(item, poses, landmark) -> _NaturalEvidence:
         point = np.asarray(landmark(camera_name, track['track_id']), dtype=float)
         grouped[camera_name].append((track_index, track, nodes, pixels, point))
 
-    max_rms = item.parameters.shared.poster.acceptance.maximum_reprojection_rms_px
+    max_rms = item.parameters.poster.acceptance.maximum_reprojection_rms_px
     for camera_name in ('front', 'rear'):
         entries = grouped[camera_name]
         if not entries:
@@ -203,7 +203,7 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
     rays = model.unproject(pixels.reshape(-1, 2)).reshape(len(rows), 4, 3)
     in_fov = np.isfinite(rays).all(axis=(1, 2)) & (rays[:, :, 2] > cos_fov_limit).all(axis=1)
     outlier = ~in_fov
-    cull_limit = cull_threshold(item.parameters.shared.poster)
+    cull_limit = cull_threshold(item.parameters.poster)
     for node in np.unique(nodes):
         local = np.flatnonzero(nodes == node)
         local_usable = in_fov[local]
@@ -219,7 +219,7 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
                     candidates, np.zeros(len(candidates)), None,
                     points[local], pixels[local], model, item.parameters)
             if (len(valid_indices) > 2
-                    and item.parameters.backends.poster_vio.initialization.maximum_hypotheses > 1
+                    and item.parameters.poster_vio.initialization.maximum_hypotheses > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < len(valid_indices))):
                 pair_groups = _build_hypothesis_groups(valid_indices, item.parameters, minimum_seed_tags=2)[1:]
                 candidates, _, _ = _evaluate_hypothesis_groups(
@@ -237,7 +237,7 @@ def _vet_holdout_observations(item, held: np.ndarray) -> tuple[np.ndarray, int]:
                 outlier[local[~inliers]] = True
     if not np.any(outlier):
         return held, 0
-    decision = cull_decision(outlier, nodes, item.times_s[nodes], item.parameters.shared.poster, 2)
+    decision = cull_decision(outlier, nodes, item.times_s[nodes], item.parameters.poster, 2)
     if not decision['allowed']:
         return held, 0
     vetted = held.copy()
@@ -251,7 +251,7 @@ def evaluate_tag_holdout(item, solved):
     raw_held = (np.zeros(len(item.pixels), dtype=bool) if item.tag_holdout_mask is None else item.tag_holdout_mask)
     held, consensus_removed = _vet_holdout_observations(item, raw_held) if np.any(raw_held) else (raw_held, 0)
     frames = len(np.unique(item.tag_indices[held]))
-    holdout_cfg = item.parameters.backends.poster_vio.holdout
+    holdout_cfg = item.parameters.poster_vio.holdout
     holdout = dict(status=('not_prepared' if item.tag_holdout_mask is None else
                           'disabled' if not holdout_cfg.stride else 'insufficient_evidence'),
         independent_frames=frames, observations=int(np.count_nonzero(held)),
@@ -272,7 +272,7 @@ def evaluate_tag_holdout(item, solved):
             raise PosterSolveQualityError(f'{item.arm} poster_vio 留出投影出现非有限值')
         metrics = residual_metrics(prediction, item.pixels[held])
         _, whitened_rms = whitened_tag_rms_px(
-            prediction, item.pixels[held], item.camera_model, item.parameters.shared.poster)
+            prediction, item.pixels[held], item.camera_model, item.parameters.poster)
         metrics['whitened_rms_px'] = whitened_rms
         holdout['whitened_rms_px'] = whitened_rms
         depths = points[:, :, 2]
@@ -304,7 +304,7 @@ def _vet_natural_holdout_observations(natural_holdout: list[dict], item) -> tupl
     """剔除各镜头累计剔除预算内的稀疏动态/光流滑移留出外点；超预算或破坏覆盖时原样保留以拒绝。"""
     if not natural_holdout:
         return natural_holdout, 0
-    cull_cfg = item.parameters.backends.poster_vio.culling
+    cull_cfg = item.parameters.poster_vio.culling
     threshold_px = float(cull_cfg.natural_threshold_px)
     max_fraction = float(cull_cfg.maximum_natural_fraction)
     if max_fraction <= 0.0 or threshold_px <= 0.0:
@@ -370,7 +370,7 @@ def evaluate_natural_holdout(item, solved, landmark, world_from_board):
                                                     if row['camera'] == camera]) for camera in ('front', 'rear')}
     natural_frames = len({row['node'] for row in natural_holdout})
     prepared = any('holdout_mask' in track for track in item.natural_tracks)
-    holdout_cfg = item.parameters.backends.poster_vio.holdout
+    holdout_cfg = item.parameters.poster_vio.holdout
     status = ('disabled' if not holdout_cfg.natural_stride else
               'not_prepared' if item.natural_tracks and not prepared else 'insufficient_evidence')
     if len(natural_holdout) >= 3 and natural_frames >= 2:

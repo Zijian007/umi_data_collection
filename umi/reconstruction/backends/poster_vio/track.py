@@ -17,12 +17,12 @@ import cv2
 import numpy as np
 
 from umi.config.parameter_models import PosterVioOptions
-from umi.core.frame import CROP, LENS_HALF, crop_xywh
+from umi.core.frame import CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, crop_xywh
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 
 # cv2.setRNGSeed 修改进程全局随机状态；并发跟踪双镜头时仅需保护 RANSAC 调用段。
 _ESSENTIAL_RNG_LOCK = threading.Lock()
-_VALID_FISHEYE_RADIUS_PX = 880.0
+_VALID_FISHEYE_RADIUS_PX = MAX_FISHEYE_RADIUS_HALF_PX
 
 
 @lru_cache(maxsize=8)
@@ -134,8 +134,8 @@ class _FeatureTracker:
                            for i in range(self.bin_count)]
         self.previous = None
         self.selected_index = 0
-        self._orb = cv2.ORB_create() if parameters.frontend.revisit.enabled else None
-        self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING) if parameters.frontend.revisit.enabled else None
+        self._orb = cv2.ORB_create() if parameters.revisit.enabled else None
+        self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING) if parameters.revisit.enabled else None
 
     @property
     def done(self):
@@ -223,7 +223,7 @@ class _FeatureTracker:
         descriptors, matches = {}, {}
         if self._orb is not None:
             descriptors = describe(current, points, orb=self._orb)
-            revisit = self.parameters.frontend.revisit
+            revisit = self.parameters.revisit
             gap = revisit.maximum_gap_s
             # Use the frozen video time at both ends to avoid rounding at an exposure.
             self.bank = {key: track for key, track in self.bank.items() if frame_time - track['last_time_s'] <= gap}
@@ -292,10 +292,10 @@ class _FeatureTracker:
             bucket.append(track)
             bucket.sort(key=lambda record: (-len(record['node_indices']), record['track_id']))
             del bucket[self.bin_quotas[bin_index]:]
-            if track['descriptor'] is not None and self.parameters.frontend.revisit.enabled:
+            if track['descriptor'] is not None and self.parameters.revisit.enabled:
                 self.bank[track['track_id']] = track
         self.pending.clear()
-        while len(self.bank) > self.parameters.frontend.revisit.maximum_bank:
+        while len(self.bank) > self.parameters.revisit.maximum_bank:
             self.bank.pop(next(iter(self.bank)))
 
     def finish(self):

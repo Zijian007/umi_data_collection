@@ -125,15 +125,15 @@ class SceneNumericalTests(unittest.TestCase):
 
     def test_scene_thresholds_override_only_their_alignment_settings(self):
         base = self.p.with_overrides({
-            'shared.alignment.maximum_relative_scale_std': .9,
-            'shared.alignment.gravity_tolerance_m_s2': 9.,
-            'shared.alignment.maximum_acc_bias_m_s2': 8.,
-            'shared.alignment.step_frames': 7,
+            'alignment.maximum_relative_scale_std': .9,
+            'alignment.gravity_tolerance_m_s2': 9.,
+            'alignment.maximum_acc_bias_m_s2': 8.,
+            'alignment.step_frames': 7,
         })
         scene_parameters = self.p.with_overrides({
-            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .15,
-            'backends.scene_map.mapping.alignment.gravity_tolerance_m_s2': .4,
-            'backends.scene_map.mapping.alignment.maximum_acc_bias_m_s2': 1.5,
+            'scene_map.mapping_alignment.maximum_scale_relative_std': .15,
+            'scene_map.mapping_alignment.gravity_tolerance_m_s2': .4,
+            'scene_map.mapping_alignment.maximum_acc_bias_m_s2': 1.5,
         })
         actual = geometry.alignment_parameters(base.fusion, scene_parameters)
         self.assertEqual((actual.maximum_relative_scale_std, actual.gravity_tolerance_m_s2,
@@ -163,7 +163,7 @@ class SceneNumericalTests(unittest.TestCase):
     def test_scene_fusion_preserves_absolute_translation_and_rotation(self):
         times, poses, imu = scene_motion()
         obs = geometry.VisualObservations(times, poses, np.arange(len(times)), 'scene')
-        result = fusion.fuse(times, imu, dict(front=obs), dict(front=np.eye(4)), self.p.fusion, self.p.shared.zupt, self.p)
+        result = fusion.fuse(times, imu, dict(front=obs), dict(front=np.eye(4)), self.p.fusion, self.p.zupt, self.p)
         np.testing.assert_allclose(result.T_reference_imu[:, :3, 3], poses[:, :3, 3], atol=.001)
         self.assertGreater(result.T_reference_imu[0, 0, 3], 3.)  # 没有把每段起点重新置零。
         angle = Rotation.from_matrix(result.T_reference_imu[:, :3, :3].transpose(0, 2, 1) @ poses[:, :3, :3]).magnitude()
@@ -178,7 +178,7 @@ class SceneNumericalTests(unittest.TestCase):
         result = geometry.metric_alignment(obs, np.linalg.inv(T_imu_cam), imu, np.zeros(3), 9.81, self.p, fusion_parameters=self.p.fusion)
         self.assertAlmostEqual(result['scale'], 3., delta=.005)
         solved = fusion.fuse(times, imu, dict(front=geometry.VisualObservations(times, camera, obs.indices, 'scene')),
-                            dict(front=np.linalg.inv(T_imu_cam)), self.p.fusion, self.p.shared.zupt, self.p)
+                            dict(front=np.linalg.inv(T_imu_cam)), self.p.fusion, self.p.zupt, self.p)
         np.testing.assert_allclose(solved.T_reference_imu[:, :3, 3], body[:, :3, 3], atol=.001)
 
     def test_frozen_front_rear_placement_with_time_offset(self):
@@ -704,7 +704,7 @@ class SceneWorkflowTests(unittest.TestCase):
         np.testing.assert_array_equal(observations['rear'].imu_times_s, rear_obs.imu_times_s)
         scene_params = episode.scene.parameters
         self.assertEqual(inertial, scene_params.fusion)
-        self.assertEqual(zupt, scene_params.shared.zupt)
+        self.assertEqual(zupt, scene_params.zupt)
         self.assertEqual(map_parameters, scene_params)
 
     def test_shared_front_keeps_rear_calibration_without_localizing_it(self):
@@ -849,10 +849,10 @@ class SceneWorkflowTests(unittest.TestCase):
     def test_map_definition_tracks_scene_map_thresholds_and_ignores_shared_alignment_std(self):
         original = map_repository.definition(self.scene)
         shared_tuned = replace(self.scene, parameters=self.scene.parameters.with_overrides({
-            'shared.alignment.maximum_relative_scale_std': .7}))
+            'alignment.maximum_relative_scale_std': .7}))
         self.assertEqual(map_repository.definition(shared_tuned), original)
         self.assertNotEqual(map_repository.definition(replace(self.scene, parameters=self.scene.parameters.with_overrides({
-            'backends.scene_map.mapping.alignment.maximum_scale_relative_std': .1}))), original)
+            'scene_map.mapping_alignment.maximum_scale_relative_std': .1}))), original)
 
     def test_map_version_rejects_path_characters(self):
         for version in ('../abcdef', '/abcdef', 'abcdef/123456', 'abcdef\\123456', '', 'abc def', 'abc\n'):
@@ -903,17 +903,17 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertFalse((self.scene.root / 'maps').exists())
         from umi.config.reconstruction import load_reconstruction
         override = self.root / 'bad.yaml'
-        write_yaml(override, dict(recording=dict(pairing=dict(start_tolerance_s=True))))
-        with self.assertRaisesRegex(ValueError, r'recording\.pairing\.start_tolerance_s'):
+        write_yaml(override, dict(recording_pairing=dict(start_tolerance_s=True)))
+        with self.assertRaisesRegex(ValueError, r'recording_pairing\.start_tolerance_s'):
             load_reconstruction(override)
-        write_yaml(override, dict(recording=dict(pairing=dict(typo=1))))
+        write_yaml(override, dict(recording_pairing=dict(typo=1)))
         with self.assertRaisesRegex(ValueError, '未知'):
             load_reconstruction(override)
 
     def test_scene_parameter_changes_require_explicit_build(self):
         first = self.build_scene()
         expert = self.root / 'scene-expert.yaml'
-        write_yaml(expert, dict(backends=dict(scene_map=dict(mapping=dict(placement=dict(position_sigma_m=.02))))))
+        write_yaml(expert, dict(scene_map=dict(mapping_placement=dict(position_sigma_m=.02))))
         overrides = SceneOverrides.load(expert)
         changed_scene = batch_inputs.read_batch(self.session_path, overrides=overrides).scene
         with self.assertRaisesRegex(ValueError, '建图配置已变化'):
@@ -927,8 +927,8 @@ class SceneWorkflowTests(unittest.TestCase):
         manifest['map'] = dict(version=second['version'],
                                manifest_sha256=artifact_identity.file_hash(directory / 'manifest.json'))
         write_yaml(manifest_path, manifest)
-        write_yaml(expert, dict(backends=dict(scene_map=dict(mapping=dict(placement=dict(position_sigma_m=.02)))),
-                                recording=dict(pairing=dict(start_tolerance_s=3.))))
+        write_yaml(expert, dict(scene_map=dict(mapping_placement=dict(position_sigma_m=.02)),
+                                recording_pairing=dict(start_tolerance_s=3.)))
         changed_scene = batch_inputs.read_batch(self.session_path, overrides=SceneOverrides.load(expert)).scene
         _, map_manifest = map_repository.load_published(changed_scene)
         self.assertEqual(map_manifest['version'], second['version'])
@@ -1720,7 +1720,7 @@ class RearCalibrationTests(unittest.TestCase):
 
     def prepare(self, video, camera, *args, **kwargs):
         self.assertEqual(set(camera.measurements), {'rear'})
-        self.assertAlmostEqual(args[0].shared.orb.initial_tag.size_m, self.inputs.grid['tagSize'])
+        self.assertAlmostEqual(args[0].orb.initial_tag.size_m, self.inputs.grid['tagSize'])
         rec = self.fixture.prepared_recordings[video]
         return replace(rec, camera=camera, lens_videos=(LensVideo('rear', rec.lens_videos[0].path, rec.lens_videos[0].settings, None),))
 
@@ -1767,9 +1767,9 @@ class RearCalibrationTests(unittest.TestCase):
         from umi.config import reconstruction
 
         enabled = reconstruction.load_reconstruction().with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_mapping_enabled': True,
-            'backends.scene_map.poster.tag_mapping_scale_enabled': True,
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_mapping_enabled': True,
+            'scene_map.poster.tag_mapping_scale_enabled': True,
         })
         with patch.object(reconstruction, 'load_reconstruction', return_value=enabled):
             result, _ = self.run_rear(1.)
@@ -1786,7 +1786,7 @@ class RearCalibrationTests(unittest.TestCase):
         result, output = self.run_rear(1., tag_size_mm=35.7)
         self.assertTrue(result['status'].startswith('PASS'))
         snapshot = result_io.load_result(output)['computation']['trajectory_validation']
-        self.assertAlmostEqual(snapshot['values']['shared']['orb']['initial_tag']['size_m'], .0357)
+        self.assertAlmostEqual(snapshot['values']['orb']['initial_tag']['size_m'], .0357)
 
     def test_rear_auto_install_uses_rear_measurement_after_acceptance(self):
         with patch.object(calibration_workflow.devices, 'install', return_value=0) as install, \
@@ -1874,7 +1874,7 @@ class SceneFallbackAdapterTests(unittest.TestCase):
         options = scene.parameters
         request = scene_reconstruction.SceneMapInput('take', 'scene', 'batch', self.episode.expected_arms, {'right': self.recording},
             self.episode.recordings, {}, {}, scene.tag_layout if scene.environment_tag_detection else None,
-            options.backends.scene_map, options,
+            options.scene_map, options,
             self.root, self.root / 'cache', runtime.console)
         return scene_reconstruction.reconstruct_local_fallback(request, 'right', self.recording, self.root / 'independent')
 
@@ -1900,7 +1900,7 @@ class SceneFallbackAdapterTests(unittest.TestCase):
                 self.assertFalse(command.correct_poster_clock)
                 self.assertFalse(command.refine_initialization)
                 decoded = decode_reconstruction(json.loads(command.parameters.read_text()))
-                self.assertFalse(decoded.shared.poster.rear_rotation_refinement.enabled)
+                self.assertFalse(decoded.poster.rear_rotation_refinement.enabled)
                 shared = self.episode.scene.parameters.fusion
                 for field in ('node_stride', 'acc_noise', 'gyro_noise', 'gravity_tolerance_m_s2'):
                     self.assertEqual(getattr(decoded.fusion, field), getattr(shared, field))
@@ -2140,29 +2140,29 @@ def _bursts(rate: int, duration_s: float, onsets: list[float], seed: int) -> np.
 
 class AudioSyncTests(unittest.TestCase):
     def test_specialist_short_overlap_keeps_three_independent_checks_and_rejects_periodic_audio(self):
-        p = replace(sync_config.load('kiwi'), sample_rate=8000)
+        p = replace(sync_config.load('kiwi'), sample_rate_hz=8000)
         rng = np.random.default_rng(11)
-        samples = rng.normal(size=12 * p.sample_rate)
-        lag = p.sample_rate // 5
+        samples = rng.normal(size=12 * p.sample_rate_hz)
+        lag = p.sample_rate_hz // 5
         coarse = replace(ESTIMATE, other_started_later_s=-.21)
         result = landmark_audio._verify_specialist(samples, samples[lag:], coarse, p, 1.3)
-        self.assertAlmostEqual(-result.other_started_later_s, .2, delta=1/p.sample_rate)
+        self.assertAlmostEqual(-result.other_started_later_s, .2, delta=1/p.sample_rate_hz)
         self.assertEqual(result.diagnostics['agreed_windows'], 3)
         self.assertGreaterEqual(result.diagnostics['window_duration_s'], 3.)
         self.assertLess(result.diagnostics['window_duration_s'], 6.)
         with self.assertRaisesRegex(AudioSyncError, '每段至少 3 秒'):
-            landmark_audio._verify_specialist(samples[:8*p.sample_rate], samples[lag:8*p.sample_rate], coarse, p, 1.3)
-        repeated = np.tile(rng.normal(size=p.sample_rate // 8), 96)
+            landmark_audio._verify_specialist(samples[:8*p.sample_rate_hz], samples[lag:8*p.sample_rate_hz], coarse, p, 1.3)
+        repeated = np.tile(rng.normal(size=p.sample_rate_hz // 8), 96)
         with self.assertRaisesRegex(AudioSyncError, '分窗复核不一致'):
             landmark_audio._verify_specialist(repeated, repeated[lag:], coarse, p, 1.3)
 
     def test_specialist_candidate_must_agree_with_independent_audio_windows(self):
-        p = replace(sync_config.load('kiwi'), sample_rate=8000)
-        a = np.random.default_rng(5).normal(size=25 * p.sample_rate)
-        b = a[p.sample_rate // 5:]
+        p = replace(sync_config.load('kiwi'), sample_rate_hz=8000)
+        a = np.random.default_rng(5).normal(size=25 * p.sample_rate_hz)
+        b = a[p.sample_rate_hz // 5:]
         coarse = replace(ESTIMATE, other_started_later_s=-.21)
         result = landmark_audio._verify_specialist(a, b, coarse, p, 1.3)
-        self.assertAlmostEqual(-result.other_started_later_s, .2, delta=1/p.sample_rate)
+        self.assertAlmostEqual(-result.other_started_later_s, .2, delta=1/p.sample_rate_hz)
         self.assertEqual(result.diagnostics['agreed_windows'], 4)
         with self.assertRaisesRegex(AudioSyncError, '分窗复核不一致'):
             landmark_audio._verify_specialist(a, b, replace(coarse, other_started_later_s=-.05), p, 1.3)
@@ -2192,7 +2192,7 @@ class AudioSyncTests(unittest.TestCase):
             estimate_offset(np.zeros(1024), np.zeros(1024))
 
     def test_landmark_matching_and_refinement_recover_unequal_clips_in_both_directions(self) -> None:
-        rate = sync_config.load('kiwi').sample_rate
+        rate = sync_config.load('kiwi').sample_rate_hz
         rng = np.random.default_rng(7)
         reference = rng.normal(0, .001, 9 * rate)
         onsets = np.cumsum(rng.uniform(.09, .18, 55))
@@ -2214,7 +2214,7 @@ class AudioSyncTests(unittest.TestCase):
                     self.assertIsNone(result.max_offset_s)
 
     def test_kiwi_rejects_audio_with_no_distinctive_landmarks(self) -> None:
-        rate = sync_config.load('kiwi').sample_rate
+        rate = sync_config.load('kiwi').sample_rate_hz
         time = np.arange(4 * rate) / rate
         periodic = .2 * np.sin(2 * np.pi * 440 * time)
         for signal in (periodic, np.round(32768 * periodic) / 32768):

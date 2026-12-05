@@ -68,7 +68,7 @@ A/B 只求解和返回测量；验收策略决定是否可用；安装是独立�
 
 板几何由 `pipeline/inputs.load_board()` 将唯一布局 [`hardware/calibration_targets/aprilgrid.json`](../../hardware/calibration_targets/aprilgrid.json) 与本次 `--tag-size-mm` 实测边长合并。布局中的标签族和黑边需符合当前 Basalt/OpenCV 检测器；传给 Basalt 的板文件只含 `tagCols`、`tagRows`、`tagSpacing`、`tagSize`（米）。A4/A3 打印资产与自检记录放在 `prints/`，不作为求解配置；`umi-calib.sh check` 核对这些记录与布局是否一致。详见 [标定板说明](../../hardware/calibration_targets/README.md)。
 
-C 的轨迹配置在板几何解析后通过 `Configuration.load_trajectory_validation(tag_size_m=...)` 生成，将实测尺寸派生到 `shared.orb.initial_tag.size_m`；run、verify、双板 C 回放与 recheck 使用同一规则，配置快照和检查点均记录派生后的值。板参考通过球面 KB4 反投影保留超 90° 的射线方向，再由 `minimum_bearing_z` 筛选可用于前向 PnP 的角点；不再调用会截断半径的 `cv2.fisheye.undistortPoints`。拟合诊断仍单独记录 OpenCV 和自带 ORB-SLAM3 反投影限制，不把它们当成全视野真值。时间匹配/退化的数值保护在 `trajectory_metrics.py`，覆盖归一化半径由相机规格推导，不再作为 YAML 调参项。
+C 的轨迹配置在板几何解析后通过 `Configuration.load_trajectory_validation(tag_size_m=...)` 生成，将实测尺寸派生到 `orb.initial_tag.size_m`；run、verify、双板 C 回放与 recheck 使用同一规则，配置快照和检查点均记录派生后的值。板参考通过球面 KB4 反投影保留超 90° 的射线方向，再由 `minimum_bearing_z` 筛选可用于前向 PnP 的角点；不再调用会截断半径的 `cv2.fisheye.undistortPoints`。拟合诊断仍单独记录 OpenCV 和自带 ORB-SLAM3 反投影限制，不把它们当成全视野真值。时间匹配/退化的数值保护在 `trajectory_metrics.py`，覆盖归一化半径由相机规格推导，不再作为 YAML 调参项。
 
 前后镜头 C 共用 `orb_mapping.build`、`mapping.choose_map` 与 `fixed_map.fusion.fuse`。裸机用主点圆环遮罩，工作镜头装夹爪时可选择 `verify --use-gripper-mask`。C 保存选中地图及其余地图的拒绝原因，纯视觉定位结果单独写入 `run/c_visual_*.npz`。双板精修在同样的原片、参数和遮罩下复用前后两侧缓存，分别为初始外参与候选外参重算尺度和融合轨迹。
 
@@ -92,7 +92,7 @@ D 工具以 REPORT_ONLY 调用，重力残差超过默认 0.3 m/s² 给 WARN；�
 
 C 默认在 1 μs 内匹配同一视频时钟的样本，不插值、不猜帧率；记录匹配数、未匹配数、剔除数和时间范围。有效共同样本少于 30、尺度非有限/非正、轨迹退化，或板参考范围小于 0.15 m，都不能完整验收。范围、ATE 和尺度门限由 `checks` 决定；时间匹配和退化下限由 `board` 决定。
 
-C 使用板参考在原生 1920×1920 视野内估算位姿。ORB 使用由 `recording.video` 生成的镜头视频，默认从半幅中心裁取 1440×1440 后缩至 720×720。该视频规格也供查看器和导出使用。
+C 使用板参考在原生 1920×1920 视野内估算位姿。ORB 使用由 `video` 生成的镜头视频，默认从半幅中心裁取 1440×1440 后缩至 720×720。该视频规格也供查看器和导出使用。
 
 ## 持久化与恢复
 
@@ -128,7 +128,7 @@ A 需要重算且至少有 16 个可用核心、线程预算至少为 4 时，�
 
 ## 数值与验证约定
 
-标定图像准备按 `umi/core/frame.py` 的固定约定，每 2 个原始帧取 1 帧（约 30 Hz）；工作镜头取右半、环境镜头取左半，1920×1920 灰度直接取 Y 平面。`board.intrinsics_step` / `validation_step` 在准备后的序列上控制独立检测，`reconstruction/common.yaml` 的 `recording.video` 配置用于轨迹引擎与视频导出（默认裁切 1440），不改变 A/B 标定图像。准备时间含 1 秒平移，板参考转回视频时钟时减去该平移；不修改 IMU 提取或相机–IMU 时间差符号。
+标定图像准备按 `umi/core/frame.py` 的固定约定，每 2 个原始帧取 1 帧（约 30 Hz）；工作镜头取右半、环境镜头取左半，1920×1920 灰度直接取 Y 平面。`board.intrinsics_step_frames` / `validation_step_frames` 在准备后的序列上控制独立检测，`reconstruction/common.yaml` 的 `video` 配置用于轨迹引擎与视频导出（默认裁切 1440），不改变 A/B 标定图像。准备时间含 1 秒平移，板参考转回视频时钟时减去该平移；不修改 IMU 提取或相机–IMU 时间差符号。
 
 Basalt 保留 bag 输入、KB4、噪声先验和 `--fixed-scale-opt-offset`。转 bag 时最多使用 4 个 PNG 解码线程（由 `runtime.calibration_bag_threads` 控制）；预读队列最多保留线程数两倍的图像任务，主线程按时间顺序序列化与压缩写入。每次求解只清理自身工作目录；B 显式写入所选内参初始化，不使用 A 角点缓存。Basalt 的 mean 重投影用于质量提醒，RMS 仅作参考；factory A 的独立留出 RMS 另有提醒规则。B 的额外板可见比例、距离检测已移除，保留求解器拟合与运动激励检查；`board.camera_imu_step` 随之移除，自定义配置也应删除此项。A 的视野覆盖检查和 C 的独立板参考保持执行。
 
@@ -149,4 +149,4 @@ factory 的硬条件包括：有效单调前向模型、1920 分辨率（`r <= 8
 
 运行结果通过 `intrinsics_source` 记录实际参数来源。工厂参数包要求引擎 `--capabilities` 报告 `forward_v1/85°`；项目构建默认启用此实现，两种来源共用同一引擎，统一使用 1920×1920 半幅光学基准。
 
-运行预算统一在 `config/operations/runtime.yaml` 自动计算；夹爪标签检测参数统一位于 `config/algorithms/reconstruction/common.yaml` 的 `measurements.gripper_tags`。正常运行时终端输出精简资源摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。
+运行预算统一在 `config/operations/runtime.yaml` 自动计算；夹爪标签检测参数统一位于 `config/algorithms/reconstruction/common.yaml` 的 `gripper_tags`。正常运行时终端输出精简资源摘要。覆盖顺序与缓存规则见 [配置说明](../../config/README.md#运行与查看器默认值)。

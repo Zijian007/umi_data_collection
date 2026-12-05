@@ -107,7 +107,7 @@ def select_camera(recording_path: Path, scene: Scene) -> CalibratedCamera:
     return selection.select_calibrated_camera(
         recording_path, scene.devices, rear_calibrations=scene.rear_calibrations,
         include_rear=scene.tag_layout is not None, dual=scene.mode == 'dual',
-        require_poster=scene.parameters.backends.scene_map.poster.tag_fusion_enabled, check_forward_kb4=install.require_forward_kb4)
+        require_poster=scene.parameters.scene_map.poster.tag_fusion_enabled, check_forward_kb4=install.require_forward_kb4)
 
 
 def select_cameras(recording_paths: dict, scene: Scene, expected_serials: dict | None = None) -> dict[str, CalibratedCamera]:

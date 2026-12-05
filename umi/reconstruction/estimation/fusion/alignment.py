@@ -93,7 +93,7 @@ def align_recording(inputs: FusionInputs, parameters: parameter_models.Reconstru
                     use_rear: bool = False, refine_initialization: bool = False, require_usable: bool = True) -> AlignmentResult:
     """细分和对齐跟踪段，按需保留没有合格初始化镜头的诊断与轨迹段。"""
     fusion_parameters = parameters.fusion
-    frame_rate_hz = float(output_frame_rate(parameters.recording.video.frame_step))
+    frame_rate_hz = float(output_frame_rate(parameters.video.frame_step))
     R_imu_rear_camera = inputs.rear_rotation
     rear_lever_m = inputs.rear_lever
     enabled_lenses = {"rear": use_rear, "front": True}

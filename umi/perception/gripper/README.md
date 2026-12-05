@@ -21,7 +21,7 @@ umi/perception/gripper/
 
 套件配置 `gripper.tag_distance: tag_distance.json`，文件须显式包含 `{"tag_sizes_mm":{"0":6.0,"1":6.0},"close_threshold_mm":20.0}`；两枚边长与闭合判定阈值 `close_threshold_mm` 必须为正数（`close_threshold_mm` 用于导出时将线性插值后的中心距二值化为 `0` 开 / `1` 闭）。测量黑色外框，不含白边；尺寸变化线性改变尺度，不能借用标定板尺寸。标签中心距按最终轨迹时间点检测并缓存 `[帧, ID, 角点, xy]`，重复/缺失 ID 的角点保留 NaN。改尺寸或内参会复用角点重算几何，有效比例不足时再补检尚未尝试的帧。
 
-场景测距默认使用 `config/algorithms/reconstruction/common.yaml` 的 `measurements.gripper_tags.roi_px`，初始值为 `LEFT TOP RIGHT BOTTOM = 600 980 1350 1250`，原点在 1920×1920 工作镜头半幅左上角，可在专家配置中覆盖。检测先裁剪源像素平面，再将 ROI 转灰度，最终恢复原始半幅坐标。`recording.video.crop` 用于轨迹视频准备。
+场景测距默认使用 `config/algorithms/reconstruction/common.yaml` 的 `gripper_tags.roi_px`，初始值为 `LEFT TOP RIGHT BOTTOM = 600 980 1350 1250`，原点在 1920×1920 工作镜头半幅左上角，可在专家配置中覆盖。检测先裁剪源像素平面，再将 ROI 转灰度，最终恢复原始半幅坐标。`video.crop_*` 用于轨迹视频准备。
 
 共享灰度转换保留颜色空间、亮度量程及色度采样对齐；奇数 ROI 坐标先对齐后取回精确边界，高位深转 8 位保留抖动相位。视频仍需解码源帧，减少的是灰度转换和检测的像素量。
 
@@ -29,13 +29,13 @@ umi/perception/gripper/
 
 三维计算直接使用 1920×1920 标定全半幅坐标与对应 KB4 内参；不使用 720 播放视频内参直接解释原片角点。超出有效鱼眼视场（r ≤ 880 px）或前向 85° 射线范围、退化/过小四边形、无正深度解、重投影误差超限的观测保持缺失。使用 IPPE_SQUARE 两解并按鱼眼重投影误差选择；两解误差相差不超过 0.25 px、中心差超过配置门限时保留 `ambiguous_pose`。
 
-质量参数在 `reconstruction/common.yaml` 的 `measurements.gripper_tags`：`maximum_reprojection_error_px` 默认 2.0（每角点二维残差的 RMS），`maximum_center_ambiguity_mm` 默认 2.0；用 `--expert-config` 按同一字段路径覆盖。原片测量按最近的实际帧对齐轨迹时钟，限制在半个源帧周期内；不补缺口或用前帧值代替当前缺失。`trajectory.csv` 增加 `tag_distance_mm`、`tag_distance_valid`、`tag_distance_source`，无效数值留空；来源包括 `two_tags`、`missing`、`outside_calibration`、`invalid_geometry`、`pose_failed`、`high_reprojection_error`、`ambiguous_pose`、`ambiguous_detection`、`unmatched_time`。
+质量参数在 `reconstruction/common.yaml` 的 `gripper_tags`：`maximum_reprojection_error_px` 默认 2.0（每角点二维残差的 RMS），`maximum_center_ambiguity_mm` 默认 2.0；用 `--expert-config` 按同一字段路径覆盖。原片测量按最近的实际帧对齐轨迹时钟，限制在半个源帧周期内；不补缺口或用前帧值代替当前缺失。`trajectory.csv` 增加 `tag_distance_mm`、`tag_distance_valid`、`tag_distance_source`，无效数值留空；来源包括 `two_tags`、`missing`、`outside_calibration`、`invalid_geometry`、`pose_failed`、`high_reprojection_error`、`ambiguous_pose`、`ambiguous_detection`、`unmatched_time`。
 
-`measurements.gripper_tags.verified_gap_recovery` 在场景处理中默认开启。长缺口从两端跟踪标签，也在每帧做局部对比度增强解码。增强候选先对照原图黑框精化角点，再用原帧验码和 KB4 几何检查复核；模板跟踪复核同样支持亮度梯度补偿读码，当同帧仅缺单枚标签时可与原片已检出的另一枚标签互补并通过几何及逐格读码复核。多个候选的对应角点差异超过 1.5 个原始像素时保留歧义标记。模板候选也要求两个方向的角点一致。系统还会用 `recovery_batch_size` 限制每手短缺口的额外补检数，优先处理已找到两枚标签的帧。报告在 `detection.verified_gap_recovery` 和 `detection.short_gap_recovery` 记录接受帧、冲突和缓存键。
+`gripper_tags.verified_gap_recovery` 在场景处理中默认开启。长缺口从两端跟踪标签，也在每帧做局部对比度增强解码。增强候选先对照原图黑框精化角点，再用原帧验码和 KB4 几何检查复核；模板跟踪复核同样支持亮度梯度补偿读码，当同帧仅缺单枚标签时可与原片已检出的另一枚标签互补并通过几何及逐格读码复核。多个候选的对应角点差异超过 1.5 个原始像素时保留歧义标记。模板候选也要求两个方向的角点一致。系统还会用 `recovery_batch_size` 限制每手短缺口的额外补检数，优先处理已找到两枚标签的帧。报告在 `detection.verified_gap_recovery` 和 `detection.short_gap_recovery` 记录接受帧、冲突和缓存键。
 
 `TagDistanceRequest` 将原片、尺寸、相机、哈希、`TagPoseQuality`、ROI 和验收要求组合为具名输入。`sampling.py` 按真实 PTS 为每个最终轨迹帧选择最近源帧，裁剪到配置 ROI 后检测，不缩小检测像素；解码仍读取压缩视频，非输出时间点不执行标签检测。超出源时钟范围或帧间隔过大时保持 `unmatched_time`。3D 测距主检测使用极性敏感的 `CORNER_REFINE_APRILTAG` 以精确锁定 6 mm 黑框内缘，缺漏标签再由 ArUco 轮廓与向内黑框极性精修补全，避免细白贴纸外缘造成重投影超限或尺度偏小。
 
-先用快速模式扫描全段全部输出帧并完成三维检查。每只手同时满足两项才通过：`two_tags` 有效帧数除以最终 CSV 总帧数达到 `measurements.gripper_tags.minimum_valid_fraction`（默认 0.5，范围 `(0, 1]`），且连续没有有效三维中心距的帧数不超过 `measurements.gripper_tags.maximum_missing_frames`（默认 15，非负整数，0 表示不允许缺失）。恰好等于上限通过；开头、结尾、所有无效原因都计入连续缺失。该上限按最终输出帧计数，当前约 30 帧/秒时 15 帧约为 0.5 秒；调整输出频率后帧数上限不自动改变。
+先用快速模式扫描全段全部输出帧并完成三维检查。每只手同时满足两项才通过：`two_tags` 有效帧数除以最终 CSV 总帧数达到 `gripper_tags.minimum_valid_fraction`（默认 0.5，范围 `(0, 1]`），且连续没有有效三维中心距的帧数不超过 `gripper_tags.maximum_missing_frames`（默认 15，非负整数，0 表示不允许缺失）。恰好等于上限通过；开头、结尾、所有无效原因都计入连续缺失。该上限按最终输出帧计数，当前约 30 帧/秒时 15 帧约为 0.5 秒；调整输出频率后帧数上限不自动改变。
 
 两项中任一不满足就执行有界补检，优先处理最长超限缺口中间的小窗口；只需提高总比例时，优先已有标签的帧并分散补检时间点。根据全段已识别标签学习 ROI 内的活动子区域，每 30 个输出帧中的固定时间点重新搜索整个配置 ROI。每帧最多放大补检 16 个候选，保留 2 倍、3 倍和锐化 3 倍尝试；总比例已通过但仍有长缺口时继续补检，两项同时达标才停止。若已有连续超过上限的帧完成补检后仍无效，或已知重复 ID/源时间缺失使其无法恢复，其他帧不能桥接这段缺口，提前以 `unrecoverable_gap` 失败，不再尝试无关帧。补检解码从目标前的关键帧开始，保留邻帧做最近 PTS 匹配。快速扫描已得到的其余有效帧全部保留，重复 ID 或两轮识别冲突不会通过补检变成有效测量。
 

@@ -395,7 +395,7 @@ def c_validation_parameters() -> ReconstructionParameters:
     """标定 C 段独立验证，不采用任务海报或海报尺度修正。"""
     from umi.config.reconstruction import load_reconstruction
     return load_reconstruction().with_overrides({
-        'backends.scene_map.poster.tag_fusion_enabled': False,
-        'backends.scene_map.poster.tag_mapping_enabled': False,
-        'backends.scene_map.poster.tag_mapping_scale_enabled': False,
+        'scene_map.poster.tag_fusion_enabled': False,
+        'scene_map.poster.tag_mapping_enabled': False,
+        'scene_map.poster.tag_mapping_scale_enabled': False,
     })

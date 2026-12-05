@@ -8,17 +8,14 @@ from functools import cache, cached_property
 from types import MappingProxyType
 from typing import Any, get_type_hints
 
-
-@dataclass(frozen=True)
-class VideoCropParameters:
-    size_px: int
-    offset_x_px: int
-    offset_y_px: int
+from umi.core.frame import GRAVITY_M_S2
 
 
 @dataclass(frozen=True)
 class VideoParameters:
-    crop: VideoCropParameters
+    crop_size_px: int
+    crop_offset_x_px: int
+    crop_offset_y_px: int
     frame_step: int
     size_px: int
     codec: str
@@ -92,8 +89,8 @@ class ZuptParameters:
 @dataclass(frozen=True)
 class BoardParameters:
     tag_size_mm: float
-    intrinsics_step: int
-    validation_step: int
+    intrinsics_step_frames: int
+    validation_step_frames: int
     detection_upscale: float
     minimum_pnp_tags: int
     minimum_reference_tags: int
@@ -112,7 +109,6 @@ class GravityParameters:
     maximum_gyro_deg_s: float
     maximum_acc_norm_std_m_s2: float
     minimum_samples: int
-    gravity_m_s2: float
     distinct_direction_cosine: float
     minimum_window_span_fraction: float
 
@@ -161,7 +157,7 @@ class FactoryParameters:
 @dataclass(frozen=True)
 class IntrinsicsSelectionParameters:
     enabled: bool
-    screen_step: int
+    screen_step_frames: int
     min_tags: int
     blur_sharpness_ratio: float
     target_frames: int
@@ -219,13 +215,6 @@ class RecordingPreflightParameters:
 
 
 @dataclass(frozen=True)
-class RecordingParameters:
-    pairing: RecordingPairingParameters
-    preflight: RecordingPreflightParameters
-    video: VideoParameters
-
-
-@dataclass(frozen=True)
 class InitialTagParameters:
     dictionary: int
     id: int
@@ -233,7 +222,7 @@ class InitialTagParameters:
 
 
 @dataclass(frozen=True)
-class SharedOrbParameters:
+class OrbParameters:
     features: int
     scale_factor: float
     levels: int
@@ -262,13 +251,12 @@ class InitialGyroBiasParameters:
 @dataclass(frozen=True)
 class ImuPriorParameters:
     velocity_sigma_m_s: float
-    acc_bias_sigma: float
-    gyro_bias_sigma: float
+    acc_bias_sigma_m_s2: float
+    gyro_bias_sigma_rad_s: float
 
 
 @dataclass(frozen=True)
-class SharedImuParameters:
-    gravity_m_s2: float
+class ImuSettingsParameters:
     noise: ImuNoiseParameters
     initial_gyro_bias: InitialGyroBiasParameters
     priors: ImuPriorParameters
@@ -282,7 +270,7 @@ class AlignmentChainParameters:
 
 
 @dataclass(frozen=True)
-class SharedAlignmentParameters:
+class AlignmentParameters:
     step_frames: int
     minimum_pairs: int
     maximum_relative_scale_std: float
@@ -292,21 +280,21 @@ class SharedAlignmentParameters:
 
 
 @dataclass(frozen=True)
-class SharedMapPoseParameters:
+class MapPoseParameters:
     rear_position_sigma_m: float
     rotation_sigma_deg: float
     huber: float
 
 
 @dataclass(frozen=True)
-class SharedVisualParameters:
+class VisualParameters:
     position_sigma_m: float
     rotation_sigma_deg: float
-    map_pose: SharedMapPoseParameters
+    map_pose: MapPoseParameters
 
 
 @dataclass(frozen=True)
-class SharedSolverParameters:
+class SolverParameters:
     node_stride: int
     linear_iterations: int
     linear_tolerance: float
@@ -317,7 +305,6 @@ class SharedSolverParameters:
 class PosterDetectionParameters:
     minimum_side_px: float
     minimum_pose_observation_times: int
-    max_radius_half_px: float
     minimum_decision_margin: float
 
 
@@ -350,23 +337,12 @@ class PosterRearRotationRefinementParameters:
 
 
 @dataclass(frozen=True)
-class SharedPosterParameters:
+class PosterParameters:
     detection: PosterDetectionParameters
     corners: PosterCornerParameters
     acceptance: PosterAcceptanceParameters
     culling: PosterCullingParameters
     rear_rotation_refinement: PosterRearRotationRefinementParameters
-
-
-@dataclass(frozen=True)
-class SharedReconstructionParameters:
-    orb: SharedOrbParameters
-    imu: SharedImuParameters
-    alignment: SharedAlignmentParameters
-    visual: SharedVisualParameters
-    solver: SharedSolverParameters
-    zupt: ZuptParameters
-    poster: SharedPosterParameters
 
 
 @dataclass(frozen=True)
@@ -410,18 +386,6 @@ class SegmentEngineRetryParameters:
 
 
 @dataclass(frozen=True)
-class SegmentEngineWarningParameters:
-    minimum_localized_fraction: float
-    maximum_leading_imu_s: float
-    minimum_mapping_fraction: float
-
-
-@dataclass(frozen=True)
-class SegmentEngineReportingParameters:
-    warnings: SegmentEngineWarningParameters
-
-
-@dataclass(frozen=True)
 class SegmentEngineParameters:
     chains: SegmentEngineChainsParameters
     dual_lens: SegmentEngineDualLensParameters
@@ -429,7 +393,6 @@ class SegmentEngineParameters:
     lever: SegmentEngineLeverParameters
     placement_priors: SegmentEnginePlacementPriorsParameters
     retry: SegmentEngineRetryParameters
-    reporting: SegmentEngineReportingParameters
 
 
 @dataclass(frozen=True)
@@ -466,13 +429,6 @@ class SceneMapPosterScaleOptions:
 
 
 @dataclass(frozen=True)
-class SceneMapMappingOptions:
-    alignment: SceneMapAlignmentOptions
-    placement: SceneMapPlacementOptions
-    poster_scale: SceneMapPosterScaleOptions
-
-
-@dataclass(frozen=True)
 class SceneMapReverseFillOptions:
     enabled: bool
     context_s: float
@@ -485,7 +441,6 @@ class SceneMapReverseFillOptions:
 class SceneMapLocalizationOptions:
     minimum_localized_fraction: float
     maximum_visual_gap_s: float
-    reverse_fill: SceneMapReverseFillOptions
 
 
 @dataclass(frozen=True)
@@ -504,7 +459,7 @@ class MapPosterPolicy:
 
 
 @dataclass(frozen=True)
-class PosterVioBaseTagOptions:
+class BaseTagOptions:
     minimum_cross_frames: int
     cross_reproj_sigma_px: float
     cross_prior_rotation_sigma_rad: float
@@ -551,7 +506,6 @@ class PosterVioFrontendOptions:
     maximum_track_length: int
     maximum_observations_per_track: int
     geometric_threshold_px: float
-    revisit: PosterVioRevisitOptions
     use_front_natural: bool
     front_natural_fallback: bool
     front_bridge_margin_s: float
@@ -591,7 +545,7 @@ class PosterIndependentOptions:
 class GripperTagMeasurementParameters:
     verified_gap_recovery: bool
     roi_px: list[int]
-    full_search_interval: int
+    full_search_interval_frames: int
     candidate_limit: int
     recovery_candidate_limit: int
     recovery_batch_size: int
@@ -599,18 +553,6 @@ class GripperTagMeasurementParameters:
     maximum_center_ambiguity_mm: float
     minimum_valid_fraction: float
     maximum_missing_frames: int
-
-
-@dataclass(frozen=True)
-class MeasurementParameters:
-    gripper_tags: GripperTagMeasurementParameters
-
-
-@dataclass(frozen=True)
-class BackendsParameters:
-    scene_map: SceneMapOptions
-    poster_vio: PosterVioOptions
-    poster_independent: PosterIndependentOptions
 
 
 @cache
@@ -691,11 +633,22 @@ def has_reconstruction_path(tree: Mapping[str, Any], path: str) -> bool:
 @dataclass(frozen=True)
 class ReconstructionParameters:
     schema_version: int
-    recording: RecordingParameters
-    shared: SharedReconstructionParameters
+    recording_pairing: RecordingPairingParameters
+    recording_preflight: RecordingPreflightParameters
+    video: VideoParameters
+    orb: OrbParameters
+    imu: ImuSettingsParameters
+    alignment: AlignmentParameters
+    visual: VisualParameters
+    solver: SolverParameters
+    zupt: ZuptParameters
+    poster: PosterParameters
+    base_tag: BaseTagOptions
+    poster_independent: PosterIndependentOptions
     segment_engine: SegmentEngineParameters
-    measurements: MeasurementParameters
-    backends: BackendsParameters
+    gripper_tags: GripperTagMeasurementParameters
+    scene_map: SceneMapOptions
+    poster_vio: PosterVioOptions
 
     def record(self) -> dict:
         """Serialize the complete canonical parameter tree."""
@@ -705,8 +658,7 @@ class ReconstructionParameters:
         """Return canonical public YAML dictionary (without internal runtime policy)."""
         document = asdict(self)
         document.pop('schema_version', None)
-        backends = document.get('backends', {})
-        scene_map = backends.get('scene_map')
+        scene_map = document.get('scene_map')
         if isinstance(scene_map, dict):
             scene_map.pop('poster', None)
         return document
@@ -730,53 +682,55 @@ class ReconstructionParameters:
 
     @cached_property
     def fusion(self) -> FusionParameters:
-        shared = self.shared
         engine = self.segment_engine
         return FusionParameters(
-            gravity_m_s2=shared.imu.gravity_m_s2,
-            step=shared.alignment.step_frames,
-            node_stride=shared.solver.node_stride,
-            position_sigma_m=shared.visual.position_sigma_m,
-            maximum_relative_scale_std=shared.alignment.maximum_relative_scale_std,
+            gravity_m_s2=GRAVITY_M_S2,
+            step=self.alignment.step_frames,
+            node_stride=self.solver.node_stride,
+            position_sigma_m=self.visual.position_sigma_m,
+            maximum_relative_scale_std=self.alignment.maximum_relative_scale_std,
             other_lens_rms_m=engine.dual_lens.maximum_rms_m,
             other_lens_rotation_deg=engine.dual_lens.maximum_rotation_deg,
             lever_sigma_m=engine.lever.sigma_m,
-            split_rotation_deg=shared.alignment.chains.split_rotation_deg,
-            refine_chain_pairs=shared.alignment.chains.refine_pairs,
+            split_rotation_deg=self.alignment.chains.split_rotation_deg,
+            refine_chain_pairs=self.alignment.chains.refine_pairs,
             group_scale_ratio=engine.chains.group_scale_ratio,
-            acc_noise=shared.imu.noise.acc_noise,
-            gyro_noise=shared.imu.noise.gyro_noise,
-            acc_bias_rw=shared.imu.noise.acc_bias_rw,
-            gyro_bias_rw=shared.imu.noise.gyro_bias_rw,
-            integration_covariance=shared.imu.noise.integration_covariance,
+            acc_noise=self.imu.noise.acc_noise,
+            gyro_noise=self.imu.noise.gyro_noise,
+            acc_bias_rw=self.imu.noise.acc_bias_rw,
+            gyro_bias_rw=self.imu.noise.gyro_bias_rw,
+            integration_covariance=self.imu.noise.integration_covariance,
             huber=engine.visual.huber,
-            visual_rotation_sigma_deg=shared.visual.rotation_sigma_deg,
+            visual_rotation_sigma_deg=self.visual.rotation_sigma_deg,
             scale_prior_sigma=engine.placement_priors.scale_sigma,
             gauge_rotation_sigma_rad=engine.placement_priors.gauge_rotation_sigma_rad,
             rotation_prior_sigma_rad=engine.placement_priors.rotation_sigma_rad,
             gauge_position_sigma_m=engine.placement_priors.gauge_position_sigma_m,
             position_prior_sigma_m=engine.placement_priors.position_sigma_m,
-            acc_bias_prior_sigma=shared.imu.priors.acc_bias_sigma,
-            gyro_bias_prior_sigma=shared.imu.priors.gyro_bias_sigma,
-            velocity_prior_sigma_m_s=shared.imu.priors.velocity_sigma_m_s,
-            initial_static_gyro_rad_s=shared.imu.initial_gyro_bias.static_gyro_rad_s,
-            initial_bias_max_samples=shared.imu.initial_gyro_bias.maximum_samples,
-            initial_bias_min_samples=shared.imu.initial_gyro_bias.minimum_samples,
-            minimum_alignment_pairs=shared.alignment.minimum_pairs,
-            minimum_chain_pairs=shared.alignment.chains.minimum_pairs,
-            gravity_tolerance_m_s2=shared.alignment.gravity_tolerance_m_s2,
-            maximum_acc_bias_m_s2=shared.alignment.maximum_acc_bias_m_s2,
+            acc_bias_prior_sigma=self.imu.priors.acc_bias_sigma_m_s2,
+            gyro_bias_prior_sigma=self.imu.priors.gyro_bias_sigma_rad_s,
+            velocity_prior_sigma_m_s=self.imu.priors.velocity_sigma_m_s,
+            initial_static_gyro_rad_s=self.imu.initial_gyro_bias.static_gyro_rad_s,
+            initial_bias_max_samples=self.imu.initial_gyro_bias.maximum_samples,
+            initial_bias_min_samples=self.imu.initial_gyro_bias.minimum_samples,
+            minimum_alignment_pairs=self.alignment.minimum_pairs,
+            minimum_chain_pairs=self.alignment.chains.minimum_pairs,
+            gravity_tolerance_m_s2=self.alignment.gravity_tolerance_m_s2,
+            maximum_acc_bias_m_s2=self.alignment.maximum_acc_bias_m_s2,
             minimum_common_frames=engine.dual_lens.minimum_common_frames,
-            lm_iterations=shared.solver.lm_iterations,
-            linear_iterations=shared.solver.linear_iterations,
-            linear_tolerance=shared.solver.linear_tolerance,
+            lm_iterations=self.solver.lm_iterations,
+            linear_iterations=self.solver.linear_iterations,
+            linear_tolerance=self.solver.linear_tolerance,
         )
 
 
 @dataclass(frozen=True)
 class SceneMapOptions:
-    mapping: SceneMapMappingOptions
+    mapping_alignment: SceneMapAlignmentOptions
+    mapping_placement: SceneMapPlacementOptions
+    mapping_poster_scale: SceneMapPosterScaleOptions
     localization: SceneMapLocalizationOptions
+    reverse_fill: SceneMapReverseFillOptions
     fusion: SceneMapFusionOptions
     poster: MapPosterPolicy
 
@@ -789,9 +743,9 @@ class PosterVioOptions:
     minimum_time_span_s: float
     maximum_gravity_difference_deg: float
     maximum_position_support_gap_s: float
-    base_tag: PosterVioBaseTagOptions
     initialization: PosterVioInitializationOptions
     keyframes: PosterVioKeyframeOptions
     frontend: PosterVioFrontendOptions
+    revisit: PosterVioRevisitOptions
     culling: PosterVioCullingOptions
     holdout: PosterVioHoldoutOptions

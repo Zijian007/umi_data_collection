@@ -44,8 +44,10 @@ from umi.infra.paths import CONFIG_ROOT, PROJECT_ROOT
 
 DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
-_EXPORT_LEROBOT_VERSIONS = ('v2.1', 'v3.0')
-_EXPORT_POSE_TARGETS = ('g2_flange', 'tcp')
+DEFAULT_LEROBOT_VERSION = 'v2.1'
+EXPORT_LEROBOT_VERSIONS = (DEFAULT_LEROBOT_VERSION, 'v3.0')
+DEFAULT_EXPORT_POSE_TARGET = 'g2_flange'
+EXPORT_POSE_TARGETS = (DEFAULT_EXPORT_POSE_TARGET, 'tcp')
 # Schema only: numeric defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
     'runtime': {
@@ -56,10 +58,10 @@ SCHEMA = {
     },
     'viewer': {
         **{k: (int, 1, None) for k in ('decode_concurrency', 'preview_workers', 'preview_pending',
-            'frame_width', 'preview_width', 'preview_bitrate_kbps', 'preview_gop',
+            'frame_width_px', 'preview_width_px', 'preview_bitrate_kbps', 'preview_gop_frames',
             'preview_encode_threads', 'preview_decode_threads', 'decode_wait_s',
-            'frame_timeout_s', 'preview_timeout_s', 'map_timeout_s')},
-        'frame_cache_entries': (int, 0, None), 'map_cache_entries': (int, 0, None),
+            'frame_timeout_s', 'preview_timeout_s')},
+        'frame_cache_entries': (int, 0, None),
         'host': (str, None, None), 'port': (int, 0, 65535),
         'frame_quality': (int, 2, 31), 'preview_crf': (int, 0, 63),
         'map_max_points': (int, 1, 50000),
@@ -71,7 +73,7 @@ SCHEMA = {
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'pose_target': (str, None, None),
-        'image_size': (int, 2, None),
+        'image_size_px': (int, 2, None),
     },
 }
 
@@ -87,7 +89,7 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
         raise ValueError(f'{kind} 缺少配置项：{sorted(schema.keys() - values.keys())}')
     for key, value in values.items():
         expected, lower, upper = schema[key]
-        if kind == 'export' and key == 'image_size' and value is None:
+        if kind == 'export' and key == 'image_size_px' and value is None:
             continue
         allow_empty = kind == 'export' and key == 'python'
         blank_str = expected is str and ((value != '' and not value.strip()) if allow_empty else not value.strip())
@@ -96,19 +98,19 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             raise ValueError(f'{kind}.{key} 无效：{value!r}；类型 {expected.__name__}，范围 {lower}..{upper}')
     if complete and kind == 'viewer' and values['preview_pending'] < values['preview_workers']:
         raise ValueError('viewer.preview_pending 必须 ≥ preview_workers（包含正在运行的任务）')
-    if kind == 'viewer' and 'preview_width' in values and values['preview_width'] % 2:
-        raise ValueError('viewer.preview_width 必须是偶数（YUV420 编码要求）')
+    if kind == 'viewer' and 'preview_width_px' in values and values['preview_width_px'] % 2:
+        raise ValueError('viewer.preview_width_px 必须是偶数（YUV420 编码要求）')
     if kind == 'export':
-        if 'lerobot_version' in values and values['lerobot_version'] not in _EXPORT_LEROBOT_VERSIONS:
-            raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {_EXPORT_LEROBOT_VERSIONS}')
-        if 'pose_target' in values and values['pose_target'] not in _EXPORT_POSE_TARGETS:
-            raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {_EXPORT_POSE_TARGETS}')
+        if 'lerobot_version' in values and values['lerobot_version'] not in EXPORT_LEROBOT_VERSIONS:
+            raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {EXPORT_LEROBOT_VERSIONS}')
+        if 'pose_target' in values and values['pose_target'] not in EXPORT_POSE_TARGETS:
+            raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {EXPORT_POSE_TARGETS}')
         if 'repo_id_namespace' in values:
             namespace = values['repo_id_namespace']
             if '/' in namespace or any(ch.isspace() for ch in namespace):
                 raise ValueError(f'export.repo_id_namespace 不能包含斜杠或空白字符：{namespace!r}')
-        if 'image_size' in values and values['image_size'] is not None and values['image_size'] % 2:
-            raise ValueError('export.image_size 必须是偶数（YUV420 编码要求）')
+        if 'image_size_px' in values and values['image_size_px'] is not None and values['image_size_px'] % 2:
+            raise ValueError('export.image_size_px 必须是偶数（YUV420 编码要求）')
 
 
 @dataclass(frozen=True)

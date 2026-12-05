@@ -65,17 +65,17 @@ def _spectral_peaks(x: np.ndarray, p: SyncParams) -> tuple[np.ndarray, np.ndarra
     arrays are bounded by analysis_block_frames. Halo rows preserve the exact
     maximum-filter result across block boundaries.
     """
-    n = (len(x) - p.nfft) // p.hop
+    n = (len(x) - p.nfft_samples) // p.hop_samples
     if n <= 0:
         return np.empty(0, dtype=int), np.empty(0, dtype=int)
     if p.analysis_block_frames < 1:
         raise ValueError("analysis_block_frames must be positive")
     block = p.analysis_block_frames
-    frames = np.lib.stride_tricks.sliding_window_view(x, p.nfft)[:: p.hop][:n]
-    window = np.hanning(p.nfft)
+    frames = np.lib.stride_tricks.sliding_window_view(x, p.nfft_samples)[:: p.hop_samples][:n]
+    window = np.hanning(p.nfft_samples)
     with tempfile.TemporaryFile() as scratch:
         logm = np.memmap(
-            scratch, dtype=np.float64, mode="w+", shape=(n, p.nfft // 2 + 1)
+            scratch, dtype=np.float64, mode="w+", shape=(n, p.nfft_samples // 2 + 1)
         )
         for start in range(0, n, block):
             stop = min(start + block, n)
@@ -107,11 +107,11 @@ def _landmarks(t: np.ndarray, f: np.ndarray, p: SyncParams) -> dict:
         n_paired = 0
         for j in range(i + 1, len(t)):
             dt = t[j] - t[i]
-            if dt < p.dt_min:
+            if dt < p.dt_min_frames:
                 continue
-            if dt > p.dt_max:
+            if dt > p.dt_max_frames:
                 break
-            if abs(int(f[j]) - int(f[i])) > p.df_max:
+            if abs(int(f[j]) - int(f[i])) > p.df_max_bins:
                 continue
             table.setdefault((int(f[i]), int(f[j]), int(dt)), []).append(int(t[i]))
             n_paired += 1
@@ -146,7 +146,7 @@ def vote_offset(
     p = params if params is not None else sync_config.load('kiwi')
     la = _landmarks(*_spectral_peaks(a, p), p)
     lb = _landmarks(*_spectral_peaks(b, p), p)
-    frame_s = p.hop / p.sample_rate
+    frame_s = p.hop_samples / p.sample_rate_hz
     votes: list[float] = []
     anchors: list[float] = []  # each vote's anchor time in `a`, for the span gate
     for h, tb in lb.items():
@@ -177,7 +177,7 @@ def vote_offset(
     aside[max(0, best - 2) : best + 3] = 0
     runner = int(aside.max()) if aside.size else 0
     overlap_start = max(0.0, offset)
-    overlap_end = min(len(a) / p.sample_rate, len(b) / p.sample_rate + offset)
+    overlap_end = min(len(a) / p.sample_rate_hz, len(b) / p.sample_rate_hz + offset)
     overlap_s = max(0.0, overlap_end - overlap_start)
     matched_a = anchor_t[sel]
     matched_b = anchor_t[sel] - v[sel]
@@ -246,7 +246,7 @@ def refine_offset(
     p = params if params is not None else sync_config.load('kiwi')
     lags, cc = gcc_phat(a, b)
     acc = np.abs(cc)
-    sel = np.abs(lags / p.sample_rate - coarse_s) <= p.refine_window_s
+    sel = np.abs(lags / p.sample_rate_hz - coarse_s) <= p.refine_window_s
     if not sel.any():
         raise RuntimeError(
             f"refinement window around {coarse_s:+.3f}s contains no lags"
@@ -256,14 +256,14 @@ def refine_offset(
     y0, y1, y2 = wa[max(i - 1, 0)], wa[i], wa[min(i + 1, len(wa) - 1)]
     den = y0 - 2 * y1 + y2
     frac = 0.5 * (y0 - y2) / den if den != 0 else 0.0
-    offset = float((wl[i] + frac) / p.sample_rate)
+    offset = float((wl[i] + frac) / p.sample_rate_hz)
     g = int(np.argmax(acc))
     return RefineResult(
         offset_s=offset,
         at_window_edge=not (0 < i < len(wa) - 1),
-        global_argmax_s=float(lags[g] / p.sample_rate),
+        global_argmax_s=float(lags[g] / p.sample_rate_hz),
         peak_value=float(y1),
-        windows_s=((0.0, len(a) / p.sample_rate),),
+        windows_s=((0.0, len(a) / p.sample_rate_hz),),
     )
 
 
@@ -277,15 +277,15 @@ def _aligned_audio(a, b, offset_s, sample_rate):
 
 def _refine_recording(a, b, coarse_s, p, *, anchor_times_s=None):
     """Refine bounded sections supported by the winning landmark pattern."""
-    if max(len(a), len(b)) <= p.refine_max_duration_s * p.sample_rate:
+    if max(len(a), len(b)) <= p.refine_max_duration_s * p.sample_rate_hz:
         return refine_offset(a, b, coarse_s, params=p)
-    aa, bb, shift, ref_start = _aligned_audio(a, b, coarse_s, p.sample_rate)
-    win = min(len(aa), int(p.refine_max_duration_s * p.sample_rate))
+    aa, bb, shift, ref_start = _aligned_audio(a, b, coarse_s, p.sample_rate_hz)
+    win = min(len(aa), int(p.refine_max_duration_s * p.sample_rate_hz))
     if win < 2 or p.refine_windows < 1:
         raise RuntimeError("no shared audio available for refinement")
     starts = np.unique(np.linspace(0, len(aa) - win, p.refine_windows).astype(int))
     if anchor_times_s is not None:
-        anchors = (np.asarray(anchor_times_s) - ref_start) * p.sample_rate
+        anchors = (np.asarray(anchor_times_s) - ref_start) * p.sample_rate_hz
         anchors = anchors[(anchors >= 0) & (anchors < len(aa))]
         if not len(anchors):
             raise RuntimeError("no shared landmark support available for refinement")
@@ -313,7 +313,7 @@ def _refine_recording(a, b, coarse_s, p, *, anchor_times_s=None):
         global_argmax_s=None,
         peak_value=float(np.median([r.peak_value for r in valid])),
         windows_s=tuple(
-            (ref_start + s / p.sample_rate, ref_start + (s + win) / p.sample_rate)
+            (ref_start + s / p.sample_rate_hz, ref_start + (s + win) / p.sample_rate_hz)
             for s, result in zip(starts, results)
             if not result.at_window_edge
         ),
@@ -371,17 +371,17 @@ def estimate_drift(
     vetoing an offset supported by a short shared pattern.
     """
     p = params if params is not None else sync_config.load('kiwi')
-    win = int(p.drift_window_s * p.sample_rate)
-    hop = int(p.drift_hop_s * p.sample_rate)
+    win = int(p.drift_window_s * p.sample_rate_hz)
+    hop = int(p.drift_hop_s * p.sample_rate_hz)
     if min(win, hop) <= 0:
         raise ValueError("drift window and hop must be positive")
-    a, b, shift, ref_start = _aligned_audio(a, b, coarse_s, p.sample_rate)
+    a, b, shift, ref_start = _aligned_audio(a, b, coarse_s, p.sample_rate_hz)
     residual_coarse = coarse_s - shift
     n = len(a)
     anchors = (
         None
         if anchor_times_s is None
-        else (np.asarray(anchor_times_s) - ref_start) * p.sample_rate
+        else (np.asarray(anchor_times_s) - ref_start) * p.sample_rate_hz
     )
     pts: list[tuple[float, float]] = []
     s = 0
@@ -395,7 +395,7 @@ def estimate_drift(
             # is a mislock, not evidence about the rate
             if not r.at_window_edge and abs(r.offset_s - residual_coarse) < 0.2:
                 pts.append(
-                    (ref_start + (s + win / 2) / p.sample_rate, shift + r.offset_s)
+                    (ref_start + (s + win / 2) / p.sample_rate_hz, shift + r.offset_s)
                 )
         except RuntimeError:
             pass
@@ -418,13 +418,13 @@ def estimate_drift(
     # Union of quality-accepted observations, before robust fit trimming.
     # Trimmed observations still constrain max_residual_ms.
     covered = _covered_duration(
-        (center - win / (2 * p.sample_rate), center + win / (2 * p.sample_rate))
+        (center - win / (2 * p.sample_rate_hz), center + win / (2 * p.sample_rate_hz))
         for center in all_t
     )
-    last_center = ref_start + (((n - win) // hop) * hop + win / 2) / p.sample_rate
+    last_center = ref_start + (((n - win) // hop) * hop + win / 2) / p.sample_rate_hz
     endpoints = (
-        abs(all_t[0] - (ref_start + win / (2 * p.sample_rate))) < 1 / p.sample_rate
-        and abs(all_t[-1] - last_center) < 1 / p.sample_rate
+        abs(all_t[0] - (ref_start + win / (2 * p.sample_rate_hz))) < 1 / p.sample_rate_hz
+        and abs(all_t[-1] - last_center) < 1 / p.sample_rate_hz
     )
     return DriftResult(
         slope_ppm=float(ts.slope * 1e6),
@@ -437,7 +437,7 @@ def estimate_drift(
         max_residual_ms=float(
             np.max(np.abs(all_o - (ts.slope * all_t + ts.intercept))) * 1e3
         ),
-        coverage_fraction=min(1.0, covered / (n / p.sample_rate)),
+        coverage_fraction=min(1.0, covered / (n / p.sample_rate_hz)),
         covers_endpoints=bool(endpoints),
     )
 
@@ -455,7 +455,7 @@ def onset_times(
 ) -> list[tuple[float, float]]:
     """Times + strengths of the ``k`` strongest RMS-derivative onsets, ``gap_s`` apart."""
     if sample_rate is None:
-        sample_rate = sync_config.load('kiwi').sample_rate
+        sample_rate = sync_config.load('kiwi').sample_rate_hz
     n = len(x) // hop
     if n < 2:
         return []
@@ -486,10 +486,10 @@ def onset_agreement(
     advisory: the counts are reported without gating on them.
     """
     p = params if params is not None else sync_config.load('kiwi')
-    a, b, shift, _ = _aligned_audio(a, b, offset_s, p.sample_rate)
+    a, b, shift, _ = _aligned_audio(a, b, offset_s, p.sample_rate_hz)
     residual = offset_s - shift
-    a_on = onset_times(a, p.onset_count, sample_rate=p.sample_rate)
-    b_on = onset_times(b, p.onset_count, sample_rate=p.sample_rate)
+    a_on = onset_times(a, p.onset_count, sample_rate=p.sample_rate_hz)
+    b_on = onset_times(b, p.onset_count, sample_rate=p.sample_rate_hz)
     if not a_on or not b_on:
         return 0, min(len(a_on), len(b_on))
 
@@ -507,8 +507,8 @@ def onset_agreement(
             np.flatnonzero((d[1:-1] > d[:-2]) & (d[1:-1] >= d[2:]) & (d[1:-1] >= floor))
             + 1
         )
-        times = idx * hop / p.sample_rate
-        return times[(times > 0.5) & (times < len(x) / p.sample_rate - 0.5)]
+        times = idx * hop / p.sample_rate_hz
+        return times[(times > 0.5) & (times < len(x) / p.sample_rate_hz - 0.5)]
 
     a_targets, b_targets = targets(a, a_on), targets(b, b_on) + residual
 
@@ -615,7 +615,7 @@ def _estimate_pcm(reference: np.ndarray, other: np.ndarray, p: SyncParams) -> Au
             raise AudioSyncError(f'{label}音频过静（峰值低于满幅的 {p.silence_peak_frac:.0%}）')
         if np.mean(level >= 32767) > p.clip_frac_max:
             raise AudioSyncError(f'{label}音频存在过多削波（超过 {p.clip_frac_max:.1%}）')
-        if _steady_tone(samples, p.sample_rate):
+        if _steady_tone(samples, p.sample_rate_hz):
             raise AudioSyncError(f'{label}音频为持续单频，缺少可定位的音频事件')
     try:
         vote = vote_offset(reference, other, params=p)
@@ -639,7 +639,7 @@ def _estimate_pcm(reference: np.ndarray, other: np.ndarray, p: SyncParams) -> Au
         raise AudioSyncError('GCC-PHAT 精对齐峰值过于靠近搜索窗口边缘')
 
     offset = refined.offset_s
-    overlap_s = max(0.0, min(len(reference) / p.sample_rate, len(other) / p.sample_rate + offset) - max(0.0, offset))
+    overlap_s = max(0.0, min(len(reference) / p.sample_rate_hz, len(other) / p.sample_rate_hz + offset) - max(0.0, offset))
     onsets_matched, onsets_total = onset_agreement(reference, other, offset, params=p)
     drift = (estimate_drift(reference, other, offset, params=p, anchor_times_s=vote.anchor_times_s)
              if overlap_s >= p.drift_min_duration_s else None)
@@ -649,7 +649,7 @@ def _estimate_pcm(reference: np.ndarray, other: np.ndarray, p: SyncParams) -> Au
     # KIWI returns the additive clock offset. UMI's raw field uses the opposite sign.
     return AudioSyncEstimate(
         other_started_later_s=-offset, peak_ratio=None, peak_value=refined.peak_value,
-        sample_rate_hz=p.sample_rate, max_offset_s=None,
+        sample_rate_hz=p.sample_rate_hz, max_offset_s=None,
         method=AUDIO_SYNC_RECIPES['kiwi'], coarse_offset_s=-vote.offset_s,
         diagnostics=dict(
             landmark_votes=vote.votes, landmark_runner_up_votes=vote.runner_up,
@@ -682,9 +682,9 @@ def _read_recording(path: Path, p: SyncParams) -> tuple[np.ndarray, tuple[int, i
     video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
     if video is None or not any(stream.get('codec_type') == 'audio' for stream in streams):
         raise AudioSyncError(f'原片需要视频和音频轨：{path}')
-    samples = mono_pcm(path, p.sample_rate)
+    samples = mono_pcm(path, p.sample_rate_hz)
     duration = float(video.get('duration') or media.get('format', {}).get('duration') or 0.0)
-    if not abs(len(samples) / p.sample_rate - duration) < p.duration_tol_s:
+    if not abs(len(samples) / p.sample_rate_hz - duration) < p.duration_tol_s:
         raise AudioSyncError(f'音频和视频时长差达到 {p.duration_tol_s:g} 秒：{path}')
 
     rotation = next((round(float(item['rotation'])) for item in video.get('side_data_list', ())
@@ -741,22 +741,22 @@ def _repeat_strength(samples: np.ndarray, first: int, last: int) -> np.ndarray:
 
 def _verify_specialist(a, b, coarse, p, minimum_peak_ratio) -> AudioSyncEstimate:
     candidate = -coarse.other_started_later_s
-    a_overlap, b_overlap, shift, start = _aligned_audio(a, b, candidate, p.sample_rate)
+    a_overlap, b_overlap, shift, start = _aligned_audio(a, b, candidate, p.sample_rate_hz)
     # Non-overlapping windows must resolve the same peak within well under one output frame.
     tolerance_s = .020
-    size = min(6 * p.sample_rate, len(a_overlap) // 3)
-    if size < 3 * p.sample_rate:
+    size = min(6 * p.sample_rate_hz, len(a_overlap) // 3)
+    if size < 3 * p.sample_rate_hz:
         raise AudioSyncError('specialist 分窗复核需要至少 3 段独立音频，每段至少 3 秒')
-    window_s = size / p.sample_rate
+    window_s = size / p.sample_rate_hz
     count = len(a_overlap) // size
-    first_rival = math.floor(tolerance_s * p.sample_rate) + 1
-    last_rival = min(size // 2, math.floor(p.refine_window_s * p.sample_rate))
+    first_rival = math.floor(tolerance_s * p.sample_rate_hz) + 1
+    last_rival = min(size // 2, math.floor(p.refine_window_s * p.sample_rate_hz))
     windows = []
     for i in np.linspace(0, count - 1, min(count, 9), dtype=int):
         cut = slice(i * size, (i + 1) * size)
         lags, correlation = gcc_phat(a_overlap[cut], b_overlap[cut])
-        local = np.abs(lags) <= p.refine_window_s * p.sample_rate
-        times, peaks = lags[local] / p.sample_rate, np.abs(correlation[local])
+        local = np.abs(lags) <= p.refine_window_s * p.sample_rate_hz
+        times, peaks = lags[local] / p.sample_rate_hz, np.abs(correlation[local])
         peak = int(np.argmax(peaks))
         lag = float(times[peak])
         rivals = peaks[np.abs(times - lag) > tolerance_s]
@@ -779,13 +779,13 @@ def _verify_specialist(a, b, coarse, p, minimum_peak_ratio) -> AudioSyncEstimate
     if max(offsets) - min(offsets) > tolerance_s:
         raise AudioSyncError(f'specialist 分窗偏移相差超过 {tolerance_s * 1000:.0f} ms')
     offset = float(np.median(offsets))
-    overlap = len(a_overlap) / p.sample_rate
+    overlap = len(a_overlap) / p.sample_rate_hz
     if overlap >= p.drift_min_duration_s:
         drift = estimate_drift(a, b, offset, params=p)
         assessment = _drift_checks(drift, overlap, p)
         if not (assessment.bounded and assessment.budget_met):
             raise AudioSyncError(f'specialist 分窗复核的时钟漂移未通过校验：{assessment.status}')
-    return dataclasses.replace(coarse, other_started_later_s=-offset, sample_rate_hz=p.sample_rate,
+    return dataclasses.replace(coarse, other_started_later_s=-offset, sample_rate_hz=p.sample_rate_hz,
         method=sync_config.KIWI_FALLBACK_RECIPE,
         diagnostics=dict(specialist_candidate_s=candidate, window_duration_s=window_s,
                          agreed_windows=len(offsets), windows=windows))

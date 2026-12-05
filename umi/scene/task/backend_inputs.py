@@ -20,16 +20,16 @@ def scene_map_input(inputs: TaskInputs):
         roles={arm: {lens: scene.role(arm, lens) for lens in scene.localization_lenses(arm)}
                for arm in inputs.recordings},
         tag_layout=scene.tag_layout if scene.environment_tag_detection else None,
-        options=scene.parameters.backends.scene_map,
+        options=scene.parameters.scene_map,
         parameters=scene.parameters,
         directory=inputs.directory, localization_cache=layout.metadata(episode.root, 'cache/localization'),
         console=inputs.console, cache_audit=inputs.cache_audit,
         offsets_s=dict(inputs.offsets_s),
         base_tag_enabled=bool(
             scene.poster_vio_base_tag_enabled
-            and scene.parameters.backends.scene_map.fusion.base_tag_enabled
+            and scene.parameters.scene_map.fusion.base_tag_enabled
         ),
-        frame_step=scene.parameters.recording.video.frame_step,
+        frame_step=scene.parameters.video.frame_step,
         base_tag_cache=layout.metadata(episode.root, 'cache/base_tags'),
     )
 
@@ -45,7 +45,7 @@ def independent_input(inputs: TaskInputs):
         arms=tuple(episode.expected_arms), recordings=inputs.recordings, videos=episode.recordings,
         recording_hashes=_recording_hashes(episode), tag_layout=scene.tag_layout,
         parameters=scene.parameters,
-        options=scene.parameters.backends.poster_independent, directory=inputs.directory,
+        options=scene.parameters.poster_independent, directory=inputs.directory,
         detection_cache=layout.metadata(episode.root, 'cache/environment_tags'),
         detections=inputs.detections, parallel=bool(inputs.arm_cpu_sets), console=inputs.console,
     )
@@ -66,7 +66,7 @@ def vio_input(inputs: TaskInputs):
         recording_hashes=_recording_hashes(episode),
         offsets_s=inputs.offsets_s, tag_layout=scene.tag_layout, base_tag_enabled=scene.poster_vio_base_tag_enabled,
         parameters=scene.parameters,
-        fusion=scene.parameters.fusion, frame_step=scene.parameters.recording.video.frame_step,
+        fusion=scene.parameters.fusion, frame_step=scene.parameters.video.frame_step,
         directory=inputs.directory, base_tag_cache=layout.metadata(episode.root, 'cache/base_tags'),
         gripper_tag_cache=layout.metadata(episode.root, 'cache'),
         console=inputs.console, parallel_arms=bool(inputs.arm_cpu_sets), cache_audit=inputs.cache_audit,

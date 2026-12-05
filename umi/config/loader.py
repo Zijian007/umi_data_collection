@@ -23,7 +23,7 @@ from umi.infra.paths import CONFIG_ROOT
 
 ALGORITHM_DIRECTORY = CONFIG_ROOT / 'algorithms'
 SCHEMA_VERSION = 1
-# 标定 B 段的 IMU 噪声先验与融合共用 reconstruction/common.yaml 的 shared.imu.noise。
+# 标定 B 段的 IMU 噪声先验与融合共用 reconstruction/common.yaml 的 imu.noise。
 CALIBRATION_IMU_FIELDS = ('gyro_noise', 'acc_noise', 'gyro_bias_rw', 'acc_bias_rw')
 
 
@@ -150,10 +150,7 @@ def computation_values(kind: str, values: dict) -> dict:
     if kind == 'trajectory':
         # Calibration C uses local ORB or fixed-map fusion. Poster VIO cannot
         # influence either engine's observations or metric trajectory.
-        configuration_values.get('backends', {}).pop('poster_vio', None)
-        reporting = configuration_values.get('segment_engine', {}).get('reporting')
-        if isinstance(reporting, dict):
-            reporting.pop('warnings', None)
+        configuration_values.pop('poster_vio', None)
         return configuration_values
     configuration_values.pop('checks', None)
     configuration_values.pop('trajectory_validation', None)
@@ -179,7 +176,7 @@ class Configuration:
     @property
     def evaluation_hash(self) -> str:
         if self.kind == 'trajectory':
-            return artifact_identity.canonical_hash(asdict(self.values.segment_engine.reporting.warnings))
+            return artifact_identity.canonical_hash({})
         return artifact_identity.canonical_hash(dict(checks=asdict(self.values.checks), factory=dict(
             minimum_holdout_frames=self.values.factory.minimum_holdout_frames,
             holdout_warn_rms_px=self.values.factory.holdout_warn_rms_px)))
@@ -200,7 +197,7 @@ class Configuration:
             source_path = self.trajectory_validation_source or Path(self.sources[0])
             target = source_path.parent / target
         # C validates one candidate camera independently; pass canonical tag size override.
-        overrides = ({'shared': {'orb': {'initial_tag': {'size_m': tag_size_m}}}}
+        overrides = ({'orb': {'initial_tag': {'size_m': tag_size_m}}}
                      if tag_size_m is not None else {})
         sources = [str(reconstruction.COMMON_PATH)]
         resolved_target = target.resolve() if target is not None else None
@@ -219,8 +216,8 @@ def _project_defaults() -> tuple[dict, list[str]]:
     default_path = ALGORITHM_DIRECTORY / 'calibration.yaml'
     defaults = read_yaml(default_path)
     if 'imu' in defaults:
-        raise ValueError(f'{default_path}: IMU 默认值由 reconstruction/common.yaml 的 shared.imu.noise 提供')
-    noise = reconstruction.load_reconstruction().shared.imu.noise
+        raise ValueError(f'{default_path}: IMU 默认值由 reconstruction/common.yaml 的 imu.noise 提供')
+    noise = reconstruction.load_reconstruction().imu.noise
     defaults['imu'] = {name: getattr(noise, name) for name in CALIBRATION_IMU_FIELDS}
     return defaults, [str(default_path), str(reconstruction.COMMON_PATH)]
 

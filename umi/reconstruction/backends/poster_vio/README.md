@@ -108,7 +108,7 @@ LM 在接受一步后按相对目标函数下降提前停止，当前阈值为 `
 
 ## 配置和边界
 
-在 `collection.yaml` 设置 `processing.backend.mode: poster_vio`。海报观测间隔使用 `backend.poster_vio.maximum_observation_gap_s`。专家配置可覆盖 [poster_vio.yaml](../../../../config/algorithms/reconstruction/poster_vio.yaml) 的 `backends.poster_vio` 参数。`culling.maximum_rounds: 0` 关闭剔除重求解，`holdout.stride: 0` 和 `holdout.natural_stride: 0` 分别关闭标签和自然点留出。
+在 `collection.yaml` 设置 `processing.backend.mode: poster_vio`。海报观测间隔使用 `backend.poster_vio.maximum_observation_gap_s`。专家配置可覆盖 [poster_vio.yaml](../../../../config/algorithms/reconstruction/poster_vio.yaml) 的 `poster_vio` 参数及 `common.yaml` 的 `base_tag` 参数。`culling.maximum_rounds: 0` 关闭剔除重求解，`holdout.stride: 0` 和 `holdout.natural_stride: 0` 分别关闭标签和自然点留出。
 
 `auto` 按 `backend.auto_order` 尝试后端，轮到 `scene_map` 时才准备共享地图。见[场景配置与运行](../../../../docs/03-场景配置与运行.md#选择轨迹估计后端)。
 

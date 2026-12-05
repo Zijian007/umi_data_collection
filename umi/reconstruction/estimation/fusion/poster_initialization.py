@@ -36,7 +36,7 @@ class PosterSeed:
 
 
 def _poster_poses(inputs, video, parameters, audit):
-    tag_parameters = parameters.shared.poster
+    tag_parameters = parameters.poster
     tags = inputs.poster
     observations = tags.observations
     observations.validate()
@@ -90,7 +90,7 @@ def estimate_poster_seed(inputs, parameters, audit, *, video_times_s=None, requi
     if np.any(np.diff(imu[:, 0])[gap] >= INERTIAL_KEYFRAME_S):
         raise ValueError('海报初始化区间出现整关键帧长度的 IMU 缺口')
     times, body = _poster_poses(inputs, video, parameters, audit)
-    max_gap_s = (parameters.shared.poster.acceptance.maximum_position_support_gap_s
+    max_gap_s = (parameters.poster.acceptance.maximum_position_support_gap_s
                  if maximum_position_support_gap_s is None else maximum_position_support_gap_s)
     covers_recording = audit['maximum_pnp_gap_s'] <= max_gap_s
     if require_full_coverage and not covers_recording:

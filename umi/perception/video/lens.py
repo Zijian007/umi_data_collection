@@ -12,14 +12,17 @@ from pathlib import Path
 
 from umi.config import operational_settings as operational
 from umi.config import parameter_models
-from umi.core.frame import CROP, LENS_HALF, calibrated_crop_xywh, crop_xywh, output_frame_rate, validate_video_parameters
+from umi.core.frame import (
+    CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, calibrated_crop_xywh, crop_xywh,
+    output_frame_rate, validate_video_parameters,
+)
 from umi.infra.execution import ProcessingError, run_stage_command
 from umi.infra.paths import PROJECT_ROOT
 from umi.perception.video.recording import RecordingPaths
 
 import numpy as np
 
-BARE_RING_RADIUS_PX = 880.0
+BARE_RING_RADIUS_PX = MAX_FISHEYE_RADIUS_HALF_PX
 
 
 @dataclass(frozen=True)
@@ -73,12 +76,12 @@ def prepare_lens_settings(environment: dict[str, str], *, lens_settings: dict[st
             output / 'front_combined_source.png',
         )
     mask = (
-        prepare_mask(effective_front_mask, output / 'front_mask.png', video.size_px, crop=video.crop)
+        prepare_mask(effective_front_mask, output / 'front_mask.png', video.size_px, video=video)
         if 'front' in lens_settings and effective_front_mask is not None
         else None
     )
     rear_prepared_mask = (
-        prepare_mask(rear_mask, output / 'rear_mask.png', video.size_px, crop=video.crop)
+        prepare_mask(rear_mask, output / 'rear_mask.png', video.size_px, video=video)
         if 'rear' in lens_settings and rear_mask is not None
         else None
     )
@@ -110,7 +113,7 @@ def prepare_lens_videos(video: Path, paths: RecordingPaths, settings: LensSettin
                 str(paths.dataset / 'mav0'),
                 str(output),
                 LENS_HALF[lens],
-                video=parameters.recording.video,
+                video=parameters.video,
                 source_frame_start=source_frame_start,
                 log=log,
                 stage=stage,
@@ -129,14 +132,14 @@ def prepare_lens_videos(video: Path, paths: RecordingPaths, settings: LensSettin
     return tuple(prepared)
 
 
-def prepare_mask(source: Path, output: Path, size_px: int, *, crop=None) -> Path:
+def prepare_mask(source: Path, output: Path, size_px: int, *, video=None) -> Path:
     """按同一视野缩放遮手图；最近邻保留遮挡类别，原始设备资产只读。"""
     import cv2
 
     mask = cv2.imread(str(source), cv2.IMREAD_GRAYSCALE)
     if mask is None or mask.shape[0] != mask.shape[1]:
         raise ValueError(f'遮手图必须是可读取的正方形图像：{source}')
-    x, y, size, _ = calibrated_crop_xywh(crop)
+    x, y, size, _ = calibrated_crop_xywh(video)
     cropped = (x, y, size) != (0, 0, CROP)
     if cropped:
         native = cv2.resize(mask, (CROP, CROP), interpolation=cv2.INTER_NEAREST)
@@ -191,7 +194,7 @@ def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models
            stage: str = '准备镜头视频', environment: dict[str, str] | None = None) -> None:
     """按父流程解析的视频参数裁切并转码单个镜头视频。"""
     validate_video_parameters(video)
-    x, y, w, h = crop_xywh(half, video.crop)
+    x, y, w, h = crop_xywh(half, video)
     with (Path(mav0) / 'cam0/data.csv').open(encoding='utf-8') as source:
         n = sum(1 for row in csv.reader(source) if row and not row[0].startswith('#'))
     if n < 1:

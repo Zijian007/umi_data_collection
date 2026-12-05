@@ -116,7 +116,7 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
     # VIO has no independently confirmed stationary intervals yet.
     # VIO's first version fixes measured extrinsics for both pixel factor types.
     native = factors.native_factors()
-    poster = item.parameters.shared.poster
+    poster = item.parameters.poster
     fixed_parameters = replace(
         poster, rear_rotation_refinement=replace(poster.rear_rotation_refinement, enabled=False))
     factors.add_tag_factors(
@@ -132,7 +132,7 @@ def _add_arm(graph, values, item, arm_index: int, keys: InertialGraphKeys, board
             graph, pose_key=keys.pose, board_key=board_key, base_ext=item.T_cam_imu,
             points=barrier_points, tag_indices=barrier_indices, native=native)
     _add_holdout_pose_priors(graph, keys, item)
-    frontend_cfg = item.parameters.backends.poster_vio.frontend
+    frontend_cfg = item.parameters.poster_vio.frontend
     for camera_name in ('rear', 'front'):
         tracks = tuple(track for track in item.natural_tracks if track.get('camera', 'rear') == camera_name)
         if not tracks:

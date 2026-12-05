@@ -118,7 +118,7 @@ def _detect_board(dataset, execution, board, role, source_identity, *, cancelled
     if background:
         # Linux niceness is per thread; the detector pool inherits this lower priority.
         os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
-    step = {'A': board.intrinsics_step, 'C': board.validation_step}[role]
+    step = {'A': board.intrinsics_step_frames, 'C': board.validation_step_frames}[role]
     timings = {}
     label = None if background else f'{role} 板检测'
     with runtime.timed(timings, 'detect', label=label):
@@ -644,10 +644,10 @@ class _CalibrationStages:
         detection = self._start_c_detection(doc['execution']['steps'])
         common = dict(grid=source.grid, lens=request.lens, intrinsics_source=request.intrinsics_source)
         board_settings = asdict(board)
-        board_shared = {key: value for key, value in board_settings.items() if not key.endswith('_step')}
+        board_shared = {key: value for key, value in board_settings.items() if not key.endswith('_step_frames')}
 
         a_identity = dict(common, source=identities['A'], board=dict(
-            board_shared, intrinsics_step=board_settings['intrinsics_step']))
+            board_shared, intrinsics_step_frames=board_settings['intrinsics_step_frames']))
         if request.intrinsics_source == 'factory':
             a_identity.update(recordings=identities, factory=config.computation_values('calibration',
                 {'factory': asdict(self.parameters.factory)})['factory'])
@@ -666,7 +666,7 @@ class _CalibrationStages:
         digest = artifact_identity.file_hash(paths.calibration)
         doc['subject']['parameter_sha256'] = digest
 
-        validation_board = dict(board_shared, validation_step=board_settings['validation_step'])
+        validation_board = dict(board_shared, validation_step_frames=board_settings['validation_step_frames'])
         run_factory = request.lens == 'front' or request.intrinsics_source == 'factory'
         factory_identity = dict(common, recordings=identities, calibration=digest, board=validation_board,
                                 method=factory.METHOD_VERSION)

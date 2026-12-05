@@ -188,7 +188,7 @@ ORB 金字塔各层的特征、方向和描述子并行计算，随后按原层�
 
 ## 环境海报
 
-独立 `handheld` / `dual` 支持 `--tag-layout FILE`，可加 `--rear-calibration measured|factory` 选择本设备已登记的完整 rear 标定，要求序列号、参数来源和验收匹配。省略时按上述规则兜底，显式绑定损坏则拒绝。两种路径均冻结 rear 参数和来源到 `devices/rear/`；工厂转换不合格或元数据缺失时在预检失败，保留旧结果。指定资产默认只诊断；通过 YAML `standalone.poster_fusion: true` 显式启用。共享默认阈值在 `reconstruction/common.yaml` 的 `shared.poster` 下，单次覆盖通过 `--config` 传入相同结构。
+独立 `handheld` / `dual` 支持 `--tag-layout FILE`，可加 `--rear-calibration measured|factory` 选择本设备已登记的完整 rear 标定，要求序列号、参数来源和验收匹配。省略时按上述规则兜底，显式绑定损坏则拒绝。两种路径均冻结 rear 参数和来源到 `devices/rear/`；工厂转换不合格或元数据缺失时在预检失败，保留旧结果。指定资产默认只诊断；通过 YAML `standalone.poster_fusion: true` 显式启用。共享默认阈值在 `reconstruction/common.yaml` 的 `poster` 下，单次覆盖通过 `--config` 传入相同结构。
 
 `environment_assets.py` 选择环境镜头标定，并冻结标定、海报布局和原始角点；`umi/reconstruction/estimation/fusion/poster.py` 在原生图中添加单板角点因子。原有地图分段尺度仍是变量，不把上一轮融合轨迹作为固定地图先验再平滑一次。真实 rear 观测时刻插入 IMU 节点；恢复全帧轨迹时使用这些实际时间节点。dual 地图定位也按镜头时差重采样，不跨丢帧/地图切换。没有海报观测时保持原图输出；仍需通过惯性初始化和原有质量验收。
 

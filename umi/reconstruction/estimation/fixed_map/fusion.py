@@ -92,8 +92,8 @@ def validate_inputs(times, imu, observations) -> None:
 
 def seed_states(times, observations, T_cam_imu, parameters: ReconstructionParameters) -> FixedMapSeed:
     """采样定位并产生初值；保留原覆盖门槛和视觉来源的优先顺序。"""
-    scene_map = parameters.backends.scene_map
-    sampled = {lens: sample_observations(observations_for_lens, times, scene_map.mapping.alignment.maximum_gap_s)
+    scene_map = parameters.scene_map
+    sampled = {lens: sample_observations(observations_for_lens, times, scene_map.mapping_alignment.maximum_gap_s)
                for lens, observations_for_lens in observations.items()}
     tracked = np.zeros(len(times), bool)
     front_tracked = np.zeros(len(times), bool)
@@ -176,10 +176,10 @@ def add_map_pose_priors(graph, sampled, T_cam_imu, parameters: ReconstructionPar
     from gtsam.symbol_shorthand import X
 
     pose_key_fn = pose_key_fn or X
-    front_sigma = parameters.backends.scene_map.fusion.front_position_sigma_m
-    period_s = float(parameters.backends.scene_map.fusion.visual_factor_period_s)
-    max_gap_s = float(parameters.backends.scene_map.mapping.alignment.maximum_gap_s)
-    map_pose = parameters.shared.visual.map_pose
+    front_sigma = parameters.scene_map.fusion.front_position_sigma_m
+    period_s = float(parameters.scene_map.fusion.visual_factor_period_s)
+    max_gap_s = float(parameters.scene_map.mapping_alignment.maximum_gap_s)
+    map_pose = parameters.visual.map_pose
 
     ordered_lenses = [lens for lens in ('front', 'rear') if lens in sampled] + [
         lens for lens in sampled if lens not in ('front', 'rear')
@@ -233,7 +233,7 @@ def measure_map_consistency(poses, sampled, T_cam_imu, parameters: Reconstructio
     residuals = [np.linalg.norm((poses[observations_for_lens.indices] @ np.linalg.inv(T_cam_imu[lens]))[:, :3, 3] - observations_for_lens.T_reference_camera[:, :3, 3], axis=1)
                  for lens, observations_for_lens in sampled.items() if len(observations_for_lens.imu_times_s)]
     visual_rms_m = float(np.sqrt(np.mean(np.concatenate(residuals)**2)))
-    if visual_rms_m > parameters.backends.scene_map.mapping.placement.maximum_rms_m:
+    if visual_rms_m > parameters.scene_map.mapping_placement.maximum_rms_m:
         raise SceneFusionQualityError(f'融合与固定场景定位不一致：RMS {visual_rms_m:.4f} m')
     return visual_rms_m
 

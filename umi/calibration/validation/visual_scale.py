@@ -3,6 +3,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from umi.core.frame import GRAVITY_M_S2
 from umi.reconstruction.estimation.fixed_map.geometry import alignment_parameters
 from umi.reconstruction.estimation.fusion import alignment
 
@@ -15,7 +16,7 @@ def estimate_scale(raw, times, imu, ext, bias, fusion_parameters, placement_para
     for start, end in chains:
         inside = (raw.indices >= start) & (raw.indices <= end)
         if not np.array_equal(raw.indices[inside], np.arange(start, end + 1)) or np.any(
-            np.diff(raw.imu_times_s[inside]) > placement_parameters.backends.scene_map.mapping.alignment.maximum_gap_s
+            np.diff(raw.imu_times_s[inside]) > placement_parameters.scene_map.mapping_alignment.maximum_gap_s
         ):
             raise ValueError('候选尺度区间内存在视觉缺口')
     rotations = Rotation.from_matrix(raw.T_reference_camera[:, :3, :3] @ ext[:3, :3])
@@ -60,7 +61,7 @@ def estimate_scale(raw, times, imu, ext, bias, fusion_parameters, placement_para
     ):
         raise ValueError('视觉旋转估出的尺度未通过运动段验收')
     scale = result['chains'][0]['scale']
-    gravity = np.asarray(placement['T_scene_metric_map'])[:3, :3].T @ [0, 0, -parameters.gravity_m_s2]
+    gravity = np.asarray(placement['T_scene_metric_map'])[:3, :3].T @ [0, 0, -GRAVITY_M_S2]
     checks = alignment.fixed_map_residuals(
         dict(lens, chains=[tuple(c['k']) for c in accepted]),
         times,
@@ -70,7 +71,7 @@ def estimate_scale(raw, times, imu, ext, bias, fusion_parameters, placement_para
         gravity,
         np.asarray(placement['evidence']['acc_bias_m_s2']),
         parameters.step,
-        maximum_rms_m=placement_parameters.backends.scene_map.mapping.alignment.maximum_rms_m,
+        maximum_rms_m=placement_parameters.scene_map.mapping_alignment.maximum_rms_m,
     )
     if not any(c['status'] == 'verified' for c in checks) or any(c['status'] == 'inconsistent' for c in checks):
         raise ValueError('视觉旋转估出的尺度没有通过原陀螺仪积分复核')

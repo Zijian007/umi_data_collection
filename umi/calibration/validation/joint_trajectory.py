@@ -43,7 +43,7 @@ def visual_cache_identity(
         optical_hash=optical_hash(measured_lens),
         time_offset_ns=int(measured_lens['cam_time_offset_ns']),
         mask_sha256=mask_sha256,
-        orb=asdict(trajectory_values.shared.orb),
+        orb=asdict(trajectory_values.orb),
         scene_map=options.record(),
     )
 
@@ -206,7 +206,7 @@ def compare_c(
             {lens: placed},
             {lens: ext},
             graph_parameters,
-            trajectory.values.shared.zupt,
+            trajectory.values.zupt,
             options,
         )
         pos = (solution.T_reference_imu @ np.linalg.inv(ext))[:, :3, 3]

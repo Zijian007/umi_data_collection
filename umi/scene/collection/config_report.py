@@ -45,11 +45,11 @@ def _backend_report(scene) -> dict:
     return dict(
         mode=scene.reconstruction_mode,
         **(dict(auto_order=list(scene.auto_order)) if scene.reconstruction_mode == 'auto' else {}),
-        scene_map=dict(poster_constraint=parameters.backends.scene_map.poster.tag_fusion_method if map_uses_poster else 'off'),
+        scene_map=dict(poster_constraint=parameters.scene_map.poster.tag_fusion_method if map_uses_poster else 'off'),
         poster_vio=dict(base_tag=scene.poster_vio_base_tag_enabled,
-                        maximum_observation_gap_s=parameters.backends.poster_vio.maximum_observation_gap_s),
-        poster_independent=dict(maximum_position_support_gap_s=parameters.backends.poster_independent.maximum_position_support_gap_s,
-                                maximum_gravity_difference_deg=parameters.backends.poster_independent.maximum_gravity_difference_deg),
+                        maximum_observation_gap_s=parameters.poster_vio.maximum_observation_gap_s),
+        poster_independent=dict(maximum_position_support_gap_s=parameters.poster_independent.maximum_position_support_gap_s,
+                                maximum_gravity_difference_deg=parameters.poster_independent.maximum_gravity_difference_deg),
         edge_trim=dict(enabled=trim.get('enabled', default_trim['enabled']),
                        minimum_missing_duration_s=trim.get('minimum_missing_duration_s',
                                                            default_trim['minimum_missing_duration_s']),
@@ -61,16 +61,16 @@ def _position_support_report(scene: Scene, arms: tuple[str, ...]) -> dict:
     report = {}
     candidates = scene.auto_order if scene.reconstruction_mode == 'auto' else (scene.reconstruction_mode,)
     if 'poster_independent' in candidates:
-        maximum_gap_s = scene.parameters.backends.poster_independent.maximum_position_support_gap_s
-        source = scene.position_support_gap_sources.get('backends.poster_independent.maximum_position_support_gap_s')
+        maximum_gap_s = scene.parameters.poster_independent.maximum_position_support_gap_s
+        source = scene.position_support_gap_sources.get('poster_independent.maximum_position_support_gap_s')
         report['poster_independent'] = dict(retry_target_s=maximum_gap_s, acceptance_maximum_s=maximum_gap_s,
                                             source=source)
     if 'poster_vio' in candidates:
-        report['poster_vio'] = dict(acceptance_maximum_s=scene.parameters.backends.poster_vio.maximum_position_support_gap_s,
-                                     source=scene.position_support_gap_sources.get('backends.poster_vio.maximum_position_support_gap_s'))
+        report['poster_vio'] = dict(acceptance_maximum_s=scene.parameters.poster_vio.maximum_position_support_gap_s,
+                                     source=scene.position_support_gap_sources.get('poster_vio.maximum_position_support_gap_s'))
     if scene.reconstruction_mode == 'scene_map' and len(arms) == 1:
-        maximum_gap_s = scene.parameters.backends.scene_map.localization.maximum_visual_gap_s
-        source = scene.position_support_gap_sources.get('backends.scene_map.localization.maximum_visual_gap_s')
+        maximum_gap_s = scene.parameters.scene_map.localization.maximum_visual_gap_s
+        source = scene.position_support_gap_sources.get('scene_map.localization.maximum_visual_gap_s')
         report['scene_map_single_arm_fallback'] = dict(retry_target_s=maximum_gap_s, source=source)
     if report:
         return dict(retry_uses_poster_position_support=scene.parameters.segment_engine.retry.use_poster_position_support,

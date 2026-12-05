@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from umi.config import operational_settings as operational
-from umi.config.parameter_models import SharedOrbParameters
+from umi.config.parameter_models import OrbParameters
 from umi.infra import execution
 from umi.infra.execution import ProcessingError
 from umi.infra.files import write_json
@@ -30,7 +30,7 @@ class OrbEngine:
 class OrbContext:
     engine: OrbEngine
     environment: dict[str, str]
-    parameters: SharedOrbParameters
+    parameters: OrbParameters
     frame_count: int
     cores: str = ''
 

@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from umi.config.parameter_models import SharedPosterParameters
+from umi.config.parameter_models import PosterParameters
 from umi.devices.calibration_assets import read_basalt
 from umi.infra import provenance
 from umi.infra.files import write_json
@@ -30,7 +30,7 @@ def prepare_poster(
     directory: Path,
     layout: Path,
     rear: Path,
-    parameters: SharedPosterParameters,
+    parameters: PosterParameters,
     *,
     expected: PosterAssetHashes | None = None,
     progress: Callable[[str], None] | None = None,
@@ -51,7 +51,6 @@ def prepare_poster(
         ids=board.ids,
         dictionary=board.dictionary,
         minimum_side_px=parameters.detection.minimum_side_px,
-        max_radius_half_px=parameters.detection.max_radius_half_px,
         minimum_decision_margin=0.0,
     )
     cache_directory = detection_cache if detection_cache is not None else directory / 'detection'

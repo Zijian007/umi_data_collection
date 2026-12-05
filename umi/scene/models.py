@@ -93,11 +93,11 @@ class Scene:
         return {
             'enabled': self.environment_tag_detection,
             'mapping': {
-                'enabled': bool(self.parameters.backends.scene_map.poster.tag_mapping_enabled),
-                'scale': {'enabled': bool(self.parameters.backends.scene_map.poster.tag_mapping_scale_enabled)},
+                'enabled': bool(self.parameters.scene_map.poster.tag_mapping_enabled),
+                'scale': {'enabled': bool(self.parameters.scene_map.poster.tag_mapping_scale_enabled)},
             },
-            'fusion': {'enabled': bool(self.parameters.backends.scene_map.poster.tag_fusion_enabled),
-                       'method': self.parameters.backends.scene_map.poster.tag_fusion_method},
+            'fusion': {'enabled': bool(self.parameters.scene_map.poster.tag_fusion_enabled),
+                       'method': self.parameters.scene_map.poster.tag_fusion_method},
         }
 
 

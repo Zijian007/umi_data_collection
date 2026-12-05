@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Callable
 import cv2
 import numpy as np
 
-from umi.core.frame import CROP, FPS_SRC, FPS_TOLERANCE, SRC_H, SRC_W
+from umi.core.frame import CROP, FPS_SRC, FPS_TOLERANCE, MAX_FISHEYE_RADIUS_HALF_PX, SRC_H, SRC_W
 from umi.core.timing import video_to_imu_seconds
 from umi.infra import provenance
 from umi.infra.cache import mark_used, read_npz_cache, write_npz_cache
@@ -92,7 +92,7 @@ class DetectionSettings:
     dictionary: str = 'DICT_4X4_100'
     full_frame_every: int = 15
     lens: str = 'rear'
-    max_radius_half_px: float = 880.0
+    max_radius_half_px: float = MAX_FISHEYE_RADIUS_HALF_PX
     minimum_decision_margin: float = 8.0
     thin_border_fallback: bool = False
 
@@ -149,7 +149,7 @@ class TagObservations:
         cx: float,
         cy: float,
         *,
-        max_radius_px: float = 880.0,
+        max_radius_px: float = MAX_FISHEYE_RADIUS_HALF_PX,
         minimum_side_px: float = 0.0,
     ) -> TagObservations:
         """Re-evaluate circular fisheye validity around a calibrated principal point (cx, cy)."""

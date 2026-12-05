@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import select_pose_keyframes
 from umi.perception.poster.quality import cull_decision, cull_threshold
 from umi.reconstruction.backends.poster_vio.models import natural_training
@@ -44,10 +45,10 @@ def forward_fov_mask(pixels, model, *, max_angle_deg: float = 85.0) -> np.ndarra
 def select_tag_observations(detections, board, offset_ns, parameters, *, start_s=None, end_s=None, model=None):
     """Return aligned tag observations that are safe to pass to the graph."""
     detections.validate()
-    det_cfg = parameters.shared.poster.detection
+    det_cfg = parameters.poster.detection
     if model is not None and hasattr(model, 'cx') and hasattr(model, 'cy') and hasattr(detections, 'with_principal_disc'):
         detections = detections.with_principal_disc(
-            model.cx, model.cy, max_radius_px=det_cfg.max_radius_half_px, minimum_side_px=det_cfg.minimum_side_px
+            model.cx, model.cy, max_radius_px=MAX_FISHEYE_RADIUS_HALF_PX, minimum_side_px=det_cfg.minimum_side_px
         )
     times = detections.imu_times_s(offset_ns)
     valid = (detections.usable & (detections.side_px >= det_cfg.minimum_side_px)
@@ -72,7 +73,7 @@ def select_tag_observations(detections, board, offset_ns, parameters, *, start_s
 
 
 def select_keyframes(times, poses, parameters):
-    keyframes = parameters.backends.poster_vio.keyframes
+    keyframes = parameters.poster_vio.keyframes
     return select_pose_keyframes(times, poses, maximum_dt_s=keyframes.maximum_dt_s,
                                  minimum_translation_m=keyframes.minimum_translation_m,
                                  minimum_rotation_deg=keyframes.minimum_rotation_deg)
@@ -83,7 +84,7 @@ def select_holdout_frames(times, parameters):
     times = np.asarray(times)
     unique, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
     held = np.zeros(len(unique), dtype=bool)
-    vio = parameters.backends.poster_vio
+    vio = parameters.poster_vio
     stride = vio.holdout.stride
     # Single-tag frames cannot be validated by board consensus and must stay in
     # training so geometric single-tag filtering can vet them safely.
@@ -153,7 +154,7 @@ def training_subset(item, selection):
 
 
 def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
-    threshold_px = item.parameters.backends.poster_vio.culling.natural_threshold_px
+    threshold_px = item.parameters.poster_vio.culling.natural_threshold_px
     tracks = {key: keep.copy() for key, keep in selection['tracks'].items()}
     invalid_projections = {key: mask.copy() for key, mask in selection.get('invalid_projections', {}).items()}
     natural = {tuple(record['key']): record for record in evidence['natural_residuals']}
@@ -178,7 +179,7 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
             camera = item.natural_cameras.get(key[0])
             ext = item.T_cam_imu if camera is None else camera.T_cam_imu
             model = item.camera_model if camera is None else camera.model
-            frontend_cfg = item.parameters.backends.poster_vio.frontend
+            frontend_cfg = item.parameters.poster_vio.frontend
             min_parallax = float(frontend_cfg.minimum_parallax_deg)
             min_depth = float(frontend_cfg.minimum_landmark_depth_m)
             max_depth = float(frontend_cfg.maximum_landmark_depth_m)
@@ -198,7 +199,7 @@ def _cull_natural_tracks(item, selection, evidence, triangulation_poses):
 
 def _cull_base_tags(item, selection, evidence):
     observation = item.observation
-    limit = cull_threshold(item.parameters.shared.poster)
+    limit = cull_threshold(item.parameters.poster)
     base_keep = selection['base_tags'].copy()
     active_base = np.flatnonzero(base_keep)
     base_eligible = (selection['base_tag_eligible'].copy() if 'base_tag_eligible' in selection
@@ -223,8 +224,8 @@ def _cull_base_tags(item, selection, evidence):
 
 def _evaluate_cull_budgets(item, tags, tracks, base_keep, base_eligible, invalid_projections):
     observation = item.observation
-    poster_tags = item.parameters.shared.poster
-    vio = item.parameters.backends.poster_vio
+    poster_tags = item.parameters.poster
+    vio = item.parameters.poster_vio
     training = training_tags(item)
     # The shared tag rule is applied against the ORIGINAL training set on every
     # round, so its cumulative budget and time coverage cannot reset.
@@ -278,7 +279,7 @@ def propose_cull(item, selection, evidence, *, poses=None):
     tags = selection['tags'].copy()
     tag_indices = np.flatnonzero(tags)
     tag_errors = np.asarray(evidence.get('tag_observation_whitened_rms_px', evidence.get('tag_observation_rms_px')))
-    tags[tag_indices[tag_errors > cull_threshold(item.parameters.shared.poster)]] = False
+    tags[tag_indices[tag_errors > cull_threshold(item.parameters.poster)]] = False
     removed = [dict(kind='tag', observation=int(index), tag_id=int(observation.tag_ids[index]),
                     time_s=float(observation.times_s[index]), error_px=float(error))
                for index, error in zip(tag_indices, tag_errors) if not tags[index]]

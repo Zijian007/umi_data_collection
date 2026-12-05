@@ -85,7 +85,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
                      'axes': 'poster_plane', 'units': 'metres', 'source_map': None,
                      'T_output_map': None, 'T_output_board': np.eye(4).tolist()},
         inputs={'cameras': {'left': {'serial': 'camera'}},
-                'reconstruction_parameters': {'recording': {'video': {'frame_step': 2}}}},
+                'reconstruction_parameters': {'video': {'frame_step': 2}}},
         arm_results={'left': {
             'rows': 3, 'duration_s': 1.0, 'path_length_m': 1.0,
             'constraint_fraction': {'full': 1.0}, 'calibration_used': {'serial': 'camera', 'id': 'test'},

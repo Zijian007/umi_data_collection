@@ -86,7 +86,7 @@ def generate_trajectory(video: Path, execution, *, trajectory_configuration, cal
         T_imu_cam = imu_from_camera(measured)
         imu_times = video_to_imu_seconds(prepared.video_times_s, measured['cam_time_offset_ns'])
         solved = fusion.fuse(imu_times, prepared.imu, {lens: observations}, {lens: np.linalg.inv(T_imu_cam)},
-                             values.fusion, values.shared.zupt, options)
+                             values.fusion, values.zupt, options)
     except mapping.MapAcceptanceError as error:
         metadata['map_selection'] = dict(index=None, rejected=error.rejected_maps)
         return np.empty(0), np.empty((0, 3)), dict(metadata, engine_failure=str(error))

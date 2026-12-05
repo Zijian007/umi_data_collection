@@ -347,9 +347,9 @@ class FullWorkflowTests(unittest.TestCase):
             self.assertEqual([call.kwargs['tag'] for call in calls], ['candidate'])
             for call in calls:
                 self.assertAlmostEqual(call.kwargs['grid']['tagSize'], .0357)
-                self.assertAlmostEqual(call.kwargs['trajectory_configuration'].values.shared.orb.initial_tag.size_m, .0357)
+                self.assertAlmostEqual(call.kwargs['trajectory_configuration'].values.orb.initial_tag.size_m, .0357)
             doc = self.read_result(args)
-            self.assertAlmostEqual(doc['computation']['trajectory_validation']['values']['shared']['orb']['initial_tag']['size_m'], .0357)
+            self.assertAlmostEqual(doc['computation']['trajectory_validation']['values']['orb']['initial_tag']['size_m'], .0357)
             commands.clear()
             self.assertEqual(calibration_workflow.recheck(Path(args.out), None), 0)
             self.assertEqual(commands, [])
@@ -359,7 +359,7 @@ class FullWorkflowTests(unittest.TestCase):
                 self.assertEqual(calibration_workflow.verify(VerificationRequest(
                     args.c, Path(tmp) / 'verification', args.tag_size_mm)), 0)
             self.assertAlmostEqual(trajectory_validation.trajectory_check.call_args.kwargs[
-                'trajectory_configuration'].values.shared.orb.initial_tag.size_m, .0357)
+                'trajectory_configuration'].values.orb.initial_tag.size_m, .0357)
             self.assertEqual(calibration_workflow.recheck(Path(tmp) / 'verification', None), 0)
 
     def test_completed_run_is_reused_without_rewriting_its_evidence(self):
@@ -430,11 +430,11 @@ class FullWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.simulation(Path(tmp)) as (args, _, _):
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
             override = Path(tmp) / 'sampling.yaml'
-            override.write_text('board:\n  validation_step: 2\n')
+            override.write_text('board:\n  validation_step_frames: 2\n')
             args.config = override
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
             updated = result_io.load_result(Path(args.out))
-            self.assertEqual(updated['computation']['configuration']['values']['board']['validation_step'], 2)
+            self.assertEqual(updated['computation']['configuration']['values']['board']['validation_step_frames'], 2)
             self.assertFalse((Path(tmp) / 'out_v002').exists())
 
     def test_imu_parameter_change_recomputes_in_place_with_new_solver_inputs(self):
@@ -1586,7 +1586,7 @@ class CurrentLensSelectionTests(unittest.TestCase):
         binding = {key: value for key, value in binding.items() if key not in ('serial', 'gripper')}
         scene = SimpleNamespace(devices={'camera': binding}, mode='dual',
             rear_calibrations=camera_selection.rear_files({'camera': binding}), tag_layout=None,
-            parameters=SimpleNamespace(backends=SimpleNamespace(scene_map=SimpleNamespace(poster=SimpleNamespace(tag_fusion_enabled=False)))))
+            parameters=SimpleNamespace(scene_map=SimpleNamespace(poster=SimpleNamespace(tag_fusion_enabled=False))))
         with patch.object(registry, 'read_insv_serial', return_value='camera'), \
              patch.object(calibration_source, 'check_recording'), \
              patch('umi.perception.orb.install.require_forward_kb4'):

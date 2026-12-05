@@ -18,13 +18,14 @@ import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.config.parameter_models import (
     PosterAcceptanceParameters,
     PosterCornerParameters,
     PosterCullingParameters,
     PosterDetectionParameters,
+    PosterParameters,
     PosterRearRotationRefinementParameters,
-    SharedPosterParameters,
 )
 from umi.core.geometry import poster_plane_frame_transform
 from umi.devices.x3.factory_geometry import Kb4Model
@@ -205,7 +206,7 @@ class PosterVioContractTests(unittest.TestCase):
 
 class PosterVioFrontendTests(unittest.TestCase):
     def setUp(self):
-        self.parameters = load_reconstruction().backends.poster_vio
+        self.parameters = load_reconstruction().poster_vio
         self.model = Kb4Model(500., 500., 960., 960., 0., 0., 0., 0.)
         self.poses = np.tile(np.eye(4), (4, 1, 1))
         self.poses[:, 0, 3] = np.arange(4) * .05
@@ -412,8 +413,7 @@ class PosterVioFrontendTests(unittest.TestCase):
                 np.arange(count), poses, np.eye(4), self.model, max_features=12, maximum_tracks=3,
                 maximum_track_length=3, parameters=replace(self.parameters,
                     holdout=replace(self.parameters.holdout, natural_stride=0),
-                    frontend=replace(self.parameters.frontend, revisit=replace(
-                        self.parameters.frontend.revisit, enabled=False))))
+                    revisit=replace(self.parameters.revisit, enabled=False)))
         self.assertEqual(len(tracks), 3)
         self.assertLess(tracks[0]['node_indices'][0], 6)
         self.assertGreaterEqual(tracks[-1]['node_indices'][0], 12)
@@ -670,7 +670,7 @@ class PosterVioInitializationTests(unittest.TestCase):
         self.assertTrue(diagnostics['removed'][0]['single_tag_candidate'])
         self.assertTrue(diagnostics['budget']['allowed'])
         with self.assertRaisesRegex(ValueError, 'count_budget'):
-            robust_seed_poses(*args, parameters.with_overrides({'shared.poster.culling.maximum_fraction': 0.}))
+            robust_seed_poses(*args, parameters.with_overrides({'poster.culling.maximum_fraction': 0.}))
 
     def test_whole_board_fast_path_matches_full_enumeration_and_falls_back_on_outliers(self):
         from test_poster import poster_fusion_fixture as fixture
@@ -879,20 +879,20 @@ class PosterVioInitializationTests(unittest.TestCase):
         np.testing.assert_allclose(gravity, [0., 0., -9.81], atol=.005)
 
     def test_vio_quality_parameters_have_an_independent_expert_namespace(self):
-        values = load_reconstruction(overrides=dict(backends=dict(
+        values = load_reconstruction(overrides=dict(
             poster_vio=dict(minimum_training_observation_times=10, maximum_position_support_gap_s=.75),
-            poster_independent=dict(maximum_position_support_gap_s=3.))))
-        self.assertEqual(values.backends.poster_vio.minimum_training_observation_times, 10)
-        self.assertEqual(values.backends.poster_vio.maximum_position_support_gap_s, .75)
-        self.assertEqual(values.backends.poster_independent.maximum_position_support_gap_s, 3.)
+            poster_independent=dict(maximum_position_support_gap_s=3.)))
+        self.assertEqual(values.poster_vio.minimum_training_observation_times, 10)
+        self.assertEqual(values.poster_vio.maximum_position_support_gap_s, .75)
+        self.assertEqual(values.poster_independent.maximum_position_support_gap_s, 3.)
         with self.assertRaises(ValueError):
-            load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(minimum_training_observation_times=2))))
+            load_reconstruction(overrides=dict(poster_vio=dict(minimum_training_observation_times=2)))
 
     def test_vio_frontend_refinement_and_holdout_settings_validate_and_snapshot(self):
-        values = load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(
+        values = load_reconstruction(overrides=dict(poster_vio=dict(
             frontend=dict(maximum_tracks=120, maximum_track_length=20),
-            culling=dict(maximum_rounds=0, maximum_natural_fraction=0), holdout=dict(stride=0)))))
-        snapshot = values.public_dict()['backends']['poster_vio']
+            culling=dict(maximum_rounds=0, maximum_natural_fraction=0), holdout=dict(stride=0))))
+        snapshot = values.public_dict()['poster_vio']
         self.assertEqual(snapshot['frontend']['maximum_tracks'], 120)
         self.assertEqual(snapshot['culling']['maximum_rounds'], 0)
         self.assertEqual(snapshot['holdout']['stride'], 0)
@@ -902,21 +902,21 @@ class PosterVioInitializationTests(unittest.TestCase):
                          dict(culling=dict(maximum_natural_fraction=1.)),
                          dict(holdout=dict(stride=1)), dict(holdout=dict(stride=True))):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
-                load_reconstruction(overrides=dict(backends=dict(poster_vio=settings)))
+                load_reconstruction(overrides=dict(poster_vio=settings))
 
     def test_specialist_inspired_options_validate_in_expert_namespace(self):
-        values = load_reconstruction(overrides=dict(backends=dict(poster_vio=dict(keyframes=dict(maximum_dt_s=0.),
-            frontend=dict(revisit=dict(enabled=False)), holdout=dict(natural_stride=0)))))
-        snapshot = values.public_dict()['backends']['poster_vio']
+        values = load_reconstruction(overrides=dict(poster_vio=dict(keyframes=dict(maximum_dt_s=0.),
+            revisit=dict(enabled=False), holdout=dict(natural_stride=0))))
+        snapshot = values.public_dict()['poster_vio']
         self.assertEqual(snapshot['keyframes']['maximum_dt_s'], 0.)
-        self.assertFalse(snapshot['frontend']['revisit']['enabled'])
+        self.assertFalse(snapshot['revisit']['enabled'])
         self.assertEqual(snapshot['holdout']['natural_stride'], 0)
         for settings in (dict(initialization=dict(maximum_hypotheses=2)),
-                         dict(frontend=dict(revisit=dict(match_ratio=1.))),
+                         dict(revisit=dict(match_ratio=1.)),
                          dict(keyframes=dict(maximum_dt_s=-1.)),
                          dict(holdout=dict(natural_stride=1)), dict(culling=dict(precull_iterations=0))):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
-                load_reconstruction(overrides=dict(backends=dict(poster_vio=settings)))
+                load_reconstruction(overrides=dict(poster_vio=settings))
 
 
 """Bounded joint rejection, frozen holdout and temporal feature-budget tests."""
@@ -978,7 +978,7 @@ class PosterVioRefinementTests(unittest.TestCase):
                            for track in arm.natural_tracks)
             tilted.append(replace(arm, gravity_m_s2=change @ arm.gravity_m_s2,
                                   observation=replace(arm.observation, natural_tracks=tracks),
-                                  parameters=arm.parameters.with_overrides({'backends.poster_vio.board_tilt_minimum_gap_s': .01})))
+                                  parameters=arm.parameters.with_overrides({'poster_vio.board_tilt_minimum_gap_s': .01})))
         result = solve_joint_poster_imu(request.problem(), tuple(tilted), seed)
         self.assertEqual(result.quality.status, 'solved')
         for evidence in result.arm_evidence.values():
@@ -987,7 +987,7 @@ class PosterVioRefinementTests(unittest.TestCase):
             self.assertEqual(evidence['natural_holdout']['status'], 'passed')
             self.assertLess(evidence['natural_holdout']['metrics']['rms_px'], 1.)
         right = tilted[1]
-        tilted[1] = replace(right, parameters=right.parameters.with_overrides({'backends.poster_vio.board_tilt_minimum_gap_s': 5.}))
+        tilted[1] = replace(right, parameters=right.parameters.with_overrides({'poster_vio.board_tilt_minimum_gap_s': 5.}))
         fixed = solve_joint_poster_imu(request.problem(), tuple(tilted), seed)
         for evidence in fixed.arm_evidence.values():
             self.assertFalse(evidence['board_tilt']['applied'])
@@ -1035,7 +1035,7 @@ class PosterVioRefinementTests(unittest.TestCase):
             return SimpleNamespace(arm=name, initial=SimpleNamespace(inertial={}, node_times=np.arange(5.), tags=tags))
 
         track = dict(node_indices=np.array([2]), holdout_mask=np.array([False]))
-        params = self.inputs.episode.scene.parameters.backends.poster_vio
+        params = self.inputs.episode.scene.parameters.poster_vio
         self.assertEqual(params.maximum_position_support_gap_s, 2.)
         for count in (2, 3):
             recovered, original = arm('left'), arm('right')
@@ -1195,19 +1195,19 @@ class PosterVioRefinementTests(unittest.TestCase):
         result = solve_joint_poster_imu(request.problem(), changed, seed)
         self.assertEqual(result.arm_evidence['left']['holdout']['status'], 'not_prepared')
         parameters = self.inputs.episode.scene.parameters.with_overrides({
-            'backends.poster_vio.minimum_training_observation_times': 100})
+            'poster_vio.minimum_training_observation_times': 100})
         mask = observation_selection.select_holdout_frames(request.observations[0].times_s, parameters)
         self.assertFalse(mask.any())
         for stride, expected in ((0, 'disabled'), (5, 'insufficient_evidence')):
             changed = tuple(replace(item, tag_holdout_mask=np.zeros(len(item.pixels), dtype=bool),
-                parameters=item.parameters.with_overrides({'backends.poster_vio.holdout.stride': stride})) for item in arms)
+                parameters=item.parameters.with_overrides({'poster_vio.holdout.stride': stride})) for item in arms)
             result = solve_joint_poster_imu(request.problem(), changed, seed)
             self.assertEqual(result.arm_evidence['left']['holdout']['status'], expected)
 
     def test_replayed_holdout_cannot_remove_endpoints_or_create_training_gaps(self):
         # The gap-rejection contract uses a strict policy, independently of local/default tuning.
         self.inputs.episode.scene.parameters = self.inputs.episode.scene.parameters.with_overrides({
-            'backends.poster_vio.maximum_observation_gap_s': .5})
+            'poster_vio.maximum_observation_gap_s': .5})
         request, arms, seed = self.prepared()
         nodes = np.unique(arms[0].tag_indices)
         for removed_nodes, reason in ((nodes[:1], '首尾'), (nodes[3:7], '时间覆盖')):
@@ -1221,10 +1221,10 @@ class PosterVioRefinementTests(unittest.TestCase):
         held = observation_selection.select_holdout_frames(times, parameters)
         np.testing.assert_array_equal(np.flatnonzero(held.reshape(-1, 3).all(axis=1)), [4, 9, 14])
         self.assertEqual(np.count_nonzero(held), 9)
-        limited = parameters.with_overrides({'backends.poster_vio.minimum_training_observation_times': 16})
+        limited = parameters.with_overrides({'poster_vio.minimum_training_observation_times': 16})
         held = observation_selection.select_holdout_frames(times, limited)
         self.assertEqual(np.count_nonzero(held), 3)
-        strict = parameters.with_overrides({'backends.poster_vio.maximum_observation_gap_s': .15})
+        strict = parameters.with_overrides({'poster_vio.maximum_observation_gap_s': .15})
         self.assertFalse(observation_selection.select_holdout_frames(times, strict).any())
 
     def test_holdout_selection_skips_single_tag_frames(self):
@@ -1243,7 +1243,7 @@ class PosterVioRefinementTests(unittest.TestCase):
         request, arms, seed = self.prepared()
         request, arms = self.corrupted_tags(request, arms, [5])
         changed = tuple(replace(item, parameters=item.parameters.with_overrides(
-                        {'backends.poster_vio.culling.maximum_rounds': 0})) for item in arms)
+                        {'poster_vio.culling.maximum_rounds': 0})) for item in arms)
         result = solve_joint_poster_imu(request.problem(), changed, seed)
         audit = result.arm_evidence['left']['refinement']
         self.assertEqual(result.quality.status, 'rejected')
@@ -1253,7 +1253,7 @@ class PosterVioRefinementTests(unittest.TestCase):
 
     def test_round_limit_allows_only_one_extra_solve_for_one_natural_track(self):
         request, arms, seed = self.prepared()
-        arms = tuple(replace(item, parameters=item.parameters.with_overrides({'backends.poster_vio.culling.maximum_rounds': 1}))
+        arms = tuple(replace(item, parameters=item.parameters.with_overrides({'poster_vio.culling.maximum_rounds': 1}))
                      for item in arms)
         natural = dict(kind='natural', camera='rear', track_id=7)
         cases = (
@@ -1383,7 +1383,7 @@ class FeatureGeometryTests(unittest.TestCase):
         item = FeatureCameraInput('rear', np.array([0]), np.array([1.]), np.array([0]),
                                   np.eye(4)[None], np.eye(4), self.model)
         tracker = _FeatureTracker(item, max_features=10, maximum_tracks=10, minimum_track_length=2,
-                                  maximum_track_length=5, parameters=load_reconstruction().backends.poster_vio)
+                                  maximum_track_length=5, parameters=load_reconstruction().poster_vio)
         descriptor = np.zeros(32, np.uint8)
         point = np.array([.1, .05, 2.])
         pixel = self.model.project(point[None]).astype(np.float32)
@@ -1406,7 +1406,7 @@ class FeatureGeometryTests(unittest.TestCase):
         item = FeatureCameraInput('rear', np.arange(10), np.arange(10) * .1, np.arange(10),
                                   poses, np.eye(4), self.model)
         tracker = _FeatureTracker(item, max_features=20, maximum_tracks=20, minimum_track_length=3,
-                                  maximum_track_length=40, parameters=load_reconstruction().backends.poster_vio)
+                                  maximum_track_length=40, parameters=load_reconstruction().poster_vio)
         tracker.pending = [dict(track_id=0, node_indices=np.arange(10), pixels=pixels,
                                camera='rear', descriptor=None, revisit_count=0)]
         tracker.selected_index = 10
@@ -1474,7 +1474,7 @@ class SpecialistTaskTests(unittest.TestCase):
         self.helper.detections['left'] = replace(detections, corners_half_px=pixels)
         request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         item = arms[0]
-        budget = int(np.ceil(item.parameters.shared.poster.culling.maximum_fraction * np.count_nonzero(~item.tag_holdout_mask)))
+        budget = int(np.ceil(item.parameters.poster.culling.maximum_fraction * np.count_nonzero(~item.tag_holdout_mask)))
         indices = np.flatnonzero(~item.tag_holdout_mask & item.tag_initialization_mask)[::3][:budget]
         pixels = item.pixels.copy()
         pixels[indices] += [150., -100.]
@@ -1513,7 +1513,7 @@ class SpecialistTaskTests(unittest.TestCase):
             poses = item.seed_poses.copy()
             poses[:, 0, 3] += .01
             changed.append(replace(item, seed_poses=poses, parameters=item.parameters.with_overrides(
-                {'backends.poster_vio.culling.precull_iterations': 1})))
+                {'poster_vio.culling.precull_iterations': 1})))
         result = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
         self.assertEqual(result.quality.status, 'solved')
         records = result.arm_evidence['left']['refinement']['rounds']
@@ -1525,9 +1525,9 @@ class SpecialistTaskTests(unittest.TestCase):
     def test_short_precull_budget_matches_long_precull_solution(self):
         request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         long_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.culling.precull_iterations': 8})) for item in arms)
+            {'poster_vio.culling.precull_iterations': 8})) for item in arms)
         short_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.culling.precull_iterations': 3})) for item in arms)
+            {'poster_vio.culling.precull_iterations': 3})) for item in arms)
         long = solve_joint_poster_imu(request.problem(), long_arms, seed)
         short = solve_joint_poster_imu(request.problem(), short_arms, seed)
         self.assertEqual(long.quality.status, 'solved')
@@ -1543,7 +1543,7 @@ class SpecialistTaskTests(unittest.TestCase):
         with patch.object(vio_assets, 'track_cameras', side_effect=self.helper.feature_tracks):
             request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         changed = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.culling.precull_iterations': 1})) for item in arms)
+            {'poster_vio.culling.precull_iterations': 1})) for item in arms)
         real_propose = vio_solve.propose_cull
         calls = []
 
@@ -1569,7 +1569,7 @@ class SpecialistTaskTests(unittest.TestCase):
 
         request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
         changed = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.culling.precull_iterations': 1})) for item in arms)
+            {'poster_vio.culling.precull_iterations': 1})) for item in arms)
         real_propose = vio_solve.propose_cull
         calls = []
 
@@ -1703,7 +1703,7 @@ class SpecialistTaskTests(unittest.TestCase):
         request = replace(request, observations=tuple(observations))
         sparse = solve_joint_poster_imu(request.problem(), tuple(changed), seed)
         dense_arms = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.keyframes.maximum_dt_s': 0.})) for item in changed)
+            {'poster_vio.keyframes.maximum_dt_s': 0.})) for item in changed)
         dense = solve_joint_poster_imu(request.problem(), dense_arms, seed)
         self.assertEqual(sparse.quality.status, 'solved')
         for item in changed:
@@ -1757,7 +1757,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
             self.detections[arm] = replace(detections, corners_half_px=pixels)
             paths[arm] = self.root / f'{arm}.insv'
             paths[arm].write_bytes(arm.encode())
-        parameters = parameters.with_overrides({'backends.poster_vio.frontend.use_front_natural': True})
+        parameters = parameters.with_overrides({'poster_vio.frontend.use_front_natural': True})
         scene = SimpleNamespace(parameters=parameters, trajectory=SimpleNamespace(values=trajectory),
             environment_tag_detection=True, tag_layout=tag_board.DEFAULT_LAYOUT,
             name='fixture', reconstruction_mode='poster_vio', poster_vio_base_tag_enabled=True)
@@ -1836,7 +1836,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
         drop = (sample_times >= mid - 0.2) & (sample_times <= mid + 0.2)
         usable = detections.usable & ~drop[detections.sample_indices]
         gapped = replace(detections, usable=usable)
-        parameters = inputs.parameters.with_overrides({'backends.poster_vio.maximum_observation_gap_s': 1.0})
+        parameters = inputs.parameters.with_overrides({'poster_vio.maximum_observation_gap_s': 1.0})
 
         initial = seed_arm('left', gapped, board, recording.imu, times, rear,
                            parameters, inputs.fusion, rear_offset_ns=measured['cam_time_offset_ns'],
@@ -2083,7 +2083,7 @@ class PosterVioWorkflowTests(unittest.TestCase):
         pixels[5] += [150., -100.]
         changed_arm = replace(arms[0], observation=replace(arms[0].observation, tag_corners_px=pixels),
                               parameters=arms[0].parameters.with_overrides(
-            {'backends.poster_vio.culling.maximum_rounds': 0}))
+            {'poster_vio.culling.maximum_rounds': 0}))
         changed_request = replace(request, observations=(replace(request.observations[0], tag_corners_px=pixels),
                                                          request.observations[1]))
         solved = solve_joint_poster_imu(changed_request.problem(), (changed_arm, arms[1]), seed)
@@ -2346,7 +2346,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_too_large_mount_correction_rejects_the_joint_result(self):
         request, arms, seed, _ = self.prepared()
         arms = tuple(replace(item, parameters=item.parameters.with_overrides(
-            {'backends.poster_vio.base_tag.cross_maximum_translation_correction_m': 1e-6})) for item in arms)
+            {'base_tag.cross_maximum_translation_correction_m': 1e-6})) for item in arms)
         result = solve_joint_poster_imu(request.problem(), base_tags.expand_nodes(request.problem(), arms), seed)
         self.assertEqual(result.quality.status, 'rejected')
         self.assertTrue(any(row['base_tag']['corrections']['status'] == 'rejected'
@@ -2659,7 +2659,7 @@ class BaseTagWorkflowTests(unittest.TestCase):
         values.insert(k_obs, observer_pose)
         values.insert(k_own, owner_pose)
         values.insert(k_tag, tag_pose)
-        scene_params = load_reconstruction().shared.poster
+        scene_params = load_reconstruction().poster
         params = dict(size_m=size_m, scene=scene_params, sigma_scale=3.5)
 
         def compare_graphs(add_fn, state):
@@ -2912,9 +2912,9 @@ class BaseTagWorkflowTests(unittest.TestCase):
             right_item,
             T_imu_base_tag=np.linalg.inv(front_ext) @ perturbed,
             parameters=right_item.parameters.with_overrides({
-                'backends.poster_vio.base_tag.calibrated_prior_rotation_sigma_rad': 0.5,
-                'backends.poster_vio.base_tag.calibrated_prior_translation_sigma_m': 0.05,
-                'backends.poster_vio.base_tag.calibrated_maximum_rotation_correction_deg': 5.0,
+                'base_tag.calibrated_prior_rotation_sigma_rad': 0.5,
+                'base_tag.calibrated_prior_translation_sigma_m': 0.05,
+                'base_tag.calibrated_maximum_rotation_correction_deg': 5.0,
             }),
         )
         perturbed_arms = tuple(right_perturbed if item.arm == 'right' else item for item in arms)
@@ -2958,8 +2958,8 @@ class BaseTagDetectionTests(unittest.TestCase):
             videos={'left': Path('/tmp/left.insv'), 'right': Path('/tmp/right.insv')},
             base_tag_cache=Path('/tmp/base_tag_cache'),
             frame_step=4,
-            parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
-                detection=PosterDetectionParameters(12., 3, 860., 11.)))),
+            parameters=SimpleNamespace(poster=SimpleNamespace(
+                detection=PosterDetectionParameters(12., 3, 11.))),
             console=SimpleNamespace(write=lambda *a, **k: None),
             cache_audit=None,
             name='take_001',
@@ -2973,7 +2973,7 @@ class BaseTagDetectionTests(unittest.TestCase):
             settings = call.args[2]
             self.assertEqual(settings.frame_step, 4)
             self.assertEqual(settings.full_frame_every, 1)
-            self.assertEqual(settings.max_radius_half_px, 860.)
+            self.assertEqual(settings.max_radius_half_px, MAX_FISHEYE_RADIUS_HALF_PX)
             self.assertEqual(settings.minimum_decision_margin, 11.)
             self.assertEqual(call.kwargs['stage'], 'base_tags')
 
@@ -3061,8 +3061,8 @@ class PosterVioNumericalParityTests(unittest.TestCase):
         self.assertAlmostEqual(dt_tot, 0.2178 - 0.0123)
 
         # 4. Vectorized position_support_metrics matches per-sighting reference.
-        params = SharedPosterParameters(
-            PosterDetectionParameters(12., 3, 880., 8.),
+        params = PosterParameters(
+            PosterDetectionParameters(12., 3, 8.),
             PosterCornerParameters(1., 10., 1.345),
             PosterAcceptanceParameters(5., 0.05, 5., 1.0),
             PosterCullingParameters(0.15, 0.7),
@@ -3146,8 +3146,8 @@ class PosterVioNumericalParityTests(unittest.TestCase):
             arm='left', times_s=np.arange(5, dtype=float) * 0.1,
             natural_tracks=tracks,
             natural_cameras={'front': cam_front, 'rear': cam_rear},
-            parameters=SimpleNamespace(shared=SimpleNamespace(poster=SimpleNamespace(
-                acceptance=SimpleNamespace(maximum_reprojection_rms_px=5.0)))),
+            parameters=SimpleNamespace(poster=SimpleNamespace(
+                acceptance=SimpleNamespace(maximum_reprojection_rms_px=5.0))),
         )
         got_ev = evaluate_natural_training(mock_item, body_poses, lambda camera, track_id: values.atPoint3(_point_key(0, camera, track_id)))
         # Scalar reference check
@@ -3576,8 +3576,8 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         obs_fast = SimpleNamespace(imu=imu_fast, parameters=params)
         s0 = base_tags.effective_cross_sigma_px(obs_static, own_static, 0.5, 0.5)
         s_fast = base_tags.effective_cross_sigma_px(obs_fast, obs_fast, 0.5, 0.5)
-        self.assertAlmostEqual(s0, params.backends.poster_vio.base_tag.cross_reproj_sigma_px)
-        expected_fast = np.hypot(s0, params.backends.poster_vio.base_tag.cross_gyro_sigma_px_per_rad_s * 6.0)
+        self.assertAlmostEqual(s0, params.base_tag.cross_reproj_sigma_px)
+        expected_fast = np.hypot(s0, params.base_tag.cross_gyro_sigma_px_per_rad_s * 6.0)
         self.assertAlmostEqual(s_fast, expected_fast, places=6)
 
         # Thin 3 px white quiet zone on dark (intensity=20) gripper housing:
@@ -3646,8 +3646,8 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
 
         obs_left = {'front': VisualObservations(times_left, T_true_left, np.arange(n), 'scene')}
         obs_right = {'front': VisualObservations(times_right, T_biased_right, np.arange(n), 'scene')}
-        base_left = fusion.fuse(times_left, imu, obs_left, T_cam_imu, params.fusion, params.shared.zupt, params)
-        base_right = fusion.fuse(times_right, imu, obs_right, T_cam_imu, params.fusion, params.shared.zupt, params)
+        base_left = fusion.fuse(times_left, imu, obs_left, T_cam_imu, params.fusion, params.zupt, params)
+        base_right = fusion.fuse(times_right, imu, obs_right, T_cam_imu, params.fusion, params.zupt, params)
 
         # Calibrated right base_tag mount (22 mm tag sitting 2 cm below right front lens, facing outward along +Z_right_cam -> -Z_scene, i.e. facing left lens!).
         size_m = 0.022
@@ -3724,7 +3724,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
             'front': VisualObservations(times_right[keep_map], T_biased_right[keep_map], keep_map, 'scene')
         }
         base_right_occ = fusion.fuse(
-            times_right, imu, obs_right_occ, T_cam_imu, params.fusion, params.shared.zupt, params
+            times_right, imu, obs_right_occ, T_cam_imu, params.fusion, params.zupt, params
         )
         coupled_occ = base_tag_fusion.fuse_bimanual_with_base_tags(
             {**contexts, 'right': replace(contexts['right'], baseline=base_right_occ, observations=obs_right_occ)},
@@ -3806,7 +3806,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
             in_calibrated_crop=np.ones(len(sparse_idx), dtype=bool),
             usable=np.ones(len(sparse_idx), dtype=bool),
         )
-        params_no_pregate = params.with_overrides({'backends.poster_vio.base_tag.maximum_single_tag_rms_px': 0.0})
+        params_no_pregate = params.with_overrides({'base_tag.maximum_single_tag_rms_px': 0.0})
         culled_coupled = base_tag_fusion.fuse_bimanual_with_base_tags(
             contexts,
             raw_detections={'left': corrupt_det, 'right': None},
@@ -3862,7 +3862,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
                 camera=cam_after_bt, full_video_times_s=None, source_frame_start=0, video_times_s=np.array([0.0, 0.1])
             )
             fake_inputs = SimpleNamespace(
-                options=params.backends.scene_map,
+                options=params.scene_map,
                 roles={'left': {'front': 'shared_front'}},
                 recording_hashes={'left': 'vid_sha'},
                 parameters=params,
@@ -3907,16 +3907,16 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, _FeatureTracker
 
         default_params = load_reconstruction()
-        self.assertFalse(default_params.backends.poster_vio.frontend.use_front_natural)
-        self.assertAlmostEqual(default_params.backends.poster_vio.frontend.minimum_landmark_depth_m, 0.15)
-        self.assertAlmostEqual(default_params.backends.poster_vio.frontend.minimum_parallax_deg, 0.5)
+        self.assertFalse(default_params.poster_vio.frontend.use_front_natural)
+        self.assertAlmostEqual(default_params.poster_vio.frontend.minimum_landmark_depth_m, 0.15)
+        self.assertAlmostEqual(default_params.poster_vio.frontend.minimum_parallax_deg, 0.5)
 
         # 1. Default use_front_natural=False tracks only rear and does not require front hand mask.
         fixture = PosterVioWorkflowTests('runTest')
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.inputs.episode.scene.parameters = fixture.inputs.episode.scene.parameters.with_overrides(
-            {'backends.poster_vio.frontend.use_front_natural': default_params.backends.poster_vio.frontend.use_front_natural}
+            {'poster_vio.frontend.use_front_natural': default_params.poster_vio.frontend.use_front_natural}
         )
         for rec in fixture.inputs.recordings.values():
             rec.camera.files.pop('mask', None)
@@ -3940,7 +3940,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         item_cam = FeatureCameraInput('rear', np.arange(6), np.arange(6) * 0.1, np.arange(6), poses, np.eye(4), model)
         tracker = _FeatureTracker(
             item_cam, max_features=20, maximum_tracks=20, minimum_track_length=3,
-            maximum_track_length=40, parameters=default_params.backends.poster_vio,
+            maximum_track_length=40, parameters=default_params.poster_vio,
         )
         tracker.pending = [
             dict(track_id=0, node_indices=np.arange(6), pixels=model.project(close_point - poses[:, :3, 3]),
@@ -4042,8 +4042,8 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         )
         default_params = load_reconstruction()
         helper.inputs.episode.scene.parameters = helper.inputs.episode.scene.parameters.with_overrides({
-            'backends.poster_vio.frontend.use_front_natural': False,
-            'backends.poster_vio.frontend.front_natural_fallback': True,
+            'poster_vio.frontend.use_front_natural': False,
+            'poster_vio.frontend.front_natural_fallback': True,
         })
         captured_front_windows = []
 

@@ -17,6 +17,7 @@ import numpy as np
 
 from umi.config.parameter_models import FusionParameters, PosterVioOptions, ReconstructionParameters
 from umi.core.arms import arm_label
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import imu_from_camera
 from umi.core.timing import video_to_imu_seconds
 from umi.infra.execution import cancellation_scope, daemon_map
@@ -74,7 +75,7 @@ class VioTaskInput:
 
     @property
     def options(self) -> PosterVioOptions:
-        return self.parameters.backends.poster_vio
+        return self.parameters.poster_vio
 
 
 @dataclass(frozen=True)
@@ -285,8 +286,8 @@ def _prepare_arm(inputs: VioTaskInput, arm: str, detections, board, parameters: 
                        inputs.fusion, rear_offset_ns=camera.measurements['rear']['cam_time_offset_ns'],
                        keyframe_maximum_dt_s=inputs.options.keyframes.maximum_dt_s,
                        solve_candidates=inputs.poster_pnp_candidates.get(arm), coverage_gap=coverage_gap)
-    det_cfg = parameters.shared.poster.detection
-    bt_cfg = inputs.options.base_tag
+    det_cfg = parameters.poster.detection
+    bt_cfg = parameters.base_tag
     tag_sizes_m = ({owner: float(spec['size_m']) for owner, spec in base_tag_specs.items()}
                    if base_tag_specs else None)
     base = base_tag.observation_rows(
@@ -295,7 +296,7 @@ def _prepare_arm(inputs: VioTaskInput, arm: str, detections, board, parameters: 
         cross_maximum_dt_s=bt_cfg.cross_maximum_dt_s,
         minimum_cross_frames=bt_cfg.minimum_cross_frames,
         observer_arm=arm, model=natural_cameras['front'].model,
-        max_radius_px=det_cfg.max_radius_half_px,
+        max_radius_px=MAX_FISHEYE_RADIUS_HALF_PX,
         minimum_side_px=det_cfg.minimum_side_px,
         tag_sizes_m=tag_sizes_m,
         maximum_single_tag_rms_px=bt_cfg.maximum_single_tag_rms_px,
@@ -330,7 +331,7 @@ def _build_front_stream(inputs: VioTaskInput, arm: str, frame_step: int, recordi
                         imu_windows: list[tuple[float, float]] | None = None) -> FeatureCameraInput | None:
     front_nodes_all = np.searchsorted(node_times, np.round(output_times, 9))
     front_selection = select_keyframes(output_times, seed[front_nodes_all], parameters)
-    frontend_cfg = parameters.backends.poster_vio.frontend
+    frontend_cfg = parameters.poster_vio.frontend
     if imu_windows is not None:
         selected_imu = output_times[front_selection]
         keep = np.zeros(len(front_selection), dtype=bool)
@@ -385,7 +386,7 @@ def _feature_streams(inputs: VioTaskInput, arm: str, frame_step, recording, dete
         detections.video_times_s[rear_samples], rear_nodes[rear_selection],
         seed, rear.T_cam_imu, rear.model, excluded_polygons=frame_polygons,
     )
-    if not parameters.backends.poster_vio.frontend.use_front_natural:
+    if not parameters.poster_vio.frontend.use_front_natural:
         return (rear_stream,)
     front_stream = _build_front_stream(
         inputs, arm, frame_step, recording, output_times, node_times, seed, front,

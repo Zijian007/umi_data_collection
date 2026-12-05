@@ -934,11 +934,11 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
         from umi.config.reconstruction import load_reconstruction
 
         def tag_override(payload):
-            return dict(measurements=dict(gripper_tags=payload))
+            return dict(gripper_tags=payload)
 
-        self.assertEqual(load_reconstruction().measurements.gripper_tags.minimum_valid_fraction, .5)
-        self.assertEqual(load_reconstruction().measurements.gripper_tags.maximum_missing_frames, 15)
-        self.assertEqual(load_reconstruction().measurements.gripper_tags.roi_px, [600, 980, 1350, 1250])
+        self.assertEqual(load_reconstruction().gripper_tags.minimum_valid_fraction, .5)
+        self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 15)
+        self.assertEqual(load_reconstruction().gripper_tags.roi_px, [600, 980, 1350, 1250])
         for value in (0., -1., 1.01, float('nan'), True):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 load_reconstruction(overrides=tag_override({'minimum_valid_fraction': value}))
@@ -946,7 +946,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
             with self.subTest(gap=value), self.assertRaises(ValueError):
                 load_reconstruction(overrides=tag_override({'maximum_missing_frames': value}))
         self.assertEqual(load_reconstruction(overrides=tag_override(
-            {'maximum_missing_frames': 0})).measurements.gripper_tags.maximum_missing_frames, 0)
+            {'maximum_missing_frames': 0})).gripper_tags.maximum_missing_frames, 0)
         for roi in ([1, 2, 3], [600., 980, 1350, 1250], [1350, 980, 600, 1250], [0, 0, 2000, 1920]):
             with self.subTest(roi=roi), self.assertRaises(ValueError):
                 load_reconstruction(overrides=tag_override({'roi_px': roi}))
@@ -955,7 +955,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
         from umi.apps.calib import build_parser
         from umi.config.reconstruction import load_reconstruction
         from umi.perception.gripper import default_tag_roi
-        self.assertEqual(tuple(load_reconstruction().measurements.gripper_tags.roi_px), default_tag_roi())
+        self.assertEqual(tuple(load_reconstruction().gripper_tags.roi_px), default_tag_roi())
         for command in ('preview-width', 'detect-width'):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 build_parser().parse_args([command, 'raw.insv'])

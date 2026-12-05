@@ -221,7 +221,7 @@ class ReconstructionTests(unittest.TestCase):
             lens_settings=texts,
             front_mask=trajectory_calibration.DEFAULT_FRONT_MASK,
             output=output,
-            video=self.context.parameters.recording.video,
+            video=self.context.parameters.video,
         )
         self.assertEqual(settings.front_settings.read_text(), texts['front'])
         self.assertEqual(settings.rear_settings.read_text(), texts['rear'])
@@ -232,7 +232,7 @@ class ReconstructionTests(unittest.TestCase):
         import cv2
         from umi.config.reconstruction import load_reconstruction
 
-        parameters = load_reconstruction(overrides={'recording': {'video': {'size_px': 960}}})
+        parameters = load_reconstruction(overrides={'video': {'size_px': 960}})
         settings = runtime.reconstruction_settings(
             dict(os.environ, **self.engines.environment),
             camera_json=SAMPLE_CAMERA_JSON,
@@ -506,7 +506,7 @@ class ReconstructionTests(unittest.TestCase):
                     reconstruction.assess_try(
                         FusionArtifacts(self.root / 'traj_tum.txt', info, fusion_output(evidence)),
                         parameters.segment_engine.retry,
-                        parameters.shared.poster,
+                        parameters.poster,
                         require_poster_support=True,
                     )
                 self.assertEqual(caught.exception.stage, '重建质量检查')
@@ -542,7 +542,7 @@ class ReconstructionTests(unittest.TestCase):
                 self.assertEqual(actual.fusion.step, expected.fusion.step)
                 self.assertEqual(actual.fusion.node_stride, expected.fusion.node_stride)
                 self.assertEqual(actual.fusion.split_rotation_deg, expected.fusion.split_rotation_deg)
-                self.assertTrue(actual.shared.zupt.enabled)
+                self.assertTrue(actual.zupt.enabled)
                 self.assertEqual(command.calibration, self.settings.camera_json)
 
 
@@ -560,21 +560,21 @@ class VideoParametersTests(unittest.TestCase):
 
     def video(self, **values):
         from umi.config.reconstruction import load_reconstruction
-        return load_reconstruction(overrides={'recording': {'video': values}}).recording.video
+        return load_reconstruction(overrides={'video': values}).video
 
     def test_crop_resize_preserves_camera_rays_for_both_templates(self):
         import cv2
         from umi.config.reconstruction import load_reconstruction
 
-        video = self.video(crop=dict(size_px=1200, offset_x_px=-37, offset_y_px=51), size_px=600, frame_step=4)
+        video = self.video(crop_size_px=1200, crop_offset_x_px=-37, crop_offset_y_px=51, size_px=600, frame_step=4)
         camera = read_basalt(SAMPLE_CAMERA_JSON)
         parameters = load_reconstruction(
-            overrides={'recording': {'video': {'crop': dict(size_px=1200, offset_x_px=-37, offset_y_px=51), 'size_px': 600, 'frame_step': 4}}},
+            overrides={'video': {'crop_size_px': 1200, 'crop_offset_x_px': -37, 'crop_offset_y_px': 51, 'size_px': 600, 'frame_step': 4}},
         )
         native_pixel = [875., 413.]
         default_parameters = load_reconstruction()
-        base_x, base_y, base_size, _ = frame.calibrated_crop_xywh(default_parameters.recording.video.crop)
-        x, y, size, _ = frame.calibrated_crop_xywh(video.crop)
+        base_x, base_y, base_size, _ = frame.calibrated_crop_xywh(default_parameters.video)
+        x, y, size, _ = frame.calibrated_crop_xywh(video)
         for rear in (False, True):
             base = cv2.FileStorage(
                 orb_settings.slam_settings_text(camera, default_parameters, rear=rear),
@@ -604,7 +604,7 @@ class VideoParametersTests(unittest.TestCase):
 
         camera = read_basalt(SAMPLE_CAMERA_JSON)
         for step, expected in ((1, 60), (2, 30), (4, 15), (120, 1)):
-            parameters = load_reconstruction(overrides={'recording': {'video': {'frame_step': step}}})
+            parameters = load_reconstruction(overrides={'video': {'frame_step': step}})
             for rear in (False, True):
                 with self.subTest(step=step, rear=rear):
                     settings = cv2.FileStorage(
@@ -624,18 +624,18 @@ class VideoParametersTests(unittest.TestCase):
         mask[600:, 700:] = 255
         cv2.imwrite(str(source), mask)
         before = source.read_bytes()
-        video = self.video(crop=dict(size_px=1000, offset_x_px=20, offset_y_px=-30), size_px=500)
-        x, y, size, _ = frame.calibrated_crop_xywh(video.crop)
-        target = prepare_mask(source, self.root / 'processed.png', video.size_px, crop=video.crop)
+        video = self.video(crop_size_px=1000, crop_offset_x_px=20, crop_offset_y_px=-30, size_px=500)
+        x, y, size, _ = frame.calibrated_crop_xywh(video)
+        target = prepare_mask(source, self.root / 'processed.png', video.size_px, video=video)
         expected = cv2.resize(mask[y:y + size, x:x + size], (500, 500), interpolation=cv2.INTER_NEAREST)
         np.testing.assert_array_equal(cv2.imread(str(target), cv2.IMREAD_GRAYSCALE), expected)
         self.assertEqual(source.read_bytes(), before)
 
     def test_invalid_combinations_are_rejected_before_processing(self):
         cases = [
-            dict(frame_step=0), dict(frame_step=True), dict(crop=dict(size_px=1922)),
-            dict(crop=dict(size_px=1920, offset_x_px=1)), dict(crop=dict(size_px=1200, offset_y_px=-361)),
-            dict(crop=dict(size_px=600), size_px=720), dict(codec='shell-command'),
+            dict(frame_step=0), dict(frame_step=True), dict(crop_size_px=1922),
+            dict(crop_size_px=1920, crop_offset_x_px=1), dict(crop_size_px=1200, crop_offset_y_px=-361),
+            dict(crop_size_px=600, size_px=720), dict(codec='shell-command'),
             dict(pixel_format='rgb'), dict(resize_filter='unknown'), dict(keep_audio='yes'),
             dict(audio_bitrate_kbps=0),
         ]
@@ -670,11 +670,11 @@ class VideoParametersTests(unittest.TestCase):
 
         original = load_reconstruction()
         for values in (
-            dict(frame_step=4), dict(crop=dict(size_px=1200)), dict(codec='libx265'),
+            dict(frame_step=4), dict(crop_size_px=1200), dict(codec='libx265'),
             dict(pixel_format='yuv444p'), dict(resize_filter='lanczos'), dict(keep_audio=True),
         ):
             with self.subTest(values=values):
-                changed = load_reconstruction(overrides={'recording': {'video': values}})
+                changed = load_reconstruction(overrides={'video': values})
                 self.assertNotEqual(canonical_hash(asdict(changed)), canonical_hash(asdict(original)))
 
     @unittest.skipUnless(FFMPEG and FFPROBE, 'FFmpeg required')
@@ -696,7 +696,7 @@ class VideoParametersTests(unittest.TestCase):
         self.assertEqual(generated.returncode, 0, generated.stderr)
         for step, audio in ((1, True), (4, False)):
             video = self.video(
-                frame_step=step, crop=dict(size_px=1200, offset_x_px=11, offset_y_px=-9),
+                frame_step=step, crop_size_px=1200, crop_offset_x_px=11, crop_offset_y_px=-9,
                 size_px=64, resize_filter='lanczos', keep_audio=audio,
             )
             mav = self.root / f'mav-{step}/cam0'
@@ -714,7 +714,7 @@ class VideoParametersTests(unittest.TestCase):
                 decoded = list(container.decode(video=0))
                 self.assertEqual(len(decoded), count)
             manifest = json.loads(target.with_name(target.stem + '_manifest.json').read_text())
-            self.assertEqual(manifest['crop_xywh'], list(frame.crop_xywh('right', video.crop)))
+            self.assertEqual(manifest['crop_xywh'], list(frame.crop_xywh('right', video)))
             self.assertEqual(manifest['parameters']['keep_audio'], audio)
 
 

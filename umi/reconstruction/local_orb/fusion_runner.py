@@ -82,7 +82,7 @@ def fuse(request: FusionRequest, *, progress: Callable[[str], None] | None = Non
             from umi.reconstruction.estimation.fusion.clock_check import correct_recording_clock
             if inputs.poster is None or request.use_rear or not request.tag_fusion_enabled:
                 raise ValueError('海报录像对时需要独立工作镜头轨迹和环境海报观测')
-            inputs, timing = correct_recording_clock(inputs, parameters.shared.poster)
+            inputs, timing = correct_recording_clock(inputs, parameters.poster)
             _write_diagnostic(request.output / 'front_imu_timing.json', timing, allow_nan=False)
         elif request.poster is not None and not request.use_rear and request.tag_fusion_enabled:
             from umi.reconstruction.estimation.fusion.clock_check import front_imu_timing

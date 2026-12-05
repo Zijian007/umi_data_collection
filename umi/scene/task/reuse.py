@@ -87,7 +87,7 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
     policies: dict[str, str] = {}
     if uses_independent:
         policies['poster_independent_clock_policy'] = 'cross_checked_frame_shift_v1'
-        if episode.scene.parameters.shared.zupt.enabled:
+        if episode.scene.parameters.zupt.enabled:
             policies['poster_independent_zupt_policy'] = 'front_orb_confirmation_v1'
     return dict(configuration=current_configuration,
         **map_input_fields(episode, map_manifest),
@@ -114,17 +114,18 @@ def stored_reuse_identity(inputs: dict) -> dict | None:
 
 def _backend_inputs(backend, scene, identity):
     options = scene.parameters
-    video_dict = asdict(options.recording.video)
+    video_dict = asdict(options.video)
     fusion_dict = asdict(options.fusion)
     if backend == 'poster_vio':
-        vio_options = options.backends.poster_vio
+        vio_options = options.poster_vio
         vio_dict = asdict(vio_options)
-        poster_dict = asdict(options.shared.poster)
+        poster_dict = asdict(options.poster)
         poster_dict.pop('rear_rotation_refinement', None)
         parameters = dict(
             vio=vio_dict,
+            base_tag=asdict(options.base_tag),
             poster=poster_dict,
-            map_pose=asdict(options.shared.visual.map_pose),
+            map_pose=asdict(options.visual.map_pose),
         )
         if vio_options.culling.maximum_rounds > 0:
             parameters['poster_vio_culling_policy'] = 'single_natural_track_extension_v1'
@@ -133,37 +134,40 @@ def _backend_inputs(backend, scene, identity):
         return dict(parameters=parameters, trajectory=scoped, base_tag=scene.poster_vio_base_tag_enabled)
 
     scoped = dict(
-        video=video_dict, orb=asdict(options.shared.orb), fusion=fusion_dict,
-        zupt=asdict(options.shared.zupt), retry=asdict(options.segment_engine.retry),
+        video=video_dict, orb=asdict(options.orb), fusion=fusion_dict,
+        zupt=asdict(options.zupt), retry=asdict(options.segment_engine.retry),
     )
     if backend == 'poster_independent':
-        parameters = dict(**asdict(options.backends.poster_independent), poster=asdict(options.shared.poster),
-                          tag_fusion_enabled=options.backends.scene_map.poster.tag_fusion_enabled,
+        parameters = dict(**asdict(options.poster_independent), poster=asdict(options.poster),
+                          tag_fusion_enabled=options.scene_map.poster.tag_fusion_enabled,
                           poster_independent_clock_policy=identity['poster_independent_clock_policy'])
-        if options.shared.zupt.enabled:
+        if options.zupt.enabled:
             parameters['poster_independent_zupt_policy'] = identity['poster_independent_zupt_policy']
         return dict(parameters=parameters, trajectory=scoped)
 
     effective = apply_scene_map_poster_policy(scene)
-    scene_map = options.backends.scene_map
+    scene_map = options.scene_map
     parameters = dict(
-        mapping=asdict(scene_map.mapping),
+        mapping_alignment=asdict(scene_map.mapping_alignment),
+        mapping_placement=asdict(scene_map.mapping_placement),
+        mapping_poster_scale=asdict(scene_map.mapping_poster_scale),
         localization=asdict(scene_map.localization),
+        reverse_fill=asdict(scene_map.reverse_fill),
         fusion=asdict(scene_map.fusion),
-        map_pose=asdict(options.shared.visual.map_pose),
+        map_pose=asdict(options.visual.map_pose),
     )
     if effective.environment_tag_detection:
         eff = effective.parameters
         parameters['poster'] = dict(
-            policy=asdict(eff.backends.scene_map.poster),
-            shared=asdict(eff.shared.poster),
+            policy=asdict(eff.scene_map.poster),
+            shared=asdict(eff.poster),
         )
     scene_base_tag = bool(scene.poster_vio_base_tag_enabled and scene_map.fusion.base_tag_enabled)
     if scene_base_tag:
-        poster_shared = asdict(options.shared.poster)
+        poster_shared = asdict(options.poster)
         poster_shared.pop('rear_rotation_refinement', None)
         parameters['base_tag'] = dict(
-            vio_base_tag=asdict(options.backends.poster_vio.base_tag),
+            vio_base_tag=asdict(options.base_tag),
             poster=poster_shared,
         )
     return dict(parameters=parameters, trajectory=scoped, poster_constraint=scene.scene_map_poster_constraint_enabled,
@@ -180,7 +184,7 @@ def result_reuse_identity(episode, identity, backends) -> dict:
                   kit=dict(id=episode.session.kit['id'], arms={arm: episode.session.kit['arms'][arm]
                                                                for arm in episode.expected_arms}),
                   trim=scene.recording_trim,
-                  measurements=asdict(scene.parameters.measurements))
+                  gripper_tags=asdict(scene.parameters.gripper_tags))
     if identity['tag_distance']:
         from umi.perception.gripper.distance import RECOVERY_RECIPE
 

@@ -130,11 +130,11 @@ def _backend(record, label, *, batch=False):
                           {'maximum_position_support_gap_s', 'maximum_gravity_difference_deg'})
     parameters = {}
     for section, path, key, parameter, maximum in (
-        (vio, vio_label, 'maximum_observation_gap_s', 'backends.poster_vio.maximum_observation_gap_s', None),
+        (vio, vio_label, 'maximum_observation_gap_s', 'poster_vio.maximum_observation_gap_s', None),
         (independent, independent_label, 'maximum_position_support_gap_s',
-         'backends.poster_independent.maximum_position_support_gap_s', None),
+         'poster_independent.maximum_position_support_gap_s', None),
         (independent, independent_label, 'maximum_gravity_difference_deg',
-         'backends.poster_independent.maximum_gravity_difference_deg', 180),
+         'poster_independent.maximum_gravity_difference_deg', 180),
     ):
         if key in section:
             parameters[parameter] = _positive(section[key], f'{path}.{key}', maximum=maximum)
@@ -420,7 +420,7 @@ MODES = (*BACKENDS, 'auto')
 
 
 def require_poster(scene):
-    if not scene.environment_tag_detection or not scene.parameters.backends.scene_map.poster.tag_fusion_enabled:
+    if not scene.environment_tag_detection or not scene.parameters.scene_map.poster.tag_fusion_enabled:
         raise ValueError('海报重建需要有效的 poster.layout、环境标签检测和海报融合')
 
 
@@ -434,10 +434,10 @@ def apply_backend_options(scene, record, *, source: str | None = None):
         parameters = {key: value for key, value in parameters.items() if not has_reconstruction_path(expert, key)}
     constraint = record.get('scene_map_poster_constraint', {})
     if 'method' in constraint:
-        parameters = {**parameters, 'backends.scene_map.poster.tag_fusion_method': constraint['method']}
+        parameters = {**parameters, 'scene_map.poster.tag_fusion_method': constraint['method']}
     gap_sources = scene.position_support_gap_sources
-    if source is not None and 'backends.poster_independent.maximum_position_support_gap_s' in parameters:
-        gap_sources = {**gap_sources, 'backends.poster_independent.maximum_position_support_gap_s':
+    if source is not None and 'poster_independent.maximum_position_support_gap_s' in parameters:
+        gap_sources = {**gap_sources, 'poster_independent.maximum_position_support_gap_s':
                        f'{source}.poster_independent.maximum_position_support_gap_s'}
     trim = scene.recording_trim
     has_edge_trim = 'poster_edge_trim' in record
@@ -460,10 +460,10 @@ def apply_scene_map_poster_policy(scene):
     detection = scene.scene_map_tag_detection_enabled
     if detection is None:
         detection = scene.environment_tags_enabled
-    if enabled == scene.parameters.backends.scene_map.poster.tag_fusion_enabled and detection == scene.environment_tags_enabled:
+    if enabled == scene.parameters.scene_map.poster.tag_fusion_enabled and detection == scene.environment_tags_enabled:
         return scene
     return replace(scene, environment_tags_enabled=detection,
-                   parameters=scene.parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': enabled}))
+                   parameters=scene.parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': enabled}))
 
 
 def uses_edge_trim(scene, backend):
@@ -489,7 +489,7 @@ def apply_task_backend(scene, disabled_poster_switches=()):
     return replace(scene, environment_tags_enabled=True,
                    scene_map_tag_detection_enabled=map_detection,
                    mode='shared_front' if mode in ('poster_independent', 'poster_vio') else scene.mode,
-                   parameters=scene.parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}))
+                   parameters=scene.parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': True}))
 
 
 def task_modes(collection):

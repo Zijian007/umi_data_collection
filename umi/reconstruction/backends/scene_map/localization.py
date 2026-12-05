@@ -80,12 +80,12 @@ def _localization_camera_identity(camera, lens: str) -> dict:
 def localize_with_cache(inputs, arm, recording, lens, map_archive, map_index, map_manifest,
                         *, diagnostic_path=None, localize_fn=None):
     """按输入与策略哈希复用或重算单镜头在固定地图上的定位结果。"""
-    localization_parameters = inputs.options.localization.reverse_fill
+    localization_parameters = inputs.options.reverse_fill
     metric_scale = map_manifest['maps'][inputs.roles[arm][lens]]['placement']['scale']
     scoped_cam = _localization_camera_identity(recording.camera, lens)
     identity = dict(recording=inputs.recording_hashes[arm], lens=lens,
         camera=scoped_cam, map_version=map_manifest['version'], index=map_index,
-        video=asdict(inputs.parameters.recording.video), orb=asdict(inputs.parameters.shared.orb),
+        video=asdict(inputs.parameters.video), orb=asdict(inputs.parameters.orb),
         policy=relocalization.policy(localization_parameters), metric_scale=metric_scale)
     if localization_parameters.enabled:
         identity['prefix_recovery'] = 'forward_warmup'

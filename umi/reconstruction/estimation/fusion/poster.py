@@ -213,7 +213,7 @@ def prepare(inputs, seed: TrajectorySeed, parameters, *, tag_fusion_enabled: boo
     tags = inputs.poster
     observations = tags.observations
     observations.validate()
-    p = parameters.shared.poster
+    p = parameters.poster
     minimum_frames = p.detection.minimum_pose_observation_times
     selected, times = eligible_sightings(inputs, seed.video_times_s, p, exposure_times=exposure_times)
     unique_times, sighting_exposures = np.unique(times, return_inverse=True)

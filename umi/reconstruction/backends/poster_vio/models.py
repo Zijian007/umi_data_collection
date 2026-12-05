@@ -145,7 +145,7 @@ def training_tags(item):
 
 
 def _training_spans_time(times: np.ndarray, parameters: ReconstructionParameters) -> bool:
-    vio = parameters.backends.poster_vio
+    vio = parameters.poster_vio
     return (np.ptp(times) >= vio.minimum_time_span_s
             and np.max(np.diff(times)) <= vio.maximum_observation_gap_s)
 
@@ -199,7 +199,7 @@ def _validate_optional_priors_and_barriers(item: ArmSolveInput, node_count: int)
 
 
 def _validate_tag_masks(item: ArmSolveInput, times: np.ndarray, points: np.ndarray, indices: np.ndarray) -> None:
-    vio = item.parameters.backends.poster_vio
+    vio = item.parameters.poster_vio
     if item.tag_holdout_mask is not None:
         held = np.asarray(item.tag_holdout_mask)
         if held.shape != (len(points),) or held.dtype != np.bool_:
@@ -220,7 +220,7 @@ def _validate_tag_masks(item: ArmSolveInput, times: np.ndarray, points: np.ndarr
             raise ValueError('poster_vio 初始化选择必须是逐标签布尔数组')
         training = training_tags(item)
         decision = cull_decision(~kept[training], indices[training], times[indices[training]],
-                                 item.parameters.shared.poster, vio.minimum_training_observation_times)
+                                 item.parameters.poster, vio.minimum_training_observation_times)
         if np.any(~kept[training]) and not decision['allowed']:
             raise PosterSolveQualityError('poster_vio 初始化选择超过原始训练预算或时间覆盖不足')
         remaining_times = np.unique(times[indices[kept & training]])

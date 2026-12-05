@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                                    overrides=explicit)
         args.host, args.port = configured.values['host'], configured.values['port']
         if args.show_config:
-            configuration = dict(configured.report(), precedence=['project_defaults', 'local_override', 'command_line'])
+            configuration = configured.report()
             print(json.dumps(dict(program='umi-view', operation='serve', scope='configuration_only',
                 precedence=configuration['precedence'], defaults=dict(root=str(DEFAULT_ROOT), **defaults.values),
                 effective=dict(root=str(args.root.expanduser().resolve()), **configured.values),

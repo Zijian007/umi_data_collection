@@ -607,7 +607,7 @@ def select_intrinsics_frames(
         return noop
     screened = screen_euroc_frames(
         Path(euroc),
-        step=parameters.screen_step,
+        step=parameters.screen_step_frames,
         workers=workers,
         cache=cache,
         source_identity=source_identity,

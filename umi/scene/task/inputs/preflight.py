@@ -76,20 +76,20 @@ def check_imu(path: Path, parameters: ReconstructionParameters) -> tuple[CheckRe
         return CheckResult('imu_integrity', 'FAIL', 'IMU 数据或时间戳无效', dict(integrity=imu.get('integrity'))), None
     duration = float(times[-1] - max(0., times[0]))
     metrics = dict(samples=len(times), duration_s=duration, integrity=imu.get('integrity'))
-    if duration < parameters.recording.preflight.minimum_duration_s:
+    if duration < parameters.recording_preflight.minimum_duration_s:
         return CheckResult('imu_integrity', 'FAIL', '录像有效时长过短', metrics), None
     return CheckResult('imu_integrity', 'PASS', 'IMU 完整性正常', metrics), imu
 
 
 def check_initial_static(imu: dict, parameters: ReconstructionParameters) -> CheckResult:
     times = np.asarray(imu['t_s'])
-    mask = (times >= 0) & (times <= parameters.recording.preflight.static_window_s)
+    mask = (times >= 0) & (times <= parameters.recording_preflight.static_window_s)
     if np.count_nonzero(mask) < 20:
         return CheckResult('initial_static', 'UNKNOWN', '开头静止窗口采样不足')
     acc = np.linalg.norm(imu['acc'][mask], axis=1)
     gyro = np.linalg.norm(imu['gyr'][mask], axis=1)
     mean, std, p95 = float(acc.mean()), float(acc.std()), float(np.percentile(gyro, 95))
-    preflight = parameters.recording.preflight
+    preflight = parameters.recording_preflight
     good = (abs(mean - imu_reader.G0) <= preflight.maximum_static_gravity_deviation_m_s2
             and std <= preflight.maximum_static_acc_std_m_s2 and p95 <= preflight.maximum_static_gyro_rad_s)
     return CheckResult('initial_static', 'PASS' if good else 'WARN',
@@ -109,7 +109,7 @@ def check_exposure(path: Path, parameters: ReconstructionParameters) -> CheckRes
         if not np.isfinite(shutters).all() or np.any(shutters <= 0):
             return CheckResult('exposure', 'UNKNOWN', '曝光记录含无效数值')
         median, cv = float(np.median(shutters)), float(shutters.std() / shutters.mean())
-        preflight = parameters.recording.preflight
+        preflight = parameters.recording_preflight
         good = median <= preflight.maximum_shutter_s and cv <= preflight.maximum_shutter_variation
         return CheckResult('exposure', 'PASS' if good else 'FAIL',
             '快门和曝光稳定性正常' if good else '快门过慢或曝光变化过大', dict(median_shutter_s=median, exposure_cv=cv))
@@ -142,5 +142,5 @@ def check_episode(episode, parameters: ReconstructionParameters | None = None) -
     missing = set(episode.expected_arms) - set(episode.recordings.keys())
     if missing:
         reasons.append('录像不完整，缺少：' + ', '.join(sorted(missing)))
-    parameters = asdict(parameters.recording.preflight)
+    parameters = asdict(parameters.recording_preflight)
     return EpisodeCheckReport(not reasons, reasons, recording_reports, parameters)

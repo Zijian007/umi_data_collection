@@ -168,7 +168,7 @@ def residual_summary(errors):
 
 def assess_reconstruction(attempt_diagnostics: dict, video_times_s: np.ndarray,
                           parameters: parameter_models.SegmentEngineRetryParameters,
-                          poster_parameters: parameter_models.SharedPosterParameters, *,
+                          poster_parameters: parameter_models.PosterParameters, *,
                           tag_fusion_enabled: bool = False,
                           maximum_position_support_gap_s: float | None = None,
                           require_poster_support: bool = False) -> dict:

@@ -348,7 +348,7 @@ class FusionBeforeTagsTests(unittest.TestCase):
             times, poses, imu, expected = (data[key] for key in ('times', 'poses', 'imu', 'expected'))
         observation = VisualObservations(times, poses, np.arange(len(times)), 'scene')
         result = fusion.fuse(times, imu, {'front': observation}, {'front': np.eye(4)},
-                             load_reconstruction(None).fusion, load_reconstruction(None).shared.zupt, load_reconstruction(None))
+                             load_reconstruction(None).fusion, load_reconstruction(None).zupt, load_reconstruction(None))
         np.testing.assert_allclose(result.T_reference_imu, expected, rtol=0, atol=1e-10)
         self.assertTrue(result.tracked.all())
         self.assertEqual(result.evidence['actual_error'], 'not_measured')
@@ -368,7 +368,7 @@ def make_poster_inputs(arm, baseline, times, imu, observations, T_cam_imu,
                        trajectory_parameters, parameters, detections, board, measured, front_time_offset_ns=0):
     return poster.FixedMapPosterInputs(
         arm, baseline, times, imu, observations, T_cam_imu,
-        trajectory_parameters.fusion, trajectory_parameters.shared.zupt,
+        trajectory_parameters.fusion, trajectory_parameters.zupt,
         parameters, detections, board, measured, front_time_offset_ns)
 
 
@@ -396,15 +396,15 @@ def poster_fusion_fixture():
     sides = np.linalg.norm(pixels-np.roll(pixels, -1, axis=1), axis=2).min(axis=1)
     detections = poster_detection.TagObservations(np.arange(len(rear_times))*2, rear_times-.013, samples, ids, pixels,
         sides, np.ones(len(ids), bool), np.ones(len(ids), bool), np.zeros(len(rear_times), int), np.zeros(len(rear_times), int))
-    parameters = load_reconstruction(None).with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True})
-    trajectory = load_reconstruction(None).with_overrides({'shared.zupt.enabled': False})
-    baseline = fusion.fuse(times, imu, obs, extrinsics, trajectory.fusion, trajectory.shared.zupt, parameters)
+    parameters = load_reconstruction(None).with_overrides({'scene_map.poster.tag_fusion_enabled': True})
+    trajectory = load_reconstruction(None).with_overrides({'zupt.enabled': False})
+    baseline = fusion.fuse(times, imu, obs, extrinsics, trajectory.fusion, trajectory.zupt, parameters)
     return baseline, times, imu, obs, extrinsics, trajectory, parameters, detections, board, measured, truth, board_pose
 
 
 class PosterGeometryTests(unittest.TestCase):
     def test_whitened_corner_errors_match_raw_errors_at_center_and_radial_noise_at_edge(self):
-        parameters = load_reconstruction().shared.poster
+        parameters = load_reconstruction().poster
         model = SimpleNamespace(cx=721., cy=725.)
         observed = np.array([[[721., 725.], [1441., 725.], [1481., 725.], [1601., 725.]]])
         predicted = observed + [6., -8.]
@@ -495,8 +495,8 @@ class PosterGeometryTests(unittest.TestCase):
                 poster_factors.add_tag_factors(graph, pose_key=lambda i: body_key,
                     board_key=board_key, rear_key=rear_key, base_ext=ext, model=model,
                     points=corners, pixels=observed, tag_indices=np.zeros(len(corners), int),
-                    parameters=replace(data[6].shared.poster, rear_rotation_refinement=replace(
-                        data[6].shared.poster.rear_rotation_refinement, enabled=enabled)))
+                    parameters=replace(data[6].poster, rear_rotation_refinement=replace(
+                        data[6].poster.rear_rotation_refinement, enabled=enabled)))
                 calibrated = ext.copy()
                 if enabled:
                     calibrated[:3, :3] = correction.matrix() @ ext[:3, :3]
@@ -539,8 +539,8 @@ class PosterGeometryTests(unittest.TestCase):
                 common = dict(pose_key=lambda _: body_key, board_key=board_key, base_ext=ext,
                               points=points, tag_indices=np.zeros(9, int), native=extension)
                 poster_factors.add_tag_factors(graph, **common, rear_key=rear_key, model=model,
-                    pixels=pixels, parameters=replace(data[6].shared.poster, rear_rotation_refinement=replace(
-                        data[6].shared.poster.rear_rotation_refinement, enabled=refine)))
+                    pixels=pixels, parameters=replace(data[6].poster, rear_rotation_refinement=replace(
+                        data[6].poster.rear_rotation_refinement, enabled=refine)))
                 poster_factors.add_tag_depth_barrier_factors(graph, **common)
                 graphs.append(graph)
             self.assertEqual([g.size() for g in graphs], [3, 3])
@@ -583,8 +583,8 @@ class PosterFusionTests(unittest.TestCase):
         data = poster_fusion_fixture()
         baseline, times, imu, observations, extrinsics, trajectory, parameters, detections, board, measured = data[:10]
         parameters = parameters.with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         result = poster.fuse_poster(make_poster_inputs(
             'left', baseline, times, imu, observations, extrinsics, trajectory, parameters,
@@ -600,8 +600,8 @@ class PosterFusionTests(unittest.TestCase):
     def test_joint_without_observations_keeps_baseline_with_evidence(self):
         data = list(poster_fusion_fixture()[:10])
         data[6] = data[6].with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         data[7] = replace(data[7], usable=np.zeros(len(data[7].usable), bool))
         result = poster.fuse_poster(make_poster_inputs('left', *data))
@@ -612,8 +612,8 @@ class PosterFusionTests(unittest.TestCase):
     def test_joint_post_solve_cull_reoptimizes_without_the_bad_sighting(self):
         data = list(poster_fusion_fixture()[:10])
         data[6] = data[6].with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         corners = data[7].corners_half_px.copy()
         corners[0] += [20., 0.]
@@ -628,8 +628,8 @@ class PosterFusionTests(unittest.TestCase):
     def test_joint_map_inconsistency_is_a_poster_error_not_a_localization_failure(self):
         data = list(poster_fusion_fixture()[:10])
         data[6] = data[6].with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         with patch.object(poster.fusion, 'measure_map_consistency',
                           side_effect=poster.fusion.SceneFusionQualityError('不一致')), \
@@ -651,11 +651,11 @@ class PosterFusionTests(unittest.TestCase):
                 self.assertRaises(poster_pose.PosterGeometryError) as caught:
             poster.fuse_poster(make_poster_inputs('left', *data[:10]))
         self.assertEqual(caught.exception.metrics['culling']['reason'], 'count_budget')
-        self.assertLess(caught.exception.metrics['rms_px'], data[6].shared.poster.acceptance.maximum_reprojection_rms_px)
+        self.assertLess(caught.exception.metrics['rms_px'], data[6].poster.acceptance.maximum_reprojection_rms_px)
 
     def test_disabling_rear_refinement_fixes_the_exact_calibrated_rotation(self):
         data = list(poster_fusion_fixture()[:10])
-        data[6] = data[6].with_overrides({'shared.poster.rear_rotation_refinement.enabled': False})
+        data[6] = data[6].with_overrides({'poster.rear_rotation_refinement.enabled': False})
         result = poster.fuse_poster(make_poster_inputs('left', *data))
         evidence = result.evidence['environment_poster']
         self.assertEqual(evidence['rear_rotation_correction_deg'], 0.)
@@ -664,7 +664,7 @@ class PosterFusionTests(unittest.TestCase):
 
     def test_large_rear_correction_is_rejected_by_the_actual_solver(self):
         data = list(poster_fusion_fixture()[:10])
-        data[6] = data[6].with_overrides({'shared.poster.rear_rotation_refinement.maximum_correction_deg': 1e-8})
+        data[6] = data[6].with_overrides({'poster.rear_rotation_refinement.maximum_correction_deg': 1e-8})
         with self.assertRaisesRegex(poster_pose.PosterGeometryError, '旋转修正超限'):
             poster.fuse_poster(make_poster_inputs('left', *data))
 
@@ -673,8 +673,8 @@ class PosterFusionTests(unittest.TestCase):
             with self.subTest(method=method):
                 data = list(poster_fusion_fixture()[:10])
                 data[6] = data[6].with_overrides({
-                    'backends.scene_map.poster.tag_fusion_enabled': False,
-                    'backends.scene_map.poster.tag_fusion_method': method,
+                    'scene_map.poster.tag_fusion_enabled': False,
+                    'scene_map.poster.tag_fusion_method': method,
                 })
                 result = poster.fuse_poster(make_poster_inputs('left', *data))
                 self.assertIs(result.T_reference_imu, data[0].T_reference_imu)
@@ -683,8 +683,8 @@ class PosterFusionTests(unittest.TestCase):
     def test_unknown_method_is_rejected_by_registry(self):
         data = list(poster_fusion_fixture()[:10])
         data[6] = data[6].with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'nope',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'nope',
         })
         with self.assertRaisesRegex(ValueError, 'staged'):
             poster.fuse_poster(make_poster_inputs('left', *data))
@@ -695,8 +695,8 @@ class PosterFusionTests(unittest.TestCase):
         staged, joint = (poster.fuse_poster(make_poster_inputs(
             'left', baseline, times, imu, observations, extrinsics, trajectory,
             parameters.with_overrides({
-                'backends.scene_map.poster.tag_fusion_enabled': True,
-                'backends.scene_map.poster.tag_fusion_method': method,
+                'scene_map.poster.tag_fusion_enabled': True,
+                'scene_map.poster.tag_fusion_method': method,
             }),
             detections, board, measured)) for method in ('staged', 'joint'))
 
@@ -714,8 +714,8 @@ class PosterFusionTests(unittest.TestCase):
         corners[0] += [20., 0.]
         data[7] = replace(detections, corners_half_px=corners)
         parameters = data[6].with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         result = poster.fuse_poster(make_poster_inputs('left', *data[:6], parameters, data[7], data[8], data[9]))
         evidence = result.evidence['environment_poster']
@@ -740,11 +740,11 @@ class PosterFusionTests(unittest.TestCase):
 
     def test_diagnostics_and_empty_data_leave_baseline_exact(self):
         data = list(poster_fusion_fixture()[:10])
-        data[6] = data[6].with_overrides({'backends.scene_map.poster.tag_fusion_enabled': False})
+        data[6] = data[6].with_overrides({'scene_map.poster.tag_fusion_enabled': False})
         diagnosed = poster.fuse_poster(make_poster_inputs('left', *data))
         self.assertEqual(diagnosed.evidence['environment_poster']['status'], 'diagnostics_only')
         self.assertIs(diagnosed.T_reference_imu, data[0].T_reference_imu)
-        data[6] = data[6].with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True})
+        data[6] = data[6].with_overrides({'scene_map.poster.tag_fusion_enabled': True})
         data[7] = replace(data[7], usable=np.zeros(len(data[7].usable), bool))
         with patch.object(poster, 'estimate_board', side_effect=AssertionError('must skip empty evidence')):
             empty = poster.fuse_poster(make_poster_inputs('left', *data))
@@ -757,7 +757,7 @@ class PosterFusionTests(unittest.TestCase):
         corners = detections.corners_half_px.copy()
         corners[0] += [20., 0.]
         data[7] = replace(detections, corners_half_px=corners)
-        data[6] = data[6].with_overrides({'backends.scene_map.poster.tag_fusion_enabled': False})
+        data[6] = data[6].with_overrides({'scene_map.poster.tag_fusion_enabled': False})
         result = poster.fuse_poster(make_poster_inputs('left', *data))
         evidence = result.evidence['environment_poster']
         self.assertEqual(evidence['status'], 'diagnostics_only')
@@ -774,7 +774,7 @@ class PosterFusionTests(unittest.TestCase):
         with self.assertRaises(poster_pose.PosterGeometryError) as caught:
             poster.fuse_poster(make_poster_inputs('left', *data))
         self.assertNotIsInstance(caught.exception, fusion.SceneFusionQualityError)
-        data[6] = data[6].with_overrides({'backends.scene_map.poster.tag_fusion_enabled': False})
+        data[6] = data[6].with_overrides({'scene_map.poster.tag_fusion_enabled': False})
         diagnostic = poster.fuse_poster(make_poster_inputs('left', *data))
         self.assertEqual(diagnostic.evidence['environment_poster']['status'], 'rejected_diagnostics')
         self.assertIn('reprojection_metrics', diagnostic.evidence['environment_poster'])
@@ -797,7 +797,7 @@ class PosterFusionTests(unittest.TestCase):
         baseline, times, imu, observations, extrinsics, trajectory, parameters, detections, board, measured = data[:10]
         common = dict(times=times, imu=imu, observations=observations, T_cam_imu=extrinsics,
                       trajectory_parameters=trajectory,
-                      parameters=parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+                      parameters=parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
                       board=board, measured=measured)
         keep = [i for i, tag_id in enumerate(detections.tag_ids) if int(tag_id) in {18, 42, 82}]
         partial = replace(detections,
@@ -845,8 +845,8 @@ class PosterFusionTests(unittest.TestCase):
         evidence = results['left'].evidence['environment_poster']
         self.assertEqual(evidence['culling']['stage'], 'optimization')
         self.assertEqual(evidence['culled_observations'], 1)
-        self.assertGreater(evidence['pre_cull_reprojection_rms_px'], context.parameters.shared.poster.acceptance.maximum_reprojection_rms_px)
-        self.assertLess(evidence['final_reprojection_rms_px'], context.parameters.shared.poster.acceptance.maximum_reprojection_rms_px)
+        self.assertGreater(evidence['pre_cull_reprojection_rms_px'], context.parameters.poster.acceptance.maximum_reprojection_rms_px)
+        self.assertLess(evidence['final_reprojection_rms_px'], context.parameters.poster.acceptance.maximum_reprojection_rms_px)
         self.assertEqual(len(evidence['culling']['removed']), 1)
         self.assertNotIn('culling', results['right'].evidence['environment_poster'])
 
@@ -874,14 +874,14 @@ class PosterFusionTests(unittest.TestCase):
             self.assertNotIn('culling', result['right'].evidence['environment_poster'])
             # Both single-stage proposals fit a one-observation budget. Their union does not.
             limited = replace(left, parameters=left.parameters.with_overrides(
-                {'shared.poster.culling.maximum_fraction': .9/len(pixels)}))
+                {'poster.culling.maximum_fraction': .9/len(pixels)}))
             with self.assertRaisesRegex(poster.PosterGeometryError, '累计剔除') as rejected:
                 poster.refine_shared_poster_pose([limited, right])
             self.assertEqual(rejected.exception.metrics['culling']['reason'], 'count_budget')
 
     def test_shared_fusion_with_fixed_rear_extrinsics(self):
         data = list(poster_fusion_fixture()[:10])
-        data[6] = data[6].with_overrides({'shared.poster.rear_rotation_refinement.enabled': False})
+        data[6] = data[6].with_overrides({'poster.rear_rotation_refinement.enabled': False})
         context = make_poster_inputs('left', *data)
         results = poster.refine_shared_poster_pose([context, replace(context, arm='right')])
         for result in results.values():
@@ -903,7 +903,7 @@ class PosterFusionTests(unittest.TestCase):
         baseline, times, imu, observations, extrinsics, trajectory, parameters, detections, board, measured, truth = data[:11]
         common = dict(times=times, imu=imu, observations=observations, T_cam_imu=extrinsics,
                       trajectory_parameters=trajectory,
-                      parameters=parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+                      parameters=parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
                       board=board, measured=measured, detections=detections)
         seeded = []
         for name, method in poster.FUSION_METHODS.items():
@@ -911,7 +911,7 @@ class PosterFusionTests(unittest.TestCase):
                 seeded.append(name)
                 return seed(inputs)
             configured = dict(common, parameters=common['parameters'].with_overrides({
-                'backends.scene_map.poster.tag_fusion_method': name}))
+                'scene_map.poster.tag_fusion_method': name}))
             with patch.dict(poster.FUSION_METHODS, {name: record}):
                 result = poster.refine_shared_poster_pose([
                     make_poster_inputs(**configured, arm='left', baseline=baseline),
@@ -933,7 +933,7 @@ class PosterFusionTests(unittest.TestCase):
             in_calibrated_crop=np.empty(0, dtype=bool), usable=np.empty(0, dtype=bool))
         common = dict(times=times, imu=imu, observations=observations, T_cam_imu=extrinsics,
                       trajectory_parameters=trajectory,
-                      parameters=parameters.with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+                      parameters=parameters.with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
                       board=board, measured=measured)
         right_baseline = replace(baseline, T_reference_imu=baseline.T_reference_imu.copy())
         result = poster.refine_shared_poster_pose([
@@ -982,9 +982,9 @@ class PosterWorkflowTests(unittest.TestCase):
                 SceneOverrides.load(expert)
             self.assertTrue(scene_inputs.read_scene(path).scene_map_poster_constraint_enabled)
             for override in (
-                dict(shared=dict(poster=dict(detection=dict(minimum_pose_observation_times=2)))),
-                dict(shared=dict(poster=dict(corners=dict(sigma_px=0.)))),
-                dict(backends=dict(scene_map=dict(poster=dict(tag_fusion_enabled=True)))),
+                dict(poster=dict(detection=dict(minimum_pose_observation_times=2))),
+                dict(poster=dict(corners=dict(sigma_px=0.))),
+                dict(scene_map=dict(poster=dict(tag_fusion_enabled=True))),
             ):
                 with self.subTest(override=override), self.assertRaises(ValueError):
                     load_reconstruction(overrides=override)
@@ -1067,7 +1067,7 @@ class PosterWorkflowTests(unittest.TestCase):
 def independent_poster_fixture(tag_ids=(12, 48, 88)):
     from test_scene import scene_motion as motion
     times,truth,imu = motion()
-    parameters = load_reconstruction(None).with_overrides({'shared.solver.node_stride': 3})
+    parameters = load_reconstruction(None).with_overrides({'solver.node_stride': 3})
     camera = dict(camera_type='kb4',resolution=[1920,1920],fx=520.,fy=525.,cx=960.,cy=960.,k=[.01,-.001,.0001,-.00001],
                   q_xyzw=[0.,0.,0.,1.],p=[0.,0.,0.],cam_time_offset_ns=17000000)
     T_imu_rear = pose((.12,-.08,.05),(.04,-.03,.02))
@@ -1171,20 +1171,20 @@ class IndependentPosterTests(unittest.TestCase):
             path = Path(folder)
             output = write_solution(result, path)
             artifacts = FusionArtifacts(path/'traj_tum.txt', path/'fuse_info.json', output)
-            quality = assess_try(artifacts, parameters.segment_engine.retry, parameters.shared.poster,
+            quality = assess_try(artifacts, parameters.segment_engine.retry, parameters.poster,
                                  tag_fusion_enabled=True)
             self.assertEqual(quality['coverage_basis'], 'visual_and_poster')
             self.assertTrue(quality['usable'])
             self.assertFalse(quality['suspicious'])
             retry = replace(parameters.segment_engine.retry, use_poster_position_support=False)
-            self.assertFalse(assess_try(artifacts, retry, parameters.shared.poster, tag_fusion_enabled=True)['usable'])
+            self.assertFalse(assess_try(artifacts, retry, parameters.poster, tag_fusion_enabled=True)['usable'])
 
     def test_clock_shift_requires_independent_rear_confirmation_and_imu_coverage(self):
         from umi.core.frame import FPS_SRC
         from umi.reconstruction.estimation.fusion.clock_check import correct_recording_clock
 
         inputs, params = independent_poster_fixture(tag_ids=(12, 18, 40, 48, 74, 88))
-        env = params.shared.poster
+        env = params.poster
         for sign in (-1, 1):
             imu = inputs.imu_video_clock.copy()
             imu[:, 0] += sign / FPS_SRC
@@ -1219,7 +1219,7 @@ class IndependentPosterTests(unittest.TestCase):
             imu = inputs.imu_video_clock.copy()
             imu[:, 0] += shifts / FPS_SRC
             shifted = replace(inputs, imu_video_clock=imu)
-            kept, report = correct_recording_clock(shifted, params.shared.poster)
+            kept, report = correct_recording_clock(shifted, params.poster)
             self.assertIs(kept, shifted)
             self.assertEqual(report['decision']['reason'], reason)
 
@@ -1253,11 +1253,11 @@ class IndependentPosterTests(unittest.TestCase):
     def test_fixed_rear_rotation_and_correction_limit_use_the_shared_factors(self):
         from umi.core.geometry import imu_from_camera
         inputs, parameters = independent_poster_fixture()
-        fixed = parameters.with_overrides({'shared.poster.rear_rotation_refinement.enabled': False})
+        fixed = parameters.with_overrides({'poster.rear_rotation_refinement.enabled': False})
         evidence = self.solve(inputs, fixed).evidence['environment_poster']
         np.testing.assert_array_equal(evidence['T_rear_camera_imu_optimized'], np.linalg.inv(imu_from_camera(inputs.poster.measured)))
         self.assertEqual(evidence['rear_rotation_correction_deg'], 0.)
-        limited = parameters.with_overrides({'shared.poster.rear_rotation_refinement.maximum_correction_deg': 1e-8})
+        limited = parameters.with_overrides({'poster.rear_rotation_refinement.maximum_correction_deg': 1e-8})
         with self.assertRaisesRegex(poster_pose.PosterGeometryError, '旋转修正超限'):
             self.solve(inputs, limited)
 
@@ -1317,7 +1317,7 @@ class IndependentPosterTests(unittest.TestCase):
         inputs = replace(inputs, poster=replace(inputs.poster, observations=replace(tags, corners_half_px=corners)))
         original = fusion_poster.isolated_cull
         for maximum, should_pass in [(0.15, True), (0.9/len(corners), False)]:
-            current = parameters.with_overrides({'shared.poster.culling.maximum_fraction': maximum})
+            current = parameters.with_overrides({'poster.culling.maximum_fraction': maximum})
             initial = True
             def first_sighting_at_initialization(mask, *args, **kwargs):
                 nonlocal initial
@@ -1415,7 +1415,7 @@ class IndependentPosterPipelineTests(unittest.TestCase):
             write_camera(front,inputs.camera)
             write_camera(rear,inputs.poster.measured,rear=True)
             with patch.object(poster_detection,'detect',return_value=inputs.poster.observations):
-                manifest = calibration_assets.prepare_poster(video,root/'poster',tag_board.DEFAULT_LAYOUT,rear,parameters.shared.poster)
+                manifest = calibration_assets.prepare_poster(video,root/'poster',tag_board.DEFAULT_LAYOUT,rear,parameters.poster)
             loaded = calibration_assets.load_poster(manifest)
             self.assertEqual(loaded.measured['cam_time_offset_ns'],30000000)
             frames,imu,times = root/'frames.csv',root/'imu.csv',root/'times.csv'
@@ -1454,7 +1454,7 @@ class IndependentPosterPipelineTests(unittest.TestCase):
         helper.episode.scene.tag_layout=tag_board.DEFAULT_LAYOUT
         helper.episode.scene.environment_tag_detection=True
         helper.episode.scene.parameters=helper.episode.scene.parameters.with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True})
+            'scene_map.poster.tag_fusion_enabled': True})
         helper.recording=replace(helper.recording,camera=SimpleNamespace(
             files=dict(helper.recording.camera.files,rear=rear),measurements=dict(rear=inputs.poster.measured)))
         def engine(command,**kwargs):
@@ -1539,7 +1539,7 @@ class AutomaticBackendChainTests(unittest.TestCase):
         episode = SimpleNamespace(
             scene=SimpleNamespace(environment_tag_detection=True,
                                   parameters=load_reconstruction().with_overrides({
-                                      'backends.scene_map.poster.tag_fusion_enabled': True}),
+                                      'scene_map.poster.tag_fusion_enabled': True}),
                                   reconstruction_mode='auto'))
         inputs = SimpleNamespace(episode=episode)
         with patch.object(poster_vio, 'prepare_task_inputs', side_effect=PosterInitializationQualityError('too few tags')):
@@ -1550,7 +1550,7 @@ class AutomaticBackendChainTests(unittest.TestCase):
         issue = ValueError('bad frozen input')
         for mode in ('auto', 'poster_vio'):
             episode = SimpleNamespace(scene=SimpleNamespace(environment_tag_detection=True,
-                parameters=load_reconstruction().with_overrides({'backends.scene_map.poster.tag_fusion_enabled': True}),
+                parameters=load_reconstruction().with_overrides({'scene_map.poster.tag_fusion_enabled': True}),
                 reconstruction_mode=mode))
             with self.subTest(mode=mode), patch.object(poster_vio, 'prepare_task_inputs', side_effect=issue):
                 with self.assertRaises(ValueError) as caught:
@@ -1690,7 +1690,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         h = self.helper
         self.assertEqual(self.run_poster()['status'], 'ok')
         expert = h.root / 'vio-only.yaml'
-        write_yaml(expert, {'backends': {'poster_vio': {'culling': {'precull_iterations': 4}}}})
+        write_yaml(expert, {'poster_vio': {'culling': {'precull_iterations': 4}}})
         with patch.object(independent_reconstruction, 'reconstruct_with_poster',
                           side_effect=AssertionError('inactive VIO edit must reuse')):
             effective = SceneOverrides.load(expert)
@@ -1744,14 +1744,14 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         load.assert_not_called()
 
         expert_path = h.root / 'independent-only.yaml'
-        write_yaml(expert_path, dict(segment_engine=dict(reporting=dict(warnings=dict(minimum_mapping_fraction=.8)))))
+        write_yaml(expert_path, dict(poster_independent=dict(maximum_position_support_gap_s=3.0)))
         with patch.object(poster_vio, 'execute_task', side_effect=AssertionError('inactive settings must reuse')):
             self.assertEqual(workflow.run_episode(h.episode_path, overrides=SceneOverrides.load(expert_path))['status'],
                              'skipped')
         for override in (dict(imu=dict(noise=dict(acc_noise=.003))),
                          dict(visual=dict(map_pose=dict(rear_position_sigma_m=.025)))):
             with self.subTest(override=override):
-                write_yaml(expert_path, dict(shared=override))
+                write_yaml(expert_path, override)
                 with patch.object(poster_vio, 'execute_task', side_effect=RuntimeError('must recompute')), \
                         self.assertRaisesRegex(RuntimeError, 'must recompute'):
                     workflow.run_episode(h.episode_path, overrides=SceneOverrides.load(expert_path))
@@ -1927,8 +1927,8 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         h = self.helper
         episode = episode_inputs.read_episode(h.episode_path)
         parameters = episode.scene.parameters.with_overrides({
-            'backends.scene_map.mapping.placement.maximum_rotation_deg': .1,
-            'backends.poster_independent.maximum_gravity_difference_deg': 3.,
+            'scene_map.mapping_placement.maximum_rotation_deg': .1,
+            'poster_independent.maximum_gravity_difference_deg': 3.,
         })
         episode = replace(episode, session=replace(episode.session,
             scene=replace(episode.scene, parameters=parameters)))
@@ -1946,7 +1946,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
             poster_independent.solve_task(backend_inputs.independent_input(
                     TaskInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
             episode = replace(episode, session=replace(episode.session, scene=replace(episode.scene,
-                parameters=parameters.with_overrides({'backends.poster_independent.maximum_gravity_difference_deg': 1.}))))
+                parameters=parameters.with_overrides({'poster_independent.maximum_gravity_difference_deg': 1.}))))
             with self.assertRaisesRegex(ValueError, '重力方向不一致'):
                 poster_independent.solve_task(backend_inputs.independent_input(
                     TaskInputs(episode, prepared, {}, h.root / 'solve', None, None, None)))
@@ -2025,8 +2025,8 @@ class PosterIndependentAdapterTests(unittest.TestCase):
         h.episode.scene.tag_layout = tag_board.DEFAULT_LAYOUT
         h.episode.scene.environment_tag_detection = True
         h.episode.scene.parameters = h.episode.scene.parameters.with_overrides({
-            'backends.scene_map.poster.tag_fusion_enabled': True,
-            'backends.scene_map.poster.tag_fusion_method': 'joint',
+            'scene_map.poster.tag_fusion_enabled': True,
+            'scene_map.poster.tag_fusion_method': 'joint',
         })
         h.episode.recordings['right'].write_bytes(b'fixture')
         rear = h.root / 'rear.json'
@@ -2065,7 +2065,7 @@ class PosterIndependentAdapterTests(unittest.TestCase):
             request = independent_reconstruction.IndependentTaskInput('scene', 'batch', 'poster_independent',
                 ('right',), {'right': h.recording}, episode.recordings, {}, episode.scene.tag_layout,
                 episode.scene.parameters,
-                episode.scene.parameters.backends.poster_independent, h.root, h.root / 'cache', {}, False)
+                episode.scene.parameters.poster_independent, h.root, h.root / 'cache', {}, False)
             return independent_reconstruction.reconstruct_with_poster(request, 'right', h.root / 'poster-independent')
 
     def test_local_world_to_board_rotation_translation_and_gravity(self):

@@ -59,10 +59,9 @@ def lock_measured_rear_rotation(parameters: ReconstructionParameters,
     rear = camera.measurements.get('rear', {})
     if rear.get('intrinsics_source') != 'measured' or camera.factory_rear is not None:
         return parameters
-    shared = parameters.shared
-    poster = shared.poster
+    poster = parameters.poster
     refinement = replace(poster.rear_rotation_refinement, enabled=False)
-    return replace(parameters, shared=replace(shared, poster=replace(poster, rear_rotation_refinement=refinement)))
+    return replace(parameters, poster=replace(poster, rear_rotation_refinement=refinement))
 
 
 def preparation_inputs(video: Path, camera: CalibratedCamera, video_parameters: VideoParameters) -> dict:
@@ -73,7 +72,7 @@ def preparation_inputs(video: Path, camera: CalibratedCamera, video_parameters: 
 
 def prepare_recording(recording_path: Path, camera: CalibratedCamera, parameters: ReconstructionParameters, cache_dir: Path, *, cores: str = '',
                       cache: StageCache | None = None, defer_lens_videos: bool = False, require_slam: bool = True) -> PreparedRecording:
-    video_parameters = parameters.recording.video
+    video_parameters = parameters.video
     identity = preparation_inputs(recording_path, camera, video_parameters) if cache else {}
     roots = ('debug/dataset',) if defer_lens_videos else ('debug/dataset', 'debug/lens_videos')
     preparation_identity = dict(identity, products='timestamps_and_imu') if defer_lens_videos else identity

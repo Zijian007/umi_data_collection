@@ -705,7 +705,7 @@ class SharedDecodingTests(unittest.TestCase):
             board = tag_board.load(tag_board.DEFAULT_LAYOUT)
             result = poster_detection.cached(self.video, cache / 'environment_tags/left',
                 poster_detection.DetectionSettings(border_bits=board.border_bits, ids=board.ids, dictionary=board.dictionary,
-                                       minimum_side_px=episode.scene.parameters.shared.poster.detection.minimum_side_px,
+                                       minimum_side_px=episode.scene.parameters.poster.detection.minimum_side_px,
                                        minimum_decision_margin=0.0), layout=board)
         self.assertTrue(result['cache_reused'])
 
@@ -768,12 +768,12 @@ class TagTrimmingTests(unittest.TestCase):
         recording = SimpleNamespace(camera=SimpleNamespace(measurements=dict(front=front, rear=rear)),
                                     video_times_s=times, imu=imu,
                                     parameters=trajectory)
-        accepted, rejected = trim.reliable_times(observations, board, recording, parameters.shared.poster)
+        accepted, rejected = trim.reliable_times(observations, board, recording, parameters.poster)
         self.assertGreater(len(accepted), 3)
         np.testing.assert_allclose(accepted, observations.video_times_s - .01, atol=1e-9)
         # One tag cannot start/end the work interval, regardless of its pixel quality.
         single = replace(observations, usable=observations.usable & (np.arange(len(observations.tag_ids)) % 3 == 0))
-        accepted, rejected = trim.reliable_times(single, board, recording, parameters.shared.poster)
+        accepted, rejected = trim.reliable_times(single, board, recording, parameters.poster)
         self.assertEqual(len(accepted), 0)
         self.assertEqual(rejected['insufficient_tags'], len(observations.video_times_s))
 
@@ -789,7 +789,7 @@ class TagTrimmingTests(unittest.TestCase):
         pixels = observations.corners_px[rows].reshape(-1, 2)
         solve = pnp.FrameCandidateCache()
         with patch.object(pnp, 'solve_frame_candidates', wraps=pnp.solve_frame_candidates) as solver:
-            max_rms = parameters.shared.poster.acceptance.maximum_reprojection_rms_px
+            max_rms = parameters.poster.acceptance.maximum_reprojection_rms_px
             pnp.solve_frame(points, pixels, camera_model(measured), max_rms, solve_candidates=solve)
             pnp.solve_frame(points.copy(), pixels.copy(), camera_model(measured), 2 * max_rms, solve_candidates=solve)
             solver.assert_called_once()
@@ -805,7 +805,7 @@ class TagTrimmingTests(unittest.TestCase):
         bad[:3, :3] = np.diag([-1., -1., 1.])
         candidates = [(np.eye(4) if i % 2 == 0 else bad, 0.) for i in range(len(observations.video_times_s))]
         with patch.object(trim, 'solve_frame', side_effect=candidates):
-            accepted, rejected = trim.reliable_times(observations, board, recording, parameters.shared.poster)
+            accepted, rejected = trim.reliable_times(observations, board, recording, parameters.poster)
         self.assertGreater(rejected['pnp_branch_jump'], 0)
         with self.assertRaises(ValueError):
             trim.stable_interval(accepted)
@@ -918,7 +918,7 @@ class TagTrimmingTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         original = fixture.prepared_recordings[fixture.recording_paths['right']]
-        step = original.parameters.recording.video.frame_step
+        step = original.parameters.video.frame_step
         recording = replace(original, video_times_s=original.video_times_s[3:9], source_frame_start=3 * step)
         coordinate = dict(scope='local', frame_id='local:test', version=None)
         result = FusedTrajectory(np.tile(np.eye(4), (6, 1, 1)), np.ones(6, bool), np.ones(6, bool),
@@ -974,13 +974,13 @@ class TagTrimmingTests(unittest.TestCase):
             cam.mkdir(parents=True)
             from umi.config.reconstruction import load_reconstruction
             parameters = load_reconstruction().with_overrides({
-                'recording.video.frame_step': 2,
-                'recording.video.codec': 'libx264',
-                'recording.video.crf': 12,
-                'recording.video.preset': 'ultrafast',
-                'recording.video.keep_audio': False,
+                'video.frame_step': 2,
+                'video.codec': 'libx264',
+                'video.crf': 12,
+                'video.preset': 'ultrafast',
+                'video.keep_audio': False,
             })
-            rate = output_frame_rate(parameters.recording.video.frame_step)
+            rate = output_frame_rate(parameters.video.frame_step)
             times = 5. + np.arange(12) / float(rate)
             rows = [f'{round((t + 1) * 1e9)},unused.png' for t in times]
             (cam / 'data.csv').write_text('# timestamp,filename\n' + '\n'.join(rows) + '\n')
@@ -1008,7 +1008,7 @@ class TagTrimmingTests(unittest.TestCase):
                 with patch.object(make_lens_video, 'crop_xywh', return_value=(0, 0, 32, 32)), \
                      patch.object(make_lens_video, 'validate_video_parameters'):
                     make_lens_video.render(str(source), str(paths.dataset / 'mav0'), str(target), 'right',
-                                           video=replace(parameters.recording.video, size_px=32),
+                                           video=replace(parameters.video, size_px=32),
                                            source_frame_start=source_frame_start)
 
             camera = SimpleNamespace(serial='fixture', measurements={'front': {}, 'rear': {}},

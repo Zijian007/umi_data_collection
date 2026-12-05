@@ -366,8 +366,8 @@ def optimize_fused_trajectory(aligned: AlignmentResult, placements: MapPlacement
                               parameters: parameter_models.ReconstructionParameters, *, log=print, poster=None,
                               warm_start=None, confirm_zupt_visually=False) -> TrajectoryOptimizationResult:
     """按时间构建惯性链并联合优化地图和海报约束。"""
-    fusion, zupt_parameters = parameters.fusion, parameters.shared.zupt
-    frame_step = parameters.recording.video.frame_step
+    fusion, zupt_parameters = parameters.fusion, parameters.zupt
+    frame_step = parameters.video.frame_step
     frame_rate = float(output_frame_rate(frame_step))
     frame_count = len(aligned.video_times_s)
     graph = gtsam.NonlinearFactorGraph()
@@ -495,7 +495,7 @@ def _factor_evidence(parameters, visual, nodes):
             frame in visual.segment_for_frame['front'] and frame in covariance_frames for frame in nodes),
         acc_noise=fusion.acc_noise, gyro_noise=fusion.gyro_noise, acc_rw=fusion.acc_bias_rw,
         pos_sigma=fusion.position_sigma_m, lens_pos_sigma=visual.position_sigmas,
-        zupt=parameters.shared.zupt.enabled, lever_sigma=fusion.lever_sigma_m)
+        zupt=parameters.zupt.enabled, lever_sigma=fusion.lever_sigma_m)
 
 
 def _measure_poster(poster, optimization, node_times, warm_start, log):

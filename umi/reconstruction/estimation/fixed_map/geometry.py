@@ -61,7 +61,7 @@ def _observability_matrix(obs, T_cam_imu, imu, gyro_bias, parameters: Reconstruc
     """三节点消去速度，仅检查可靠段能否区分尺度、重力和零偏。"""
     if len(obs.imu_times_s) < 3:
         return np.empty((0, 7))
-    alignment = parameters.backends.scene_map.mapping.alignment
+    alignment = parameters.scene_map.mapping_alignment
     runs = np.r_[0, np.cumsum(np.diff(obs.imu_times_s) > alignment.maximum_gap_s)]
     selected = [0]
     for i in range(1, len(obs.imu_times_s)):
@@ -96,7 +96,7 @@ class MapAlignmentError(ValueError):
 def alignment_parameters(fusion_parameters: parameter_models.FusionParameters,
                          parameters: ReconstructionParameters, *, gravity: float | None = None) -> parameter_models.FusionParameters:
     """Share the alignment algorithm; the scene owns its map acceptance thresholds."""
-    alignment = parameters.backends.scene_map.mapping.alignment
+    alignment = parameters.scene_map.mapping_alignment
     return replace(fusion_parameters,
         gravity_m_s2=fusion_parameters.gravity_m_s2 if gravity is None else gravity,
         maximum_relative_scale_std=alignment.maximum_scale_relative_std,
@@ -113,7 +113,7 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
     obs 和 imu 已处于同一本机 IMU 时钟；这里不再施加相机时间偏移。
     分段只隔离节点速度，不能给同一个地图分配多个尺度或刚体放置。
     """
-    alignment = parameters.backends.scene_map.mapping.alignment
+    alignment = parameters.scene_map.mapping_alignment
     if obs.reference_frame != 'visual_map':
         raise ValueError('米制尺度对齐需要原始视觉地图观测')
     if len(obs.imu_times_s) < alignment.minimum_nodes:
@@ -200,16 +200,16 @@ def metric_alignment(obs: VisualObservations, T_cam_imu: np.ndarray, imu: np.nda
 
 def place_front(front: VisualObservations, rear: VisualObservations, T_rear_front: np.ndarray, parameters: ReconstructionParameters) -> tuple[np.ndarray, dict]:
     """求固定 G：G T_front(t) = T_scene_rear(t) T_rear_front。"""
-    mapping = parameters.backends.scene_map.mapping
-    placement = mapping.placement
-    huber = parameters.shared.visual.map_pose.huber
+    placement = parameters.scene_map.mapping_placement
+    alignment = parameters.scene_map.mapping_alignment
+    huber = parameters.visual.map_pose.huber
     if front.reference_frame != 'metric_map' or rear.reference_frame != 'scene':
         raise ValueError('工作镜头地图放置需要米制工作镜头地图和固定场景中的环境镜头观测')
     if len(front.imu_times_s) < placement.minimum_pose_pairs or len(rear.imu_times_s) < placement.minimum_pose_pairs:
         raise ValueError('工作镜头与环境镜头共同定位不足，无法统一场景坐标')
     j = np.clip(np.searchsorted(rear.imu_times_s, front.imu_times_s), 1, len(rear.imu_times_s)-1)
     keep = ((front.imu_times_s >= rear.imu_times_s[0]) & (front.imu_times_s <= rear.imu_times_s[-1])
-            & (rear.imu_times_s[j]-rear.imu_times_s[j-1] <= mapping.alignment.maximum_gap_s))
+            & (rear.imu_times_s[j]-rear.imu_times_s[j-1] <= alignment.maximum_gap_s))
     if keep.sum() < placement.minimum_pose_pairs:
         raise ValueError('工作镜头与环境镜头没有足够的同时有效定位')
     t = front.imu_times_s[keep]

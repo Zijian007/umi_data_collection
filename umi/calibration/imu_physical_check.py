@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from umi.config import loader as config
+from umi.core.frame import GRAVITY_M_S2
 from umi.infra.provenance import file_hash
 
 TOOL = "imu_calib_physical_check"
@@ -330,8 +331,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     default_fields = dict(window_s='window_s', gyro_max_dps='maximum_gyro_deg_s',
                           acc_std_max='maximum_acc_norm_std_m_s2', min_window_samples='minimum_samples',
-                          gravity='gravity_m_s2', distinct_dir_cos='distinct_direction_cosine',
+                          distinct_dir_cos='distinct_direction_cosine',
                           min_window_span_fraction='minimum_window_span_fraction')
+    if a.gravity is None:
+        a.gravity = GRAVITY_M_S2
     if any(getattr(a, name) is None for name in default_fields):
         defaults = config.load('calibration').values.gravity
         for name, field in default_fields.items():

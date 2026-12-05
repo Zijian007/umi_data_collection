@@ -22,6 +22,7 @@ from umi.config.parameter_models import (
     ReconstructionParameters,
     ZuptParameters,
 )
+from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import resample_pose_series, validate_transform
 from umi.infra.execution import daemon_map
 from umi.perception.poster import detection
@@ -140,7 +141,7 @@ def detect_scene_base_tags(
 
     available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
     workers = max(1, min(12, available // max(1, 2 * len(arms))))
-    det_cfg = parameters.shared.poster.detection
+    det_cfg = parameters.poster.detection
     bt_settings = detection.DetectionSettings(
         border_bits=1,
         frame_step=frame_step,
@@ -148,7 +149,6 @@ def detect_scene_base_tags(
         ids=tuple(sorted(owners_by_tag_id)),
         lens='front',
         minimum_side_px=det_cfg.minimum_side_px,
-        max_radius_half_px=det_cfg.max_radius_half_px,
         minimum_decision_margin=det_cfg.minimum_decision_margin,
         thin_border_fallback=True,
     )
@@ -352,8 +352,8 @@ def _fit_scene_mounts(
             )
             continue
 
-        poster_cfg = item.parameters.shared.poster
-        bt_cfg = item.parameters.backends.poster_vio.base_tag
+        poster_cfg = item.parameters.poster
+        bt_cfg = item.parameters.base_tag
         size_m = float(spec['size_m'])
         fit_options = dict(
             poster_parameters=poster_cfg,
@@ -442,7 +442,7 @@ def _solve_joint_scene_graph(
         )
         graph.push_back(arm_graph)
         values.insert(arm_values)
-        max_gap_s = item.parameters.backends.scene_map.mapping.alignment.maximum_gap_s
+        max_gap_s = item.parameters.scene_map.mapping_alignment.maximum_gap_s
         remapped = _remap_visual_observations(
             ctx.observations, np.round(ctx.times, 9), item.output_indices, max_gap_s
         )
@@ -490,8 +490,8 @@ def _propose_single_round_cull(
     removed_by_arm: dict[str, list[dict]] = {}
     any_removed = False
     for item in adapters:
-        poster_cfg = item.parameters.shared.poster
-        bt_cfg = item.parameters.backends.poster_vio.base_tag
+        poster_cfg = item.parameters.poster
+        bt_cfg = item.parameters.base_tag
         limit = cull_threshold(poster_cfg)
         obs = item.observation
         n = len(obs.base_tag_times_s)
@@ -554,9 +554,9 @@ def fuse_bimanual_with_base_tags(
 
     owners_by_tag_id = {int(spec['id']): arm for arm, spec in base_tag_specs.items()}
     tag_sizes_m = {arm: float(spec['size_m']) for arm, spec in base_tag_specs.items()}
-    det_cfg = parameters.shared.poster.detection
-    bt_cfg = parameters.backends.poster_vio.base_tag
-    kf_dt_s = parameters.backends.poster_vio.keyframes.maximum_dt_s
+    det_cfg = parameters.poster.detection
+    bt_cfg = parameters.base_tag
+    kf_dt_s = parameters.poster_vio.keyframes.maximum_dt_s
     clock_offsets = {
         arm: float(offsets_s.get(arm, 0.0)) - contexts[arm].front_offset_ns * 1e-9
         for arm in arms
@@ -577,7 +577,7 @@ def fuse_bimanual_with_base_tags(
             minimum_cross_frames=bt_cfg.minimum_cross_frames,
             observer_arm=arm,
             model=front_model,
-            max_radius_px=det_cfg.max_radius_half_px,
+            max_radius_px=MAX_FISHEYE_RADIUS_HALF_PX,
             minimum_side_px=det_cfg.minimum_side_px,
             tag_sizes_m=tag_sizes_m,
             maximum_single_tag_rms_px=bt_cfg.maximum_single_tag_rms_px,
@@ -629,7 +629,7 @@ def fuse_bimanual_with_base_tags(
         }
 
     solved = _solve_joint_scene_graph(
-        request, adapters, parameters.fusion, parameters.shared.zupt
+        request, adapters, parameters.fusion, parameters.zupt
     )
     culled_records: dict[str, list[dict]] = {}
     cull_plan = _propose_single_round_cull(adapters, solved['base_evidence'])
@@ -637,7 +637,7 @@ def fuse_bimanual_with_base_tags(
         culled_adapters, plan_records = cull_plan
         if base_tag.active_owners(request, culled_adapters):
             solved = _solve_joint_scene_graph(
-                request, culled_adapters, parameters.fusion, parameters.shared.zupt
+                request, culled_adapters, parameters.fusion, parameters.zupt
             )
             culled_records = plan_records
 

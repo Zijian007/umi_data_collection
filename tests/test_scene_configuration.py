@@ -195,28 +195,28 @@ class SceneConfigurationTests(unittest.TestCase):
     def test_poster_position_support_thresholds_are_configurable_and_positive(self):
         from umi.config.reconstruction import load_reconstruction
 
-        parameters = load_reconstruction(overrides=dict(shared=dict(poster=dict(acceptance=dict(
-            maximum_position_std_m=.02, maximum_rotation_std_deg=2.)))))
-        self.assertEqual(parameters.shared.poster.acceptance.maximum_position_std_m, .02)
-        self.assertEqual(parameters.shared.poster.acceptance.maximum_rotation_std_deg, 2.)
+        parameters = load_reconstruction(overrides=dict(poster=dict(acceptance=dict(
+            maximum_position_std_m=.02, maximum_rotation_std_deg=2.))))
+        self.assertEqual(parameters.poster.acceptance.maximum_position_std_m, .02)
+        self.assertEqual(parameters.poster.acceptance.maximum_rotation_std_deg, 2.)
         for value in (0., -1., float('nan')):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                load_reconstruction(overrides=dict(shared=dict(poster=dict(acceptance=dict(
-                    maximum_position_std_m=value)))))
+                load_reconstruction(overrides=dict(poster=dict(acceptance=dict(
+                    maximum_position_std_m=value))))
 
     def test_poster_culling_and_rear_refinement_share_validated_configuration(self):
         from umi.config.reconstruction import load_reconstruction
 
-        parameters = load_reconstruction(overrides=dict(shared=dict(poster=dict(
+        parameters = load_reconstruction(overrides=dict(poster=dict(
             culling=dict(maximum_fraction=.1, minimum_retained_time_fraction=.9),
-            rear_rotation_refinement=dict(enabled=False, prior_sigma_rad=.05, maximum_correction_deg=2.)))))
-        self.assertEqual(parameters.shared.poster.culling.maximum_fraction, .1)
-        self.assertEqual(parameters.shared.poster.culling.minimum_retained_time_fraction, .9)
-        self.assertFalse(parameters.shared.poster.rear_rotation_refinement.enabled)
-        self.assertEqual(parameters.shared.poster.rear_rotation_refinement.prior_sigma_rad, .05)
-        self.assertEqual(parameters.shared.poster.rear_rotation_refinement.maximum_correction_deg, 2.)
+            rear_rotation_refinement=dict(enabled=False, prior_sigma_rad=.05, maximum_correction_deg=2.))))
+        self.assertEqual(parameters.poster.culling.maximum_fraction, .1)
+        self.assertEqual(parameters.poster.culling.minimum_retained_time_fraction, .9)
+        self.assertFalse(parameters.poster.rear_rotation_refinement.enabled)
+        self.assertEqual(parameters.poster.rear_rotation_refinement.prior_sigma_rad, .05)
+        self.assertEqual(parameters.poster.rear_rotation_refinement.maximum_correction_deg, 2.)
         self.assertEqual(load_reconstruction(
-            overrides=dict(shared=dict(poster=dict(culling=dict(maximum_fraction=0.))))).shared.poster.culling.maximum_fraction, 0.)
+            overrides=dict(poster=dict(culling=dict(maximum_fraction=0.)))).poster.culling.maximum_fraction, 0.)
         invalid = [
             dict(culling=dict(maximum_fraction=1.)),
             dict(culling=dict(maximum_fraction=-.1)),
@@ -229,36 +229,36 @@ class SceneConfigurationTests(unittest.TestCase):
         ]
         for public_values in invalid:
             with self.subTest(values=public_values), self.assertRaises(ValueError):
-                load_reconstruction(overrides=dict(shared=dict(poster=public_values)))
+                load_reconstruction(overrides=dict(poster=public_values))
 
     def test_removed_gripper_width_policy_is_rejected(self):
         from umi.config.reconstruction import load_reconstruction
 
         with self.assertRaises(ValueError):
-            load_reconstruction(overrides=dict(measurements=dict(gripper_width=dict(maximum_interpolation_gap_s=.2))))
+            load_reconstruction(overrides=dict(gripper_width=dict(maximum_interpolation_gap_s=.2)))
 
     def test_poster_backend_quality_parameters_are_independent_and_round_trip(self):
         from umi.config import reconstruction
 
-        parameters = reconstruction.load_reconstruction(overrides=dict(backends=dict(scene_map=dict(
-            mapping=dict(placement=dict(maximum_rotation_deg=1.)), localization=dict(maximum_visual_gap_s=.1)))))
-        self.assertEqual(parameters.backends.poster_independent.maximum_gravity_difference_deg, 5.)
-        self.assertEqual(parameters.backends.poster_independent.maximum_position_support_gap_s, 2.)
-        configured = reconstruction.load_reconstruction(overrides=dict(backends=dict(poster_independent=dict(
-            maximum_gravity_difference_deg=2., maximum_position_support_gap_s=.5))))
-        self.assertEqual(configured.backends.poster_independent.maximum_gravity_difference_deg, 2.)
-        self.assertEqual(configured.backends.poster_vio.maximum_position_support_gap_s, 2.)
-        self.assertEqual(configured.backends.scene_map.localization.maximum_visual_gap_s, 2.)
+        parameters = reconstruction.load_reconstruction(overrides=dict(scene_map=dict(
+            mapping_placement=dict(maximum_rotation_deg=1.), localization=dict(maximum_visual_gap_s=.1))))
+        self.assertEqual(parameters.poster_independent.maximum_gravity_difference_deg, 5.)
+        self.assertEqual(parameters.poster_independent.maximum_position_support_gap_s, 2.)
+        configured = reconstruction.load_reconstruction(overrides=dict(poster_independent=dict(
+            maximum_gravity_difference_deg=2., maximum_position_support_gap_s=.5)))
+        self.assertEqual(configured.poster_independent.maximum_gravity_difference_deg, 2.)
+        self.assertEqual(configured.poster_vio.maximum_position_support_gap_s, 2.)
+        self.assertEqual(configured.scene_map.localization.maximum_visual_gap_s, 2.)
         tree = configured.public_dict()
-        self.assertEqual(tree['backends']['poster_independent'], dict(
+        self.assertEqual(tree['poster_independent'], dict(
             maximum_gravity_difference_deg=2., maximum_position_support_gap_s=.5))
-        decoded = reconstruction.validate_overlay(tree, label='snapshot')['backends']['poster_independent']
+        decoded = reconstruction.validate_overlay(tree, label='snapshot')['poster_independent']
         self.assertEqual(decoded['maximum_gravity_difference_deg'], 2.)
         self.assertEqual(decoded['maximum_position_support_gap_s'], .5)
         for value in (0., -1., float('nan'), True, 181.):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                reconstruction.load_reconstruction(overrides=dict(backends=dict(poster_independent=dict(
-                    maximum_gravity_difference_deg=value))))
+                reconstruction.load_reconstruction(overrides=dict(poster_independent=dict(
+                    maximum_gravity_difference_deg=value)))
 
     def test_collection_yaml_is_single_user_scene_and_task_declaration(self):
         batch = self.root / '20261113'
@@ -340,7 +340,7 @@ class SceneConfigurationTests(unittest.TestCase):
         from umi.config.collection_schema import apply_task_backend
         scene = apply_task_backend(scene_inputs.read_scene(collection))
         self.assertTrue(scene.environment_tag_detection)
-        self.assertEqual(scene.parameters.backends.scene_map.poster.tag_fusion_method, 'joint')
+        self.assertEqual(scene.parameters.scene_map.poster.tag_fusion_method, 'joint')
         self.assertEqual(scene.environment_tag_policy,
                          dict(enabled=True,
                               mapping=dict(enabled=True, scale=dict(enabled=False)),
@@ -708,7 +708,7 @@ class TaskConfigurationTests(unittest.TestCase):
         episode = read_episode(self.helper.episode_path, verify=False)
         self.assertEqual(episode.map_selection, self.preview()['effective']['map_selection'])
         self.assertEqual(episode.map_selection['status'], 'pending')
-        self.assertTrue(episode.scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertTrue(episode.scene.parameters.scene_map.poster.tag_fusion_enabled)
 
     def test_poster_backends_derive_capabilities_and_ignore_map_plan(self):
         write_yaml(self.plan, dict(schema_version='invalid'))
@@ -718,7 +718,7 @@ class TaskConfigurationTests(unittest.TestCase):
                 episode = read_episode(self.helper.episode_path, verify=False)
                 report = self.preview()
                 self.assertTrue(episode.scene.environment_tag_detection)
-                self.assertTrue(episode.scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+                self.assertTrue(episode.scene.parameters.scene_map.poster.tag_fusion_enabled)
                 self.assertEqual(report['effective']['environment_tag_policy'], episode.scene.environment_tag_policy)
                 self.assertIsNone(episode.map_selection)
                 self.assertIsNone(report['selection']['map_version'])
@@ -738,12 +738,12 @@ class TaskConfigurationTests(unittest.TestCase):
 
     def test_map_uses_declared_layout_by_default_and_respects_explicit_opt_out(self):
         self.configure(poster=True, task=dict(backend=dict(mode='poster_vio')))
-        self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
         document = self.configure(poster=True)
-        self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
         document['backend']['scene_map'] = dict(poster_constraint='off')
         write_yaml(self.collection, document)
-        self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
 
     def test_audio_algorithm_and_base_tag_use_global_defaults_and_explicit_overrides(self):
         user_values = defaults_document()
@@ -838,20 +838,20 @@ class TaskConfigurationTests(unittest.TestCase):
         self.assertFalse(task['edge_trim']['scene_map_applies'])
         self.assertTrue(task['edge_trim']['enabled'])
         self.assertEqual(task['edge_trim']['minimum_missing_duration_s'], 1.8)
-        self.assertTrue(episode.scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+        self.assertTrue(episode.scene.parameters.scene_map.poster.tag_fusion_enabled)
         self.assertFalse(episode.scene.poster_vio_base_tag_enabled)
-        self.assertEqual(episode.scene.parameters.backends.poster_vio.maximum_observation_gap_s, 4.5)
-        self.assertEqual(episode.scene.parameters.backends.poster_independent.maximum_position_support_gap_s, 2.5)
-        self.assertEqual(episode.scene.parameters.backends.poster_independent.maximum_gravity_difference_deg, 4.)
+        self.assertEqual(episode.scene.parameters.poster_vio.maximum_observation_gap_s, 4.5)
+        self.assertEqual(episode.scene.parameters.poster_independent.maximum_position_support_gap_s, 2.5)
+        self.assertEqual(episode.scene.parameters.poster_independent.maximum_gravity_difference_deg, 4.)
         self.assertEqual(episode.scene.recording_trim, dict(enabled=True, minimum_missing_duration_s=1.8))
         self.assertTrue(episode.scene.scene_map_edge_trim)
 
         expert_path = self.helper.batch_root / 'expert.yaml'
-        write_yaml(expert_path, dict(backends=dict(poster_vio=dict(maximum_observation_gap_s=7.))))
+        write_yaml(expert_path, dict(poster_vio=dict(maximum_observation_gap_s=7.)))
         expert = SceneOverrides.load(expert_path)
         episode = read_episode(self.helper.episode_path, verify=False, overrides=expert)
-        self.assertEqual(episode.scene.parameters.backends.poster_vio.maximum_observation_gap_s, 7.)
-        self.assertEqual(episode.scene.parameters.backends.poster_independent.maximum_gravity_difference_deg, 4.)
+        self.assertEqual(episode.scene.parameters.poster_vio.maximum_observation_gap_s, 7.)
+        self.assertEqual(episode.scene.parameters.poster_independent.maximum_gravity_difference_deg, 4.)
 
     def test_show_config_reports_the_effective_retry_target_and_its_origin(self):
         document = self.configure(poster=True)
@@ -861,15 +861,15 @@ class TaskConfigurationTests(unittest.TestCase):
         document['tasks']['take_001']['backend'] = task_backend
         write_yaml(self.collection, document)
         expert_path = self.helper.batch_root / 'expert.yaml'
-        write_yaml(expert_path, dict(shared=dict(poster=dict(acceptance=dict(maximum_position_support_gap_s=5.)))))
+        write_yaml(expert_path, dict(poster=dict(acceptance=dict(maximum_position_support_gap_s=5.))))
 
-        project_source = 'common.yaml:shared.poster.acceptance.maximum_position_support_gap_s'
+        project_source = 'common.yaml:poster.acceptance.maximum_position_support_gap_s'
         batch_source = ':backend.poster_independent.maximum_position_support_gap_s'
         task_source = ':tasks.take_001.backend.poster_independent.maximum_position_support_gap_s'
         for use_task, use_batch, expert, expected, source in (
                 (False, False, None, 2., project_source), (False, True, None, 3., batch_source),
                 (True, True, None, 4., task_source),
-                (True, True, SceneOverrides.load(expert_path), 5., 'expert.yaml:shared.poster.acceptance.maximum_position_support_gap_s')):
+                (True, True, SceneOverrides.load(expert_path), 5., 'expert.yaml:poster.acceptance.maximum_position_support_gap_s')):
             with self.subTest(source=source):
                 batch_options = dict(poster_independent=dict(maximum_position_support_gap_s=3.)) if use_batch else {}
                 document['backend'] = dict(mode='poster_independent', **batch_options)
@@ -880,7 +880,7 @@ class TaskConfigurationTests(unittest.TestCase):
                 self.assertEqual((support['retry_target_s'], support['acceptance_maximum_s']), (expected, expected))
                 self.assertTrue(support['source'].endswith(source), support['source'])
                 episode = read_episode(self.helper.episode_path, verify=False, overrides=expert)
-                self.assertEqual(episode.scene.parameters.backends.poster_independent.maximum_position_support_gap_s, expected)
+                self.assertEqual(episode.scene.parameters.poster_independent.maximum_position_support_gap_s, expected)
                 self.assertNotIn('standalone', effective['reconstruction'])
 
     def test_auto_map_constraint_is_independent_of_poster_fallback(self):
@@ -897,7 +897,7 @@ class TaskConfigurationTests(unittest.TestCase):
             raise SceneFusionQualityError('map coverage')
 
         def run_vio(current, selection):
-            self.assertTrue(current.episode.scene.parameters.backends.scene_map.poster.tag_fusion_enabled)
+            self.assertTrue(current.episode.scene.parameters.scene_map.poster.tag_fusion_enabled)
             self.assertTrue(current.episode.scene.environment_tag_detection)
             return result
 
@@ -985,13 +985,13 @@ class EffectiveConfigurationTests(unittest.TestCase):
             ),
         )
         expert_path = self.root / 'expert.yaml'
-        write_yaml(expert_path, dict(backends=dict(poster_vio=dict(
-            culling=dict(maximum_rounds=5)))))
+        write_yaml(expert_path, dict(poster_vio=dict(
+            culling=dict(maximum_rounds=5))))
         composed = SceneOverrides.compose(expert_path, backend='poster_vio')
         self.assertIsNotNone(composed)
         restored = SceneOverrides.from_snapshot(composed.snapshot())
         self.assertEqual(restored.backend, 'poster_vio')
-        self.assertEqual(restored.values['backends']['poster_vio']['culling']['maximum_rounds'], 5)
+        self.assertEqual(restored.values['poster_vio']['culling']['maximum_rounds'], 5)
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -1009,7 +1009,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         report = json.loads(stdout.getvalue())['configuration'][0]
         self.assertEqual(report['effective']['reconstruction_mode'], 'poster_vio')
         self.assertEqual(report['effective']['task_reconstruction_modes']['take_001'], 'poster_vio')
-        self.assertEqual(report['effective']['changed_from_defaults']['backends']['poster_vio']['culling']['maximum_rounds'], 5)
+        self.assertEqual(report['effective']['changed_from_defaults']['poster_vio']['culling']['maximum_rounds'], 5)
         self.assertTrue(effective_report([collection], overrides=composed)[0]['effective']['tag_layout'])
 
     def test_scene_precedence_and_immutable_loaded_overlay(self):
@@ -1019,16 +1019,16 @@ class EffectiveConfigurationTests(unittest.TestCase):
                                     map=dict(layout='shared', reference_arm='left'),
                                     backend=dict(mode='scene_map')))
         override_path = self.root/'override.yaml'
-        write_yaml(override_path, dict(recording=dict(video=dict(frame_step=4, crf=15)),
-                                      measurements=dict(gripper_tags=dict(maximum_missing_frames=20))))
+        write_yaml(override_path, dict(video=dict(frame_step=4, crf=15),
+                                      gripper_tags=dict(maximum_missing_frames=20)))
         overrides = SceneOverrides.load(override_path)
         override_path.write_text('{}')
         scene = scene_inputs.read_scene(scene_path, overrides=overrides)
-        self.assertEqual(scene.parameters.recording.video.frame_step, 4)
-        self.assertEqual(scene.parameters.recording.video.crf, 15)
-        self.assertEqual(scene.parameters.measurements.gripper_tags.maximum_missing_frames, 20)
+        self.assertEqual(scene.parameters.video.frame_step, 4)
+        self.assertEqual(scene.parameters.video.crf, 15)
+        self.assertEqual(scene.parameters.gripper_tags.maximum_missing_frames, 20)
         self.assertEqual(scene.parameter_sources[-1], str(override_path))
-        self.assertNotEqual(scene_inputs.read_scene(scene_path).parameters.recording.video.frame_step, 4)
+        self.assertNotEqual(scene_inputs.read_scene(scene_path).parameters.video.frame_step, 4)
 
     def test_expert_files_reject_scene_policy_and_unsupported_sections(self):
         path = self.root / 'override.yaml'
@@ -1044,23 +1044,23 @@ class EffectiveConfigurationTests(unittest.TestCase):
 
     def test_frozen_expert_uses_recorded_values_without_reopening_the_file(self):
         path = self.root / 'missing.yaml'
-        values = dict(shared=dict(solver=dict(node_stride=3)),
-                      backends=dict(poster_vio=dict(minimum_training_observation_times=9),
-                                    scene_map=dict(mapping=dict(poster_scale=dict(minimum_observation_times=7)),
-                                                   localization=dict(minimum_localized_fraction=.7))))
+        values = dict(solver=dict(node_stride=3),
+                      poster_vio=dict(minimum_training_observation_times=9),
+                      scene_map=dict(mapping_poster_scale=dict(minimum_observation_times=7),
+                                     localization=dict(minimum_localized_fraction=.7)))
         from umi.config.reconstruction import load_reconstruction
 
         frozen = SceneOverrides.from_snapshot(dict(path=str(path), sha256='frozen', values=values))
         parameters = load_reconstruction().with_overrides({
-            'backends.scene_map.poster.tag_mapping_enabled': True,
-            'backends.scene_map.poster.tag_mapping_scale_enabled': True,
+            'scene_map.poster.tag_mapping_enabled': True,
+            'scene_map.poster.tag_mapping_scale_enabled': True,
         })
         effective = apply_overrides(parameters, frozen)
         self.assertEqual(effective.fusion.node_stride, 3)
-        self.assertTrue(effective.backends.scene_map.poster.tag_mapping_scale_enabled)
-        self.assertEqual(effective.backends.scene_map.mapping.poster_scale.minimum_observation_times, 7)
-        self.assertEqual(effective.backends.poster_vio.minimum_training_observation_times, 9)
-        self.assertEqual(effective.backends.scene_map.localization.minimum_localized_fraction, .7)
+        self.assertTrue(effective.scene_map.poster.tag_mapping_scale_enabled)
+        self.assertEqual(effective.scene_map.mapping_poster_scale.minimum_observation_times, 7)
+        self.assertEqual(effective.poster_vio.minimum_training_observation_times, 9)
+        self.assertEqual(effective.scene_map.localization.minimum_localized_fraction, .7)
 
     def test_scene_overlay_rejects_asset_fields_and_unknown_parameters(self):
         override_path = self.root/'override.yaml'
@@ -1078,11 +1078,11 @@ class EffectiveConfigurationTests(unittest.TestCase):
         write_yaml(collection, dict(kit='kit_001', arms=['left']))
         expert = self.root / 'expert.yaml'
         threshold = dict(maximum_position_support_gap_s=1.5)
-        write_yaml(expert, dict(backends=dict(poster_independent=threshold)))
+        write_yaml(expert, dict(poster_independent=threshold))
         effective = effective_report([collection], overrides=SceneOverrides.load(expert))[0]['effective']
-        self.assertEqual(effective['changed_from_defaults'], dict(backends=dict(poster_independent=threshold)))
-        self.assertEqual(effective['reconstruction']['shared']['poster']['acceptance']['maximum_position_support_gap_s'],
-                         read_yaml(reconstruction_config.COMMON_PATH)['shared']['poster']['acceptance']['maximum_position_support_gap_s'])
+        self.assertEqual(effective['changed_from_defaults'], dict(poster_independent=threshold))
+        self.assertEqual(effective['reconstruction']['poster']['acceptance']['maximum_position_support_gap_s'],
+                         read_yaml(reconstruction_config.COMMON_PATH)['poster']['acceptance']['maximum_position_support_gap_s'])
 
     def test_scene_show_config_never_processes_inputs(self):
         collection = self.root/'batch/collection.yaml'
@@ -1121,8 +1121,8 @@ class EffectiveConfigurationTests(unittest.TestCase):
                                     poster=dict(layout=str(Path(__file__).resolve().parents[1] /
                                         'hardware/environment_poster/environment_poster.json'))))
         expert = self.root/'expert.yaml'
-        write_yaml(expert, dict(shared=dict(solver=dict(node_stride=3)),
-                                backends=dict(scene_map=dict(localization=dict(minimum_localized_fraction=0.6)))))
+        write_yaml(expert, dict(solver=dict(node_stride=3),
+                                scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
         arguments = ['run', str(collection.parent), '--show-config', '--expert-config', str(expert)]
         with patch.object(scene_cli.scene_run, 'run') as run, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(scene_cli.main(arguments), 0)
@@ -1135,15 +1135,15 @@ class EffectiveConfigurationTests(unittest.TestCase):
                          '  音频同步  开启（项目默认） · kiwi\n', '  基座标签  开启（项目默认）\n',
                          '  首尾裁剪  关闭（项目默认）\n',
                          f'  单次覆盖  {expert}\n',
-                         '    shared.solver.node_stride = 3\n',
-                         '    backends.scene_map.localization.minimum_localized_fraction = 0.6\n', '加 --json'):
+                         '    solver.node_stride = 3\n',
+                         '    scene_map.localization.minimum_localized_fraction = 0.6\n', '加 --json'):
             self.assertIn(expected, summary)
         with patch.object(scene_cli.scene_run, 'run'), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(scene_cli.main([*arguments, '--json']), 0)
         effective = json.loads(output.getvalue())['configuration'][0]['effective']
         self.assertEqual(effective['changed_from_defaults'], dict(
-            shared=dict(solver=dict(node_stride=3)),
-            backends=dict(scene_map=dict(localization=dict(minimum_localized_fraction=0.6)))))
+            solver=dict(node_stride=3),
+            scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
         self.assertEqual(set(effective['project_defaults_used']),
                          {'map.layout', 'map.reference_arm', 'sync.mode', 'backend.poster_vio.base_tag',
                           'backend.edge_trim.enabled'})
@@ -1184,14 +1184,14 @@ class EffectiveConfigurationTests(unittest.TestCase):
 
         overlay = self.root/'calibration.yaml'
         write_yaml(overlay, dict(trajectory_validation=dict(config='trajectory.yaml')))
-        write_yaml(self.root/'trajectory.yaml', dict(recording=dict(video=dict(frame_step=3))))
+        write_yaml(self.root/'trajectory.yaml', dict(video=dict(frame_step=3)))
         loaded = config_loader.load('calibration', overlay)
         trajectory = loaded.load_trajectory_validation(tag_size_m=.036).snapshot()['values']
-        self.assertEqual(trajectory['shared']['orb']['initial_tag']['size_m'], .036)
-        self.assertEqual(trajectory['recording']['video']['frame_step'], 3)
-        self.assertFalse(trajectory['backends']['scene_map']['poster']['tag_fusion_enabled'])
+        self.assertEqual(trajectory['orb']['initial_tag']['size_m'], .036)
+        self.assertEqual(trajectory['video']['frame_step'], 3)
+        self.assertFalse(trajectory['scene_map']['poster']['tag_fusion_enabled'])
         self.assertFalse(
-            calibration_cli.inputs.c_validation_parameters().backends.scene_map.poster.tag_mapping_enabled
+            calibration_cli.inputs.c_validation_parameters().scene_map.poster.tag_mapping_enabled
         )
 
     def test_viewer_show_config_does_not_scan_or_listen(self):
@@ -1327,8 +1327,8 @@ class CurrentConfigurationTests(unittest.TestCase):
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         version = batch_inputs.read_batch(self.batch).map_version
         expert = self.f.f.root / 'measurement-expert.yaml'
-        write_yaml(expert, dict(measurements=dict(gripper_tags=dict(
-            maximum_missing_frames=20, minimum_valid_fraction=.6))))
+        write_yaml(expert, dict(gripper_tags=dict(
+            maximum_missing_frames=20, minimum_valid_fraction=.6)))
         with patch.object(mapping, 'build_maps', side_effect=AssertionError('measurement policy rebuilt map')):
             self.assertEqual(processing.run([self.batch], overrides=SceneOverrides.load(expert))[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(self.batch).map_version, version)

@@ -1,27 +1,11 @@
 # 海报角点、自然特征和 IMU 的任务级联合优化。
-# 单次专家覆盖写在 backends.poster_vio 下。
+# 单次专家覆盖写在 poster_vio 下（例如 poster_vio.frontend.front_bridge_margin_s）。
 
 board_tilt_minimum_gap_s: 1.0  # 每只手的海报内部观测间隔都达到此秒数时优化共享倾角，0 关闭。
 minimum_training_observation_times: 8  # 每手最少的独立训练标签时刻数，留出后仍需满足；至少 3。
 maximum_observation_gap_s: 4.5  # 初始化标签时刻之间的最大间隔，单位 s。
 minimum_time_span_s: 1.0  # 每手标签观测的最小时间跨度，单位 s。
 maximum_gravity_difference_deg: 5.0  # 两手惯性初始化重力方向夹角上限，单位 deg。
-base_tag:
-  minimum_cross_frames: 5  # 无离线外参时，拟合所需的双端海报锚定跨手时刻数。
-  cross_reproj_sigma_px: 3.5  # 跨手基座标签角点基础噪声标准差，单位 px（近距景深放大，参照 specialist）。
-  cross_prior_rotation_sigma_rad: 0.5  # 跨手安装种子的旋转先验标准差，单位 rad（宽松先验，避免偏置联合优化）。
-  cross_prior_translation_sigma_m: 0.15  # 跨手安装种子的平移先验标准差，单位 m（宽松先验，避免偏置联合优化）。
-  cross_maximum_rotation_correction_deg: 35.0  # 跨手安装种子的最大旋转修正，单位 deg。
-  cross_maximum_translation_correction_m: 0.08  # 跨手安装种子的最大平移修正，单位 m。
-  anchor_support_max_dt_s: 0.25  # 每端到最近有效训练海报时刻的最大间距，单位 s。
-  cross_maximum_dt_s: 0.0  # 跨手基座标签约束采样最小间隔，单位 s；0 沿用 keyframes.maximum_dt_s。
-  calibrated_prior_rotation_sigma_rad: 0.0175  # 离线标定安装外参旋转先验标准差（约 1.0°），单位 rad。
-  calibrated_prior_translation_sigma_m: 0.002  # 离线标定安装外参平移先验标准差（2 mm），单位 m。
-  calibrated_maximum_rotation_correction_deg: 5.0  # 离线标定外参允许的最大旋转修正，单位 deg；超出提示贴纸松动/错配。
-  calibrated_maximum_translation_correction_m: 0.01  # 离线标定外参允许的最大平移修正（1 cm），单位 m。
-  maximum_single_tag_rms_px: 4.0  # 入图前单标签 IPPE 几何门控的最大 KB4 重投影 RMS，单位 px；0 关闭。
-  cross_maximum_grazing_deg: 80.0  # 跨手观测允许的最大法线掠射角，单位 deg，(0, 90)。
-  cross_gyro_sigma_px_per_rad_s: 1.2  # 跨手观测按双臂角速度之和放大的快门模糊标准差，单位 px/(rad/s)；0 关闭。
 initialization:
   maximum_hypotheses: 32  # 每帧整板/标签子集 PnP 假设的确定性上限；至少 3。
 keyframes:
@@ -47,17 +31,17 @@ frontend:
   minimum_parallax_deg: 0.5  # 自然特征三角化要求的最小视线视差角，单位 deg；0 不限制（参照 specialist）。
   minimum_landmark_depth_m: 0.15  # 自然特征三角化保留的最小深度，单位 m；0 不限制（参照 specialist 过滤近景干扰）。
   maximum_landmark_depth_m: 6.0  # 自然特征三角化保留的最大深度，单位 m；0 不限制（抑制病态远景三维点）。
-  revisit:
-    enabled: true  # true=用 ORB 描述子 + 米制重投影验证后续接轨迹。
-    maximum_bank: 256  # 每镜头暂存可重关联轨迹数上限。
-    maximum_gap_s: 5.0  # 可重关联的最长真实 IMU 时间间隔，单位 s。
-    match_ratio: 0.75  # Hamming 最近/次近距离比上限，(0, 1)。
-    maximum_reprojection_px: 4.0  # 重关联需通过的初值米制重投影门槛，单位 px。
+revisit:
+  enabled: true  # true=用 ORB 描述子 + 米制重投影验证后续接轨迹。
+  maximum_bank: 256  # 每镜头暂存可重关联轨迹数上限。
+  maximum_gap_s: 5.0  # 可重关联的最长真实 IMU 时间间隔，单位 s。
+  match_ratio: 0.75  # Hamming 最近/次近距离比上限，(0, 1)。
+  maximum_reprojection_px: 4.0  # 重关联需通过的初值米制重投影门槛，单位 px。
 culling:
   maximum_rounds: 6  # 常规剔除并重求解的轮数（吸收模糊段边缘衰减波，累计剔除预算不变）；只剩一条自然轨迹时可追加一轮。0 关闭。
   precull_iterations: 3  # 首轮先短求解判断异常；后续沿用已求解状态和阻尼。
   maximum_natural_fraction: 0.15  # 每手每镜头累计剔除自然点比例，[0, 1)。
-  natural_threshold_px: 10.0  # 自然像素异常门槛，单位 px；标签沿用 shared.poster.culling。
+  natural_threshold_px: 10.0  # 自然像素异常门槛，单位 px；标签沿用 poster.culling。
 holdout:
   stride: 5  # 初始化前按独立标签时刻留出内部帧；0 关闭，否则至少为 2。
   natural_stride: 5  # 按冻结图节点索引留出自然点像素；0 关闭，否则至少为 2。

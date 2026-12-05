@@ -29,7 +29,7 @@ from umi.scene.models import Scene
 def definition(scene: Scene) -> dict:
     """只有建图相关配置改变才要求重建；任务融合与录制检查参数可单独调整。"""
     parameter_values = scene.parameters.record()
-    placement_parameters = scene.parameters.backends.scene_map.mapping
+    scene_map = scene.parameters.scene_map
     fusion_parameters = alignment_parameters(scene.parameters.fusion, scene.parameters)
     result = dict(name=scene.name, mode=scene.mode, reference_arm=scene.reference_arm,
         environment_tag_policy=scene.environment_tag_policy,
@@ -37,23 +37,23 @@ def definition(scene: Scene) -> dict:
         devices={serial: dict(binding, gripper=dict(binding.get('gripper', {})))
                  for serial, binding in scene.devices.items()},
         rear_calibrations={serial: artifact_identity.file_hash(path) for serial, path in scene.rear_calibrations.items()},
-        parameters=dict(alignment=asdict(placement_parameters.alignment), placement=asdict(placement_parameters.placement),
-                        huber=scene.parameters.shared.visual.map_pose.huber),
+        parameters=dict(alignment=asdict(scene_map.mapping_alignment), placement=asdict(scene_map.mapping_placement),
+                        huber=scene.parameters.visual.map_pose.huber),
         motion_segmentation={key: getattr(fusion_parameters, key) for key in
             ('step', 'split_rotation_deg', 'refine_chain_pairs', 'minimum_alignment_pairs',
              'minimum_chain_pairs', 'linear_tolerance', 'linear_iterations')},
-        video=asdict(scene.parameters.recording.video), orb=asdict(scene.parameters.shared.orb),
+        video=asdict(scene.parameters.video), orb=asdict(scene.parameters.orb),
         imu_alignment=dict(gravity=fusion_parameters.gravity_m_s2, initial_static_gyro_rad_s=fusion_parameters.initial_static_gyro_rad_s,
                            initial_bias_min_samples=fusion_parameters.initial_bias_min_samples, initial_bias_max_samples=fusion_parameters.initial_bias_max_samples))
-    if scene.parameters.backends.scene_map.poster.tag_mapping_enabled:
+    if scene.parameters.scene_map.poster.tag_mapping_enabled:
         from umi.perception.poster.layout import load
-        poster = asdict(scene.parameters.shared.poster)
+        poster = asdict(scene.parameters.poster)
         poster['detection'] = {'minimum_side_px': poster['detection']['minimum_side_px']}
         poster['acceptance'] = {'maximum_reprojection_rms_px': poster['acceptance']['maximum_reprojection_rms_px']}
         poster.pop('rear_rotation_refinement', None)
         result['environment_poster'] = dict(layout=load(scene.tag_layout).record(), frame_step=2,
             parameters=dict(
-                poster_scale=parameter_values['backends']['scene_map']['mapping']['poster_scale'],
+                poster_scale=parameter_values['scene_map']['mapping_poster_scale'],
                 poster=poster))
     return result
 

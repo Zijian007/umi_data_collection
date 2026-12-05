@@ -145,7 +145,7 @@ def main(argv=None) -> int:
     try:
         defaults = settings.load('export')
         explicit = {
-            key: getattr(args, key)
+            ('image_size_px' if key == 'image_size' else key): getattr(args, key)
             for key in ('fps', 'lerobot_version', 'pose_target', 'image_size')
             if getattr(args, key) is not None
         }
@@ -153,6 +153,7 @@ def main(argv=None) -> int:
             'export',
             environment={settings.SNAPSHOT_ENV: json.dumps({'export': defaults.report()})},
             overrides=explicit,
+            origins={'image_size_px': 'command_line:--image-size'},
         )
         lerobot_version = configured.values['lerobot_version']
         output_root = settings.resolve_export_output_root(configured.values['output_root'])
@@ -180,7 +181,7 @@ def main(argv=None) -> int:
             fps=configured.values['fps'],
             lerobot_version=lerobot_version,
             pose_target=pose_target,
-            image_size=configured.values['image_size'],
+            image_size=configured.values['image_size_px'],
         )
     except KeyboardInterrupt:
         print('umi-export：导出中断', file=sys.stderr)
