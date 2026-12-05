@@ -17,4 +17,4 @@
 - `numpy`、`scipy`（`scipy.spatial.transform.Rotation` / `Slerp`）
 - `pyyaml` 或 `ruamel.yaml`（`umi.config.operational_settings` 读取 `export.yaml`；已内置 PyYAML 回退）
 
-用户参数见[命令行参数](../../docs/命令行参数.md#umi-export)，数据契约测试位于 [`tests/test_export.py`](../../tests/test_export.py)。
+用户参数见[命令行参数](../../docs/命令行参数.md#umi-export)，数据契约测试位于 [`tests/export/test_lerobot_export.py`](../../tests/export/test_lerobot_export.py)。

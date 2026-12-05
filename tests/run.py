@@ -19,54 +19,54 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 TESTS_DIR = Path(__file__).resolve().parent
 
 QUICK_TESTS = (
-    'test_calibration.BagConversionTests',
-    'test_calibration.CalibrationDirectoryTests',
-    'test_calibration.BoardLayoutTests',
-    'test_calibration.CoverageMetricTests',
-    'test_calibration.Kb4Tests',
-    'test_calibration.SolverLogTests',
-    'test_calibration.GravityEvidenceTests',
-    'test_calibration.TimeComparisonTests',
-    'test_calibration.TimeValidityTests',
-    'test_configuration.OperationalSettingsTests',
-    'test_configuration.CollectionDefaultsTests',
-    'test_scene_configuration.SceneConfigurationTests',
-    'test_scene_configuration.KitTests',
-    'test_scene_configuration.TaskConfigurationTests',
-    'test_scene_configuration.EffectiveConfigurationTests',
-    'test_platform.DocumentationContractsTests',
-    'test_platform.SharedBoundaryTests',
-    'test_platform.CodeRevisionTests',
-    'test_platform.FileHashTests',
-    'test_scene.AudioSyncTests',
-    'test_collection.IngestTests',
-    'test_maps.MapEpochTests',
-    'test_maps.RecoveryTests',
-    'test_maps.ReverseRuntimeTests',
-    'test_fusion.FusionQualityTests',
-    'test_fusion.FusionRegressionTests',
-    'test_fusion.SamplingStabilityTests',
-    'test_fusion.SharedAlignmentTests',
-    'test_fusion.CoordinateContractTests',
-    'test_poster.TagBoardTests',
-    'test_poster_vio.PosterVioContractTests',
-    'test_poster_vio.PosterVioFrontendTests',
-    'test_poster_vio.PosterVioInitializationTests',
-    'test_poster_vio.PosterVioRefinementTests',
-    'test_poster_vio.FeatureGeometryTests',
-    'test_poster_vio.SpecialistTaskTests',
-    'test_poster_vio.BaseTagDetectionTests',
-    'test_poster_vio.BaseTagWorkflowTests',
-    'test_poster_vio.CrossCameraBaseTagTests',
-    'test_perception.CameraFrameTests',
-    'test_perception.CameraGeometryTests',
-    'test_local_orb.VideoParametersTests',
+    'tests.calibration.test_workflow.BagConversionTests',
+    'tests.calibration.test_workflow.CalibrationDirectoryTests',
+    'tests.calibration.test_board_and_kb4.BoardLayoutTests',
+    'tests.calibration.test_board_and_kb4.CoverageMetricTests',
+    'tests.calibration.test_board_and_kb4.Kb4Tests',
+    'tests.calibration.test_workflow.SolverLogTests',
+    'tests.calibration.test_workflow.GravityEvidenceTests',
+    'tests.calibration.test_workflow.TimeComparisonTests',
+    'tests.calibration.test_workflow.TimeValidityTests',
+    'tests.config.test_operational_settings.OperationalSettingsTests',
+    'tests.config.test_reconstruction_schema.CollectionDefaultsTests',
+    'tests.config.test_scene_configuration.SceneConfigurationTests',
+    'tests.config.test_scene_configuration.KitTests',
+    'tests.config.test_scene_configuration.TaskConfigurationTests',
+    'tests.config.test_scene_configuration.EffectiveConfigurationTests',
+    'tests.platform.test_architecture_and_docs.DocumentationContractsTests',
+    'tests.platform.test_architecture_and_docs.SharedBoundaryTests',
+    'tests.platform.test_execution_and_provenance.CodeRevisionTests',
+    'tests.platform.test_execution_and_provenance.FileHashTests',
+    'tests.perception.test_audio_sync.AudioSyncTests',
+    'tests.scene.test_collection_ingest.IngestTests',
+    'tests.reconstruction.test_scene_maps.MapEpochTests',
+    'tests.reconstruction.test_scene_maps.RecoveryTests',
+    'tests.reconstruction.test_scene_maps.ReverseRuntimeTests',
+    'tests.reconstruction.test_fusion.FusionQualityTests',
+    'tests.reconstruction.test_fusion.FusionRegressionTests',
+    'tests.reconstruction.test_fusion.SamplingStabilityTests',
+    'tests.reconstruction.test_fusion.SharedAlignmentTests',
+    'tests.store.test_coordinates_and_results.CoordinateContractTests',
+    'tests.reconstruction.test_poster_geometry.TagBoardTests',
+    'tests.reconstruction.test_poster_vio_frontend.PosterVioContractTests',
+    'tests.reconstruction.test_poster_vio_frontend.PosterVioFrontendTests',
+    'tests.reconstruction.test_poster_vio_solver.PosterVioInitializationTests',
+    'tests.reconstruction.test_poster_vio_solver.PosterVioRefinementTests',
+    'tests.reconstruction.test_poster_vio_frontend.FeatureGeometryTests',
+    'tests.reconstruction.test_poster_vio_solver.SpecialistTaskTests',
+    'tests.reconstruction.test_base_tag_fusion.BaseTagDetectionTests',
+    'tests.reconstruction.test_base_tag_fusion.BaseTagWorkflowTests',
+    'tests.reconstruction.test_base_tag_fusion.CrossCameraBaseTagTests',
+    'tests.perception.test_camera_and_video.CameraFrameTests',
+    'tests.perception.test_camera_and_video.CameraGeometryTests',
+    'tests.reconstruction.test_local_orb.VideoParametersTests',
 )
 
 
 def _python_env() -> dict[str, str]:
     env = dict(os.environ)
-    entries = [str(ROOT_DIR), str(TESTS_DIR)]
+    entries = [str(ROOT_DIR)]
     if existing := env.get('PYTHONPATH'):
         entries.append(existing)
     env['PYTHONPATH'] = os.pathsep.join(entries)
@@ -76,7 +76,7 @@ def _python_env() -> dict[str, str]:
 def _discover_test_modules() -> list[str]:
     modules: list[str] = []
     for py in sorted(TESTS_DIR.rglob('test_*.py')):
-        rel = py.relative_to(TESTS_DIR).with_suffix('')
+        rel = py.relative_to(ROOT_DIR).with_suffix('')
         modules.append('.'.join(rel.parts))
     return modules
 
@@ -108,11 +108,34 @@ def _module_bucket(target: str) -> str:
     return target
 
 
+def _resolve_unit_targets(targets: list[str]) -> list[str]:
+    discovered = _discover_test_modules()
+    by_short = {mod.rsplit('.', 1)[-1]: mod for mod in discovered}
+    resolved: list[str] = []
+    for target in targets:
+        if target.endswith('.py'):
+            rel = Path(target)
+            if rel.is_absolute():
+                rel = rel.relative_to(ROOT_DIR)
+            resolved.append('.'.join(rel.with_suffix('').parts))
+        elif '.' not in target and target in by_short:
+            resolved.append(by_short[target])
+        elif not target.startswith('tests.'):
+            head = target.split('.', 1)[0]
+            if head in by_short:
+                resolved.append(by_short[head] + target[len(head):])
+            else:
+                resolved.append(target)
+        else:
+            resolved.append(target)
+    return resolved
+
+
 def _run_unit_tests(targets: list[str], jobs: int) -> int:
     env = _python_env()
     if targets:
         result = subprocess.run(
-            [sys.executable, '-m', 'unittest', '-q', *targets],
+            [sys.executable, '-m', 'unittest', '-q', *_resolve_unit_targets(targets)],
             cwd=ROOT_DIR,
             env=env,
         )
