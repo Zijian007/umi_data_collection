@@ -993,7 +993,6 @@ class AutoExportCliTests(unittest.TestCase):
                     '--fps', '30',
                     '--lerobot-version', 'v2.1',
                     '--pose-target', 'g2_flange',
-                    '--gripper-mode', 'continuous',
                 ],
             )
             self.assertEqual(sub_mock.call_args.kwargs['env']['UMI_EXPORT_PYTHON'], '/opt/lerobot/bin/python')
@@ -1026,7 +1025,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--fps', '30',
                         '--lerobot-version', 'v2.1',
                         '--pose-target', 'g2_flange',
-                        '--gripper-mode', 'continuous',
                     ],
                 )
                 self.assertIsNone(sub_mock.call_args.kwargs['stdout'])
@@ -1041,7 +1039,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--export-fps', '15',
                         '--export-lerobot-version', 'v3.0',
                         '--export-pose-target', 'tcp',
-                        '--export-gripper-mode', 'binary',
                     ]),
                     0,
                 )
@@ -1055,7 +1052,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--fps', '15',
                         '--lerobot-version', 'v3.0',
                         '--pose-target', 'tcp',
-                        '--gripper-mode', 'binary',
                     ],
                 )
 

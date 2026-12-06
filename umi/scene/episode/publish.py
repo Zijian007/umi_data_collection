@@ -25,7 +25,7 @@ from umi.core.geometry import (
 )
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import write_json
-from umi.perception.gripper.distance import TagDistanceResult
+from umi.perception.gripper.distance import TagDistanceResult, normalize_gripper_closure
 from umi.reconstruction.estimation.constraint_quality import position_support
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.store import runs
@@ -385,17 +385,36 @@ def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
             or not np.allclose(tag_distance.samples.times_s, times, rtol=0, atol=1e-8)):
         raise ValueError('标签间距与轨迹时间轴不一致')
     distance_valid = tag_distance.samples.valid if tag_distance is not None else None
+    closure = None
+    if tag_distance is not None:
+        closure = tag_distance.samples.closure
+        if closure is None and 'closed_mm' in tag_distance.report and 'open_mm' in tag_distance.report:
+            closure = np.where(
+                distance_valid,
+                normalize_gripper_closure(
+                    tag_distance.samples.distance_mm,
+                    closed_mm=tag_distance.report['closed_mm'],
+                    open_mm=tag_distance.report['open_mm'],
+                ),
+                np.nan,
+            )
     quaternions = Rotation.from_matrix(tcp_poses[:, :3, :3]).as_quat()
+    extra_headers = []
+    if tag_distance is not None:
+        extra_headers = ['tag_distance_mm', 'tag_distance_valid', 'tag_distance_source']
+        if closure is not None:
+            extra_headers.append('gripper_closure')
     with path.open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
-        writer.writerow(['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw']
-                        + (['tag_distance_mm', 'tag_distance_valid', 'tag_distance_source'] if tag_distance else []))
+        writer.writerow(['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'] + extra_headers)
         for index, timestamp in enumerate(times):
             distance_columns = []
             if tag_distance is not None:
                 valid = bool(distance_valid[index])
                 distance_columns = [f'{tag_distance.samples.distance_mm[index]:.6f}' if valid else '',
                                     int(valid), str(tag_distance.samples.source[index])]
+                if closure is not None:
+                    distance_columns.append(f'{closure[index]:.6f}' if valid else '')
             writer.writerow([index, f'{video_times[index]:.9f}', f'{timestamp:.9f}',
                 *[f'{value:.6f}' for value in tcp_poses[index, :3, 3]],
                 *[f'{value:.9f}' for value in quaternions[index]], *distance_columns])

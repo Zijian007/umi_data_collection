@@ -7,11 +7,10 @@ mask: masks/front_hand_mask.png  # 工作镜头通用遮手图（1920×1920 灰�
 # 指尖开合测距标签（ID 0/1，实测黑色外框边长 mm，不含白边）
 tag_distance:
   tag_sizes_mm:
-    "0": 6.0  # 指尖标签 ID 0 黑框边长（mm）
-    "1": 6.0  # 指尖标签 ID 1 黑框边长（mm）
-  close_threshold_mm: 20.0  # binary 模式导出判定夹爪闭合的毫米阈值（<= 阈值记 1.0，> 阈值记 0.0）
-  closed_mm: 16.0  # continuous 模式全闭时的两标签中心距（mm，映射为 1.0）
-  open_mm: 34.0  # continuous 模式全开时的两标签中心距（mm，映射为 0.0）
+    "0": 13.0  # 指尖标签 ID 0 黑框边长（mm）
+    "1": 13.0  # 指尖标签 ID 1 黑框边长（mm）
+  closed_mm: 35.0  # 全闭时的两标签中心距（mm，归一化为 1.0）
+  open_mm: 96.0  # 全开时的两标签中心距（mm，归一化为 0.0）
 
 # 夹爪基座标签（hands 互看，DICT_4X4_100，1 格黑边，实测黑框边长 mm，不含白边）
 base_tag:

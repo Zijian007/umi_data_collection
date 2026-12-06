@@ -407,7 +407,8 @@ class BaseTagCalibrationTests(unittest.TestCase):
             tags_json = kit_dir / 'tags.json'
             tags_json.write_text(json.dumps({
                 'tag_sizes_mm': {'0': 6.0, '1': 6.0},
-                'close_threshold_mm': 20.0,
+                'closed_mm': 16.0,
+                'open_mm': 34.0,
             }), encoding='utf-8')
             (kit_dir / 'kit.yaml').write_text(
                 'arms:\n'

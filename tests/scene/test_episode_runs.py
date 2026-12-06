@@ -520,7 +520,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.build_scene()
         video = self.recording_paths['right']
         camera = self.cameras[video]
-        sizes = dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.)
+        sizes = dict(tag_sizes_mm={'0': 6., '1': 6.}, closed_mm=35., open_mm=96.)
         path = camera.files['front'].parent / 'tags.json'
         write_json(path, sizes)
         self.cameras[video] = replace(camera, files=dict(camera.files, tag_distance=path),

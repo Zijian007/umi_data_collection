@@ -304,7 +304,7 @@ CAMERA = dict(camera_type='kb4', resolution=[1920, 1920], fx=532., fy=531., cx=9
               k=[.099, -.066, .032, -.0068])
 
 
-SIZES = dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.)
+SIZES = dict(tag_sizes_mm={'0': 6., '1': 6.}, closed_mm=20., open_mm=80.)
 
 
 def estimator(camera=CAMERA, sizes=SIZES, **kwargs):
@@ -398,7 +398,7 @@ class DistanceConfigurationTests(unittest.TestCase):
             camera = camera_assets.select_camera(fixture.root / 'raw.insv', scene)
             frozen = snapshot_cameras({'left': camera}, fixture.root / 'snapshot')['left']
             before = camera.trajectory_identity()
-            write_json(path, dict(tag_sizes_mm={'0': 8., '1': 9.}, close_threshold_mm=20.))
+            write_json(path, dict(tag_sizes_mm={'0': 8., '1': 9.}, closed_mm=20., open_mm=80.))
             changed = camera_assets.select_camera(fixture.root / 'raw.insv', scene)
         self.assertEqual(before, changed.trajectory_identity())
         self.assertEqual(frozen.tag_distance_measurement, SIZES)
@@ -409,39 +409,30 @@ class DistanceConfigurationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             kit_inputs.gripper_paths(dict(tcp='tcp.json', width='left_width.json'))
 
-    def test_both_tag_sizes_and_close_threshold_are_explicit_positive_and_configurable(self):
+    def test_both_tag_sizes_and_range_are_explicit_positive_and_configurable(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'tags.json'
-            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}, close_threshold_mm=20))
+            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}, closed_mm=16, open_mm=43.5))
             parsed = read_tag_sizes(path)
             self.assertEqual(parsed['tag_sizes_mm'], {'0': 6., '1': 8.})
-            self.assertEqual(parsed['close_threshold_mm'], 20.)
-            self.assertNotIn('closed_mm', parsed)
-            self.assertNotIn('open_mm', parsed)
-
-            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}, close_threshold_mm=20, closed_mm=16, open_mm=43.5))
-            parsed_with_range = read_tag_sizes(path)
-            self.assertEqual(parsed_with_range['closed_mm'], 16.)
-            self.assertEqual(parsed_with_range['open_mm'], 43.5)
+            self.assertEqual(parsed['closed_mm'], 16.)
+            self.assertEqual(parsed['open_mm'], 43.5)
 
             for invalid in (
                 {},
                 dict(tag_sizes_mm={'0': 6, '1': 8}),
-                dict(tag_sizes_mm={'0': 6}, close_threshold_mm=20),
-                dict(tag_sizes_mm={'0': True, '1': 6}, close_threshold_mm=20),
-                dict(tag_sizes_mm={'0': 0, '1': 6}, close_threshold_mm=20),
-                dict(tag_sizes_mm={'0': float('nan'), '1': 6}, close_threshold_mm=20),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=0),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=-5),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=True),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=float('nan')),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=20),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, open_mm=43),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=43, open_mm=43),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=45, open_mm=43),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=0, open_mm=43),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=True, open_mm=43),
-                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, anchors=[]),
+                dict(tag_sizes_mm={'0': 6}, closed_mm=16, open_mm=43),
+                dict(tag_sizes_mm={'0': True, '1': 6}, closed_mm=16, open_mm=43),
+                dict(tag_sizes_mm={'0': 0, '1': 6}, closed_mm=16, open_mm=43),
+                dict(tag_sizes_mm={'0': float('nan'), '1': 6}, closed_mm=16, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=20),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=43, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=45, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=0, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=True, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=16, open_mm=43, close_threshold_mm=20),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, closed_mm=16, open_mm=43, anchors=[]),
             ):
                 path.write_text(json.dumps(invalid))
                 with self.assertRaises(ValueError):
@@ -564,7 +555,8 @@ class DistanceWorkflowTests(unittest.TestCase):
             values=np.full(len(times),50.);source=np.full(len(times),'two_tags',dtype='<U32')
             values[2]=np.nan;source[2]='missing'
             return TagDistanceResult(TagDistanceSeries(times+offset,values,source),
-                dict(valid_fraction=float(np.isfinite(values).mean()),tag_sizes_mm=measurement['tag_sizes_mm']))
+                dict(valid_fraction=float(np.isfinite(values).mean()),tag_sizes_mm=measurement['tag_sizes_mm'],
+                     closed_mm=measurement['closed_mm'],open_mm=measurement['open_mm']))
         with patch.object(tag_distance,'measure_tag_distances',side_effect=measure) as process, \
                 patch('umi.perception.video.decode.VideoDecode.run', return_value=[]):
             workflow.run_episode(f.episode_path)
@@ -579,13 +571,15 @@ class DistanceWorkflowTests(unittest.TestCase):
                 reader=csv.DictReader(stream)
                 self.assertEqual(reader.fieldnames, [
                     'row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw',
-                    'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source',
+                    'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source', 'gripper_closure',
                 ])
                 rows=list(reader)
             self.assertEqual(rows[0]['tag_distance_mm'],'50.000000')
+            self.assertEqual(rows[0]['gripper_closure'],'0.500000')
             self.assertNotIn('tag_distance',data['arm_results'][arm])
             self.assertEqual(rows[2]['tag_distance_valid'],'0')
             self.assertEqual(rows[2]['tag_distance_mm'],'')
+            self.assertEqual(rows[2]['gripper_closure'],'')
             _, distances = read_tcp_trajectory(path)
             self.assertIsNone(distances['distance_mm'][2])
 
@@ -969,7 +963,9 @@ class SampledTagTests(unittest.TestCase):
         self.assertEqual(self.quick_calls, [0, 1, 2, 3])
         self.assertEqual(self.recovery_calls, [])
         self.assertEqual(result.report['valid_fraction'], .5)
-        self.assertEqual(result.report['close_threshold_mm'], 20.)
+        self.assertEqual(result.report['closed_mm'], 20.)
+        self.assertEqual(result.report['open_mm'], 80.)
+        self.assertIsNotNone(result.samples.closure)
         self.assertTrue(result.report['acceptance']['passed'])
         np.testing.assert_array_equal(result.samples.valid, [True, False, False, True])
         np.testing.assert_allclose(result.samples.times_s, self.request.video_times_s - .12)
@@ -1204,7 +1200,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
 
         self.assertEqual(load_reconstruction().gripper_tags.minimum_valid_fraction, .5)
         self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 15)
-        self.assertEqual(load_reconstruction().gripper_tags.roi_px, [600, 980, 1350, 1250])
+        self.assertEqual(load_reconstruction().gripper_tags.roi_px, [0, 920, 1920, 1360])
         for value in (0., -1., 1.01, float('nan'), True):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 load_reconstruction(overrides=tag_override({'minimum_valid_fraction': value}))
@@ -1245,7 +1241,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
 
     def test_actual_quick_and_recovery_search_do_not_escape_configured_roi(self):
         for positions, succeeds in [(((0, 700, 1050), (1, 1000, 1050), (0, 100, 100)), True),
-                                     (((0, 700, 1050), (1, 1600, 1050)), False)]:
+                                     (((0, 700, 1050), (1, 1000, 1600)), False)]:
             with self.subTest(positions=positions), tempfile.TemporaryDirectory() as folder:
                 half = bright_markers(positions, shape=(1920, 1920))
                 pixels = np.column_stack((np.zeros_like(half), half))

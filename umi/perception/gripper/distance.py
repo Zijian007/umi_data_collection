@@ -37,7 +37,6 @@ class _RequiredTagMeasurement(TypedDict):
 
 
 class TagMeasurement(_RequiredTagMeasurement, total=False):
-    close_threshold_mm: float
     closed_mm: float
     open_mm: float
 
@@ -80,10 +79,25 @@ class TagDistanceSeries:
     times_s: NDArray[np.float64]
     distance_mm: NDArray[np.float64]
     source: NDArray[np.str_]
+    closure: NDArray[np.float64] | None = None
 
     @property
     def valid(self) -> NDArray[np.bool_]:
         return _valid_distances(self.distance_mm, self.source)
+
+
+def normalize_gripper_closure(
+    distance_mm: NDArray[np.float64],
+    *,
+    closed_mm: float,
+    open_mm: float,
+) -> NDArray[np.float64]:
+    """将指尖标签中心距（mm）线性归一化并截断为闭合度 [0.0, 1.0]（0=全开，1=全闭）。"""
+    closed, opened = float(closed_mm), float(open_mm)
+    if closed >= opened:
+        raise ValueError(f'closed_mm（{closed:g}）必须小于 open_mm（{opened:g}）')
+    values = np.asarray(distance_mm, dtype=float)
+    return np.clip((opened - values) / (opened - closed), 0.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -227,8 +241,19 @@ def _save_distances(cache, inputs, distances, sources):
 def _result(request, detections, inputs, distances, sources, valid, stop_reason, verified, *,
             started, progress, strict):
     acceptance = acceptance_report(valid, request)
+    closure = None
+    if 'closed_mm' in request.measurement and 'open_mm' in request.measurement:
+        closure = np.where(
+            valid,
+            normalize_gripper_closure(
+                distances,
+                closed_mm=request.measurement['closed_mm'],
+                open_mm=request.measurement['open_mm'],
+            ),
+            np.nan,
+        )
     aligned = TagDistanceSeries(np.asarray(request.video_times_s) + request.episode_offset_s,
-                                distances, sources)
+                                distances, sources, closure=closure)
     source_names, source_counts = np.unique(sources, return_counts=True)
     if verified is not None:
         stop_reason = 'accepted' if acceptance['passed'] else verified.stop_reason
@@ -240,8 +265,6 @@ def _result(request, detections, inputs, distances, sources, valid, stop_reason,
         acceptance=acceptance,
         detection=dict(output_frames=len(distances), recovery_attempted=int(detections.attempted.sum()),
                        stop_reason=stop_reason, elapsed_s=time.monotonic() - started))
-    if 'close_threshold_mm' in request.measurement:
-        report['close_threshold_mm'] = float(request.measurement['close_threshold_mm'])
     if 'closed_mm' in request.measurement and 'open_mm' in request.measurement:
         report['closed_mm'] = float(request.measurement['closed_mm'])
         report['open_mm'] = float(request.measurement['open_mm'])

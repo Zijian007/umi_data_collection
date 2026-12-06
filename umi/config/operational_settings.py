@@ -43,23 +43,19 @@ except ModuleNotFoundError:
 
 from umi.infra.paths import CONFIG_ROOT, PROJECT_ROOT
 
-read_yaml_file = _read_yaml
 DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
 DEFAULT_LEROBOT_VERSION = 'v2.1'
 EXPORT_LEROBOT_VERSIONS = (DEFAULT_LEROBOT_VERSION, 'v3.0')
 DEFAULT_EXPORT_POSE_TARGET = 'g2_flange'
 EXPORT_POSE_TARGETS = (DEFAULT_EXPORT_POSE_TARGET, 'tcp')
-DEFAULT_EXPORT_GRIPPER_MODE = 'continuous'
-EXPORT_GRIPPER_MODES = (DEFAULT_EXPORT_GRIPPER_MODE, 'binary')
-DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD = 0.6
-DEFAULT_GRIPPER_ACTION_OPEN_THRESHOLD = 0.4
-DEFAULT_GRIPPER_ACTION_LEAD_S = 0.1
+DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD = 0.15
 RUNTIME_VIDEO_HWACCELS = ('auto', 'cuda', 'cpu')
 # Schema only: numeric defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
     'runtime': {
-        **{k: (int, 1, None) for k in ('decode_threads', 'opencv_threads', 'calibration_opencv_threads', 'calibration_max_workers',
+        **{k: (int, 1, None) for k in ('decode_threads', 'opencv_threads', 'scene_jobs',
+            'calibration_opencv_threads', 'calibration_max_workers',
             'calibration_bag_threads', 'arm_min_cpus', 'slam_timeout_base_s',
             'slam_timeout_per_30_frames_s', 'map_export_timeout_s')},
         'calibration_reserved_cpus': (int, 0, None),
@@ -82,10 +78,7 @@ SCHEMA = {
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'pose_target': (str, None, None),
-        'gripper_mode': (str, None, None),
         'gripper_action_close_threshold': (float, 0.0, 1.0),
-        'gripper_action_open_threshold': (float, 0.0, 1.0),
-        'gripper_action_lead_s': (float, 0.0, 1.0),
         'image_size_px': (int, 2, None),
     },
 }
@@ -121,18 +114,8 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {EXPORT_LEROBOT_VERSIONS}')
         if 'pose_target' in values and values['pose_target'] not in EXPORT_POSE_TARGETS:
             raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {EXPORT_POSE_TARGETS}')
-        if 'gripper_mode' in values and values['gripper_mode'] not in EXPORT_GRIPPER_MODES:
-            raise ValueError(f'export.gripper_mode 无效：{values["gripper_mode"]!r}；可选 {EXPORT_GRIPPER_MODES}')
         if 'gripper_action_close_threshold' in values and not (0.0 < values['gripper_action_close_threshold'] < 1.0):
             raise ValueError('export.gripper_action_close_threshold 必须在 (0, 1) 内')
-        if 'gripper_action_open_threshold' in values and not (0.0 < values['gripper_action_open_threshold'] < 1.0):
-            raise ValueError('export.gripper_action_open_threshold 必须在 (0, 1) 内')
-        if (
-            'gripper_action_open_threshold' in values
-            and 'gripper_action_close_threshold' in values
-            and values['gripper_action_open_threshold'] >= values['gripper_action_close_threshold']
-        ):
-            raise ValueError('export.gripper_action_open_threshold 必须小于 gripper_action_close_threshold')
         if 'repo_id_namespace' in values:
             namespace = values['repo_id_namespace']
             if '/' in namespace or any(ch.isspace() for ch in namespace):
@@ -271,17 +254,18 @@ def calibration_workers(requested=None, cores: str = '') -> int:
     return max(1, min(config['calibration_max_workers'], n - config['calibration_reserved_cpus']))
 
 
-def execution_report(*, cores: str = '', workers=None, jobs: int = 1, calibration: bool = False) -> dict:
+def execution_report(*, cores: str = '', workers=None, jobs: int | None = None, calibration: bool = False) -> dict:
     config = values('runtime')
+    resolved_jobs = config['scene_jobs'] if jobs is None else jobs
     cpus = available_cpus(cores)
     return dict(runtime=current('runtime').report(),
-        resources=dict(available_cpus=cpus, cpu_count=len(cpus), jobs=jobs,
+        resources=dict(available_cpus=cpus, cpu_count=len(cpus), jobs=resolved_jobs,
             calibration_workers=calibration_workers(workers, cores),
             decode_threads=config['decode_threads'],
             video_hwaccel=config['video_hwaccel'],
             opencv_threads=config['calibration_opencv_threads' if calibration else 'opencv_threads'],
             calibration_bag_threads=min(config['calibration_bag_threads'], calibration_workers(workers, cores)),
-            dual_arm_eligible=jobs == 1 and len(cpus) >= 2 * config['arm_min_cpus']))
+            dual_arm_eligible=resolved_jobs == 1 and len(cpus) >= 2 * config['arm_min_cpus']))
 
 
 def dual_arm_mode_label(resources: dict) -> str:
@@ -293,13 +277,13 @@ def dual_arm_mode_label(resources: dict) -> str:
     return 'CPU 不足，单任务内顺序处理左右手'
 
 
-def summary(*, cores: str = '', workers=None, jobs: int = 1, calibration: bool = False) -> str:
+def summary(*, cores: str = '', workers=None, jobs: int | None = None, calibration: bool = False) -> str:
     report = execution_report(cores=cores, workers=workers, jobs=jobs, calibration=calibration)
     resources = report['resources']
     budget = (f'，标定线程预算 {resources["calibration_workers"]}' if calibration else
               f'，{dual_arm_mode_label(resources)}')
     suffix = '' if calibration else '；完整来源见 --show-config'
     return ('配置：operations/runtime.yaml'
-            + f'；可用 CPU {resources["cpu_count"]}，任务并发 {jobs}，'
+            + f'；可用 CPU {resources["cpu_count"]}，任务并发 {resources["jobs"]}，'
             f'解码线程 {resources["decode_threads"]}，OpenCV {resources["opencv_threads"]}'
             + budget + suffix)

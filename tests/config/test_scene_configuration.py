@@ -104,7 +104,6 @@ class SceneConfigurationTests(unittest.TestCase):
                 mask='masks/front_hand_mask.png',
                 tag_distance=dict(
                     tag_sizes_mm={'0': 6.0, '1': 6.0},
-                    close_threshold_mm=20.0,
                     closed_mm=20.0,
                     open_mm=43.0,
                 ),
@@ -136,7 +135,7 @@ class SceneConfigurationTests(unittest.TestCase):
                 self.assertEqual(right_g['base_tag'], dict(id=2, size_mm=21.5, dictionary='DICT_4X4_100'))
                 self.assertEqual(
                     right_g['tag_distance'],
-                    dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0, closed_mm=20.0, open_mm=38.0),
+                    dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, closed_mm=20.0, open_mm=38.0),
                 )
                 self.assertEqual(left_g['base_tag'], dict(id=3, size_mm=22.0, dictionary='DICT_4X4_100'))
                 self.assertNotIn('tag_distance', left_g)
@@ -168,7 +167,7 @@ class SceneConfigurationTests(unittest.TestCase):
                 snapped = camera_selection.snapshot_cameras({'right': cam}, root / 'evidence')
                 frozen_td = snapped['right'].files['tag_distance']
                 self.assertTrue(frozen_td.is_file())
-                self.assertEqual(json.loads(frozen_td.read_text(encoding='utf-8'))['close_threshold_mm'], 20.0)
+                self.assertEqual(json.loads(frozen_td.read_text(encoding='utf-8'))['open_mm'], 38.0)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1323,7 +1322,7 @@ class CurrentConfigurationTests(unittest.TestCase):
         version = batch_inputs.read_batch(self.batch).map_version
         data = read_yaml(self.kit)
         data['arms']['left']['gripper']['tag_distance'] = 'tag_distance.json'
-        write_json(self.kit.parent / 'tag_distance.json', dict(tag_sizes_mm={'0': 6., '1': 6.}, close_threshold_mm=20.))
+        write_json(self.kit.parent / 'tag_distance.json', dict(tag_sizes_mm={'0': 6., '1': 6.}, closed_mm=35., open_mm=96.))
         write_yaml(self.kit, data)
 
         def measure(request, cache, **kwargs):

@@ -15,7 +15,7 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import GRIPPER_MODES, LEROBOT_VERSIONS, POSE_TARGETS, default_export_output, default_repo_id
+from umi.export import LEROBOT_VERSIONS, POSE_TARGETS, default_export_output, default_repo_id
 from umi.infra.terminal import display_path, use_color
 from umi.scene import schedule as scene_run
 from umi.scene import status as scene_status
@@ -33,7 +33,7 @@ _RETIRED_SCENE_COMMANDS = frozenset({
 _VALUE_OPTIONS = frozenset({
     '--jobs', '--cores', '--backend', '--expert-config',
     '--export-output', '--export-repo-id', '--export-fps',
-    '--export-lerobot-version', '--export-pose-target', '--export-gripper-mode',
+    '--export-lerobot-version', '--export-pose-target',
 })
 
 
@@ -74,7 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('paths', nargs='+', type=Path, metavar='路径', help='一个或多个场景、批次或任务路径')
     parser.add_argument('--force', action='store_true', help='沿实际执行路径重新计算同步、地图和轨迹')
-    parser.add_argument('--jobs', type=int, default=1, help='同时处理的任务数，默认 %(default)s')
+    parser.add_argument('--jobs', type=int, default=None,
+                        help='同时处理的任务数（默认读 config/operations/runtime.yaml 的 scene_jobs）')
     parser.add_argument('--cores', default='', help='限制算法子进程可用 CPU，例如 0-3,8')
     parser.add_argument('--backend', choices=MODES, help='单次覆盖批次与任务后端（auto / scene_map / poster_vio / poster_independent）')
     parser.add_argument('--expert-config', type=Path, help='本次专家算法配置覆盖')
@@ -93,8 +94,6 @@ def build_parser() -> argparse.ArgumentParser:
                         help='自动导出的 LeRobot 格式版本（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
     parser.add_argument('--export-pose-target', choices=POSE_TARGETS, default=None,
                         help='自动导出的位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（默认读 config/operations/export.yaml）')
-    parser.add_argument('--export-gripper-mode', choices=GRIPPER_MODES, default=None,
-                        help='自动导出的夹爪模式：continuous（连续 [0, 1]）或 binary（默认读 config/operations/export.yaml）')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--status', action='store_true', help='查看已记录的地图和任务状态')
     mode.add_argument('--show-config', action='store_true', help='查看生效配置及其来源')
@@ -109,7 +108,6 @@ class _AutoExportConfig:
     fps: int
     lerobot_version: str
     pose_target: str
-    gripper_mode: str
     python_bin: str
 
 
@@ -155,12 +153,11 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         args.export_fps,
         args.export_lerobot_version,
         args.export_pose_target,
-        args.export_gripper_mode,
     )
     triggered = args.export or args.export_output is not None
     if not triggered:
         if any(value is not None for value in secondary):
-            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version / --export-pose-target / --export-gripper-mode 时必须同时指定 --export 或 --export-output')
+            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version / --export-pose-target 时必须同时指定 --export 或 --export-output')
         return None
     if args.status or args.show_config:
         raise ValueError('--export / --export-output 不能与 --status 或 --show-config 同时使用')
@@ -174,8 +171,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         explicit['lerobot_version'] = args.export_lerobot_version
     if args.export_pose_target is not None:
         explicit['pose_target'] = args.export_pose_target
-    if args.export_gripper_mode is not None:
-        explicit['gripper_mode'] = args.export_gripper_mode
     export_settings = settings.load('export', overrides=explicit)
 
     if args.export_output is not None:
@@ -197,7 +192,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
     fps = export_settings.values['fps']
     lerobot_version = export_settings.values['lerobot_version']
     pose_target = export_settings.values['pose_target']
-    gripper_mode = export_settings.values['gripper_mode']
     python_bin = settings.resolve_export_python(
         export_settings.values['python'],
         fallback_python=os.environ.get('_UMI_CALLER_PYTHON3'),
@@ -212,7 +206,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         fps=fps,
         lerobot_version=lerobot_version,
         pose_target=pose_target,
-        gripper_mode=gripper_mode,
         python_bin=python_bin,
     )
 
@@ -285,7 +278,6 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         '--fps', str(export_config.fps),
         '--lerobot-version', export_config.lerobot_version,
         '--pose-target', export_config.pose_target,
-        '--gripper-mode', export_config.gripper_mode,
     ]
     scene_run.console.write(
         f'开始自动导出 {len(export_inputs)} 个已发布任务 → {display_path(export_config.output)}',
@@ -402,32 +394,33 @@ def _format_scene_summary(report: dict) -> str:
     return '\n'.join(lines)
 
 
-def _show_config(args, overrides):
+def _show_config(args, overrides, *, jobs: int):
     from umi.scene.collection.config_report import effective_report
 
     report = dict(program='umi-scene', operation='run', scope='configuration_only',
         precedence=['project_defaults', 'config/collection_defaults.yaml', 'collection.yaml', '--expert-config'],
-        execution={key: getattr(args, key) for key in ('cores', 'jobs', 'force')},
+        execution=dict(cores=args.cores, jobs=jobs, force=args.force),
         configuration=effective_report(args.paths, overrides=overrides),
         collection_defaults=collection_schema.current_defaults().report(),
-        operational=settings.execution_report(cores=args.cores, jobs=args.jobs))
+        operational=settings.execution_report(cores=args.cores, jobs=jobs))
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _format_scene_summary(report))
     return 0
 
 
 def _run(args):
-    if args.jobs < 1:
+    jobs = settings.values('runtime')['scene_jobs'] if args.jobs is None else args.jobs
+    if jobs < 1:
         raise ValueError('--jobs 必须至少为 1')
     export_config = _resolve_export_request(args)
     if args.status:
         return _status(args)
     overrides = SceneOverrides.compose(args.expert_config, backend=args.backend)
     if args.show_config:
-        return _show_config(args, overrides)
+        return _show_config(args, overrides, jobs=jobs)
     if not args.dry_run:
         import cv2
 
-        resources = settings.execution_report(cores=args.cores, jobs=args.jobs)['resources']
+        resources = settings.execution_report(cores=args.cores, jobs=jobs)['resources']
         cv2.setNumThreads(resources['opencv_threads'])
         scene_run.console.write(
             f'CPU {resources["cpu_count"]} · 任务并发 {resources["jobs"]} · '
@@ -437,7 +430,7 @@ def _run(args):
         )
     started = time.monotonic()
     options = SceneExecutionOptions(
-        jobs=args.jobs, force=args.force, cores=args.cores, dry_run=args.dry_run, overrides=overrides, verbose=args.verbose,
+        jobs=jobs, force=args.force, cores=args.cores, dry_run=args.dry_run, overrides=overrides, verbose=args.verbose,
     )
     result = scene_run.run(args.paths, options=options)
     if args.json:

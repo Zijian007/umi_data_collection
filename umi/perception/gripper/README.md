@@ -19,9 +19,9 @@ umi/perception/gripper/
 
 `distance.py` 计算 KB4 标签位姿和三维中心距离，并负责几何缓存和验收。测量从夹爪标签 ID 0/1 的原始四角点、工作镜头 KB4 内参及各自标签边长，求两枚夹爪标签中心在相机坐标系中的位置，输出其三维欧氏距离（mm）。
 
-套件配置 `gripper.tag_distance: tag_distance.json`，文件须显式包含 `{"tag_sizes_mm":{"0":6.0,"1":6.0},"close_threshold_mm":20.0}`；两枚边长与闭合判定阈值 `close_threshold_mm` 必须为正数（`close_threshold_mm` 用于导出时将线性插值后的中心距二值化为 `0` 开 / `1` 闭）。测量黑色外框，不含白边；尺寸变化线性改变尺度，不能借用标定板尺寸。标签中心距按最终轨迹时间点检测并缓存 `[帧, ID, 角点, xy]`，重复/缺失 ID 的角点保留 NaN。改尺寸或内参会复用角点重算几何，有效比例不足时再补检尚未尝试的帧。
+套件配置 `gripper.tag_distance: tag_distance.json`，文件须显式包含 `{"tag_sizes_mm":{"0":13.0,"1":13.0},"closed_mm":35.0,"open_mm":96.0}`；两枚边长与物理量程端点 `0 < closed_mm < open_mm` 必须为正数（重建阶段据此直接将毫米中心距归一化为 `[0.0, 1.0]` 闭合度 `gripper_closure` 写入 `trajectory.csv`，`0.0` 全开、`1.0` 全闭）。测量黑色外框，不含白边；尺寸变化线性改变尺度，不能借用标定板尺寸。标签中心距按最终轨迹时间点检测并缓存 `[帧, ID, 角点, xy]`，重复/缺失 ID 的角点保留 NaN。改尺寸或内参会复用角点重算几何，有效比例不足时再补检尚未尝试的帧。
 
-场景测距默认使用 `config/algorithms/reconstruction/common.yaml` 的 `gripper_tags.roi_px`，初始值为 `LEFT TOP RIGHT BOTTOM = 600 980 1350 1250`，原点在 1920×1920 工作镜头半幅左上角，可在专家配置中覆盖。检测先裁剪源像素平面，再将 ROI 转灰度，最终恢复原始半幅坐标。`video.crop_*` 用于轨迹视频准备。
+场景测距默认使用 `config/algorithms/reconstruction/common.yaml` 的 `gripper_tags.roi_px`，初始值为 `LEFT TOP RIGHT BOTTOM = 0 920 1920 1360`，原点在 1920×1920 工作镜头半幅左上角，可在专家配置中覆盖。检测先裁剪源像素平面，再将 ROI 转灰度，最终恢复原始半幅坐标。`video.crop_*` 用于轨迹视频准备。
 
 共享灰度转换保留颜色空间、亮度量程及色度采样对齐；奇数 ROI 坐标先对齐后取回精确边界，高位深转 8 位保留抖动相位。视频仍需解码源帧，减少的是灰度转换和检测的像素量。
 
@@ -29,7 +29,7 @@ umi/perception/gripper/
 
 三维计算直接使用 1920×1920 标定全半幅坐标与对应 KB4 内参；不使用 720 播放视频内参直接解释原片角点。超出有效鱼眼视场（r ≤ 880 px）或前向 85° 射线范围、退化/过小四边形、无正深度解、重投影误差超限的观测保持缺失。使用 IPPE_SQUARE 两解并按鱼眼重投影误差选择；两解误差相差不超过 0.25 px、中心差超过配置门限时保留 `ambiguous_pose`。
 
-质量参数在 `reconstruction/common.yaml` 的 `gripper_tags`：`maximum_reprojection_error_px` 默认 2.0（每角点二维残差的 RMS），`maximum_center_ambiguity_mm` 默认 2.0；用 `--expert-config` 按同一字段路径覆盖。原片测量按最近的实际帧对齐轨迹时钟，限制在半个源帧周期内；不补缺口或用前帧值代替当前缺失。`trajectory.csv` 增加 `tag_distance_mm`、`tag_distance_valid`、`tag_distance_source`，无效数值留空；来源包括 `two_tags`、`missing`、`outside_calibration`、`invalid_geometry`、`pose_failed`、`high_reprojection_error`、`ambiguous_pose`、`ambiguous_detection`、`unmatched_time`。
+质量参数在 `reconstruction/common.yaml` 的 `gripper_tags`：`maximum_reprojection_error_px` 默认 2.0（每角点二维残差的 RMS），`maximum_center_ambiguity_mm` 默认 2.0；用 `--expert-config` 按同一字段路径覆盖。原片测量按最近的实际帧对齐轨迹时钟，限制在半个源帧周期内；不补缺口或用前帧值代替当前缺失。`trajectory.csv` 增加 `tag_distance_mm`、`tag_distance_valid`、`tag_distance_source`、`gripper_closure`，无效数值留空；来源包括 `two_tags`、`missing`、`outside_calibration`、`invalid_geometry`、`pose_failed`、`high_reprojection_error`、`ambiguous_pose`、`ambiguous_detection`、`unmatched_time`。
 
 `gripper_tags.verified_gap_recovery` 在场景处理中默认开启。长缺口从两端跟踪标签，也在每帧做局部对比度增强解码。增强候选先对照原图黑框精化角点，再用原帧验码和 KB4 几何检查复核；模板跟踪复核同样支持亮度梯度补偿读码，当同帧仅缺单枚标签时可与原片已检出的另一枚标签互补并通过几何及逐格读码复核。多个候选的对应角点差异超过 1.5 个原始像素时保留歧义标记。模板候选也要求两个方向的角点一致。系统还会用 `recovery_batch_size` 限制每手短缺口的额外补检数，优先处理已找到两枚标签的帧。报告在 `detection.verified_gap_recovery` 和 `detection.short_gap_recovery` 记录接受帧、冲突和缓存键。
 

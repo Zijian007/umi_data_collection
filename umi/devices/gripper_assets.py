@@ -10,13 +10,6 @@ import numpy as np
 from umi.core.geometry import camera_from_tcp, validate_transform
 
 
-def validate_close_threshold_mm(value) -> float:
-    """校验夹爪三维标签闭合阈值（正的有限毫米数）。"""
-    if type(value) not in (int, float) or not np.isfinite(value) or value <= 0:
-        raise ValueError('close_threshold_mm 必须是正的有限毫米数')
-    return float(value)
-
-
 def validate_gripper_range_mm(closed_mm, open_mm) -> tuple[float, float]:
     """校验连续归一化用的夹爪全闭/全开标签中心距（mm，要求 0 < closed_mm < open_mm）。"""
     if type(closed_mm) not in (int, float) or not np.isfinite(closed_mm) or closed_mm <= 0:
@@ -31,15 +24,8 @@ def validate_gripper_range_mm(closed_mm, open_mm) -> tuple[float, float]:
 
 def validate_tag_sizes(document: dict) -> dict:
     """校验并归一化指尖测距标签配置（支持 YAML 整数键 0/1 或字符串键 "0"/"1"）。"""
-    if not isinstance(document, dict):
-        raise ValueError('标签间距配置需要 tag_sizes_mm（ID 0/1 黑框边长）与 close_threshold_mm（闭合阈值 mm），可选成对填写 closed_mm 与 open_mm')
-    has_closed = 'closed_mm' in document
-    has_open = 'open_mm' in document
-    if has_closed != has_open:
-        raise ValueError('closed_mm 与 open_mm 必须同时填写')
-    allowed_keys = {'tag_sizes_mm', 'close_threshold_mm'} | ({'closed_mm', 'open_mm'} if has_closed else set())
-    if document.keys() != allowed_keys:
-        raise ValueError('标签间距配置需要 tag_sizes_mm（ID 0/1 黑框边长）与 close_threshold_mm（闭合阈值 mm），可选成对填写 closed_mm 与 open_mm')
+    if not isinstance(document, dict) or document.keys() != {'tag_sizes_mm', 'closed_mm', 'open_mm'}:
+        raise ValueError('标签间距配置需要 tag_sizes_mm（ID 0/1 黑框边长）与 closed_mm / open_mm（全闭/全开中心距 mm）')
     raw_sizes = document['tag_sizes_mm']
     if not isinstance(raw_sizes, dict):
         raise ValueError('tag_sizes_mm 必须包含键 "0" 和 "1"')
@@ -55,13 +41,8 @@ def validate_tag_sizes(document: dict) -> dict:
         normalized[str_key] = float(value)
     if normalized.keys() != {'0', '1'}:
         raise ValueError('tag_sizes_mm 必须包含键 "0" 和 "1"')
-    threshold = validate_close_threshold_mm(document['close_threshold_mm'])
-    result: dict = dict(tag_sizes_mm=normalized, close_threshold_mm=threshold)
-    if has_closed:
-        closed, opened = validate_gripper_range_mm(document['closed_mm'], document['open_mm'])
-        result['closed_mm'] = closed
-        result['open_mm'] = opened
-    return result
+    closed, opened = validate_gripper_range_mm(document['closed_mm'], document['open_mm'])
+    return dict(tag_sizes_mm=normalized, closed_mm=closed, open_mm=opened)
 
 
 def read_tag_sizes(path: Path) -> dict:

@@ -142,12 +142,7 @@ def prepare_v21_episode(
     camera_keys: dict[str, str],
     encoder_threads: int,
     image_size: int | None = None,
-    gripper_mode: str = 'continuous',
-    gripper_closed_mm: float | None = None,
-    gripper_open_mm: float | None = None,
-    gripper_action_close_threshold: float = 0.6,
-    gripper_action_open_threshold: float = 0.4,
-    gripper_action_lead_s: float = 0.1,
+    gripper_action_close_threshold: float = 0.15,
 ) -> tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]:
     """在独立 worker 中加载轨迹、直编 H.264 视频并计算视频统计量。"""
     try:
@@ -156,12 +151,7 @@ def prepare_v21_episode(
             paths,
             fps,
             pose_target=pose_target,
-            gripper_mode=gripper_mode,
-            gripper_closed_mm=gripper_closed_mm,
-            gripper_open_mm=gripper_open_mm,
             gripper_action_close_threshold=gripper_action_close_threshold,
-            gripper_action_open_threshold=gripper_action_open_threshold,
-            gripper_action_lead_s=gripper_action_lead_s,
         )
         video_stats: dict[str, dict[str, np.ndarray]] = {}
         for arm in episode.active_arms:
