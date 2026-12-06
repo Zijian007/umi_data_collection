@@ -237,7 +237,7 @@ def find_reusable_version(scene: Scene, input_identity: dict) -> dict | None:
     return None
 
 
-# 地图只依赖镜头标定和遮手图；TCP 和标签测距不参与建图，也不冻结进地图版本。
+# 地图只依赖镜头标定和遮手图；法兰外参和标签测距不参与建图，也不冻结进地图版本。
 MAP_CAMERA_ASSETS = ('front', 'front_manifest', 'rear', 'mask')
 
 

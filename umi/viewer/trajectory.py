@@ -6,8 +6,9 @@ import csv
 import math
 from pathlib import Path
 
+from umi.core.frame import VALID_TAG_DISTANCE_SOURCES
+from umi.store.task_results import POSE_COLUMNS
 from umi.viewer import ViewerDataError
-from umi.store.task_results import TCP_COLUMNS
 
 
 def trajectory_from_poses(times: list[float], positions: list[list[float]], quaternions: list[list[float]]) -> dict:
@@ -28,12 +29,12 @@ def _unit_quaternion(quaternion: list[float]) -> list[float]:
 
 def rotation_quaternion(rotation: list[list[float]]) -> list[float]:
     if len(rotation) != 3 or any(len(row) != 3 for row in rotation):
-        raise ValueError('TCP 外参需要 3×3 旋转矩阵')
+        raise ValueError('法兰外参需要 3×3 旋转矩阵')
     if any(not math.isfinite(component) for row in rotation for component in row):
-        raise ValueError('TCP 旋转矩阵包含非有限数值')
+        raise ValueError('法兰外参旋转矩阵包含非有限数值')
     if any(abs(sum(rotation[row][first] * rotation[row][second] for row in range(3))
                - int(first == second)) > 1e-6 for first in range(3) for second in range(3)):
-        raise ValueError('TCP 旋转矩阵不正交')
+        raise ValueError('法兰外参旋转矩阵不正交')
     trace = sum(rotation[axis][axis] for axis in range(3))
     candidates = [1 + 2 * rotation[axis][axis] - trace for axis in range(3)] + [1 + trace]
     dominant = max(range(4), key=lambda axis: candidates[axis])
@@ -85,10 +86,10 @@ def _transform_track(times: list[float], track: dict, offset: tuple[list[float],
     return trajectory_from_poses(times, positions, quaternions)
 
 
-def derive_body_tracks(times: list[float], tcp: dict, settings: dict) -> dict:
-    tcp_geometry = settings['T_camera_tcp']
-    camera_offset = _inverse_pose(rotation_quaternion(tcp_geometry['R_rows']), tcp_geometry['t_m'])
-    camera = _transform_track(times, tcp, camera_offset)
+def derive_body_tracks(times: list[float], flange: dict, settings: dict) -> dict:
+    flange_geometry = settings['T_camera_flange']
+    camera_offset = _inverse_pose(rotation_quaternion(flange_geometry['R_rows']), flange_geometry['t_m'])
+    camera = _transform_track(times, flange, camera_offset)
     measured = settings['measurements']['front']
     imu_offset = _inverse_pose(_unit_quaternion(measured['q_xyzw']), measured['p'])
     return dict(camera=camera, imu=_transform_track(times, camera, imu_offset))
@@ -100,7 +101,8 @@ def _append_tag_distance(columns: dict, row: dict) -> None:
         value = float(row['tag_distance_mm']) if row['tag_distance_mm'] else None
         source = row['tag_distance_source']
         valid = validity_code == '1'
-        if (validity_code not in ('0', '1') or valid != (value is not None) or valid != (source == 'two_tags')
+        if (validity_code not in ('0', '1') or valid != (value is not None)
+                or valid != (source in VALID_TAG_DISTANCE_SOURCES)
                 or value is not None and (not math.isfinite(value) or value < 0)):
             raise ValueError('invalid tag distance')
     except (KeyError, ValueError, TypeError) as error:
@@ -110,18 +112,18 @@ def _append_tag_distance(columns: dict, row: dict) -> None:
     columns['source'].append(source)
 
 
-def read_tcp_trajectory(path: Path) -> tuple[dict, dict | None]:
-    """Read TCP poses and their optional distance measurements from one CSV time axis."""
+def read_flange_trajectory(path: Path) -> tuple[dict, dict | None]:
+    """Read flange poses and their optional distance measurements from one CSV time axis."""
     with path.open(newline='', encoding='utf-8') as stream:
         reader = csv.DictReader(stream)
         names = reader.fieldnames or ()
-        if not set(TCP_COLUMNS).issubset(names):
+        if not set(POSE_COLUMNS).issubset(names):
             raise ViewerDataError(f'{path.name} 缺少必需的位姿列')
         distance = dict(distance_mm=[], valid=[], source=[]) if 'tag_distance_mm' in names else None
 
         def rows():
             for row in reader:
-                yield [row[column] for column in TCP_COLUMNS]
+                yield [row[column] for column in POSE_COLUMNS]
                 if distance is not None:
                     _append_tag_distance(distance, row)
 

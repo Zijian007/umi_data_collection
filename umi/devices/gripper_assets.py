@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from umi.core.geometry import camera_from_tcp, validate_transform
+from umi.core.geometry import camera_from_flange, validate_transform
 
 
 def validate_gripper_range_mm(closed_mm, open_mm) -> tuple[float, float]:
@@ -49,12 +49,14 @@ def read_tag_sizes(path: Path) -> dict:
     return validate_tag_sizes(json.loads(path.read_text(encoding='utf-8')))
 
 
-def read_tcp_geometry(path: Path) -> dict:
-    """在资产入口读取并验证安装外参，计算阶段直接使用已解析的几何。"""
-    geometry = json.loads(path.read_text())
-    if geometry["units"] != "metres":
-        raise ValueError("TCP 变换的 units 必须为 metres")
-    validate_transform(camera_from_tcp(geometry))
+def read_flange_camera_geometry(path: Path) -> dict:
+    """在资产入口读取并验证相机–法兰实测外参，计算阶段直接使用已解析的几何。"""
+    geometry = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(geometry, dict) or geometry.get('units') != 'metres':
+        raise ValueError('相机–法兰外参变换的 units 必须为 metres')
+    if 'T_camera_flange' not in geometry:
+        raise ValueError('相机–法兰外参文件缺少 T_camera_flange')
+    validate_transform(camera_from_flange(geometry))
     return geometry
 
 

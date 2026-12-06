@@ -240,7 +240,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.recording_paths = {arm: self.source / (arm+'.insv') for arm in ARMS}
         for arm, video in self.recording_paths.items():
             video.write_bytes(arm.encode())
-        self.device_pins = {f'SERIAL_{arm}': dict(calibration='test', gripper=dict(tcp=str(self.source / arm / 'tcp.json'))) for arm in ARMS}
+        self.device_pins = {f'SERIAL_{arm}': dict(calibration='test', gripper=dict(flange_camera=str(self.source / arm / 'flange_camera.json'))) for arm in ARMS}
         current_camera = patch.object(registry, 'current_camera', side_effect=lambda serial, **kwargs:
             dict(serial=serial, **{key: value for key, value in self.device_pins.get(serial, {'calibration': 'test'}).items()
                                   if key != 'gripper'}))
@@ -282,13 +282,13 @@ class SceneWorkflowTests(unittest.TestCase):
             data['T_imu_cam'] = [dict(px=0., py=0., pz=0., qx=0., qy=0., qz=0., qw=1.)]
             data['cam_time_offset_ns'] = 0
             write_json(asset_dir / 'front.json', front)
-            write_json(asset_dir / 'tcp.json', dict(units='metres', T_camera_tcp=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]), status='test'))
+            write_json(asset_dir / 'flange_camera.json', dict(units='metres', T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]), status='test'))
             (asset_dir / 'mask.png').write_bytes(b'mask')
-            assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'tcp.json', asset_dir / 'mask.png')
+            assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'flange_camera.json', asset_dir / 'mask.png')
             selected = selection.SelectedCalibration(assets, asset_dir, 'calib-'+arm, 'SERIAL_'+arm,
-                'registry', 'scene_registry', 'active', 0, geometry=json.loads(assets.tcp_geometry.read_text()))
+                'registry', 'scene_registry', 'active', 0, geometry=json.loads(assets.flange_camera.read_text()))
             camera = CalibratedCamera('SERIAL_'+arm, selected, dict(front=calibration_assets.read_basalt(assets.camera_json)),
-                dict(front=assets.camera_json, tcp=assets.tcp_geometry, mask=assets.front_mask))
+                dict(front=assets.camera_json, flange_camera=assets.flange_camera, mask=assets.front_mask))
             self.cameras[self.recording_paths[arm]] = camera
             times, poses, imu = scene_motion(baseline=.6 if arm == 'right' else 0.)
             raw = poses.copy(); raw[:, :3, 3] /= 2.3
@@ -319,10 +319,10 @@ class SceneWorkflowTests(unittest.TestCase):
             item.start(); self.addCleanup(item.stop)
 
     def select_camera(self, video, scene):
-        from umi.devices.gripper_assets import read_tcp_geometry
+        from umi.devices.gripper_assets import read_flange_camera_geometry
         camera = self.cameras[video]
         return replace(camera,
-            selected=replace(camera.selected, geometry=read_tcp_geometry(camera.files['tcp'])))
+            selected=replace(camera.selected, geometry=read_flange_camera_geometry(camera.files['flange_camera'])))
 
     def ref(self, arm):
         video = self.recording_paths[arm]
@@ -393,7 +393,7 @@ class SceneWorkflowTests(unittest.TestCase):
             f'{arm}/{name}' for arm in ('left', 'right') for name in ('trajectory.csv', 'front.mp4')}
         self.assertEqual(names, expected)
         metadata = json.loads(paths.manifest.read_text())
-        self.assertEqual(metadata['schema_version'], 8)
+        self.assertEqual(metadata['schema_version'], 9)
         self.assertTrue(metadata['coordinates']['source_map']['version'])
         self.assertEqual(result['quality']['schema_version'], 1)
         self.assertEqual(set(result['quality']['arms']), {'left', 'right'})
@@ -480,7 +480,7 @@ class SceneWorkflowTests(unittest.TestCase):
             self.assertEqual(entry['serial'], '独立局部轨迹')
             loaded = catalog.load(entry['id'])
             self.assertEqual(loaded['summary']['scene']['frame_id'], result['frame_id'])
-            self.assertEqual(set(loaded['tracks']), {'tcp', 'camera', 'imu'})
+            self.assertEqual(set(loaded['tracks']), {'flange', 'camera', 'imu'})
             self.assertEqual(catalog.load_map_points(entry['id'])['maps'], [])
             self.assertEqual(episodes.task_status(read_task_episode(self.episode_path, verify=False))['output'], str(output))
             self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'local_skipped')
@@ -754,20 +754,20 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertIn('rear', settings['measurements'])
         self.assertEqual(summary['fusion']['actual_error'], 'not_measured')
 
-    def test_robot_tcp_convention_is_written_with_bimanual_results(self):
-        source = PROJECT_ROOT / 'tests/fixtures/grippers/handheld_v1/003/t_tcp_camera.json'
+    def test_flange_extrinsic_is_written_with_bimanual_results(self):
+        source = PROJECT_ROOT / 'hardware/grippers/flange_camera_right.json'
         for camera in self.cameras.values():
-            camera.files['tcp'].write_bytes(source.read_bytes())
+            camera.files['flange_camera'].write_bytes(source.read_bytes())
         self.build_scene()
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'ok')
         output = self.task_root / 'results'
         metadata = json.loads((output / 'episode.json').read_text())
         for arm in ('left', 'right'):
-            tcp_frame = metadata['tcp_frames'][arm]
-            self.assertEqual(tcp_frame['convention'], 'genie_omnipicker_axes_v1')
+            flange_frame = metadata['flange_frames'][arm]
+            self.assertEqual(flange_frame['flange_link'], 'arm_r_end_link')
             settings = read_arm_settings(output / arm)
-            self.assertEqual(settings['tcp_frame'], tcp_frame)
-            self.assertEqual(settings['T_camera_tcp'], json.loads(source.read_text())['T_camera_tcp'])
+            self.assertEqual(settings['flange_frame'], flange_frame)
+            self.assertEqual(settings['T_camera_flange'], json.loads(source.read_text())['T_camera_flange'])
 
     def test_multitask_bimanual_metric_world_and_reuse(self):
         built = self.build_scene()
@@ -782,8 +782,8 @@ class SceneWorkflowTests(unittest.TestCase):
         for arm in ('left', 'right'):
             self.assertFalse((output / arm / 'details/map.json').exists())
             summary = read_arm_summary(output / arm)
-            self.assertEqual(summary['tcp_frame']['convention'], 'asset_defined')
-            self.assertEqual(metadata['tcp_frames'][arm], summary['tcp_frame'])
+            self.assertEqual(summary['flange_frame']['status'], 'test')
+            self.assertEqual(metadata['flange_frames'][arm], summary['flange_frame'])
             self.assertEqual((output / arm / summary['map']['path']).resolve(), shared_map)
             self.assertEqual(summary['map']['sha256'], artifact_identity.file_hash(shared_map))
         with (output / 'bimanual.csv').open() as stream:
@@ -812,8 +812,8 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertGreater(loaded['times'][0], .09)
         self.assertEqual(loaded['companion']['video_time_offset_s'], 0.)
         self.assertTrue(all(frame['constraint'] == 'full' for frame in loaded['frames']))
-        self.assertAlmostEqual(np.linalg.norm(np.array(loaded['companion_tracks']['tcp']['position'][5])-
-                                             loaded['tracks']['tcp']['position'][5]), .6, delta=.002)
+        self.assertAlmostEqual(np.linalg.norm(np.array(loaded['companion_tracks']['flange']['position'][5])-
+                                             loaded['tracks']['flange']['position'][5]), .6, delta=.002)
         playback = catalog.playback(entries[0]['id'])
         self.assertNotIn('episode', playback)
         self.assertNotIn('tracks', playback['companion'])
@@ -1489,7 +1489,7 @@ class ProcessingTests(unittest.TestCase):
         ):
             override.start()
             self.addCleanup(override.stop)
-        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
+        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
         self.batch = self.f.scene.root / 'prepared'
         write_yaml(self.batch / 'collection.yaml', dict(
             schema_version=2,
@@ -1688,7 +1688,7 @@ class ProcessingTests(unittest.TestCase):
 
     def test_changed_kit_declaration_is_used_on_next_run(self):
         processing_batch.prepare_batch(self.batch)
-        write_kit('another_kit', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
+        write_kit('another_kit', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
         write_yaml(self.batch / 'collection.yaml', dict(
             schema_version=2,
             processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
@@ -1784,7 +1784,7 @@ class ProcessingTests(unittest.TestCase):
 
     def test_run_preview_reads_current_kit_and_keeps_snapshot_unchanged(self):
         processing_batch.prepare_batch(self.batch)
-        write_kit('single', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(right='SERIAL_right')).items()})
+        write_kit('single', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(right='SERIAL_right')).items()})
         write_yaml(self.batch / 'collection.yaml', dict(
             schema_version=2,
             processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
@@ -1849,6 +1849,7 @@ class ProcessingTests(unittest.TestCase):
         document = read_yaml(declaration)
         order = ['poster_vio', 'poster_independent', 'scene_map']
         proc_cfg = document.setdefault('processing', {})
+        proc_cfg['edge_trim'] = dict(enabled=False)
         proc_cfg['backend'] = dict(mode='auto', auto_order=order, scene_map=dict(poster_constraint='off'))
         proc_cfg['poster'] = dict(layout=str(DEFAULT_LAYOUT))
         write_yaml(declaration, document)

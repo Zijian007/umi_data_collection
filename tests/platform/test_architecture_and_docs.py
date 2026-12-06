@@ -104,7 +104,7 @@ class DocumentationContractsTests(unittest.TestCase):
             scenes = root / 'scenes'
             shutil.copytree(ROOT / 'scenes/example_scene', scenes / 'example_scene')
             write_yaml(root / 'kits/example_kit/kit.example.yaml',
-                       dict(arms=dict(right=dict(serial='EXAMPLE', gripper=dict(tcp='tcp_camera.json')))))
+                       dict(arms=dict(right=dict(serial='EXAMPLE', gripper=dict(flange_camera='flange_camera.json')))))
             with patch.object(kit_inputs, 'KITS', root / 'kits'), self.assertRaises(OSError):
                 kit_inputs.read_kit('example_kit')
             self.assertEqual(batch_processing_layout.configured_batches([scenes / 'example_scene']), [])

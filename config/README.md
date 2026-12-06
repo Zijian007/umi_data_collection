@@ -14,7 +14,7 @@
 | 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
 | 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
 
-- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: false`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
+- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: true`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
 - **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
 - 已发布结果（`episode.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
 

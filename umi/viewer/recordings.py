@@ -18,7 +18,7 @@ from umi.viewer.cache import file_identity
 from umi.viewer.trajectory import (
     derive_body_tracks,
     read_frames,
-    read_tcp_trajectory,
+    read_flange_trajectory,
     trajectory_from_poses,
 )
 from umi.viewer.video import rear_source
@@ -405,18 +405,18 @@ class RecordingCatalog:
         if result_paths(directory).manifest.is_file():
             return load_episode(self, key, directory, playback_only=playback_only)
         summary, manifest = self._read_summary(directory)
-        tcp_path = directory / 'trajectory.csv'
-        if not self.contains(tcp_path):
+        pose_path = directory / 'trajectory.csv'
+        if not self.contains(pose_path):
             raise ViewerDataError('轨迹文件超出当前数据目录。')
-        tcp, tag_distance = read_tcp_trajectory(tcp_path)
-        times = tcp.pop('times')
-        tracks = dict(tcp=tcp)
+        flange, tag_distance = read_flange_trajectory(pose_path)
+        times = flange.pop('times')
+        tracks = dict(flange=flange)
         frames_path = arm_evidence(directory, 'frames.csv')
         if not self.contains(frames_path):
             raise ViewerDataError('逐帧文件超出当前数据目录。')
         frames, notes = read_frames(frames_path, times)
         try:
-            tracks.update(derive_body_tracks(times, tcp, read_arm_settings(directory, manifest)))
+            tracks.update(derive_body_tracks(times, flange, read_arm_settings(directory, manifest)))
         except (OSError, ValueError, KeyError, TypeError) as error:
             notes.append(f'相机/IMU 显示轨迹未重建：{error}')
         front_path = directory / 'front.mp4'

@@ -121,7 +121,7 @@ from umi.viewer import video as media
 from umi.viewer.recordings import read_manifest
 from umi.viewer.server import ViewerRequestHandler, byte_range
 from umi.viewer.trajectory import derive_body_tracks
-from umi.viewer.trajectory import read_tcp_trajectory
+from umi.viewer.trajectory import read_flange_trajectory
 from umi.viewer.video import decode_frame
 from umi.config.collection_schema import normalize_collection
 from umi.core.geometry import relative_pose_series
@@ -290,7 +290,7 @@ class CompactResultTests(unittest.TestCase):
             self.assertFalse(arm_evidence(output / 'left', filename).exists())
         catalog = RecordingCatalog(output)
         loaded = catalog.load(catalog.scan()['recordings'][0]['id'])
-        self.assertEqual(set(loaded['tracks']), {'tcp', 'camera', 'imu'})
+        self.assertEqual(set(loaded['tracks']), {'flange', 'camera', 'imu'})
         with (output / 'left/trajectory.csv').open() as stream:
             self.assertEqual(csv.DictReader(stream).fieldnames,
                              ['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'])
@@ -328,6 +328,6 @@ class CompactResultTests(unittest.TestCase):
         self.assertIn('camera', catalog.load(entry['id'])['tracks'])
         self.assertEqual(catalog.load_map_points(entry['id'])['kind'], 'umi_map_view')
         self.assertNotEqual(result_paths(output).run, paths.run)
-        self.assertEqual(json.loads(result_paths(output).manifest.read_text())['schema_version'], 8)
+        self.assertEqual(json.loads(result_paths(output).manifest.read_text())['schema_version'], 9)
 
 

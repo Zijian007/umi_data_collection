@@ -456,7 +456,6 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['repo_id_namespace'], 'local')
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
-        self.assertEqual(export_defaults.values['pose_target'], 'g2_flange')
         self.assertEqual(export_defaults.values['gripper_action_close_threshold'], 0.15)
         self.assertEqual(export_defaults.values['image_size_px'], 384)
         self.overlay('export', gripper_action_close_threshold=0.2)
@@ -484,7 +483,6 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('viewer', {'preview_width_px': 721}), ('viewer', {'map_max_points': 50001}),
                  ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')}),
                  ('export', {'fps': 0}), ('export', {'lerobot_version': 'v1.0'}),
-                 ('export', {'pose_target': 'other'}),
                  ('export', {'gripper_action_close_threshold': 0.0}),
                  ('export', {'gripper_action_close_threshold': 1.0}),
                  ('export', {'gripper_action_close_threshold': True}),

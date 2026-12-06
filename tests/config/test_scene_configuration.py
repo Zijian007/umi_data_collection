@@ -63,24 +63,6 @@ class SceneConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '未知字段'):
             reconstruction_config.validate_overlay(dict(poster={'front_map_pixel_fusion': True}), label='expert')
 
-    def test_frozen_gripper_paths_follow_hardware_migration(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            kits = root / 'hardware/kits'
-            grippers = root / 'hardware/grippers'
-            frozen = dict(tcp=str(root / 'kits/tcp_camera.json'),
-                          tag_distance=str(root / 'kits/kit_001/tag_distance.json'),
-                          mask=str(root / 'kits/rig/hand.png'))
-            with (
-                patch.object(scene_inputs_kit, 'PROJECT_ROOT', root),
-                patch.object(scene_inputs_kit, 'KITS', kits),
-                patch.object(scene_inputs_kit, 'GRIPPERS', grippers),
-            ):
-                current = scene_inputs_kit.gripper_paths(frozen)
-            self.assertEqual(current, dict(tcp=str(grippers / 'tcp_camera.json'),
-                                           tag_distance=str(kits / 'shared/tag_distance.json'),
-                                           mask=str(kits / 'rig/hand.png')))
-
     def test_kit_inherits_shared_gripper_profile_and_allows_arm_overrides(self):
         from umi.calibration.pipeline import inputs as calib_inputs
         from umi.devices import camera_selection
@@ -91,16 +73,16 @@ class SceneConfigurationTests(unittest.TestCase):
             kits = root / 'hardware/kits'
             (grippers / 'masks').mkdir(parents=True)
             (kits / 'shared_rig').mkdir(parents=True)
-            tcp_file = grippers / 'tcp_camera.json'
-            tcp_file.write_text(json.dumps(dict(
+            flange_file = grippers / 'flange_camera_right.json'
+            flange_file.write_text(json.dumps(dict(
                 units='metres',
-                T_camera_tcp=dict(R_rows=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], t_m=[0., 0., 0.16]),
+                T_camera_flange=dict(R_rows=[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], t_m=[0., 0., 0.07]),
             )), encoding='utf-8')
             mask_file = grippers / 'masks/front_hand_mask.png'
             mask_file.write_bytes(b'png')
             profile = grippers / 'gripper.yaml'
             write_yaml(profile, dict(
-                tcp='tcp_camera.json',
+                flange_camera=dict(right='flange_camera_right.json'),
                 mask='masks/front_hand_mask.png',
                 tag_distance=dict(
                     tag_sizes_mm={'0': 6.0, '1': 6.0},
@@ -130,7 +112,8 @@ class SceneConfigurationTests(unittest.TestCase):
                 left_g = scene_inputs_kit.resolve_arm_gripper(
                     read_yaml(kits / 'shared_rig/kit.yaml'), 'left', kits / 'shared_rig'
                 )
-                self.assertEqual(right_g['tcp'], str(tcp_file.resolve()))
+                self.assertEqual(right_g['flange_camera'], str(flange_file.resolve()))
+                self.assertNotIn('flange_camera', left_g)
                 self.assertEqual(right_g['mask'], str(mask_file.resolve()))
                 self.assertEqual(right_g['base_tag'], dict(id=2, size_mm=21.5, dictionary='DICT_4X4_100'))
                 self.assertEqual(
@@ -148,7 +131,7 @@ class SceneConfigurationTests(unittest.TestCase):
                 front_json = root / 'front.json'
                 front_json.write_text('{}', encoding='utf-8')
                 selected = camera_selection.SelectedCalibration(
-                    assets=camera_selection.CalibrationAssets(front_json, tcp_file, mask_file),
+                    assets=camera_selection.CalibrationAssets(front_json, flange_file, mask_file),
                     directory=root,
                     calibration_id='c1',
                     camera_serial='CAM_R',
@@ -161,7 +144,7 @@ class SceneConfigurationTests(unittest.TestCase):
                     serial='CAM_R',
                     selected=selected,
                     measurements={},
-                    files=dict(front=front_json, tcp=tcp_file, mask=mask_file),
+                    files=dict(front=front_json, flange_camera=flange_file, mask=mask_file),
                     tag_distance_measurement=right_g['tag_distance'],
                 )
                 snapped = camera_selection.snapshot_cameras({'right': cam}, root / 'evidence')
@@ -417,9 +400,9 @@ class KitTests(unittest.TestCase):
         return root
 
     def test_left_right_and_bimanual_kits_use_one_current_config(self):
-        left = write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
-        right = write_kit('right_rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
-        both = write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A', 'right': 'CAMERA_B'}).items()})
+        left = write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        right = write_kit('right_rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
+        both = write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A', 'right': 'CAMERA_B'}).items()})
         self.assertEqual(set(right['arms']), {'right'})
         self.assertNotEqual(left['arms'], both['arms'])
         self.assertEqual(kit_inputs.read_kit('rig'), both)
@@ -427,7 +410,7 @@ class KitTests(unittest.TestCase):
         self.assertFalse((kit_inputs.KITS / 'rig/current.json').exists())
         self.assertEqual(set(both), {'id', 'arms'})
         with self.assertRaisesRegex(ValueError, '不同相机'):
-            write_kit('bad', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A', 'right': 'CAMERA_A'}).items()})
+            write_kit('bad', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A', 'right': 'CAMERA_A'}).items()})
 
     def test_kit_base_tag_extrinsic_validation_and_snapshot_identity(self):
         from umi.devices import camera_selection
@@ -448,7 +431,7 @@ class KitTests(unittest.TestCase):
         ))
         kit = write_kit('ext_rig', {
             'left': dict(serial='CAMERA_A', gripper=dict(
-                tcp='tcp_camera.json',
+                flange_camera='flange_camera.json',
                 base_tag=dict(id=3, size_mm=13.0, extrinsic='left_base_tag.json'),
             )),
         })
@@ -469,7 +452,7 @@ class KitTests(unittest.TestCase):
         # Mismatched tag_id is immediately rejected when loading kit.yaml.
         with self.assertRaisesRegex(ValueError, 'tag_id'):
             kit_inputs.gripper_paths(
-                dict(tcp='tcp_camera.json', base_tag=dict(id=5, size_mm=13.0, extrinsic='left_base_tag.json')),
+                dict(flange_camera='flange_camera.json', base_tag=dict(id=5, size_mm=13.0, extrinsic='left_base_tag.json')),
                 kit_dir,
             )
         with patch.object(registry, 'current_base_tag_version', return_value='base_tag_id3'), \
@@ -477,13 +460,13 @@ class KitTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'tag_id=3.*left.*id=5'):
             write_kit('mismatched_mount', {
                 'left': dict(serial='CAMERA_A', gripper=dict(
-                    tcp='tcp_camera.json', base_tag=dict(id=5, size_mm=13.0),
+                    flange_camera='flange_camera.json', base_tag=dict(id=5, size_mm=13.0),
                 )),
             })
 
     def test_global_kit_is_reusable_and_batches_keep_their_snapshots(self):
         shelf, counter = self.scene('shelf'), self.scene('counter')
-        left = write_kit('rig', {'left': dict(serial='CAMERA_A', gripper=dict(tcp='tcp_camera.json'))},
+        left = write_kit('rig', {'left': dict(serial='CAMERA_A', gripper=dict(flange_camera='flange_camera.json'))},
                          description='设备备注')
         snapshot_kit = dict(id='rig', arms=left['arms'])
         first = write_batch(shelf, 'morning', kit='rig')
@@ -496,7 +479,7 @@ class KitTests(unittest.TestCase):
         stored = read_yaml(kit_inputs.KITS / 'rig/kit.yaml')
         self.assertEqual(stored['description'], '设备备注')
         self.assertNotIn('id', stored)
-        right = write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
+        right = write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
         later = write_batch(counter, 'afternoon', kit='rig')
         self.assertEqual(batch_inputs.read_batch(later).kit, right)
         self.assertEqual(batch_inputs.read_batch(later).expected_arms, ('right',))
@@ -508,8 +491,8 @@ class KitTests(unittest.TestCase):
         self.assertEqual(kit_inputs.read_kit('rig'), right)
 
     def test_batch_names_are_unique_within_scene_and_manifests_cannot_be_nested(self):
-        write_kit('left_rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
-        write_kit('right_rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
+        write_kit('left_rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        write_kit('right_rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
         left = write_batch(self.scene_path, 'morning', kit='left_rig')
         self.assertEqual(batch_inputs.read_batch(left).kit['id'], 'left_rig')
         right = write_batch(self.scene_path, 'afternoon', kit='right_rig')
@@ -529,8 +512,8 @@ class KitTests(unittest.TestCase):
 
     def test_manual_batch_can_select_one_hand_from_a_bimanual_kit(self):
         write_kit('rig', {
-            'left': dict(serial='CAMERA_A', gripper=dict(tcp='tcp_camera.json')),
-            'right': dict(serial='CAMERA_B', gripper=dict(tcp='tcp_camera.json')),
+            'left': dict(serial='CAMERA_A', gripper=dict(flange_camera='flange_camera.json')),
+            'right': dict(serial='CAMERA_B', gripper=dict(flange_camera='flange_camera.json')),
         })
         batch = self.scene_path / 'morning'
         declaration = batch / 'collection.yaml'
@@ -552,9 +535,9 @@ class KitTests(unittest.TestCase):
         self.assertTrue(declaration.is_file())
 
     def test_existing_session_does_not_read_current_kit(self):
-        original = write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        original = write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
         session = write_batch(self.scene_path, 'morning', kit='rig')
-        write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
+        write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'right': 'CAMERA_B'}).items()})
         kit_file = kit_inputs.KITS / 'rig/kit.yaml'
         kit_file.write_text('tampered')
         self.assertEqual(batch_inputs.read_batch(session).kit, original)
@@ -566,7 +549,7 @@ class KitTests(unittest.TestCase):
             write_batch(self.scene_path, 'missing', kit='rig')
 
     def test_session_requires_its_own_snapshot(self):
-        write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
         session = write_batch(self.scene_path, 'morning', kit='rig')
         data = read_yaml(session)
         data['kit'] = dict(id='rig')
@@ -575,7 +558,7 @@ class KitTests(unittest.TestCase):
             batch_inputs.read_batch(session)
 
     def test_camera_selection_rejects_invalid_measurement_before_processing(self):
-        write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
         kit_file = kit_inputs.KITS / 'rig/kit.yaml'
         data = read_yaml(kit_file)
         data['arms']['left']['calibration'] = 'missing'
@@ -584,7 +567,7 @@ class KitTests(unittest.TestCase):
             write_batch(self.scene_path, 'invalid', kit='rig')
 
     def test_current_kit_identity_matches_its_directory(self):
-        write_kit('rig', {arm: dict(serial=serial, gripper=dict(tcp='tcp_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
+        write_kit('rig', {arm: dict(serial=serial, gripper=dict(flange_camera='flange_camera.json')) for arm, serial in ({'left': 'CAMERA_A'}).items()})
         kit_file = kit_inputs.KITS / 'rig/kit.yaml'
         data = read_yaml(kit_file)
         data['id'] = 'other'
@@ -915,6 +898,7 @@ class TaskConfigurationTests(unittest.TestCase):
     def test_auto_map_constraint_is_independent_of_poster_fallback(self):
         document = self.configure(poster=True)
         document['processing']['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
+        document['processing']['edge_trim'] = dict(enabled=False)
         write_yaml(self.collection, document)
         episode = read_episode(self.helper.episode_path, verify=False)
         inputs = EpisodeInputs(episode, {}, {}, self.helper.task_root, None, None, None)
@@ -945,11 +929,11 @@ class EffectiveConfigurationTests(unittest.TestCase):
             {
                 'left': dict(
                     serial='CAMERA_A',
-                    gripper=dict(tcp='tcp_camera.json', base_tag=dict(id=3, size_mm=13.0)),
+                    gripper=dict(flange_camera='flange_camera.json', base_tag=dict(id=3, size_mm=13.0)),
                 ),
                 'right': dict(
                     serial='CAMERA_B',
-                    gripper=dict(tcp='tcp_camera.json', base_tag=dict(id=2, size_mm=13.0)),
+                    gripper=dict(flange_camera='flange_camera.json', base_tag=dict(id=2, size_mm=13.0)),
                 ),
             },
         )
@@ -1173,7 +1157,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         for expected in ('  后端      scene_map\n', '  任务覆盖  take_002 → poster_vio\n',
                          '布局 auto（项目默认）', '参考手 left（项目默认）',
                          '  音频同步  开启（项目默认） · kiwi\n', '  基座标签  开启（项目默认）\n',
-                         '  首尾裁剪  关闭（项目默认）\n',
+                         '  首尾裁剪  开启（项目默认） · 阈值 1.0s（项目默认）\n',
                          f'  单次覆盖  {expert}\n',
                          '    solver.node_stride = 3\n',
                          '    scene_map.localization.minimum_localized_fraction = 0.6\n', '加 --json'):
@@ -1186,7 +1170,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
             scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
         self.assertEqual(set(effective['project_defaults_used']),
                          {'map.layout', 'map.reference_arm', 'sync.mode', 'backend.poster_vio.base_tag',
-                          'edge_trim.enabled'})
+                          'edge_trim.enabled', 'edge_trim.minimum_missing_duration_s'})
 
     def test_task_show_config_preserves_overrides_and_never_reads_recordings(self):
         from umi.scene.collection import config_report as effective_config
@@ -1208,7 +1192,10 @@ class EffectiveConfigurationTests(unittest.TestCase):
         write_yaml(episode, dict(schema_version=5, recordings={}))
         before = {p: p.read_bytes() for p in batch.rglob('*') if p.is_file()}
         with patch.object(effective_config_kit, 'read_kit',
-                          return_value=dict(id='rig', arms=dict(left={}, right={}))), \
+                          return_value=dict(id='rig', arms=dict(
+                              left=dict(gripper=dict(flange_camera='flange_camera.json')),
+                              right=dict(gripper=dict(flange_camera='flange_camera.json')),
+                          ))), \
                 patch.object(episode_inputs, 'read_recordings', side_effect=AssertionError('recording IO')):
             for target in (task, episode, episode.parent):
                 with self.subTest(target=target):
@@ -1344,14 +1331,14 @@ class CurrentConfigurationTests(unittest.TestCase):
     def test_configuration_change_during_fusion_keeps_the_selected_snapshot(self):
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
         previous = (self.batch / 'take_001/results').resolve()
-        source = self.f.f.source / 'left/tcp.json'
+        source = self.f.f.source / 'left/flange_camera.json'
         original_geometry = source.read_bytes()
         original_trajectory = (previous / 'left/trajectory.csv').read_bytes()
         original = scene_reconstruction.reconstruct_arm_in_scene
         def solve(*args, **kwargs):
             self.update_calibration()
             changed = json.loads(original_geometry)
-            changed['T_camera_tcp']['t_m'] = [10., 0., 0.]
+            changed['T_camera_flange']['t_m'] = [10., 0., 0.]
             write_json(source, changed)
             return original(*args, **kwargs)
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=solve):
@@ -1361,7 +1348,7 @@ class CurrentConfigurationTests(unittest.TestCase):
         self.assertNotEqual(current, previous)
         record = json.loads((current / 'episode.json').read_text())
         self.assertEqual(record['kit']['arms']['left']['calibration'], 'test')
-        self.assertEqual((result_paths(current).evidence / 'devices/SERIAL_left/tcp.json').read_bytes(), original_geometry)
+        self.assertEqual((result_paths(current).evidence / 'devices/SERIAL_left/flange_camera.json').read_bytes(), original_geometry)
         self.assertNotEqual(source.read_bytes(), original_geometry)
         self.assertEqual((current / 'left/trajectory.csv').read_bytes(), original_trajectory)
         self.assertFalse(previous.exists())  # 被取代的运行由自动清理删除

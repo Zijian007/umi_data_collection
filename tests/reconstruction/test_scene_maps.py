@@ -657,12 +657,12 @@ class MapReuseTests(unittest.TestCase):
         second = map_build.build_version(self.fixture.scene)
         self.assertNotEqual(first['version'], second['version'])
 
-    def test_tcp_change_keeps_map_but_calibration_and_threshold_changes_invalidate(self):
+    def test_flange_camera_change_keeps_map_but_calibration_and_threshold_changes_invalidate(self):
         first = self.fixture.build_scene()
-        tcp = self.fixture.cameras[self.fixture.recording_paths['left']].files['tcp']
-        measurement = json.loads(tcp.read_text())
-        measurement['T_camera_tcp']['t_m'] = [0.01, 0, 0]
-        tcp.write_text(json.dumps(measurement))
+        flange = self.fixture.cameras[self.fixture.recording_paths['left']].files['flange_camera']
+        measurement = json.loads(flange.read_text())
+        measurement['T_camera_flange']['t_m'] = [0.01, 0, 0]
+        flange.write_text(json.dumps(measurement))
         self.assertEqual(self.fixture.build_scene()['version'], first['version'])
         tuned = replace(self.fixture.scene, parameters=self.fixture.scene.parameters.with_overrides({
             'scene_map.mapping_alignment.maximum_condition':
@@ -1184,12 +1184,12 @@ class PosterScaleIdentityTests(unittest.TestCase):
             self.assertNotEqual(map_repository.definition(scene), enabled)
 
             # Installing or updating base_tag_calibration must NOT alter map_reuse_key or comparable definition.
-            dev_before = {'SN1': {'calibration': 'front_v1', 'gripper': {'tcp': '/tmp/tcp.json', 'mask': '/tmp/mask.png'}}}
+            dev_before = {'SN1': {'calibration': 'front_v1', 'gripper': {'flange_camera': '/tmp/flange.json', 'mask': '/tmp/mask.png'}}}
             dev_with_bt = {
                 'SN1': {
                     'calibration': 'front_v1',
                     'base_tag_calibration': 'base_tag_id3_abcdef0123456789',
-                    'gripper': {'tcp': '/tmp/tcp2.json', 'mask': '/tmp/mask.png', 'base_tag': {'id': 3, 'size_mm': 22.0}},
+                    'gripper': {'flange_camera': '/tmp/flange2.json', 'mask': '/tmp/mask.png', 'base_tag': {'id': 3, 'size_mm': 22.0}},
                 }
             }
             scene_base = replace(scene, devices=dev_before)

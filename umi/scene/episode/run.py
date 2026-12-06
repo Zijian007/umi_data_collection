@@ -521,7 +521,7 @@ def _backend_summary(arm_execution, mode: str) -> str:
 
 
 def _create_cache_audit(episode: Episode, cameras: dict, sync_status: str, sync_reason: str) -> CacheAudit:
-    """记录本次任务不经阶段缓存、但需要审计来源的输入：同步、标定和 TCP。"""
+    """记录本次任务不经阶段缓存、但需要审计来源的输入：同步、标定与法兰外参。"""
     audit = CacheAudit()
     audit.record(stage='synchronization', key=artifact_identity.canonical_hash(episode.synchronization),
                   path=str(layout.metadata(episode.root, 'sync.json')),
@@ -531,9 +531,9 @@ def _create_cache_audit(episode: Episode, cameras: dict, sync_status: str, sync_
                       key=artifact_identity.canonical_hash(camera.trajectory_identity()),
                       path=str(camera.selected.assets.camera_json), status='reused',
                       reason='registry 不可变标定版本已固定到本次任务快照')
-        if 'tcp' not in camera.files:
-            audit.record(stage='tcp', key=f'{arm}:none', path='', status='not_applicable',
-                          reason='套件未配置 TCP 几何资产')
+        if 'flange_camera' not in camera.files:
+            audit.record(stage='flange_camera', key=f'{arm}:none', path='', status='not_applicable',
+                          reason='套件未配置相机–法兰外参资产')
     return audit
 
 

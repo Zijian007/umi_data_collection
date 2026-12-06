@@ -379,7 +379,7 @@ class BatchMappingTests(unittest.TestCase):
         ):
             override.start()
             self.addCleanup(override.stop)
-        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
+        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
 
     def prepare(self, session):
         for arm, path in session.scene.recordings.items():
@@ -404,10 +404,10 @@ class BatchMappingTests(unittest.TestCase):
     def test_late_first_round_builds_its_own_map_instead_of_using_second_round(self):
         first, first_episode = self.batch('round_001')
         second, second_episode = self.batch('round_002')
-        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left')).items()})
+        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(left='SERIAL_left')).items()})
         self.assertEqual(set(batch_inputs.read_batch(first).kit['arms']), {'left', 'right'})
         self.assertEqual(batch_inputs.read_batch(first).scene.devices['SERIAL_left'],
-                         dict(calibration='test', gripper=dict(tcp=str(kit_inputs.KITS / 'rig/tcp_camera.json'))))
+                         dict(calibration='test', gripper=dict(flange_camera=str(kit_inputs.KITS / 'rig/flange_camera.json'))))
         self.assertIsNone(batch_inputs.read_batch(first).map_version)
         built_second = map_lifecycle_binding.build_scene(second)
         frozen_second = second.read_bytes()

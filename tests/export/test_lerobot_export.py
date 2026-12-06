@@ -13,9 +13,9 @@ from scipy.spatial.transform import Rotation
 from umi.core.geometry import poster_plane_frame_transform
 from umi.export.dataset import ACTION_KEY, CAMERAS, POSE_NAMES, STATE_KEY, export_dataset
 from umi.export.episode import discover_results, load_episode
-from umi.export.frames import G2_END_TO_TCP_Z_M, G2_OMNIPICKER_TCP_CONVENTION, IDENTITY_ARM_POSE
+from umi.export.frames import IDENTITY_ARM_POSE
 from umi.infra.provenance import artifact_hashes
-from umi.store.task_results import TCP_COLUMNS
+from umi.store.task_results import POSE_COLUMNS, SCENE_RESULT_VERSION
 
 
 def write_video(path, count):
@@ -43,9 +43,9 @@ def write_take(
     arms=('left', 'right'),
     scope='task_poster',
     short_video=False,
-    version=8,
+    version=SCENE_RESULT_VERSION,
     instruction='把盒子放到货架上',
-    tcp_frames=None,
+    flange_frames=None,
     poses_fn=None,
     tag_distances_fn=None,
     gripper_closures_fn=None,
@@ -71,7 +71,7 @@ def write_take(
         write_video(directory / 'front.mp4', 3 if short_video and arm == 'right' else 4)
         with (directory / 'trajectory.csv').open('w', newline='') as stream:
             rows = csv.writer(stream)
-            header = ('row', *TCP_COLUMNS)
+            header = ('row', *POSE_COLUMNS)
             if include_tag_columns:
                 header = (*header, 'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source')
                 if include_closure_column:
@@ -112,12 +112,11 @@ def write_take(
     if scope != 'local':
         frame['T_output_board'] = poster_plane_frame_transform((1.0, 1.5)).tolist()
     fusion = dict(scene_map_priors_used=False, environment_poster=dict(status='fused'))
-    default_tcp_frames = {
+    default_flange_frames = {
         arm: dict(
-            convention=G2_OMNIPICKER_TCP_CONVENTION,
-            origin='closed-fingertip contact midpoint',
-            axes={'x': 'outer to inner', 'y': 'z cross x', 'z': 'body to fingertips'},
-            handedness='right-handed',
+            flange_link='arm_l_end_link' if arm == 'left' else 'arm_r_end_link',
+            arm=arm,
+            status='MEASURED_HAND_EYE',
         )
         for arm in arms
     }
@@ -128,7 +127,7 @@ def write_take(
         common_interval_s=[0.04, 0.30],
         arms={arm: arm for arm in arms},
         arm_results={arm: dict(fusion=fusion) for arm in arms},
-        tcp_frames=default_tcp_frames if tcp_frames is None else tcp_frames,
+        flange_frames=default_flange_frames if flange_frames is None else flange_frames,
         assets=artifact_hashes(published, tuple(arms)),
         evidence_assets=artifact_hashes(evidence, ('diagnostics.json',)),
         kind='umi_scene_episode',
@@ -160,7 +159,7 @@ class ExportTests(unittest.TestCase):
         results, skipped = discover_results([self.batch])
         self.assertEqual(skipped, (self.batch / 'take_002',))
         self.assertEqual(results[0][0], take / 'results')
-        episode = load_episode(*results[0], fps=20, pose_target='tcp')
+        episode = load_episode(*results[0], fps=20)
         self.assertEqual(episode.state.shape, (6, 20))
         self.assertEqual(episode.action.shape, (6, 20))
         self.assertEqual(episode.state.dtype, np.float32)
@@ -192,11 +191,10 @@ class ExportTests(unittest.TestCase):
         np.testing.assert_array_equal(episode.action[:, 19], [0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
 
         # 自定义导出阈值可直接切换二值化判定点。
-        high_th_episode = load_episode(*results[0], fps=20, pose_target='tcp', gripper_action_close_threshold=0.5)
+        high_th_episode = load_episode(*results[0], fps=20, gripper_action_close_threshold=0.5)
         np.testing.assert_array_equal(high_th_episode.action[:, 9], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
         np.testing.assert_array_equal(high_th_episode.action[:, 19], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
 
-        self.assertEqual(episode.provenance['pose_target'], 'tcp')
         self.assertEqual(episode.provenance['pose_frame'], 'world')
         self.assertEqual(episode.provenance['video_rows'], dict(left=[0, 1, 1, 2, 2, 3], right=[0, 0, 1, 1, 2, 2]))
         for arm, images in zip(CAMERAS, zip(*episode.images(), strict=True), strict=True):
@@ -223,7 +221,7 @@ class ExportTests(unittest.TestCase):
 
         take = write_take(self.batch, tag_distances_fn=custom_tags, closed_mm=10.0, open_mm=30.0)
         results, _ = discover_results([take / 'results'])
-        episode = load_episode(*results[0], fps=20, pose_target='tcp')
+        episode = load_episode(*results[0], fps=20)
         # Shrunk interval: [0.10, 0.24] at 20 Hz -> t = [0.10, 0.15, 0.20]
         self.assertEqual(episode.provenance['sampled_interval_s'], [0.1, 0.2])
         self.assertEqual(episode.state.shape, (3, 20))
@@ -266,7 +264,7 @@ class ExportTests(unittest.TestCase):
         # 10 Hz 采样网格 t = [0.04, 0.14, 0.24]：
         # Left 滤波后=[1, 1, 1, 1] -> 全程 1.0
         # Right 有效点 t=[0.04, 0.14, 0.24, 0.34] -> [0.0, 0.25, 0.75]
-        ep = load_episode(*results[0], fps=10, pose_target='tcp', gripper_action_close_threshold=0.15)
+        ep = load_episode(*results[0], fps=10, gripper_action_close_threshold=0.15)
         np.testing.assert_allclose(ep.state[:, 9], [1.0, 1.0, 1.0], atol=1e-6)
         np.testing.assert_allclose(ep.state[:, 19], [0.0, 0.25, 0.75], atol=1e-6)
         # Right action shifted=[0.25, 0.75, 0.75] >= 0.15 -> [1, 1, 1]
@@ -284,7 +282,7 @@ class ExportTests(unittest.TestCase):
             arms=('right',),
             gripper_closures_fn=lambda _arm, _idx, _t: (1.0, True),
         )
-        ep_sat = load_episode(*discover_results([sat_take / 'results'])[0][0], fps=10, pose_target='tcp')
+        ep_sat = load_episode(*discover_results([sat_take / 'results'])[0][0], fps=10)
         diag = ep_sat.provenance['gripper']['right']['diagnostics']
         self.assertTrue(diag['saturated'])
         self.assertEqual(diag['clipped_high_fraction'], 1.0)
@@ -294,44 +292,34 @@ class ExportTests(unittest.TestCase):
         self.assertIn('超过 95% 帧被截断为单一端值', warning_text)
         self.assertIn('1.000~1.000', warning_text)
 
-    def test_g2_flange_alignment_and_mirror_symmetry(self):
-        r_tcp_l = Rotation.from_euler('xyz', [0.3, -0.4, 0.25]).as_matrix()
-        p_tcp_l = np.array([0.42, 0.31, 0.95])
-        mirror = np.diag([1.0, -1.0, 1.0])
-        r_tcp_r = mirror @ r_tcp_l @ np.diag([-1.0, 1.0, 1.0])
-        p_tcp_r = mirror @ p_tcp_l
-        q_tcp_l = Rotation.from_matrix(r_tcp_l).as_quat()
-        q_tcp_r = Rotation.from_matrix(r_tcp_r).as_quat()
+    def test_flange_poses_pass_through_to_rot6d_and_cli_defaults(self):
+        from umi.apps.export import build_parser
+
+        r_l = Rotation.from_euler('xyz', [0.3, -0.4, 0.25]).as_matrix()
+        p_l = np.array([0.42, 0.31, 0.95])
+        r_r = Rotation.from_euler('xyz', [-0.2, 0.5, -0.4]).as_matrix()
+        p_r = np.array([0.42, -0.31, 0.95])
+        q_l = Rotation.from_matrix(r_l).as_quat()
+        q_r = Rotation.from_matrix(r_r).as_quat()
 
         take = write_take(
             self.batch,
-            poses_fn=lambda arm, _idx, _t: (p_tcp_l, q_tcp_l) if arm == 'left' else (p_tcp_r, q_tcp_r),
+            poses_fn=lambda arm, _idx, _t: (p_l, q_l) if arm == 'left' else (p_r, q_r),
         )
         results, _ = discover_results([take / 'results'])
         episode = load_episode(*results[0], fps=20)
-        self.assertEqual(episode.provenance['pose_target'], 'g2_flange')
-        self.assertEqual(
-            episode.provenance['pose_frame_alignment']['target_links'],
-            {'left': 'arm_l_end_link', 'right': 'arm_r_end_link'},
-        )
+        self.assertEqual(episode.provenance['flange_frames']['left']['flange_link'], 'arm_l_end_link')
+        self.assertEqual(episode.provenance['flange_frames']['right']['flange_link'], 'arm_r_end_link')
 
-        # Verify exact flange poses reconstructed from 20-D rot6d columns.
+        # 导出直接保留已发布的实测法兰位姿，不做额外右乘换算。
         p_fl = episode.state[0, 0:3]
         r_fl = _rotation_from_rot6d(episode.state[0, 3:9])
         p_fr = episode.state[0, 10:13]
         r_fr = _rotation_from_rot6d(episode.state[0, 13:19])
-        np.testing.assert_allclose(p_fl, p_tcp_l + r_tcp_l @ np.array([0.0, 0.0, -G2_END_TO_TCP_Z_M]), atol=1e-6)
-        np.testing.assert_allclose(p_fr, p_tcp_r + r_tcp_r @ np.array([0.0, 0.0, -G2_END_TO_TCP_Z_M]), atol=1e-6)
-        np.testing.assert_allclose(r_fl, r_tcp_l, atol=1e-6)
-        np.testing.assert_allclose(r_fr, r_tcp_r @ np.diag([-1.0, -1.0, 1.0]), atol=1e-6)
-
-        self.assertAlmostEqual(np.linalg.det(r_fl), 1.0, places=6)
-        self.assertAlmostEqual(np.linalg.det(r_fr), 1.0, places=6)
-        np.testing.assert_allclose(p_fr, mirror @ p_fl, atol=1e-6)
-        np.testing.assert_allclose(r_fr, mirror @ r_fl @ np.diag([1.0, -1.0, 1.0]), atol=1e-6)
-
-    def test_g2_flange_requires_matching_tcp_convention_and_cli_defaults(self):
-        from umi.apps.export import build_parser
+        np.testing.assert_allclose(p_fl, p_l, atol=1e-6)
+        np.testing.assert_allclose(p_fr, p_r, atol=1e-6)
+        np.testing.assert_allclose(r_fl, r_l, atol=1e-6)
+        np.testing.assert_allclose(r_fr, r_r, atol=1e-6)
 
         parser = build_parser()
         default_args = parser.parse_args(['batch'])
@@ -339,38 +327,21 @@ class ExportTests(unittest.TestCase):
         self.assertIsNone(default_args.repo_id)
         self.assertIsNone(default_args.fps)
         self.assertIsNone(default_args.lerobot_version)
-        self.assertIsNone(default_args.pose_target)
         self.assertIsNone(default_args.gripper_action_close_threshold)
         self.assertFalse(default_args.show_config)
-        tcp_args = parser.parse_args([
+        custom_args = parser.parse_args([
             'batch', '--output', 'out', '--repo-id', 'local/test',
-            '--pose-target', 'tcp', '--gripper-action-close-threshold', '0.25',
+            '--gripper-action-close-threshold', '0.25',
         ])
-        self.assertEqual(tcp_args.pose_target, 'tcp')
-        self.assertEqual(tcp_args.gripper_action_close_threshold, 0.25)
-
-        missing_take = write_take(self.batch, 'take_002', tcp_frames={})
-        results, _ = discover_results([missing_take / 'results'])
-        with self.assertRaisesRegex(ValueError, 'tcp_frames.convention'):
-            load_episode(*results[0], fps=20)
-        self.assertEqual(load_episode(*results[0], fps=20, pose_target='tcp').provenance['pose_target'], 'tcp')
-
-        wrong_take = write_take(
-            self.batch,
-            'take_003',
-            tcp_frames={'left': {'convention': G2_OMNIPICKER_TCP_CONVENTION}, 'right': {'convention': 'other'}},
-        )
-        wrong_results, _ = discover_results([wrong_take / 'results'])
-        with self.assertRaisesRegex(ValueError, 'right.*tcp_frames.convention'):
-            load_episode(*wrong_results[0], fps=20)
+        self.assertEqual(custom_args.gripper_action_close_threshold, 0.25)
 
     def test_supported_coordinate_versions_and_rejects_legacy_versions(self):
-        take = write_take(self.batch, 'take_008', version=8)
+        take = write_take(self.batch, 'take_009', version=SCENE_RESULT_VERSION)
         results, _ = discover_results([take / 'results'])
         loaded = load_episode(*results[0], fps=20)
         self.assertEqual(loaded.state.shape, (6, 20))
         self.assertEqual(loaded.action.shape, (6, 20))
-        for legacy_version in (5, 6, 7):
+        for legacy_version in (5, 6, 7, 8):
             with self.subTest(legacy_version=legacy_version):
                 take = write_take(self.batch, f'take_{legacy_version:03}', version=legacy_version)
                 results, _ = discover_results([take / 'results'])
@@ -412,7 +383,7 @@ class ExportTests(unittest.TestCase):
         np.testing.assert_allclose(episode.state[:, :10], np.broadcast_to(IDENTITY_ARM_POSE, (6, 10)), atol=1e-6)
         np.testing.assert_allclose(episode.action[:, :10], np.broadcast_to(IDENTITY_ARM_POSE, (6, 10)), atol=1e-6)
         np.testing.assert_allclose(episode.state[2, 10], 5.14, atol=1e-6)
-        np.testing.assert_allclose(episode.state[2, 12], -G2_END_TO_TCP_Z_M, atol=1e-6)
+        np.testing.assert_allclose(episode.state[2, 12], 0.0, atol=1e-6)
         self.assertEqual(episode.provenance['arms'], ['right'])
         self.assertEqual(episode.provenance['inactive_arm_fill'], 'identity_pose')
         self.assertEqual(list(episode.provenance['gripper']), ['right'])
@@ -574,7 +545,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(tuple(sample[STATE_KEY].shape), (20,))
         self.assertEqual(tuple(sample[ACTION_KEY].shape), (20,))
         np.testing.assert_allclose(sample[STATE_KEY][[0, 10]], [0.14, 5.14], atol=1e-6)
-        np.testing.assert_allclose(sample[STATE_KEY][[2, 12]], [-G2_END_TO_TCP_Z_M, -G2_END_TO_TCP_Z_M], atol=1e-6)
+        np.testing.assert_allclose(sample[STATE_KEY][[2, 12]], [0.0, 0.0], atol=1e-6)
         pose_cols = [*range(0, 9), *range(10, 19)]
         np.testing.assert_allclose(sample[ACTION_KEY].numpy()[pose_cols], next_sample[STATE_KEY].numpy()[pose_cols], atol=1e-6)
         np.testing.assert_allclose(last_sample[ACTION_KEY].numpy()[pose_cols], last_sample[STATE_KEY].numpy()[pose_cols], atol=1e-6)
@@ -593,7 +564,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(provenance['schema_version'], 2)
         self.assertEqual(provenance['schema_id'], 'g2_lerobot_keys_v3')
         self.assertEqual(provenance['pose_frame'], 'world')
-        self.assertEqual(provenance['pose_target'], 'g2_flange')
+        self.assertEqual(provenance['pose_semantics'], 'flange')
         self.assertEqual(provenance['gripper_filter'], 'median_3')
         self.assertEqual(provenance['gripper_state_representation'], 'continuous_0_1')
         self.assertEqual(provenance['gripper_action_representation'], 'binary_0_1')

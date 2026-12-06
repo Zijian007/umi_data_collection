@@ -1,0 +1,78 @@
+{
+  "status": "MEASURED_HAND_EYE",
+  "units": "metres",
+  "arm": "right",
+  "flange_link": "arm_r_end_link",
+  "camera_serial": "IAQEB26097M4CP",
+  "camera_lens": "front",
+  "T_camera_flange": {
+    "description": "Pose of flange (arm_r_end_link) in front camera optical center frame: p_camera = R @ p_flange + t; T_world_flange = T_world_camera @ T_camera_flange",
+    "R_rows": [
+      [
+        -0.9999929849638277,
+        -0.0031657753705492788,
+        -0.002001971387631328
+      ],
+      [
+        0.003664031096613553,
+        -0.9377359218247449,
+        -0.34732969322477875
+      ],
+      [
+        -0.0007777526963757836,
+        -0.34733459197983596,
+        0.9377409430727359
+      ]
+    ],
+    "t_m": [
+      0.0003981526414579693,
+      0.0758246188588229,
+      -0.04769138359417645
+    ],
+    "quat_xyzw": [
+      -0.0007060078224052052,
+      -0.17643420874815277,
+      0.9843106534348428,
+      0.001734667415040565
+    ]
+  },
+  "T_flange_camera": {
+    "description": "Pose of front camera optical center in flange (arm_r_end_link) frame: p_flange = R @ p_camera + t; T_world_camera = T_world_flange @ T_flange_camera",
+    "R_rows": [
+      [
+        -0.9999929849638277,
+        0.003664031096613553,
+        -0.0007777526963757836
+      ],
+      [
+        -0.0031657753705492788,
+        -0.9377359218247449,
+        -0.34733459197983596
+      ],
+      [
+        -0.002001971387631328,
+        -0.34732969322477875,
+        0.9377409430727359
+      ]
+    ],
+    "t_m": [
+      8.323398483092714e-05,
+      0.05453986206277716,
+      0.07105910172536346
+    ],
+    "quat_xyzw": [
+      -0.0007060078224052052,
+      -0.17643420874815277,
+      0.9843106534348428,
+      -0.001734667415040565
+    ]
+  },
+  "calibration_summary": {
+    "used_poses": 23,
+    "reproj_rmse_px": 2.9301,
+    "loop_board_trans_rms_mm": 2.073,
+    "loop_board_rot_rms_deg": 0.41,
+    "cv_param_shift_mm": 0.308,
+    "cv_param_shift_deg": 0.384
+  }
+}

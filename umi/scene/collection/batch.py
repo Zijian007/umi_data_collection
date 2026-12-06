@@ -288,7 +288,7 @@ def read_inputs(batch: Path, *, require_mapping: bool = True, include_mapping: b
 
 
 def _kit_map_identity(kit_record: dict | None) -> dict | None:
-    """Compare only camera & mask bindings that affect scene map building (ignore tcp / tag_distance / base_tag)."""
+    """Compare only camera & mask bindings that affect scene map building (ignore flange_camera / tag_distance / base_tag)."""
     if not isinstance(kit_record, dict):
         return None
     out = {k: v for k, v in kit_record.items() if k not in ('description', 'arms')}

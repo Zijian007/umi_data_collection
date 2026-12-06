@@ -128,10 +128,10 @@ class OpticalCenterScoringTests(unittest.TestCase):
     def test_load_published_camera_trajectory_recovers_optical_center_with_extra_columns(self):
         times = np.linspace(0.0, 2.0, 21)
         cam_poses = _se3_series(times)
-        t_cam_tcp = np.eye(4)
-        t_cam_tcp[:3, :3] = Rotation.from_euler('xyz', [5.0, -10.0, 15.0], degrees=True).as_matrix()
-        t_cam_tcp[:3, 3] = np.array([0.01, -0.02, 0.08])
-        tcp_poses = cam_poses @ t_cam_tcp
+        t_cam_flange = np.eye(4)
+        t_cam_flange[:3, :3] = Rotation.from_euler('xyz', [5.0, -10.0, 15.0], degrees=True).as_matrix()
+        t_cam_flange[:3, 3] = np.array([0.01, -0.02, 0.08])
+        flange_poses = cam_poses @ t_cam_flange
 
         with tempfile.TemporaryDirectory() as folder:
             run = Path(folder) / '.pipeline/tasks/take_001/runs/r1'
@@ -147,8 +147,8 @@ class OpticalCenterScoringTests(unittest.TestCase):
             with csv_path.open('w', encoding='utf-8', newline='') as stream:
                 writer = csv.writer(stream)
                 writer.writerow(['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw', 'gripper_distance_mm'])
-                quats = Rotation.from_matrix(tcp_poses[:, :3, :3]).as_quat()
-                for idx, (t_s, pose, quat) in enumerate(zip(times, tcp_poses, quats)):
+                quats = Rotation.from_matrix(flange_poses[:, :3, :3]).as_quat()
+                for idx, (t_s, pose, quat) in enumerate(zip(times, flange_poses, quats)):
                     writer.writerow([idx, f'{t_s:.6f}', f'{t_s:.6f}', pose[0, 3], pose[1, 3], pose[2, 3],
                                      quat[0], quat[1], quat[2], quat[3], 42.0])
 
@@ -172,9 +172,9 @@ class OpticalCenterScoringTests(unittest.TestCase):
                 routing=dict(requested_mode='poster_vio', attempts=[dict(backend='poster_vio', status='succeeded')]),
                 arm_results=dict(
                     left=dict(
-                        T_camera_tcp=dict(
-                            R_rows=t_cam_tcp[:3, :3].tolist(),
-                            t_m=t_cam_tcp[:3, 3].tolist(),
+                        T_camera_flange=dict(
+                            R_rows=t_cam_flange[:3, :3].tolist(),
+                            t_m=t_cam_flange[:3, 3].tolist(),
                         ),
                         fusion=dict(
                             environment_poster=dict(status='fused'),
@@ -214,7 +214,7 @@ class EvalCliTests(unittest.TestCase):
                             'left': {
                                 'serial': 'CAM_SER',
                                 'intrinsics': {'front': 'measured', 'rear': rear_a},
-                                'gripper': {'tcp': '../shared/tcp.json'},
+                                'gripper': {'flange_camera': '../shared/flange_camera.json'},
                             }
                         }
                     },
@@ -246,7 +246,7 @@ class EvalCliTests(unittest.TestCase):
                         'left': {
                             'serial': 'CAM_SER',
                             'intrinsics': {'front': 'measured', 'rear': 'factory'},
-                            'gripper': {'tcp': '../shared/tcp.json'},
+                            'gripper': {'flange_camera': '../shared/flange_camera.json'},
                         }
                     }
                 },

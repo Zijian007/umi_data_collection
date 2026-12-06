@@ -18,9 +18,7 @@ import numpy as np
 from umi.export import (
     DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
     DEFAULT_LEROBOT_VERSION,
-    DEFAULT_POSE_TARGET,
     LEROBOT_VERSIONS,
-    POSE_TARGETS,
 )
 from umi.export.episode import ARMS, discover_results, load_episode, validate_gripper_action_close_threshold
 from umi.export.frames import POSE_FRAME
@@ -108,7 +106,6 @@ def _validate_export_options(
     *,
     fps: int,
     lerobot_version: str,
-    pose_target: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
     workers: int | None,
@@ -117,8 +114,6 @@ def _validate_export_options(
         raise ValueError('帧率必须是正整数')
     if lerobot_version not in LEROBOT_VERSIONS:
         raise ValueError(f'不支持的 LeRobot 数据集版本：{lerobot_version}')
-    if pose_target not in POSE_TARGETS:
-        raise ValueError(f'不支持的导出位姿目标：{pose_target}')
     validate_gripper_action_close_threshold(gripper_action_close_threshold)
     if image_size is not None and (type(image_size) is not int or image_size <= 0 or image_size % 2 != 0):
         raise ValueError('导出图像尺寸必须是大于 0 的偶数')
@@ -192,7 +187,6 @@ def _record_episode(
 def _preflight_v21_sources(
     sources: list[tuple[Path, object]],
     fps: int,
-    pose_target: str,
     gripper_action_close_threshold: float,
     ffmpeg_error: type[Exception],
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
@@ -205,7 +199,6 @@ def _preflight_v21_sources(
                 publication,
                 paths,
                 fps,
-                pose_target=pose_target,
                 gripper_action_close_threshold=gripper_action_close_threshold,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
@@ -226,7 +219,6 @@ def _prepare_v21_episodes(
     camera_keys: dict[str, str],
     *,
     fps: int,
-    pose_target: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
     workers: int | None,
@@ -244,7 +236,7 @@ def _prepare_v21_episodes(
         for index, (publication, paths) in enumerate(sources):
             started = time.monotonic()
             item = prepare_v21_episode(
-                index, publication, paths, fps, pose_target,
+                index, publication, paths, fps,
                 video_targets_list[index], camera_keys, encoder_threads, image_size,
                 gripper_action_close_threshold,
             )
@@ -259,7 +251,7 @@ def _prepare_v21_episodes(
         try:
             futures = {
                 executor.submit(
-                    prepare_v21_episode, index, publication, paths, fps, pose_target,
+                    prepare_v21_episode, index, publication, paths, fps,
                     video_targets_list[index], camera_keys, encoder_threads, image_size,
                     gripper_action_close_threshold,
                 ): (index, publication, time.monotonic())
@@ -292,7 +284,6 @@ def _export_v21_episodes(
     *,
     repo_id: str,
     fps: int,
-    pose_target: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
     workers: int | None,
@@ -314,7 +305,7 @@ def _export_v21_episodes(
     ]
     prepared = _prepare_v21_episodes(
         sources, video_targets_list, camera_keys,
-        fps=fps, pose_target=pose_target,
+        fps=fps,
         gripper_action_close_threshold=gripper_action_close_threshold,
         image_size=image_size, workers=workers, output=output,
     )
@@ -338,7 +329,6 @@ def _export_v30_episodes(
     *,
     repo_id: str,
     fps: int,
-    pose_target: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
     ffmpeg_error: type[Exception],
@@ -359,7 +349,6 @@ def _export_v30_episodes(
                 publication,
                 paths,
                 fps,
-                pose_target=pose_target,
                 gripper_action_close_threshold=gripper_action_close_threshold,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
@@ -499,14 +488,12 @@ def export_dataset(
     repo_id: str,
     fps: int = 30,
     lerobot_version: str = DEFAULT_LEROBOT_VERSION,
-    pose_target: str = DEFAULT_POSE_TARGET,
     gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
     image_size: int | None = None,
     workers: int | None = None,
 ) -> ExportResult:
     output, sources, skipped = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
-        pose_target=pose_target,
         gripper_action_close_threshold=gripper_action_close_threshold,
         image_size=image_size, workers=workers,
     )
@@ -518,7 +505,7 @@ def export_dataset(
     if not uses_v3:
         # Fail fast across all episodes before allocating worker processes or encoding videos.
         dataset_arms, camera_shapes = _preflight_v21_sources(
-            sources, fps, pose_target, gripper_action_close_threshold, FFmpegError,
+            sources, fps, gripper_action_close_threshold, FFmpegError,
         )
         output_shapes = _target_shapes(camera_shapes, image_size)
 
@@ -528,7 +515,7 @@ def export_dataset(
         if not uses_v3:
             episode_records, endpoints, frame_count = _export_v21_episodes(
                 dataset_class, sources, staged, output,
-                repo_id=repo_id, fps=fps, pose_target=pose_target,
+                repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size, workers=workers,
                 dataset_arms=dataset_arms, output_shapes=output_shapes, ffmpeg_error=FFmpegError,
@@ -536,7 +523,7 @@ def export_dataset(
         else:
             dataset_arms, output_shapes, episode_records, endpoints, frame_count = _export_v30_episodes(
                 dataset_class, sources, staged, writer,
-                repo_id=repo_id, fps=fps, pose_target=pose_target,
+                repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size, ffmpeg_error=FFmpegError,
             )
@@ -548,7 +535,7 @@ def export_dataset(
             fps=fps,
             arms=list(dataset_arms),
             pose_frame=POSE_FRAME,
-            pose_target=pose_target,
+            pose_semantics='flange',
             rotation='rot6d',
             rot6d_convention='first_two_columns_fortran',
             gripper_semantics='close_ratio_0_open_1_closed',

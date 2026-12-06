@@ -484,7 +484,7 @@ class TaskCleanupTests(unittest.TestCase):
         episodes.restore_task_log_link(self.task)
         self.assertEqual((self.task / 'run.log').resolve(), log)
 
-    def test_omitted_edge_trim_matches_explicit_disabled_reuse_identity(self):
+    def test_omitted_edge_trim_matches_explicit_default_reuse_identity(self):
         from umi.infra.provenance import canonical_hash
         from umi.scene.episode.reuse import episode_inputs as reuse_episode_inputs, result_reuse_identity
 
@@ -498,8 +498,9 @@ class TaskCleanupTests(unittest.TestCase):
             return canonical_hash(result_reuse_identity(episode, identity, ('poster_vio',)))
 
         omitted_hash = build_reuse_hash()
-        disabled_doc = dict(base_doc)
-        disabled_doc['processing'] = dict(base_doc.get('processing', {}), edge_trim=dict(enabled=False))
-        write_yaml(collection_path, disabled_doc)
+        explicit_doc = dict(base_doc)
+        explicit_doc['processing'] = dict(base_doc.get('processing', {}),
+                                          edge_trim=dict(enabled=True, minimum_missing_duration_s=1.0))
+        write_yaml(collection_path, explicit_doc)
         self.assertEqual(build_reuse_hash(), omitted_hash)
 

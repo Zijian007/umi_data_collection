@@ -1,4 +1,4 @@
-"""相机、IMU 与 TCP 共用的位姿几何；不读取文件或选择设备资产。
+"""相机、IMU 与法兰共用的位姿几何；不读取文件或选择设备资产。
 
 T_a_b 将 b 系坐标映射到 a 系。长度使用米，四元数使用 xyzw。
 地图尺度与坐标放置属于各自业务流程，不在这里处理。
@@ -67,30 +67,36 @@ def imu_from_camera(measured: dict) -> np.ndarray:
     return transform(Rotation.from_quat(measured['q_xyzw']).as_matrix(), measured['p'])
 
 
-def camera_from_tcp(geometry: dict) -> np.ndarray:
-    """读取 T_camera_tcp：TCP 坐标 → 相机坐标。"""
-    tcp = geometry['T_camera_tcp']
-    return transform(tcp['R_rows'], tcp['t_m'])
+def camera_from_flange(geometry: dict) -> np.ndarray:
+    """读取 T_camera_flange：法兰坐标 → 相机坐标（T_world_flange = T_world_camera @ T_camera_flange）。"""
+    flange = geometry['T_camera_flange']
+    return transform(flange['R_rows'], flange['t_m'])
 
 
-def tcp_frame_definition(geometry: dict) -> dict:
-    """记录实际资产的 TCP 约定；旧资产不推断为新的光学平行约定。"""
-    if 'tcp_frame' in geometry:
-        return dict(geometry['tcp_frame'])
-    return dict(convention='asset_defined', description=geometry.get('frames', {}).get(
-        'TCP', 'TCP axes are defined by this asset\'s T_camera_tcp rotation.'))
+def flange_frame_definition(geometry: dict) -> dict:
+    """记录实际手眼外参资产的法兰元数据。"""
+    frame: dict = {}
+    for key in ('flange_link', 'arm', 'status', 'camera_serial'):
+        if geometry.get(key):
+            frame[key] = geometry[key]
+    description = geometry.get('T_camera_flange', {}).get('description')
+    if description:
+        frame['description'] = description
+    return frame or dict(description='Flange axes are defined by T_camera_flange.')
 
 
-def describe_tcp_frame(frame: dict) -> str:
-    """展示实际资产字段；约定名称不决定或覆盖轴向含义。"""
+def describe_flange_frame(frame: dict) -> str:
+    """展示法兰坐标系元数据。"""
     parts = []
-    if frame.get('origin'):
-        parts.append('原点：' + frame['origin'])
-    axes = frame.get('axes', {})
-    parts.extend(f'+{axis.upper()}：{axes[axis]}' for axis in ('x', 'y', 'z') if axes.get(axis))
+    if frame.get('flange_link'):
+        parts.append('法兰：' + str(frame['flange_link']))
+    if frame.get('arm'):
+        parts.append('手臂：' + str(frame['arm']))
+    if frame.get('status'):
+        parts.append('来源：' + str(frame['status']))
     if parts:
-        return '；'.join(parts)
-    return frame.get('description') or frame.get('convention') or '未记录工具坐标约定'
+        return ' · '.join(parts)
+    return frame.get('description') or '未记录法兰外参信息'
 
 
 def compose_pose_series(p, q, T_right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

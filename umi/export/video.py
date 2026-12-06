@@ -137,7 +137,6 @@ def prepare_v21_episode(
     publication: Path,
     paths: ResultPaths,
     fps: int,
-    pose_target: str,
     video_targets: dict[str, Path],
     camera_keys: dict[str, str],
     encoder_threads: int,
@@ -150,7 +149,6 @@ def prepare_v21_episode(
             publication,
             paths,
             fps,
-            pose_target=pose_target,
             gripper_action_close_threshold=gripper_action_close_threshold,
         )
         video_stats: dict[str, dict[str, np.ndarray]] = {}

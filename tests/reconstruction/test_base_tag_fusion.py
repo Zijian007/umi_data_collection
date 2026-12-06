@@ -49,11 +49,11 @@ class CrossCameraBaseTagTests(unittest.TestCase):
         self.size = .08
 
     def test_kit_accepts_metadata_and_rejects_invalid_sizes(self):
-        parsed = gripper_paths({'tcp': '/tmp/tcp.json', 'base_tag': {'id': 2, 'size_mm': 20}})
+        parsed = gripper_paths({'flange_camera': '/tmp/flange_camera.json', 'base_tag': {'id': 2, 'size_mm': 20}})
         self.assertEqual(parsed['base_tag']['size_mm'], 20.)
         for size in (True, 0., -1., float('nan'), float('inf')):
             with self.subTest(size=size), self.assertRaises(ValueError):
-                gripper_paths({'tcp': '/tmp/tcp.json', 'base_tag': {'id': 2, 'size_mm': size}})
+                gripper_paths({'flange_camera': '/tmp/flange_camera.json', 'base_tag': {'id': 2, 'size_mm': size}})
 
     def test_all_three_pose_jacobians_match_central_retract_differences(self):
         pixels = np.full((4, 2), 700.)
@@ -1224,11 +1224,11 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         from umi.reconstruction.backends.scene_map import localization as scene_loc
         from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 
-        # 1. ORB localization cache key ignores base_tag, base_tag_extrinsic, tcp, and (on front) rear.
+        # 1. ORB localization cache key ignores base_tag, base_tag_extrinsic, flange_camera, and (on front) rear.
         cam_before = SimpleNamespace(
             trajectory_identity=lambda: dict(
                 serial='CAM_01',
-                assets={'front': 'sha_f', 'mask': 'sha_m', 'tcp': 'sha_tcp_v1', 'rear': 'sha_r1'},
+                assets={'front': 'sha_f', 'mask': 'sha_m', 'flange_camera': 'sha_flange_v1', 'rear': 'sha_r1'},
                 intrinsics_source='measured',
                 calibration_version='v1',
             )
@@ -1239,7 +1239,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
                 assets={
                     'front': 'sha_f',
                     'mask': 'sha_m',
-                    'tcp': 'sha_tcp_v2',
+                    'flange_camera': 'sha_flange_v2',
                     'rear': 'sha_r2',
                     'base_tag': 'sha_bt_meta',
                     'base_tag_extrinsic': 'sha_bt_ext',

@@ -920,7 +920,6 @@ class AutoExportCliTests(unittest.TestCase):
                     [target, '--export-fps', '15'],
                     [target, '--export-repo-id', 'local/demo'],
                     [target, '--export-lerobot-version', 'v3.0'],
-                    [target, '--export-pose-target', 'tcp'],
                     [target, '--export', '--status'],
                     [target, '--export-output', str(root / 'out'), '--status'],
                     [target, '--export-output', str(root / 'out'), '--show-config'],
@@ -992,7 +991,6 @@ class AutoExportCliTests(unittest.TestCase):
                     '--repo-id', 'local/test_shelf_20261109_002',
                     '--fps', '30',
                     '--lerobot-version', 'v2.1',
-                    '--pose-target', 'g2_flange',
                 ],
             )
             self.assertEqual(sub_mock.call_args.kwargs['env']['UMI_EXPORT_PYTHON'], '/opt/lerobot/bin/python')
@@ -1024,7 +1022,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--repo-id', 'local/shelf_v21',
                         '--fps', '30',
                         '--lerobot-version', 'v2.1',
-                        '--pose-target', 'g2_flange',
                     ],
                 )
                 self.assertIsNone(sub_mock.call_args.kwargs['stdout'])
@@ -1038,7 +1035,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--export-repo-id', 'team/shelf',
                         '--export-fps', '15',
                         '--export-lerobot-version', 'v3.0',
-                        '--export-pose-target', 'tcp',
                     ]),
                     0,
                 )
@@ -1051,7 +1047,6 @@ class AutoExportCliTests(unittest.TestCase):
                         '--repo-id', 'team/shelf',
                         '--fps', '15',
                         '--lerobot-version', 'v3.0',
-                        '--pose-target', 'tcp',
                     ],
                 )
 

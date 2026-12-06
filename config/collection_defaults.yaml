@@ -10,7 +10,7 @@ map:
   reference_arm: left  # 多路建图的参考手，可填 left 或 right。
 
 edge_trim:
-  enabled: false  # true=按可靠双标签观测裁剪首尾长时间无海报片段，false=不裁剪。
+  enabled: true  # true=按可靠双标签观测裁剪首尾长时间无海报片段，false=不裁剪。
   minimum_missing_duration_s: 1.0  # 首尾无标签超过此秒数才裁剪，单位 s。
 
 backend:

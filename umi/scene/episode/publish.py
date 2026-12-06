@@ -17,11 +17,11 @@ from scipy.spatial.transform import Rotation
 from umi.core.arms import arm_label
 from umi.core.frame import geometry_record
 from umi.core.geometry import (
-    camera_from_tcp,
+    camera_from_flange,
+    flange_frame_definition,
     imu_from_camera,
     relative_pose_series,
     resample_pose_series,
-    tcp_frame_definition,
 )
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import write_json
@@ -76,9 +76,9 @@ class PublicationResult:
 class ArmTrajectory:
     """可供双手对齐与元数据写入直接使用的单手结果。"""
     episode_times_s: np.ndarray
-    T_reference_tcp: np.ndarray
+    T_reference_flange: np.ndarray
     frame_id: str
-    tcp_frame: dict
+    flange_frame: dict
     metadata: dict = field(default_factory=dict)
 
 
@@ -254,7 +254,7 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
         fusion = metadata['fusion']
         lines.extend([
             '',
-            f'{arm_label(arm)}：{metadata["duration_s"]:.2f} s · TCP 路程 {metadata["path_length_m"]:.3f} m',
+            f'{arm_label(arm)}：{metadata["duration_s"]:.2f} s · 法兰路程 {metadata["path_length_m"]:.3f} m',
         ])
         if not is_poster_vio:
             visual = '场景地图定位' if coordinates.uses_map else '本录像视觉定位'
@@ -294,10 +294,7 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
             measurements.append(text)
         if measurements:
             lines.append('夹爪测距：' + ' · '.join(measurements))
-    accuracy = '轨迹实际误差：未测量。'
-    if any(track.metadata.get('cad_status') == 'NOMINAL_CAD_CANDIDATE_UNVERIFIED' for track in tracks.values()):
-        accuracy += ' TCP 使用 CAD 名义几何。'
-    lines.extend(['', accuracy, '结果清单见 episode.json。'])
+    lines.extend(['', '轨迹实际误差：未测量。', '结果清单见 episode.json。'])
     return '\n'.join(lines) + '\n'
 
 
@@ -333,7 +330,7 @@ def write_episode_result(episode: Episode, tracks: dict[str, ArmTrajectory], dir
         rows=int(np.count_nonzero((primary_times >= common_interval_s[0]) & (primary_times <= common_interval_s[1]))),
         instruction=episode.instruction, synchronization=episode.synchronization,
         inputs=input_identity, assets=assets, elapsed_s=elapsed_s, actual_error='not_measured',
-        tcp_frames={arm: track.tcp_frame for arm, track in tracks.items()},
+        flange_frames={arm: track.flange_frame for arm, track in tracks.items()},
         arm_results={arm: _published_arm_metadata(track.metadata) for arm, track in tracks.items()},
         evidence_assets=evidence_assets, diagnostics='diagnostics.json', preflight=preflight)
     if tag_distance:
@@ -366,11 +363,13 @@ def write_arm_trajectory(recording: PreparedRecording, result: FusedTrajectory,
     details.mkdir(exist_ok=True)
     camera = recording.camera
     geometry = camera.selected.geometry
-    tcp_frame = tcp_frame_definition(geometry)
-    tcp_poses = result.T_reference_imu @ imu_from_camera(camera.measurements['front']) @ camera_from_tcp(geometry)
+    if geometry is None:
+        raise ValueError(f'相机 {camera.serial} 缺少实测法兰外参（flange_camera.json）')
+    flange_frame = flange_frame_definition(geometry)
+    flange_poses = result.T_reference_imu @ imu_from_camera(camera.measurements['front']) @ camera_from_flange(geometry)
     # The file uses the common video clock. The solve already handled the camera/IMU offset.
     times = recording.video_times_s + offset_s
-    _write_tcp_csv(directory / 'trajectory.csv', recording.video_times_s, times, tcp_poses, tag_distance)
+    _write_pose_csv(directory / 'trajectory.csv', recording.video_times_s, times, flange_poses, tag_distance)
     support = position_support(recording.video_times_s, result.tracked,
                                result.evidence.get('environment_poster'))
     _write_frame_provenance(details / 'frames.csv', recording, result, times, support)
@@ -379,11 +378,11 @@ def write_arm_trajectory(recording: PreparedRecording, result: FusedTrajectory,
         os.link(front, directory / 'front.mp4')
     except OSError:
         shutil.copy2(front, directory / 'front.mp4')
-    metadata = _arm_metadata(directory, recording, result, times, tcp_poses, support, tag_distance, localization_lenses)
-    return ArmTrajectory(times, tcp_poses, frame_id, tcp_frame, metadata)
+    metadata = _arm_metadata(directory, recording, result, times, flange_poses, support, tag_distance, localization_lenses)
+    return ArmTrajectory(times, flange_poses, frame_id, flange_frame, metadata)
 
 
-def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
+def _write_pose_csv(path, video_times, times, flange_poses, tag_distance):
     if tag_distance is not None and (len(tag_distance.samples.times_s) != len(times)
             or not np.allclose(tag_distance.samples.times_s, times, rtol=0, atol=1e-8)):
         raise ValueError('标签间距与轨迹时间轴不一致')
@@ -401,7 +400,7 @@ def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
                 ),
                 np.nan,
             )
-    quaternions = Rotation.from_matrix(tcp_poses[:, :3, :3]).as_quat()
+    quaternions = Rotation.from_matrix(flange_poses[:, :3, :3]).as_quat()
     extra_headers = []
     if tag_distance is not None:
         extra_headers = ['tag_distance_mm', 'tag_distance_valid', 'tag_distance_source']
@@ -419,7 +418,7 @@ def _write_tcp_csv(path, video_times, times, tcp_poses, tag_distance):
                 if closure is not None:
                     distance_columns.append(f'{closure[index]:.6f}' if valid else '')
             writer.writerow([index, f'{video_times[index]:.9f}', f'{timestamp:.9f}',
-                *[f'{value:.6f}' for value in tcp_poses[index, :3, 3]],
+                *[f'{value:.6f}' for value in flange_poses[index, :3, 3]],
                 *[f'{value:.9f}' for value in quaternions[index]], *distance_columns])
 
 
@@ -454,18 +453,18 @@ def _write_frame_provenance(path, recording, result, times, support):
             stream.write(','.join(columns) + '\n')
 
 
-def _arm_metadata(directory, recording, result, times, tcp_poses, support, tag_distance, localization_lenses):
+def _arm_metadata(directory, recording, result, times, flange_poses, support, tag_distance, localization_lenses):
     camera = recording.camera
     geometry = camera.selected.geometry
     video_parameters = recording.parameters.video
-    length = float(np.linalg.norm(np.diff(tcp_poses[:, :3, 3], axis=0), axis=1).sum())
+    length = float(np.linalg.norm(np.diff(flange_poses[:, :3, 3], axis=0), axis=1).sum())
     metadata = dict(
         rows=len(times), duration_s=float(times[-1] - times[0]), path_length_m=length,
         constraint_fraction=dict(full=float(result.tracked.mean()), imu=float((~result.tracked).mean()), rot=0.),
         calibration_used=camera.selected.summary(),
         notes=[], fusion=result.evidence,
-        measurements=camera.measurements, cad_status=geometry.get('status'),
-        T_camera_tcp=geometry['T_camera_tcp'],
+        measurements=camera.measurements, extrinsic_status=geometry.get('status'),
+        T_camera_flange=geometry['T_camera_flange'],
         frame_geometry=geometry_record(video_parameters.size_px,
             mode='dual' if 'rear' in localization_lenses else 'shared_front', video=video_parameters))
     if tag_distance is not None and (assessment := tag_distance.report.get('acceptance')):
@@ -506,13 +505,13 @@ def write_bimanual_trajectory(tracks: dict[str, ArmTrajectory], directory: Path)
     if len(query) < 2:
         raise ValueError('任务录像没有足够共同有效时间，请检查原片完整性')
     if len(tracks) == 2:
-        sampled = {arm: resample_pose_series(track.episode_times_s, track.T_reference_tcp, query)
+        sampled = {arm: resample_pose_series(track.episode_times_s, track.T_reference_flange, query)
                    for arm, track in tracks.items()}
         with (directory / 'bimanual.csv').open('w') as stream:
             writer = csv.writer(stream)
             axes = ('x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
             writer.writerow(['t_episode_s'] + [f'{arm}_{axis}' for arm in ('left', 'right') for axis in axes]
-                            + [f'left_tcp_to_right_tcp_{axis}' for axis in axes] + ['tcp_distance_m'])
+                            + [f'left_flange_to_right_flange_{axis}' for axis in axes] + ['flange_distance_m'])
             quaternions = {arm: Rotation.from_matrix(poses[:, :3, :3]).as_quat() for arm, poses in sampled.items()}
             relative = relative_pose_series(sampled['left'], sampled['right'])
             relative_q = Rotation.from_matrix(relative[:, :3, :3]).as_quat()

@@ -46,7 +46,7 @@ umi/viewer/
 
 共享场景任务由 `recordings.py` 适配。采集清单和 `state.json` 提供待处理、缺片及发布状态。查看器读取 `results` 或 `local_results`，校验场景版本和坐标身份，按原始时间索引裁切主手轨迹，再将另一只手的位置和四元数插值到主手时间轴。浏览器的 `paired.mjs` 跟随主时间同步第二路视频，两路视频各自使用 `video_time_offset_s`。
 
-`trajectory.py` 一次读取场景任务 `<手>/trajectory.csv` 中的 TCP 位姿和夹爪测距（同时兼容历史 v5–v7 `data/<手>/trajectory.csv`），并使用标准库和记录的固定外参重建相机、IMU 的显示轨迹。首屏 `/playback` 返回回放所需的数据，完整清单由 `/details` 提供。
+`trajectory.py` 一次读取场景任务 `<手>/trajectory.csv` 中的法兰位姿和夹爪测距，并使用标准库和记录的实测 `T_camera_flange` 外参重建相机、IMU 的显示轨迹。首屏 `/playback` 返回回放所需的数据，完整清单由 `/details` 提供。
 
 `GET /api/recordings/<id>/map` 独立加载地图，不阻塞轨迹与视频。`umi.store.task_results` 从场景任务的 `results/episode.json` 读取各手指标和共享 `map` 引用。查看器校验相对路径、本场景范围、版本、坐标系与 SHA256。直接打开原位置的任务结果也使用同一份地图。
 

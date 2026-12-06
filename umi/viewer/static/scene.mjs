@@ -1,6 +1,6 @@
 import {clamp, niceStep, rotateQuaternion, nearestIndex} from './math.mjs';
 
-const COLORS = {tcp: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b'};
+const COLORS = {flange: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b'};
 const AXES = [['X', '#e29a87'], ['Y', '#97dba7'], ['Z', '#96bff0']];
 const add = (a, b) => a.map((v, i) => v + b[i]);
 
@@ -8,7 +8,7 @@ const add = (a, b) => a.map((v, i) => v + b[i]);
 export class TrajectoryScene {
   constructor(canvas, onPick) {
     this.canvas = canvas; this.ctx = canvas.getContext('2d'); this.onPick = onPick;
-    this.recording = null; this.track = 'tcp'; this.index = 0; this.pose = true; this.overlay = false;
+    this.recording = null; this.track = 'flange'; this.index = 0; this.pose = true; this.overlay = false;
     this.map = null; this.showMap = true; this.keyframes = true; this.showMapAxes = true; this.showWorldAxes = true; this.showPoster = true;
     this.azimuth = -1.0; this.elevation = .55; this.zoom = 1; this.pan = [0, 0]; this.center = [0, 0, 0]; this.span = 1; this.floor = -.15;
     new ResizeObserver(() => this.draw()).observe(canvas);
@@ -33,7 +33,7 @@ export class TrajectoryScene {
     canvas.addEventListener('pointercancel', () => { this.drag = null; });
     canvas.addEventListener('dblclick', () => this.view('home'));
   }
-  load(recording, track = 'tcp') {
+  load(recording, track = 'flange') {
     this.recording = recording; this.track = track; this.index = 0; this.map = null;
     this.view('home');
   }

@@ -4,8 +4,8 @@
 
 ```text
 hardware/grippers/
-├── gripper.yaml                 # 默认共享夹爪配置：tcp、mask、指尖测距标签、基座 base_tag
-├── tcp_camera.json              # 相机–TCP 刚体变换（米制）
+├── gripper.yaml                 # 默认共享夹爪与手眼配置：flange_camera、mask、指尖测距标签、基座 base_tag
+├── flange_camera_right.json     # 右手相机光心 ↔ 机械臂末端法兰实测外参（米制，T_camera_flange）
 └── masks/
     └── front_hand_mask.png      # 工作镜头通用遮手图（1920×1920 灰度 PNG，非零像素为遮挡）
 ```

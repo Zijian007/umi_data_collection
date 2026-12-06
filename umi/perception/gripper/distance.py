@@ -11,7 +11,7 @@ from typing import TypedDict
 import numpy as np
 from numpy.typing import NDArray
 
-from umi.core.frame import CROP, SRC_H, validate_roi
+from umi.core.frame import CROP, SRC_H, VALID_TAG_DISTANCE_SOURCES, validate_roi
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import is_current, mark_used, read_npz_cache, write_npz_cache
 from umi.perception.video.decode import ScanProgress, VideoDecode
@@ -19,6 +19,9 @@ from umi.perception.gripper import default_tag_roi, detection, recovery
 from umi.perception.gripper.sampling import ProgressCallback, SampledDetectionCache
 
 RECOVERY_RECIPE = recovery.RECIPE
+_SYMMETRY_MIN_PAIRS = 10
+_SYMMETRY_MAX_FIT_RMSE_MM = 2.0
+_SYMMETRY_MAX_LATERAL_DEV_MM = 20.0
 
 
 @dataclass(frozen=True)
@@ -117,6 +120,7 @@ def identity(*, full_search_interval: int | None = None, candidate_limit: int | 
             recovery_batch_size=recovery_batch_size,
         ),
         border_mode='inner_black_v1',
+        single_tag_symmetry='v1',
     )
 
 
@@ -148,6 +152,7 @@ def measure_tag_distances(request: TagDistanceRequest, cache: Path, *,
     inputs = _measurement_inputs(request, detections)
     distances, sources = _load_distances(cache, inputs, detections, estimator)
     valid = _valid_distances(distances, sources)
+    symmetry = _fill_single_tag_distances(detections, estimator, distances, sources, valid)
 
     stop_reason = recovery.recover_conventional(
         detections, estimator.distance, distances, sources, valid,
@@ -156,6 +161,10 @@ def measure_tag_distances(request: TagDistanceRequest, cache: Path, *,
         recovery_candidate_limit=request.recovery_candidate_limit,
         full_search_interval=request.full_search_interval,
         progress=progress)
+    symmetry_after = _fill_single_tag_distances(detections, estimator, distances, sources, valid)
+    symmetry = _merge_symmetry_reports(symmetry, symmetry_after)
+    if symmetry is not None and acceptance_report(valid, request)['passed']:
+        stop_reason = 'accepted'
     # 几何缓存跟随常规角点的内容；复核角点有自己的缓存和记录。
     inputs['detections'] = dict(detections.hashes)
     _save_distances(cache, inputs, distances, sources)
@@ -172,7 +181,7 @@ def measure_tag_distances(request: TagDistanceRequest, cache: Path, *,
             progress=progress)
 
     return _result(request, detections, inputs, distances, sources, valid, stop_reason, verified,
-                   started=started, progress=progress, strict=strict)
+                   symmetry=symmetry, started=started, progress=progress, strict=strict)
 
 
 def _load_samples(request: TagDistanceRequest, cache: Path, progress: ProgressCallback | None) -> SampledDetectionCache:
@@ -192,7 +201,7 @@ def _load_samples(request: TagDistanceRequest, cache: Path, progress: ProgressCa
 
 
 def _valid_distances(distances, sources):
-    return (sources == 'two_tags') & np.isfinite(distances)
+    return np.isin(sources, tuple(VALID_TAG_DISTANCE_SOURCES)) & np.isfinite(distances)
 
 
 def _measurement_inputs(request: TagDistanceRequest, detections: SampledDetectionCache) -> dict:
@@ -239,7 +248,7 @@ def _save_distances(cache, inputs, distances, sources):
 
 
 def _result(request, detections, inputs, distances, sources, valid, stop_reason, verified, *,
-            started, progress, strict):
+            symmetry=None, started, progress, strict):
     acceptance = acceptance_report(valid, request)
     closure = None
     if 'closed_mm' in request.measurement and 'open_mm' in request.measurement:
@@ -272,6 +281,8 @@ def _result(request, detections, inputs, distances, sources, valid, stop_reason,
         report['detection']['verified_gap_recovery'] = verified.gaps
         if verified.short is not None:
             report['detection']['short_gap_recovery'] = verified.short
+    if symmetry is not None:
+        report['detection']['single_tag_symmetry'] = symmetry
     if progress:
         progress(f'夹爪标签中心距验收：{acceptance["valid_rows"]}/{len(distances)} 帧'
                  f'（{report["valid_fraction"]:.1%}），最长连续缺失 '
@@ -386,3 +397,136 @@ class TagPoseEstimator:
                 return float('nan'), status
             centres.append(centre)
         return float(np.linalg.norm(centres[0] - centres[1]) * 1000), 'two_tags'
+
+
+@dataclass(frozen=True)
+class _SymmetryModel:
+    """同录像双标签帧拟合出的刚体对称滑轨模型（相机系下，单位 mm）。"""
+    mid_mm: NDArray[np.float64]
+    axis: NDArray[np.float64]
+    perp_med_mm: tuple[NDArray[np.float64], NDArray[np.float64]]
+    pair_count: int
+    rmse_mm: tuple[float, float]
+
+    def predict(self, centre_m: NDArray[np.float64], tag: int) -> float | None:
+        point = np.asarray(centre_m, dtype=float) * 1000.0
+        offset = point - self.mid_mm
+        along = float(offset @ self.axis)
+        signed_half = -along if tag == 0 else along
+        if not np.isfinite(signed_half) or signed_half <= 0.0:
+            return None
+        perp = offset - along * self.axis
+        if float(np.linalg.norm(perp - self.perp_med_mm[tag])) > _SYMMETRY_MAX_LATERAL_DEV_MM:
+            return None
+        return float(2.0 * signed_half)
+
+
+def _fit_symmetry_model(centres_0_m: list[np.ndarray], centres_1_m: list[np.ndarray]) -> _SymmetryModel | None:
+    if len(centres_0_m) < _SYMMETRY_MIN_PAIRS:
+        return None
+    p0 = np.asarray(centres_0_m, dtype=float) * 1000.0
+    p1 = np.asarray(centres_1_m, dtype=float) * 1000.0
+    diff = p1 - p0
+    d_true = np.linalg.norm(diff, axis=1)
+    good = np.isfinite(d_true) & (d_true > 1e-3)
+    if int(good.sum()) < _SYMMETRY_MIN_PAIRS:
+        return None
+    p0, p1, diff, d_true = p0[good], p1[good], diff[good], d_true[good]
+    mid = np.median(0.5 * (p0 + p1), axis=0)
+    axis = np.median(diff / d_true[:, None], axis=0)
+    axis_norm = float(np.linalg.norm(axis))
+    if not np.isfinite(axis_norm) or axis_norm <= 0.5:
+        return None
+    axis = axis / axis_norm
+    pred0 = 2.0 * ((mid - p0) @ axis)
+    pred1 = 2.0 * ((p1 - mid) @ axis)
+    rmse0 = float(np.sqrt(np.mean((pred0 - d_true) ** 2)))
+    rmse1 = float(np.sqrt(np.mean((pred1 - d_true) ** 2)))
+    if not (np.isfinite(rmse0) and np.isfinite(rmse1)) or max(rmse0, rmse1) > _SYMMETRY_MAX_FIT_RMSE_MM:
+        return None
+    v0 = p0 - mid
+    v1 = p1 - mid
+    perp0 = v0 - ((v0 @ axis)[:, None] * axis)
+    perp1 = v1 - ((v1 @ axis)[:, None] * axis)
+    return _SymmetryModel(
+        mid_mm=mid,
+        axis=axis,
+        perp_med_mm=(np.median(perp0, axis=0), np.median(perp1, axis=0)),
+        pair_count=int(len(d_true)),
+        rmse_mm=(rmse0, rmse1),
+    )
+
+
+def _fill_single_tag_distances(
+    detections: SampledDetectionCache,
+    estimator: TagPoseEstimator,
+    distances: np.ndarray,
+    sources: np.ndarray,
+    valid: np.ndarray,
+) -> dict | None:
+    """用同录像双标签拟合的对称滑轨模型，填补单侧标签被遮挡的帧。"""
+    corners = detections.corners
+    candidate_mask = ~valid & ~detections.blocked & np.isfinite(detections.native_times_s)
+    has_tag0 = np.isfinite(corners[:, 0]).all(axis=(1, 2))
+    has_tag1 = np.isfinite(corners[:, 1]).all(axis=(1, 2))
+    candidates = np.flatnonzero(candidate_mask & (has_tag0 | has_tag1))
+    if not len(candidates):
+        return None
+
+    two_tag_rows = np.flatnonzero((sources == 'two_tags') & np.isfinite(distances))
+    if len(two_tag_rows) < _SYMMETRY_MIN_PAIRS:
+        return None
+
+    centres_0, centres_1 = [], []
+    for row in two_tag_rows:
+        c0, _ = estimator.centre(corners[row, 0], 0)
+        c1, _ = estimator.centre(corners[row, 1], 1)
+        if c0 is not None and c1 is not None:
+            centres_0.append(c0)
+            centres_1.append(c1)
+
+    model = _fit_symmetry_model(centres_0, centres_1)
+    if model is None:
+        return None
+
+    filled_by_tag = [0, 0]
+    for row in candidates:
+        c0, _ = estimator.centre(corners[row, 0], 0) if has_tag0[row] else (None, 'missing')
+        c1, _ = estimator.centre(corners[row, 1], 1) if has_tag1[row] else (None, 'missing')
+        if (c0 is None) == (c1 is None):
+            continue
+        tag = 0 if c0 is not None else 1
+        pred = model.predict(c0 if tag == 0 else c1, tag)
+        if pred is None:
+            continue
+        distances[row] = pred
+        sources[row] = f'single_tag_{tag}'
+        valid[row] = True
+        filled_by_tag[tag] += 1
+
+    total_filled = filled_by_tag[0] + filled_by_tag[1]
+    if total_filled == 0:
+        return None
+    return dict(
+        calibration_pairs=model.pair_count,
+        fit_rmse_mm=[round(model.rmse_mm[0], 3), round(model.rmse_mm[1], 3)],
+        filled_rows=total_filled,
+        filled_by_tag={'0': filled_by_tag[0], '1': filled_by_tag[1]},
+    )
+
+
+def _merge_symmetry_reports(first: dict | None, second: dict | None) -> dict | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    by_tag = {
+        tag: first['filled_by_tag'][tag] + second['filled_by_tag'][tag]
+        for tag in ('0', '1')
+    }
+    return dict(
+        calibration_pairs=second['calibration_pairs'],
+        fit_rmse_mm=second['fit_rmse_mm'],
+        filled_rows=by_tag['0'] + by_tag['1'],
+        filled_by_tag=by_tag,
+    )

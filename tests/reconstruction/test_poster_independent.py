@@ -484,6 +484,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         collection = h.batch_root / 'collection.yaml'
         doc = read_yaml(collection)
         processing = doc.setdefault('processing', {})
+        processing['edge_trim'] = dict(enabled=False)
         processing['backend'] = dict(mode=mode, scene_map=dict(poster_constraint='joint'))
         if mode == 'auto':
             processing['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
@@ -521,7 +522,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         manifest = json.loads((h.task_root / 'results/episode.json').read_text())
         self.assertEqual(manifest['kind'], 'umi_scene_episode')
-        self.assertEqual(manifest['schema_version'], 8)
+        self.assertEqual(manifest['schema_version'], 9)
         self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertEqual(scene_reference(manifest)['scope'], 'task_poster')

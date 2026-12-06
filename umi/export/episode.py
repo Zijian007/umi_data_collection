@@ -17,15 +17,13 @@ from umi.core.arms import ARMS
 from umi.core.geometry import resample_pose_series
 from umi.export.defaults import is_batch_directory
 from umi.export.frames import (
-    DEFAULT_POSE_TARGET,
     IDENTITY_ARM_POSE,
     POSE_FRAME,
     matrix_to_rot6d,
-    resolve_pose_transforms,
 )
 from umi.infra.provenance import canonical_hash
 from umi.store.task_results import (
-    TCP_COLUMNS,
+    POSE_COLUMNS,
     ResultPaths,
     published_episode_arms,
     read_result,
@@ -170,7 +168,6 @@ def load_episode(
     paths: ResultPaths,
     fps: int,
     *,
-    pose_target: str = DEFAULT_POSE_TARGET,
     gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
 ) -> ExportEpisode:
     close_th = validate_gripper_action_close_threshold(gripper_action_close_threshold)
@@ -180,9 +177,6 @@ def load_episode(
     active_arms = tuple(arm for arm in ARMS if arm in directories)
     if not active_arms or set(directories) - set(ARMS) or coordinates.scope == 'local':
         raise ValueError('需要在非局部坐标系下发布的单手或双手轨迹')
-    pose_transforms, alignment = resolve_pose_transforms(
-        pose_target, manifest.get('tcp_frames') or {}, arms=active_arms
-    )
 
     arms = {arm: read_recording(directories[arm], paths.published) for arm in active_arms}
     interval = np.asarray(manifest['common_interval_s'], dtype=float)
@@ -206,13 +200,7 @@ def load_episode(
     rows = {}
     for arm in ARMS:
         if arm in arms:
-            states.append(
-                resample_tcp(
-                    arms[arm],
-                    times,
-                    post_transform=pose_transforms[arm],
-                )
-            )
+            states.append(resample_flange(arms[arm], times))
             rows[arm] = nearest_rows(arms[arm].times, times)
         else:
             states.append(np.broadcast_to(IDENTITY_ARM_POSE, (len(times), len(IDENTITY_ARM_POSE))).copy())
@@ -256,9 +244,7 @@ def load_episode(
         arms=list(active_arms),
         pose_frame=POSE_FRAME,
         coordinates=asdict(coordinates),
-        tcp_frames=manifest.get('tcp_frames', {}),
-        pose_target=pose_target,
-        pose_frame_alignment=alignment,
+        flange_frames=manifest.get('flange_frames', {}),
         gripper=gripper_meta,
         common_interval_s=interval.tolist(),
         sampled_interval_s=[float(times[0]), float(times[-1])],
@@ -276,7 +262,7 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
     with trajectory.open(encoding='utf-8', newline='') as stream:
         reader = csv.DictReader(stream)
         fieldnames = set(reader.fieldnames or ())
-        if not set(('row', *TCP_COLUMNS)).issubset(fieldnames) or 'tag_distance_valid' not in fieldnames:
+        if not set(('row', *POSE_COLUMNS)).issubset(fieldnames) or 'tag_distance_valid' not in fieldnames:
             raise ValueError(f'{trajectory} 缺少帧序号、轨迹或夹爪测距列')
         if 'gripper_closure' not in fieldnames:
             raise ValueError(f'{trajectory} 缺少归一化夹爪列 gripper_closure，请重新运行 umi-scene.sh 发布该任务')
@@ -287,7 +273,7 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
             try:
                 if int(row['row']) != index:
                     raise ValueError('row 应从零开始连续编号')
-                values.append([float(row[key]) for key in TCP_COLUMNS])
+                values.append([float(row[key]) for key in POSE_COLUMNS])
                 raw_valid = row['tag_distance_valid']
                 if raw_valid not in ('0', '1'):
                     raise ValueError(f'tag_distance_valid 无效：{raw_valid!r}')
@@ -346,19 +332,15 @@ def resample_gripper(recording: ArmRecording, times: np.ndarray) -> np.ndarray:
     return np.clip(np.interp(query, valid_times, filtered), 0.0, 1.0)
 
 
-def resample_tcp(
+def resample_flange(
     recording: ArmRecording,
     times: np.ndarray,
-    *,
-    post_transform: np.ndarray | None = None,
 ) -> np.ndarray:
     transforms = np.broadcast_to(np.eye(4), (len(recording.times), 4, 4)).copy()
     transforms[:, :3, :3] = Rotation.from_quat(recording.quaternions).as_matrix()
     transforms[:, :3, 3] = recording.positions
     sample_times = np.clip(times, recording.times[0], recording.times[-1])
     poses = resample_pose_series(recording.times, transforms, sample_times)
-    if post_transform is not None:
-        poses = poses @ post_transform
     rot6d = matrix_to_rot6d(poses[:, :3, :3])
     gripper = resample_gripper(recording, times)
     return np.column_stack((poses[:, :3, 3], rot6d, gripper))

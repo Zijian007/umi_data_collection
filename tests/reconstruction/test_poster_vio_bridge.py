@@ -436,7 +436,7 @@ class PosterVioPublicationTests(unittest.TestCase):
         manifest = json.loads((output / 'episode.json').read_text())
         run = result_paths(output).evidence
         self.assertEqual(manifest['kind'], 'umi_scene_episode')
-        self.assertEqual(manifest['schema_version'], 8)
+        self.assertEqual(manifest['schema_version'], 9)
         self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertIsNone(manifest['inputs']['map_epoch_plan_sha256'])

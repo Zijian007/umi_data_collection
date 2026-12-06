@@ -37,7 +37,7 @@ from umi.viewer.recordings import capture_status
 from umi.viewer.recordings import read_manifest
 from umi.viewer.server import ViewerRequestHandler, byte_range
 from umi.viewer.trajectory import derive_body_tracks
-from umi.viewer.trajectory import read_tcp_trajectory
+from umi.viewer.trajectory import read_flange_trajectory
 from umi.viewer.video import decode_frame
 from umi.config.collection_schema import normalize_collection
 from umi.core.geometry import relative_pose_series
@@ -67,8 +67,8 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
     evidence = root / 'evidence/left/details'
     arm.mkdir(parents=True, exist_ok=True)
     evidence.mkdir(parents=True, exist_ok=True)
-    tcp = arm / 'trajectory.csv'
-    tcp.write_text(
+    pose_csv = arm / 'trajectory.csv'
+    pose_csv.write_text(
         'row,t_video_s,t_episode_s,x,y,z,qx,qy,qz,qw\n'
         '0,0,0,0,0,0,0,0,0,1\n'
         '1,0.5,0.5,0.3,0.4,0,0,0,0,1\n'
@@ -81,10 +81,10 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
     video = arm / 'front.mp4'
     video.write_bytes(b'0123456789')
     manifest = dict(
-        kind='umi_scene_episode', schema_version=8, scene_name='test_scene', status='ok',
-        name='take_001', session='s1', arms={'left': 'left'}, tcp_frames={'left': 'tcp_left'},
+        kind='umi_scene_episode', schema_version=9, scene_name='test_scene', status='ok',
+        name='take_001', session='s1', arms={'left': 'left'}, flange_frames={'left': {'flange_link': 'arm_l_end_link'}},
         common_interval_s=[0.0, 1.0], rows=3,
-        assets={'left/trajectory.csv': provenance.file_hash(tcp)},
+        assets={'left/trajectory.csv': provenance.file_hash(pose_csv)},
         synchronization={'offsets_s': {'left': 0.0}},
         routing={'requested_mode': 'poster_vio'},
         coordinates={'frame_id': 'poster:abc', 'scope': 'task_poster', 'backend': 'poster_vio',
@@ -97,7 +97,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
             'constraint_fraction': {'full': 1.0}, 'calibration_used': {'serial': 'camera', 'id': 'test'},
             'notes': [], 'fusion': {'environment_poster': {'status': 'fused'}, 'scene_map_priors_used': False},
             'measurements': {'front': {'cam_time_offset_ns': 0, 'q_xyzw': [0, 0, 0, 1], 'p': [0, 0, 0]}},
-            'cad_status': 'ok', 'T_camera_tcp': {'R_rows': np.eye(3).tolist(), 't_m': [0, 0, 0]}, 'frame_geometry': {},
+            'extrinsic_status': 'MEASURED_HAND_EYE', 'T_camera_flange': {'R_rows': np.eye(3).tolist(), 't_m': [0, 0, 0]}, 'frame_geometry': {},
         }},
     )
     write_json(root / 'episode.json', manifest)
@@ -117,10 +117,10 @@ class ViewerDataTests(unittest.TestCase):
         self.assertEqual(len(listing['recordings']), 1)
         key = listing['recordings'][0]['id']
         data = catalog.load(key)
-        self.assertEqual(set(data['tracks']), {'tcp', 'camera', 'imu'})
+        self.assertEqual(set(data['tracks']), {'flange', 'camera', 'imu'})
         self.assertEqual(data['times'], [0, .5, 1])
-        self.assertEqual(data['tracks']['tcp']['path_length'], 1)
-        self.assertEqual(data['tracks']['tcp']['speed'], [0, 1, 1])
+        self.assertEqual(data['tracks']['flange']['path_length'], 1)
+        self.assertEqual(data['tracks']['flange']['speed'], [0, 1, 1])
         self.assertEqual([f['constraint'] for f in data['frames']], ['full', 'rot', 'imu'])
         self.assertEqual(catalog.video_path(key), video)
         self.assertEqual(episode / 'left/front.mp4', video)
@@ -206,7 +206,7 @@ class ViewerDataTests(unittest.TestCase):
                      '0,0,0,0,0,0,0,0,0,0\n1,1,1,0,0,0,0,0,0,1'):
             path.write_text(header + body)
             with self.assertRaises(ViewerDataError):
-                read_tcp_trajectory(path)
+                read_flange_trajectory(path)
 
     def test_shared_manifest_cache_is_invalidated_and_returns_independent_data(self):
         path = self.root / 'episode.json'
@@ -280,7 +280,7 @@ class ViewerDataTests(unittest.TestCase):
         raw = take / 'left/camera.insv'
         raw.parent.mkdir(parents=True)
         raw.write_bytes(b'fixture')
-        metadata = dict(schema_version=8, inputs=dict(recordings=dict(left=recording_identity(raw))),
+        metadata = dict(schema_version=9, inputs=dict(recordings=dict(left=recording_identity(raw))),
             arm_results=dict(left=dict(rows=3, frame_geometry=dict(
                 profile='x3_360_4k_60', source_px=[3840, 1920], frame_step=2,
                 rear_lens=dict(crop_xywh=[240, 240, 1440, 1440])))))
@@ -321,7 +321,7 @@ class ViewerDataTests(unittest.TestCase):
                         rear_lens=dict(crop_xywh=[240, 240, 1440, 1440]))
 
         def record(path):
-            manifest.write_text(json.dumps(dict(schema_version=8,
+            manifest.write_text(json.dumps(dict(schema_version=9,
                 inputs=dict(recordings=dict(left=recording_identity(path))),
                 arm_results=dict(left=dict(rows=2, frame_geometry=geometry)))))
 
@@ -555,7 +555,7 @@ class BodyTrackTests(unittest.TestCase):
         camera_translation = np.array([.02, -.04, .1])
         imu_rotation = Rotation.from_euler('xyz', [-.6, .8, 2.])
         imu_translation = np.array([-.01, .03, .02])
-        settings = dict(T_camera_tcp=dict(R_rows=camera_rotation.as_matrix().tolist(), t_m=camera_translation.tolist()),
+        settings = dict(T_camera_flange=dict(R_rows=camera_rotation.as_matrix().tolist(), t_m=camera_translation.tolist()),
             measurements=dict(front=dict(q_xyzw=imu_rotation.as_quat().tolist(), p=imu_translation.tolist())))
         derived = derive_body_tracks([0., .1, .2],
             dict(position=positions.tolist(), quaternion=rotations.as_quat().tolist()), settings)
@@ -578,7 +578,7 @@ class BodyTrackTests(unittest.TestCase):
         track = dict(position=[[0., 0., 0.]] * 2, quaternion=[[0., 0., 0., 1.]] * 2)
         for rotation in (np.diag([-1., 1., 1.]), np.diag([1., 1., 1.01]), np.full((3, 3), np.nan)):
             with self.subTest(rotation=rotation):
-                settings = dict(T_camera_tcp=dict(R_rows=rotation.tolist(), t_m=[0., 0., 0.]))
+                settings = dict(T_camera_flange=dict(R_rows=rotation.tolist(), t_m=[0., 0., 0.]))
                 with self.assertRaises(ValueError):
                     derive_body_tracks([0., .1], track, settings)
 
@@ -597,7 +597,7 @@ class SceneVideoLayoutTests(unittest.TestCase):
         ):
             override.start()
             self.addCleanup(override.stop)
-        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
+        write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
 
     def test_auto_uses_mapping_sources_when_the_batch_has_them(self):
         batch = self.f.scene.root / 'auto_mapping'
@@ -850,7 +850,7 @@ class RelativeEvaluationTests(unittest.TestCase):
         self.right = self.left @ self.reference_pose
         self.reference = dict(kind='umi_rigid_pair_reference', schema_version=1,
             measurement_note='synthetic independently specified fixture',
-            T_left_tcp_right_tcp=self.reference_pose.tolist(), interval_s=[.1, 1.4],
+            T_left_flange_right_flange=self.reference_pose.tolist(), interval_s=[.1, 1.4],
             maximum_position_error_m=.01, maximum_rotation_error_deg=1., maximum_interpolation_gap_s=.25)
         self.reference_path = self.root/'reference.json'
         self.reference_path.write_text(json.dumps(self.reference))
@@ -870,7 +870,7 @@ class RelativeEvaluationTests(unittest.TestCase):
         diagnostics = self.run/'evidence/diagnostics.json'
         diagnostics.parent.mkdir(parents=True, exist_ok=True)
         diagnostics.write_text('{}')
-        manifest = dict(kind='umi_scene_episode', schema_version=8, status='ok', scene_name='fixture',
+        manifest = dict(kind='umi_scene_episode', schema_version=9, status='ok', scene_name='fixture',
             routing={},
             coordinates=dict(frame_id='poster:fixture', scope='task_poster', backend='poster_vio',
                              source_map=None, T_output_map=None,

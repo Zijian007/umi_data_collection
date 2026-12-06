@@ -399,10 +399,10 @@ class BaseTagCalibrationTests(unittest.TestCase):
             )
             kit_dir = kits_root / 'kit_e_test'
             kit_dir.mkdir(parents=True)
-            tcp_json = kit_dir / 'tcp.json'
-            tcp_json.write_text(json.dumps({
+            flange_json = kit_dir / 'flange_camera.json'
+            flange_json.write_text(json.dumps({
                 'units': 'metres',
-                'T_camera_tcp': {'R_rows': np.eye(3).tolist(), 't_m': [0.0, 0.0, 0.1]},
+                'T_camera_flange': {'R_rows': np.eye(3).tolist(), 't_m': [0.0, 0.0, 0.1]},
             }), encoding='utf-8')
             tags_json = kit_dir / 'tags.json'
             tags_json.write_text(json.dumps({
@@ -416,7 +416,7 @@ class BaseTagCalibrationTests(unittest.TestCase):
                 '    serial: CAM_TARGET\n'
                 '    intrinsics: {front: measured, rear: factory}\n'
                 '    gripper:\n'
-                '      tcp: tcp.json\n'
+                '      flange_camera: flange_camera.json\n'
                 '      tag_distance: tags.json\n'
                 '      base_tag: {id: 3, size_mm: 13.0}\n',
                 encoding='utf-8',
@@ -478,7 +478,7 @@ class BaseTagCalibrationTests(unittest.TestCase):
                     '    serial: CAM_TARGET\n'
                     '    intrinsics: {front: measured, rear: factory}\n'
                     '    gripper:\n'
-                    '      tcp: tcp.json\n'
+                    '      flange_camera: flange_camera.json\n'
                     '      tag_distance: tags.json\n'
                     '      base_tag: {id: 3, size_mm: 13.0, extrinsic: manual_base_tag.json}\n',
                     encoding='utf-8',

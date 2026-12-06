@@ -25,7 +25,7 @@ from fractions import Fraction
 from unittest.mock import MagicMock, patch
 from tests.fakes.registry import write_batch, write_kit
 from umi.viewer import ViewerDataError
-from umi.viewer.trajectory import read_tcp_trajectory
+from umi.viewer.trajectory import read_flange_trajectory
 from umi.devices import registry
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import recompute
@@ -388,8 +388,8 @@ class DistanceConfigurationTests(unittest.TestCase):
         path = kit_inputs.KITS / 'rig/tags.json'
         write_json(path, SIZES)
         arms = {
-            'left': dict(serial='CAMERA_A', gripper=dict(tcp='tcp_camera.json', tag_distance='tags.json')),
-            'right': dict(serial='CAMERA_B', gripper=dict(tcp='tcp_camera.json')),
+            'left': dict(serial='CAMERA_A', gripper=dict(flange_camera='flange_camera.json', tag_distance='tags.json')),
+            'right': dict(serial='CAMERA_B', gripper=dict(flange_camera='flange_camera.json')),
         }
         write_kit('rig', arms)
         batch = batch_inputs.read_batch(write_batch(scene_root, 'tags', kit='rig'))
@@ -407,7 +407,7 @@ class DistanceConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '尺寸.*变化'):
             snapshot_cameras({'left': camera}, fixture.root / 'changed_snapshot')
         with self.assertRaises(ValueError):
-            kit_inputs.gripper_paths(dict(tcp='tcp.json', width='left_width.json'))
+            kit_inputs.gripper_paths(dict(flange_camera='flange_camera.json', width='left_width.json'))
 
     def test_both_tag_sizes_and_range_are_explicit_positive_and_configurable(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -441,13 +441,13 @@ class DistanceConfigurationTests(unittest.TestCase):
     def test_kit_paths_allow_shared_root_and_reject_escape(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            result=kit_inputs.gripper_paths(dict(tcp='tcp.json',tag_distance='tags.json'), root)
+            result=kit_inputs.gripper_paths(dict(flange_camera='flange_camera.json',tag_distance='tags.json'), root)
             self.assertEqual(result['tag_distance'],str(root/'tags.json'))
-            shared = kit_inputs.gripper_paths(dict(tcp='tcp.json', tag_distance='../tags.json'), root)
+            shared = kit_inputs.gripper_paths(dict(flange_camera='flange_camera.json', tag_distance='../tags.json'), root)
             self.assertEqual(shared['tag_distance'], str(root.parent/'tags.json'))
             for name in ('../../tags.json','/etc/tags.json','tags.yaml'):
                 with self.assertRaises(ValueError):
-                    kit_inputs.gripper_paths(dict(tcp='tcp.json',tag_distance=name), root)
+                    kit_inputs.gripper_paths(dict(flange_camera='flange_camera.json',tag_distance=name), root)
 
 
 class DistancePipelineTests(unittest.TestCase):
@@ -457,7 +457,7 @@ class DistancePipelineTests(unittest.TestCase):
         paths={arm:Path('/fixture')/arm for arm in ('left','right')}
         def data(times,values):
             return dict(times=times,summary=dict(scene=scene),frames=[{} for _ in times],
-                        tracks=dict(tcp=dict(position=[[0.,0.,0.] for _ in times],quaternion=[[0.,0.,0.,1.] for _ in times])),
+                        tracks=dict(flange=dict(position=[[0.,0.,0.] for _ in times],quaternion=[[0.,0.,0.,1.] for _ in times])),
                         tag_distance=dict(distance_mm=values,valid=[v is not None for v in values],
                                           source=['two_tags' if v is not None else 'missing' for v in values]))
         arms={episodes.recording_key(paths['left']):data([0.,.1,.2,.3],[10.,11.,None,13.]),
@@ -474,7 +474,7 @@ class DistancePipelineTests(unittest.TestCase):
         )
         coordinates = dict(frame_id='scene/v1', scope='shared_scene', backend='scene_map',
                            source_map=source_map, T_output_map=None, axes=None, units='metres')
-        metadata = dict(kind='umi_scene_episode', schema_version=8, status='ok', scene_name='fixture',
+        metadata = dict(kind='umi_scene_episode', schema_version=9, status='ok', scene_name='fixture',
                         coordinates=coordinates, routing={}, inputs=inputs)
         with patch.object(episodes, 'read_episode', return_value=(metadata, paths)), \
              patch.object(episodes, 'sample_track', wraps=episodes.sample_track) as interpolate:
@@ -530,14 +530,14 @@ class DistancePipelineTests(unittest.TestCase):
                 return original_open(candidate, *args, **kwargs)
 
             with patch.object(Path, 'open', track_open):
-                track, result = read_tcp_trajectory(path)
+                track, result = read_flange_trajectory(path)
             self.assertEqual(opened, [path])
             self.assertEqual(track['times'], [0., .1])
             self.assertEqual(result['distance_mm'],[50.25,None])
             self.assertEqual(result['valid'],[True,False])
             path.write_text(path.read_text().replace('50.25','nan'))
             with self.assertRaisesRegex(ViewerDataError, '标签间距'):
-                read_tcp_trajectory(path)
+                read_flange_trajectory(path)
 
 
 class DistanceWorkflowTests(unittest.TestCase):
@@ -580,7 +580,7 @@ class DistanceWorkflowTests(unittest.TestCase):
             self.assertEqual(rows[2]['tag_distance_valid'],'0')
             self.assertEqual(rows[2]['tag_distance_mm'],'')
             self.assertEqual(rows[2]['gripper_closure'],'')
-            _, distances = read_tcp_trajectory(path)
+            _, distances = read_flange_trajectory(path)
             self.assertIsNone(distances['distance_mm'][2])
 
 
@@ -1318,5 +1318,123 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
         episode = json.loads((output / 'episode.json').read_text())
         self.assertTrue(episode['tag_distance']['left']['acceptance']['passed'])
         self.assertFalse(episode['tag_distance']['right']['acceptance']['passed'])
+
+
+class SingleTagSymmetryTests(unittest.TestCase):
+    @staticmethod
+    def _symmetric_detection(width_mm: float, *, keep: tuple[int, ...] = (0, 1),
+                             shift_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+                             shift_tag: int | None = None) -> detection.FrameDetection:
+        half = width_mm / 2000.0
+        t0 = np.array([-half, 0.024, 0.075])
+        t1 = np.array([+half, 0.024, 0.075])
+        if shift_tag == 0:
+            t0 = t0 + np.asarray(shift_m, dtype=float)
+        elif shift_tag == 1:
+            t1 = t1 + np.asarray(shift_m, dtype=float)
+        poses = [(np.array([2.9, 0.1, 0.05]), t0), (np.array([2.9, -0.1, 0.05]), t1)]
+        corners, _ = projected(poses=poses)
+        kept_corners = tuple(corners[tag][None] for tag in keep)
+        kept_ids = np.array([[tag] for tag in keep], dtype=np.int32) if keep else None
+        centres = {tag: corners[tag].mean(axis=0) for tag in keep}
+        return detection.FrameDetection(kept_corners, kept_ids, centres)
+
+    def _run_case(self, quick_results: dict[int, detection.FrameDetection], count: int,
+                  *, max_missing_frames: int = 3, strict: bool = True):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            request = TagDistanceRequest(
+                root / 'raw.insv', 'recording', SIZES, 'sizes', CAMERA, 'camera',
+                np.arange(count) / 30.0, 0.0, TagPoseQuality(2.0, 2.0),
+                max_missing_frames=max_missing_frames,
+            )
+            recovery_calls: list[int] = []
+
+            def frames(video, times, indices):
+                for index in np.sort(indices):
+                    yield int(index), float(times[index]), SimpleNamespace(index=int(index))
+
+            def detect(frame_detector, frame):
+                if frame_detector.detector._fast:
+                    return quick_results.get(frame.index, EMPTY)
+                recovery_calls.append(frame.index)
+                return EMPTY
+
+            with patch.object(sampling, 'sampled_frames', side_effect=frames), \
+                    patch.object(FrameDetector, 'detect', autospec=True, side_effect=detect):
+                result = tag_distance.measure_tag_distances(request, root, strict=strict)
+                reopened = tag_distance.measure_tag_distances(request, root, strict=strict)
+            return result, reopened, recovery_calls
+
+    def test_single_tag_symmetry_bridges_overlong_gap_with_sub_mm_accuracy(self):
+        # 12 symmetric two-tag frames + 6 single-tag-0 frames + 6 single-tag-1 frames (> max_missing_frames=3).
+        widths = np.linspace(36.0, 72.0, 24)
+        quick = {}
+        for idx, width in enumerate(widths):
+            if 12 <= idx < 18:
+                quick[idx] = self._symmetric_detection(float(width), keep=(0,))
+            elif 18 <= idx < 24:
+                quick[idx] = self._symmetric_detection(float(width), keep=(1,))
+            else:
+                quick[idx] = self._symmetric_detection(float(width), keep=(0, 1))
+        result, reopened, recovery_calls = self._run_case(quick, len(widths), max_missing_frames=3)
+        self.assertTrue(result.report['acceptance']['passed'])
+        self.assertEqual(result.report['valid_fraction'], 1.0)
+        self.assertEqual(result.report['acceptance']['longest_missing_frames'], 0)
+        self.assertEqual(recovery_calls, [])
+        self.assertEqual(result.report['sources'], {'two_tags': 12, 'single_tag_0': 6, 'single_tag_1': 6})
+        sym = result.report['detection']['single_tag_symmetry']
+        self.assertEqual(sym['calibration_pairs'], 12)
+        self.assertEqual(sym['filled_rows'], 12)
+        self.assertEqual(sym['filled_by_tag'], {'0': 6, '1': 6})
+        np.testing.assert_allclose(result.samples.distance_mm, widths, atol=0.2)
+        np.testing.assert_array_equal(reopened.samples.distance_mm, result.samples.distance_mm)
+        np.testing.assert_array_equal(reopened.samples.source, result.samples.source)
+
+    def test_single_tag_symmetry_rejects_asymmetric_pairs_and_lateral_outliers(self):
+        # Asymmetric pairs: tag 0 moves while tag 1 stays fixed -> symmetry self-check RMSE > 2 mm -> disabled.
+        asymmetric = {}
+        for idx in range(16):
+            width = 36.0 + idx * 2.0
+            if idx < 12:
+                asymmetric[idx] = self._symmetric_detection(
+                    width, keep=(0, 1), shift_m=((idx - 6) * 0.002, 0.0, 0.0), shift_tag=0)
+            else:
+                asymmetric[idx] = self._symmetric_detection(width, keep=(0,))
+        with self.assertRaises(tag_distance.TagDistanceAcceptanceError) as raised:
+            self._run_case(asymmetric, 16, max_missing_frames=2)
+        self.assertEqual(raised.exception.report['acceptance']['valid_rows'], 12)
+        self.assertNotIn('single_tag_symmetry', raised.exception.report['detection'])
+
+        # Symmetric pairs, but single-tag frame has a 30 mm out-of-plane outlier (> 20 mm limit) -> rejected.
+        quick = {idx: self._symmetric_detection(50.0, keep=(0, 1)) for idx in range(12)}
+        quick[12] = self._symmetric_detection(50.0, keep=(0,), shift_m=(0.0, 0.030, 0.0), shift_tag=0)
+        result, _, _ = self._run_case(quick, 13, max_missing_frames=2)
+        self.assertFalse(result.samples.valid[12])
+        self.assertEqual(result.samples.source[12], 'missing')
+
+    def test_viewer_accepts_single_tag_sources_and_rejects_mismatched_validity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'trajectory.csv'
+            header = ['row', 't_video_s', 't_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw',
+                      'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source', 'gripper_closure']
+            with path.open('w', newline='', encoding='utf-8') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                writer.writerow([0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 1, '50.0', '1', 'two_tags', '0.5'])
+                writer.writerow([1, 0.1, 0.1, 0, 0, 0, 0, 0, 0, 1, '51.0', '1', 'single_tag_0', '0.48'])
+                writer.writerow([2, 0.2, 0.2, 0, 0, 0, 0, 0, 0, 1, '52.0', '1', 'single_tag_1', '0.47'])
+                writer.writerow([3, 0.3, 0.3, 0, 0, 0, 0, 0, 0, 1, '', '0', 'missing', ''])
+            _, distances = read_flange_trajectory(path)
+            self.assertEqual(distances['valid'], [True, True, True, False])
+            self.assertEqual(distances['source'], ['two_tags', 'single_tag_0', 'single_tag_1', 'missing'])
+
+            with path.open('w', newline='', encoding='utf-8') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                writer.writerow([0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 1, '', '0', 'single_tag_0', ''])
+            with self.assertRaises(ViewerDataError):
+                read_flange_trajectory(path)
+
 
 

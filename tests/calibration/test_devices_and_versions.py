@@ -157,7 +157,7 @@ class InventoryTests(unittest.TestCase):
         return registry.register_rear(path)['version']
 
     def kit(self, *, rear=None):
-        binding = dict(serial='camera', gripper=dict(tcp='tcp.json'),
+        binding = dict(serial='camera', gripper=dict(flange_camera='flange_camera.json'),
                        intrinsics=dict(front='measured', rear='measured' if rear else 'factory'))
         write_yaml(kit_inputs.KITS / 'test/kit.yaml', dict(arms=dict(right=binding)))
         if rear == 'rear_missing':
@@ -498,10 +498,10 @@ class SourceTests(unittest.TestCase):
 
     def test_frozen_kit_keeps_lens_versions_and_rejects_obsolete_profiles(self):
         with tempfile.TemporaryDirectory() as d:
-            tcp = Path(d) / 'tcp.json'
-            write_json(tcp, dict(units='metres', T_camera_tcp=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.])))
+            flange = Path(d) / 'flange_camera.json'
+            write_json(flange, dict(units='metres', T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.])))
             frozen = dict(serial='camera', calibration='002', rear_calibration='rear_002',
-                          intrinsics_source='factory', rear_intrinsics_source='factory', gripper=dict(tcp=str(tcp)))
+                          intrinsics_source='factory', rear_intrinsics_source='factory', gripper=dict(flange_camera=str(flange)))
             declaration = dict(id='kit', arms=dict(left=frozen))
             self.assertEqual(kit_inputs.validate_kit(declaration)['arms']['left'], frozen)
             frozen['calibrations'] = {'factory': {'front': '002', 'rear': 'rear_002'}}
@@ -549,9 +549,9 @@ class BatchSourceTests(unittest.TestCase):
         from dataclasses import replace
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);batch=root/'shelf/batch_001';batch.mkdir(parents=True)
-            kits=root/'kits';gripper=kits/'rig/tcp.json'
-            write_json(gripper,dict(units='metres',T_camera_tcp=dict(R_rows=np.eye(3).tolist(),t_m=[0.,0.,0.])))
-            write_yaml(kits/'rig/kit.yaml',dict(arms=dict(left=dict(serial='camera',gripper=dict(tcp='tcp.json'),
+            kits=root/'kits';gripper=kits/'rig/flange_camera.json'
+            write_json(gripper,dict(units='metres',T_camera_flange=dict(R_rows=np.eye(3).tolist(),t_m=[0.,0.,0.])))
+            write_yaml(kits/'rig/kit.yaml',dict(arms=dict(left=dict(serial='camera',gripper=dict(flange_camera='flange_camera.json'),
                 intrinsics=dict(front='measured',rear='factory')))))
             write_yaml(batch/'collection.yaml',dict(
                 schema_version=2,
@@ -614,7 +614,7 @@ class CurrentLensSelectionTests(unittest.TestCase):
         self.measured = registry.register('camera', factory_bundle(self.root/'measured', source='measured'))
         self.kit_path = kit_inputs.KITS/'rig/kit.yaml'
         write_yaml(self.kit_path, dict(arms=dict(right=dict(serial='camera',
-            intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp.json')))))
+            intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json')))))
 
     def rear(self, source, *, offset=0):
         raw = json.loads(SAMPLE_CAMERA_JSON.read_text())

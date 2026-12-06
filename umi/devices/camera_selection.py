@@ -1,4 +1,4 @@
-"""轨迹处理的相机/TCP 资产选择。"""
+"""轨迹处理的相机/法兰外参资产选择。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 
 from umi.devices import calibration_assets, rear_fallback, registry
-from umi.devices.gripper_assets import read_base_tag_extrinsic, read_tag_sizes, read_tcp_geometry, validate_tag_sizes
+from umi.devices.gripper_assets import (
+    read_base_tag_extrinsic,
+    read_flange_camera_geometry,
+    read_tag_sizes,
+    validate_tag_sizes,
+)
 from umi.infra.files import write_json
 from umi.infra.paths import GRIPPERS_ROOT
 from umi.infra.provenance import canonical_hash, file_hash
@@ -63,14 +68,14 @@ class CalibratedCamera:
 @dataclass(frozen=True)
 class CalibrationAssets:
     camera_json: Path
-    tcp_geometry: Path | None
+    flange_camera: Path | None
     front_mask: Path
 
     def hashes(self) -> dict[str, str]:
         return {
             name: file_hash(path)
             for name, path in (
-                ("camera_json", self.camera_json), ("tcp_geometry", self.tcp_geometry),
+                ("camera_json", self.camera_json), ("flange_camera", self.flange_camera),
                 ("front_mask", self.front_mask),
             ) if path is not None
         }
@@ -98,12 +103,12 @@ class SelectedCalibration:
 
 def _from_registry(record: dict, assets: CalibrationAssets, *, calibration_id: str,
                    selection: str, status: str) -> SelectedCalibration:
-    tcp = assets.tcp_geometry
+    flange = assets.flange_camera
     return SelectedCalibration(
         assets=assets, directory=Path(record['dir']), calibration_id=calibration_id,
         camera_serial=record.get('serial'), source=record['source'], selection=selection,
         status=status, time_offset_ns=int(record['cam_time_offset_ns']),
-        geometry=read_tcp_geometry(tcp) if tcp is not None else None,
+        geometry=read_flange_camera_geometry(flange) if flange is not None else None,
         intrinsics_source=record.get('intrinsics_source', 'measured'),
     )
 
@@ -148,14 +153,14 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
     if device_record['status'] != 'active' or device_record.get('calibration_owner', serial) != serial:
         raise ValueError('共享场景需要本设备已登记的完整相机标定，不能使用 sample')
     gripper = device_binding.get('gripper', {})
-    tcp_path = Path(gripper['tcp']) if 'tcp' in gripper else None
-    assets = CalibrationAssets(Path(device_record['json']), tcp_path,
+    flange_path = Path(gripper['flange_camera']) if 'flange_camera' in gripper else None
+    assets = CalibrationAssets(Path(device_record['json']), flange_path,
                                         Path(gripper['mask']) if 'mask' in gripper else DEFAULT_FRONT_MASK)
     calibration_selection = _from_registry(device_record, assets, calibration_id=device_binding['calibration'],
                                            selection='scene_registry', status=device_record['status'])
     asset_paths = dict(front=assets.camera_json, mask=assets.front_mask)
-    if tcp_path is not None:
-        asset_paths['tcp'] = tcp_path
+    if flange_path is not None:
+        asset_paths['flange_camera'] = flange_path
     tag_distance_measurement = None
     if 'tag_distance' in gripper:
         raw_tag_distance = gripper['tag_distance']
@@ -233,7 +238,7 @@ def snapshot_cameras(cameras: dict[str, CalibratedCamera], directory: Path,
             target = directory / 'devices' / camera.serial / (name + source.suffix)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink(missing_ok=True)
-            if share_identical and name in ('mask', 'tcp', 'tag_distance', 'base_tag_extrinsic'):
+            if share_identical and name in ('mask', 'flange_camera', 'tag_distance', 'base_tag_extrinsic'):
                 key = (name, file_hash(source))
                 frozen = shared.get(key)
                 if frozen is None:
@@ -264,7 +269,7 @@ def snapshot_cameras(cameras: dict[str, CalibratedCamera], directory: Path,
                 or read_tag_sizes(files['tag_distance']) != camera.tag_distance_measurement
             ):
                 raise ValueError('标签尺寸在读取与冻结之间发生变化，请重新运行')
-        assets = CalibrationAssets(files['front'], files.get('tcp'), files['mask'])
+        assets = CalibrationAssets(files['front'], files.get('flange_camera'), files['mask'])
         base_tag = camera.base_tag
         if isinstance(base_tag, dict) and 'base_tag_extrinsic' in files:
             base_tag = dict(base_tag, extrinsic=str(files['base_tag_extrinsic']))

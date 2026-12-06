@@ -37,8 +37,8 @@ test('time labels and grid spacing are stable', () => {
 
 test('raw maps keep their own bounds and never mix in the metric trajectory', () => {
   const scene = Object.create(TrajectoryScene.prototype);
-  scene.recording = {times: [0, .5, 1], tracks: {tcp: {position: [[1000, 1000, 1000], [1001, 1001, 1001]]}}};
-  scene.track = 'tcp'; scene.showMap = true;
+  scene.recording = {times: [0, .5, 1], tracks: {flange: {position: [[1000, 1000, 1000], [1001, 1001, 1001]]}}};
+  scene.track = 'flange'; scene.showMap = true;
   scene.map = {coordinates: 'map', bounds: [[0, 0, 0], [2, 2, 2]], keyframes: []};
   scene.fit();
   assert.equal(scene.rawMap, true);
@@ -78,8 +78,8 @@ test('map axes use the same similarity transform as aligned points', () => {
 
 test('map origin stays in view when axes are enabled', () => {
   const scene = Object.create(TrajectoryScene.prototype);
-  scene.recording = {tracks: {tcp: {position: [[100, 100, 100], [102, 102, 102]]}}};
-  scene.track = 'tcp'; scene.showMap = true; scene.showMapAxes = true; scene.span = 1;
+  scene.recording = {tracks: {flange: {position: [[100, 100, 100], [102, 102, 102]]}}};
+  scene.track = 'flange'; scene.showMap = true; scene.showMapAxes = true; scene.span = 1;
   scene.map = {coordinates: 'map', bounds: [[100, 100, 100], [102, 102, 102]], keyframes: []};
   scene.fit();
   assert.deepEqual(scene.center, [51, 51, 51]);
@@ -107,8 +107,8 @@ test('world axes stay at the metric origin while map axes follow the alignment',
 
 test('fitting both frames includes both origins without mixing their coordinates', () => {
   const scene = Object.create(TrajectoryScene.prototype);
-  scene.recording = {tracks: {tcp: {position: [[100, 100, 100], [102, 102, 102]]}}};
-  scene.track = 'tcp'; scene.span = 1; scene.showMap = true;
+  scene.recording = {tracks: {flange: {position: [[100, 100, 100], [102, 102, 102]]}}};
+  scene.track = 'flange'; scene.span = 1; scene.showMap = true;
   scene.showMapAxes = true; scene.showWorldAxes = true;
   scene.map = {coordinates: 'trajectory', bounds: [[100, 100, 100], [102, 102, 102]], keyframes: [],
     alignment: {scale: 1, rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], translation: [104, 104, 104]}};
@@ -345,8 +345,8 @@ test('posterBoard returns geometry when showPoster is true and fit includes post
     center: [0, 0, 0], top_midpoint: [0, 0, 0.75], normal: [0, -1, 0],
   };
   const scene = Object.create(TrajectoryScene.prototype);
-  scene.recording = {tracks: {tcp: {position: [[0, -0.1, 0], [0, -0.2, 0]]}}, poster_board: board};
-  scene.track = 'tcp'; scene.showMap = false; scene.showPoster = true;
+  scene.recording = {tracks: {flange: {position: [[0, -0.1, 0], [0, -0.2, 0]]}}, poster_board: board};
+  scene.track = 'flange'; scene.showMap = false; scene.showPoster = true;
   assert.equal(scene.posterBoard(), board);
   scene.fit();
   assert.ok(scene.span >= 1.5);

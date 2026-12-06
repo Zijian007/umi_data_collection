@@ -32,11 +32,11 @@ from umi.config.reconstruction import load_reconstruction
 from umi.core import frame
 from umi.core.frame import output_frame_rate
 from umi.core.geometry import (
-    camera_from_tcp,
+    camera_from_flange,
     compose_pose_series,
-    describe_tcp_frame,
+    describe_flange_frame,
+    flange_frame_definition,
     imu_from_camera,
-    tcp_frame_definition,
 )
 from umi.devices.x3 import extraction
 from umi.infra import provenance
@@ -119,52 +119,23 @@ class CameraFrameTests(unittest.TestCase):
 
 
 class CameraGeometryTests(unittest.TestCase):
-    def test_display_uses_asset_fields_even_for_a_known_convention(self):
-        frame = dict(convention='genie_omnipicker_axes_v1', origin='measured origin',
-                     axes=dict(x='measured x direction', y='measured y direction', z='measured z direction'))
-        text = describe_tcp_frame(frame)
-        for value in (frame['origin'], *frame['axes'].values()):
-            self.assertIn(value, text)
-        frame['axes']['x'] = 'updated x direction'
-        self.assertIn('updated x direction', describe_tcp_frame(frame))
-        self.assertNotIn('measured x direction', describe_tcp_frame(frame))
-        self.assertEqual(describe_tcp_frame(dict(convention='asset_defined', description='legacy axes')), 'legacy axes')
-
-    def test_optical_parallel_tcp_keeps_fingertip_positions_and_changes_only_basis(self):
-        root = PROJECT_ROOT
-        new = json.loads((root / 'tests/fixtures/grippers/handheld_v1/002/t_tcp_camera.json').read_text())
-        old_path = root / 'tests/fixtures/grippers/handheld_v1/001/t_tcp_camera.json'
-        old = json.loads(old_path.read_text())
-        np.testing.assert_array_equal(new['T_camera_tcp']['t_m'], old['T_camera_tcp']['t_m'])
-        positions = np.array([[3., -2., 1.], [-1., 4., .2], [2., 3., 4.]])
-        camera_rot = Rotation.from_euler('xyz', [[.1, .2, .3], [-.2, .4, 1.], [2., -1., .5]])
-        p_old, q_old = compose_pose_series(positions, camera_rot.as_quat(), camera_from_tcp(old))
-        p_new, q_new = compose_pose_series(positions, camera_rot.as_quat(), camera_from_tcp(new))
-        np.testing.assert_array_equal(p_new, p_old)
-        np.testing.assert_allclose(Rotation.from_quat(q_new).as_matrix(), camera_rot.as_matrix(), atol=1e-14)
-        change = Rotation.from_quat(q_old).inv() * Rotation.from_quat(q_new)
-        np.testing.assert_allclose(change.magnitude(), np.deg2rad(21.5), atol=1e-8)
-        self.assertEqual(tcp_frame_definition(new)['convention'], 'front_optical_parallel_v1')
-        self.assertEqual(tcp_frame_definition(old)['convention'], 'asset_defined')
-        self.assertIn('jaw opening', tcp_frame_definition(old)['description'])
-
-    def test_robot_tcp_axes_keep_position_and_point_x_toward_image_left(self):
-        root = PROJECT_ROOT
-        new = json.loads((root / 'tests/fixtures/grippers/handheld_v1/003/t_tcp_camera.json').read_text())
-        legacy = json.loads((root / 'tests/fixtures/grippers/handheld_v1/001/t_tcp_camera.json').read_text())
-        extrinsic = camera_from_tcp(new)
-        expected = Rotation.from_euler('x', 21.5, degrees=True).as_matrix() @ np.diag([-1., -1., 1.])
-        np.testing.assert_allclose(extrinsic[:3, :3], expected, atol=1e-8)
-        np.testing.assert_array_equal(extrinsic[:3, 3], legacy['T_camera_tcp']['t_m'])
-        np.testing.assert_allclose(extrinsic[:3, 0], [-1., 0., 0.], atol=1e-14)
-        np.testing.assert_allclose(extrinsic[:3, 2], np.asarray(legacy['T_camera_tcp']['R_rows'])[:, 2], atol=1e-8)
-        np.testing.assert_allclose(np.cross(extrinsic[:3, 2], extrinsic[:3, 0]), extrinsic[:3, 1], atol=1e-14)
-        self.assertEqual(new['tcp_frame']['convention'], 'genie_omnipicker_axes_v1')
+    def test_flange_frame_definition_and_description(self):
+        geometry = json.loads((PROJECT_ROOT / 'hardware/grippers/flange_camera_right.json').read_text(encoding='utf-8'))
+        frame = flange_frame_definition(geometry)
+        self.assertEqual(frame['flange_link'], 'arm_r_end_link')
+        self.assertEqual(frame['arm'], 'right')
+        self.assertEqual(frame['status'], 'MEASURED_HAND_EYE')
+        text = describe_flange_frame(frame)
+        self.assertIn('arm_r_end_link', text)
+        self.assertIn('MEASURED_HAND_EYE', text)
+        extrinsic = camera_from_flange(geometry)
+        np.testing.assert_allclose(extrinsic[:3, :3].T @ extrinsic[:3, :3], np.eye(3), atol=1e-6)
+        self.assertAlmostEqual(float(np.linalg.det(extrinsic[:3, :3])), 1.0, places=6)
 
     def test_pose_chain_matches_homogeneous_transforms_with_nonzero_levers(self):
         measured = dict(q_xyzw=Rotation.from_euler('xyz', [.2, -.4, .7]).as_quat(), p=[.03, -.02, .01])
-        tcp = dict(T_camera_tcp=dict(R_rows=Rotation.from_euler('y', -.3).as_matrix(), t_m=[.02, 0., -.15]))
-        extrinsic = imu_from_camera(measured) @ camera_from_tcp(tcp)
+        flange = dict(T_camera_flange=dict(R_rows=Rotation.from_euler('y', -.3).as_matrix(), t_m=[.02, 0., -.15]))
+        extrinsic = imu_from_camera(measured) @ camera_from_flange(flange)
         positions = np.array([[3., -2., 1.], [4., 1., 2.]])
         quaternions = Rotation.from_euler('xyz', [[.1, .2, .3], [-.2, .4, 1.]]).as_quat()
         p, q = compose_pose_series(positions, -quaternions, extrinsic)
@@ -446,11 +417,13 @@ class TagTrimmingTests(unittest.TestCase):
         from umi.config.collection_schema import EdgeTrimPolicy
 
         doc = dict(schema_version=2, capture=dict(kit='rig', arms=['right']), processing=dict(backend=dict(mode='poster_vio')))
-        self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.0))
+        self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
         doc['processing']['trim'] = dict(enabled=True)
         with self.assertRaisesRegex(ValueError, '未知字段'):
             normalize_collection(doc)
         doc['processing'].pop('trim')
+        doc['processing']['edge_trim'] = dict(enabled=False)
+        self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.0))
         doc['processing']['edge_trim'] = dict(enabled=True)
         self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
         for value in (False, 0, -1, float('nan'), float('inf'), '1'):
@@ -536,11 +509,12 @@ class TagTrimmingTests(unittest.TestCase):
         return EpisodeInputs(episode, recordings, {arm: (0. if arm == 'left' else .5) for arm in arms},
                           root, None, None, SimpleNamespace(write=lambda *a, **kw: None))
 
-    def test_two_hands_use_sync_intersection_and_preserve_internal_missing_time(self):
+    def test_two_hands_trim_independently_and_preserve_internal_missing_time(self):
         with tempfile.TemporaryDirectory() as temporary:
             inputs = self.inputs(Path(temporary))
             board = SimpleNamespace(ids=(12, 13), border_bits=1, dictionary='DICT_4X4_100')
-            # Left 2..8, right 1..9 in native front clocks => common 2..8.
+            # Left 2..8 (offset 0), right 1..9 (offset +0.5 => episode 1.5..9.5).
+            # Each arm keeps its own valid poster span; common episode overlap is [2.0, 8.0].
             times = [np.array([2., 2.1, 2.2, 7.8, 7.9, 8.]),
                      np.array([1., 1.1, 1.2, 8.8, 8.9, 9.])]
             snapshots = {arm: SimpleNamespace(layout=board, observations=None) for arm in inputs.recordings}
@@ -549,11 +523,30 @@ class TagTrimmingTests(unittest.TestCase):
                  patch.object(trim, 'reliable_times', side_effect=[(t, {}) for t in times]), \
                  patch.object(trim, 'crop_recording', side_effect=lambda r, a, b, **kwargs: (a, b)):
                 result, report = trim.prepare(inputs)
-            self.assertEqual(result.recordings, dict(left=(20, 81), right=(15, 76)))
+            self.assertEqual(result.recordings, dict(left=(20, 81), right=(10, 91)))
             self.assertEqual(report['common_episode_interval_s'], [2., 8.])
             self.assertEqual(inputs.recordings['left'].video_times_s.size, 101)
             self.assertEqual(report['status'], 'applied')
             self.assertEqual(json.loads((Path(temporary) / 'tag_trim.json').read_text()), report)
+
+    def test_sync_offset_alone_does_not_trim_valid_head_or_tail_frames(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            inputs = self.inputs(Path(temporary))
+            inputs = replace(inputs, offsets_s={'left': 0.0, 'right': -2.0})
+            board = SimpleNamespace(ids=(12, 13), border_bits=1, dictionary='DICT_4X4_100')
+            full = np.array([0.0, 0.1, 0.2, 9.8, 9.9, 10.0])
+            snapshots = {arm: SimpleNamespace(layout=board, observations=None) for arm in inputs.recordings}
+            with patch.object(trim.measurements, 'prepare_task_detections',
+                              side_effect=lambda current, arm, **kwargs: snapshots[arm]), \
+                 patch.object(trim, 'reliable_times', side_effect=[(full, {}), (full, {})]):
+                result, report = trim.prepare(inputs)
+            self.assertIs(result.recordings['left'], inputs.recordings['left'])
+            self.assertIs(result.recordings['right'], inputs.recordings['right'])
+            self.assertEqual(report['arms']['left']['removed_head_s'], 0.0)
+            self.assertEqual(report['arms']['left']['removed_tail_s'], 0.0)
+            self.assertEqual(report['arms']['right']['removed_head_s'], 0.0)
+            self.assertEqual(report['arms']['right']['removed_tail_s'], 0.0)
+            self.assertEqual(report['common_episode_interval_s'], [0.0, 8.0])
 
     def test_disabled_requires_no_detector_and_scene_map_bypasses_trim(self):
         from umi.config.collection_schema import EdgeTrimPolicy
@@ -641,12 +634,12 @@ class TagTrimmingTests(unittest.TestCase):
         self.assertEqual([int(row['source_video_frame']) for row in rows], list(range(3 * step, 9 * step, step)))
         np.testing.assert_allclose([float(row['t_video_s']) for row in rows], recording.video_times_s)
         manifest = dict(
-            kind='umi_scene_episode', schema_version=8, status='local_ok', scene_name='test',
+            kind='umi_scene_episode', schema_version=9, status='local_ok', scene_name='test',
             coordinates=dict(frame_id='local:test', scope='local', backend='independent',
                              source_map=None, T_output_map=None, axes=None, units='metres'),
             routing=dict(requested_mode='independent', attempts=[dict(backend='scene_map', status='succeeded')]),
             arms=dict(right='right'), arm_results=dict(right=track.metadata),
-            tcp_frames=dict(right=track.tcp_frame), synchronization=dict(offsets_s=dict(right=.5)),
+            flange_frames=dict(right=track.flange_frame), synchronization=dict(offsets_s=dict(right=.5)),
             inputs=dict(cameras=dict(right=dict(serial='SERIAL_right')), reconstruction_parameters=dict(video={})))
         expected = float(recording.video_times_s[0] + .5)
         self.assertEqual(read_arm_summary(directory, manifest)['video_time_offset_s'], expected)

@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from umi.core.geometry import (
-    camera_from_tcp,
+    camera_from_flange,
     fit_point_similarity,
     relative_pose_series,
     resample_pose_series,
@@ -26,7 +26,7 @@ from umi.store.task_results import (
 
 
 def _relative_pose_errors(reference, measured) -> dict:
-    """实测固定双 TCP 参考下的绝对相对位姿误差；不拟合 SE3/Sim3。"""
+    """实测固定双法兰参考下的绝对相对位姿误差；不拟合 SE3/Sim3。"""
     reference = validate_transform(reference)
     measured = np.asarray(measured, float)
     if measured.ndim != 3 or measured.shape[1:] != (4, 4) or not len(measured):
@@ -44,7 +44,7 @@ def _relative_pose_errors(reference, measured) -> dict:
 
 
 def evaluate_rigid_pair(run_dir: Path, reference_path: Path) -> dict:
-    """用实测固定夹具参考评估已发布的双手 TCP 轨迹。"""
+    """用实测固定夹具参考评估已发布的双手位姿轨迹。"""
     run = run_dir.expanduser().resolve()
     paths = result_paths(run)
     if not paths.manifest.is_file():
@@ -60,13 +60,13 @@ def evaluate_rigid_pair(run_dir: Path, reference_path: Path) -> dict:
     reference_path = reference_path.expanduser().resolve()
     reference_hash = provenance.file_hash(reference_path)
     reference = json.loads(reference_path.read_text())
-    fields = {'kind', 'schema_version', 'measurement_note', 'T_left_tcp_right_tcp', 'interval_s',
+    fields = {'kind', 'schema_version', 'measurement_note', 'T_left_flange_right_flange', 'interval_s',
               'maximum_position_error_m', 'maximum_rotation_error_deg', 'maximum_interpolation_gap_s'}
     if (not isinstance(reference, dict) or set(reference) != fields
             or reference.get('kind') != 'umi_rigid_pair_reference' or reference.get('schema_version') != 1
             or not isinstance(reference.get('measurement_note'), str) or not reference['measurement_note'].strip()):
         raise ValueError('需要完整的 umi_rigid_pair_reference v1：位姿、区间、三项上限和实测依据 measurement_note')
-    expected = validate_transform(reference['T_left_tcp_right_tcp'])
+    expected = validate_transform(reference['T_left_flange_right_flange'])
     interval = np.asarray(reference['interval_s'], float)
     limits = np.array([reference['maximum_position_error_m'], reference['maximum_rotation_error_deg'],
                        reference['maximum_interpolation_gap_s']], float)
@@ -78,17 +78,17 @@ def evaluate_rigid_pair(run_dir: Path, reference_path: Path) -> dict:
         path = paths.published / arm / 'trajectory.csv'
         asset_name = path.relative_to(paths.published).as_posix()
         if asset_name not in manifest['assets']:
-            raise ValueError('被评估的 TCP 轨迹未登记在资产哈希中')
+            raise ValueError('被评估的法兰轨迹未登记在资产哈希中')
         values = np.asarray(list(pose_rows(path)), float)
         if provenance.file_hash(path) != manifest['assets'][asset_name]:
-            raise ValueError('评估期间 TCP 轨迹发生变化')
+            raise ValueError('评估期间法兰轨迹发生变化')
         if values.ndim != 2 or values.shape[1] != 8 or not np.isfinite(values).all():
-            raise ValueError('TCP 轨迹格式或数值无效')
+            raise ValueError('法兰轨迹格式或数值无效')
         times = values[:, 0]
         if len(times) < 2 or not np.all(np.diff(times) > 0):
-            raise ValueError(f'{arm} TCP 时间必须包含至少两个有限且严格递增的时间戳')
+            raise ValueError(f'{arm} 法兰时间必须包含至少两个有限且严格递增的时间戳')
         if not np.allclose(np.linalg.norm(values[:, 4:], axis=1), 1., atol=1e-5):
-            raise ValueError('TCP 四元数不是单位四元数')
+            raise ValueError('法兰四元数不是单位四元数')
         poses = np.tile(np.eye(4), (len(times), 1, 1))
         poses[:, :3, :3] = Rotation.from_quat(values[:, 4:]).as_matrix()
         poses[:, :3, 3] = values[:, 1:4]
@@ -220,10 +220,10 @@ def load_published_camera_trajectory(task_or_results_dir: Path, arm: str) -> tup
         raise ValueError(f'发布结果中缺少 {arm} 手的标定几何：{paths.manifest}')
     csv_path = paths.published / arm / 'trajectory.csv'
     times, positions, quaternions = _read_named_trajectory_csv(csv_path)
-    tcp = np.broadcast_to(np.eye(4), (len(times), 4, 4)).copy()
-    tcp[:, :3, :3] = Rotation.from_quat(quaternions).as_matrix()
-    tcp[:, :3, 3] = positions
-    camera_poses = tcp @ np.linalg.inv(camera_from_tcp(arm_results[arm]))
+    flange = np.broadcast_to(np.eye(4), (len(times), 4, 4)).copy()
+    flange[:, :3, :3] = Rotation.from_quat(quaternions).as_matrix()
+    flange[:, :3, 3] = positions
+    camera_poses = flange @ np.linalg.inv(camera_from_flange(arm_results[arm]))
     serial = (manifest.get('kit', {}).get('arms', {}).get(arm, {}).get('serial')
               or (manifest.get('inputs', {}).get('cameras') or {}).get(arm, {}).get('serial'))
     front_json = (paths.evidence / 'devices' / serial / 'front.json') if serial else None

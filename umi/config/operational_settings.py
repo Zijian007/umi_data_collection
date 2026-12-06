@@ -47,8 +47,6 @@ DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
 DEFAULT_LEROBOT_VERSION = 'v2.1'
 EXPORT_LEROBOT_VERSIONS = (DEFAULT_LEROBOT_VERSION, 'v3.0')
-DEFAULT_EXPORT_POSE_TARGET = 'g2_flange'
-EXPORT_POSE_TARGETS = (DEFAULT_EXPORT_POSE_TARGET, 'tcp')
 DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD = 0.15
 RUNTIME_VIDEO_HWACCELS = ('auto', 'cuda', 'cpu')
 # Schema only: numeric defaults live exclusively in config/operations/*.yaml.
@@ -77,7 +75,6 @@ SCHEMA = {
         'repo_id_namespace': (str, None, None),
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
-        'pose_target': (str, None, None),
         'gripper_action_close_threshold': (float, 0.0, 1.0),
         'image_size_px': (int, 2, None),
     },
@@ -112,8 +109,6 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
     if kind == 'export':
         if 'lerobot_version' in values and values['lerobot_version'] not in EXPORT_LEROBOT_VERSIONS:
             raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {EXPORT_LEROBOT_VERSIONS}')
-        if 'pose_target' in values and values['pose_target'] not in EXPORT_POSE_TARGETS:
-            raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {EXPORT_POSE_TARGETS}')
         if 'gripper_action_close_threshold' in values and not (0.0 < values['gripper_action_close_threshold'] < 1.0):
             raise ValueError('export.gripper_action_close_threshold 必须在 (0, 1) 内')
         if 'repo_id_namespace' in values:

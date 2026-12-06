@@ -12,7 +12,6 @@ from umi.config import operational_settings as settings
 from umi.export import (
     DEFAULT_LEROBOT_VERSION,
     LEROBOT_VERSIONS,
-    POSE_TARGETS,
     default_export_output,
     default_repo_id,
 )
@@ -36,12 +35,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=LEROBOT_VERSIONS,
         default=None,
         help='LeRobot 数据集版本（默认读 config/operations/export.yaml）',
-    )
-    parser.add_argument(
-        '--pose-target',
-        choices=POSE_TARGETS,
-        default=None,
-        help='导出位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（原始夹爪 TCP）；默认读 config/operations/export.yaml',
     )
     parser.add_argument(
         '--gripper-action-close-threshold',
@@ -114,7 +107,6 @@ def _run_export_with_cache(
     repo_id: str,
     fps: int,
     lerobot_version: str,
-    pose_target: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
 ):
@@ -131,7 +123,6 @@ def _run_export_with_cache(
                 repo_id=repo_id,
                 fps=fps,
                 lerobot_version=lerobot_version,
-                pose_target=pose_target,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size,
             )
@@ -157,7 +148,7 @@ def main(argv=None) -> int:
         defaults = settings.load('export')
         explicit = {
             ('image_size_px' if key == 'image_size' else key): getattr(args, key)
-            for key in ('fps', 'lerobot_version', 'pose_target', 'gripper_action_close_threshold', 'image_size')
+            for key in ('fps', 'lerobot_version', 'gripper_action_close_threshold', 'image_size')
             if getattr(args, key) is not None
         }
         configured = settings.load(
@@ -184,14 +175,12 @@ def main(argv=None) -> int:
             parser.error('需要至少一个输入路径（查看生效配置请使用 --show-config）')
 
         normalized_output, repo_id = _resolve_target(args, output_root, configured.values['repo_id_namespace'])
-        pose_target = configured.values['pose_target']
         result = _run_export_with_cache(
             args.inputs,
             normalized_output,
             repo_id=repo_id,
             fps=configured.values['fps'],
             lerobot_version=lerobot_version,
-            pose_target=pose_target,
             gripper_action_close_threshold=configured.values['gripper_action_close_threshold'],
             image_size=configured.values['image_size_px'],
         )
@@ -212,7 +201,7 @@ def main(argv=None) -> int:
     for path in result.skipped:
         print(f'跳过未发布的 take · {path}')
     print(
-        f'已导出 LeRobot {lerobot_version}（{pose_target}）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
+        f'已导出 LeRobot {lerobot_version}（flange）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
     )
     return 0
 

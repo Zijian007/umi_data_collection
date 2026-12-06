@@ -7,7 +7,7 @@ import {formatTagDistance, tagDistanceReadout} from './measurements.mjs';
 import {QualityTimeline, frameQuality, qualityLabels} from './quality.mjs';
 
 const $ = id => document.getElementById(id);
-const state = {recording: null, maps: [], track: 'tcp', chartMode: 'speed', load: 0};
+const state = {recording: null, maps: [], track: 'flange', chartMode: 'speed', load: 0};
 const playback = createPlayback($, {renderFrame, message});
 const library = createLibrary({
   search: $('search'), list: $('recording-list'), count: $('record-count'), root: $('root-path'),
@@ -30,8 +30,8 @@ function renderDualHandSummary(recording) {
   if (!recording.companion) { root.hidden = true; return; }
   const duration = recording.times.at(-1) - recording.times[0];
   const tracks = {
-    [recording.primary_arm]: recording.tracks.tcp,
-    [recording.companion.arm]: recording.companion_tracks?.tcp,
+    [recording.primary_arm]: recording.tracks.flange,
+    [recording.companion.arm]: recording.companion_tracks?.flange,
   };
   for (const arm of ['left', 'right']) {
     const card = root.querySelector(`[data-hand-summary="${arm}"]`);
@@ -50,7 +50,7 @@ async function load(id) {
     const recording = await api(`/api/recordings/${id}/playback`);
     if (request !== state.load) return;
     state.recording = recording;
-    state.track = 'tcp';
+    state.track = 'flange';
     const primaryLabel = recording.primary_arm === 'right' ? '右手' : '左手';
     $('video-title').textContent = recording.companion ? '双手视频' : '录像画面';
     $('video-hand-label').textContent = recording.primary_arm ? primaryLabel : '镜头';
@@ -78,11 +78,11 @@ async function load(id) {
     $('timeline').max = recording.times.length - 1; $('timeline').disabled = false; $('play').disabled = false;
     $('total-time').textContent = formatTime(recording.times.at(-1) - recording.times[0]);
     $('scene-empty').hidden = true;
-    for (const button of document.querySelectorAll('[data-track]')) { button.disabled = !recording.tracks[button.dataset.track]; button.classList.toggle('active', button.dataset.track === 'tcp'); }
+    for (const button of document.querySelectorAll('[data-track]')) { button.disabled = !recording.tracks[button.dataset.track]; button.classList.toggle('active', button.dataset.track === 'flange'); }
     scene.load(recording);
     playback.load(recording);
     updatePosterControls();
-    setTrack('tcp');
+    setTrack('flange');
     library.setActive(recording.id);
     loadMaps(id, request);
     const url = new URL(location.href); url.searchParams.set('recording', id); history.replaceState(null, '', url);
@@ -213,7 +213,7 @@ function setTrack(track) {
   const primaryLabel = state.recording.primary_arm === 'right' ? '右手' : '左手';
   const companionLabel = state.recording.companion?.arm === 'right' ? '右手' : '左手';
   const paired = Boolean(state.recording.companion);
-  const referenceNames = {tcp: 'TCP', camera: '相机光心', imu: 'IMU 原点'};
+  const referenceNames = {flange: '法兰', camera: '相机光心', imu: 'IMU 原点'};
   const reference = referenceNames[track];
   $('legend-track').textContent = `${paired ? primaryLabel + ' ' : ''}${reference} 轨迹`;
   $('legend-companion-text').textContent = `${companionLabel} ${reference} 轨迹`;
@@ -227,10 +227,10 @@ function setTrack(track) {
   chartLegend.hidden = !state.recording.companion_tracks?.[track];
   chartLegend.querySelector('[data-primary]').textContent = primaryLabel;
   chartLegend.querySelector('[data-companion]').textContent = companionLabel;
-  $('legend-color').style.background = state.recording.companion ? '#8ee3bf' : {tcp: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b'}[track];
+  $('legend-color').style.background = state.recording.companion ? '#8ee3bf' : {flange: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b'}[track];
   document.querySelectorAll('[data-track]').forEach(button => button.classList.toggle('active', button.dataset.track === track));
   $('stat-path').replaceChildren(document.createTextNode(state.recording.tracks[track].path_length.toFixed(2)), unit(' m'));
-  $('stat-path').previousElementSibling.textContent = track === 'tcp' ? 'TCP 路程' : track === 'camera' ? '相机路程' : 'IMU 路程';
+  $('stat-path').previousElementSibling.textContent = track === 'flange' ? '法兰路程' : track === 'camera' ? '相机路程' : 'IMU 路程';
   const summary = state.recording.summary;
   const poster = summary.environment_poster;
   const jointSupport = summary.position_support?.fractions?.position_supported;

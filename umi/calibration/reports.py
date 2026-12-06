@@ -135,7 +135,7 @@ def factory_comparison_lines(result):
         lines.append('  历史报告：两组工厂参数作为映射候选比较，尚未采用固定的工作/环境镜头对应关系。')
     lines += [
               '  1920×1920（名义鱼眼圆 r<=880 px）为实测标定范围；1440×1440 为居中子视野对照。',
-              '  留出集误差是图像重投影误差，不是轨迹或 TCP 真值误差。',
+              '  留出集误差是图像重投影误差，不是轨迹或法兰真值误差。',
               '  详细数据：factory/comparison.json；射线差异图和角点叠加图：factory/。']
     if not result['native']['consistent']:
         lines.append('  注意：A/B/C/D 工厂参数不同；本次使用 C 段参数，不混合其他录像。')

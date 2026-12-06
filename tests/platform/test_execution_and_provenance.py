@@ -181,7 +181,7 @@ class CommandHelpTests(unittest.TestCase):
             self.assertTrue(parser.parse_args(['scenes/test_shelf', flag]).verbose)
         parsed_export = parser.parse_args([
             '--export', '--export-output', 'exports/demo', '--export-repo-id', 'local/demo',
-            '--export-fps', '15', '--export-lerobot-version', 'v3.0', '--export-pose-target', 'tcp',
+            '--export-fps', '15', '--export-lerobot-version', 'v3.0',
             'scenes/test_shelf',
         ])
         self.assertTrue(parsed_export.export)
@@ -189,14 +189,13 @@ class CommandHelpTests(unittest.TestCase):
         self.assertEqual(parsed_export.export_repo_id, 'local/demo')
         self.assertEqual(parsed_export.export_fps, 15)
         self.assertEqual(parsed_export.export_lerobot_version, 'v3.0')
-        self.assertEqual(parsed_export.export_pose_target, 'tcp')
         for help_argv in (['--help'], ['run', '--help']):
             with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
                 parser.parse_args(help_argv)
             self.assertEqual(error.exception.code, 0)
             for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config',
                            '--export', '--export-output', '--export-repo-id', '--export-fps',
-                           '--export-lerobot-version', '--export-pose-target',
+                           '--export-lerobot-version',
                            '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
                 self.assertIn(option, output.getvalue())
 

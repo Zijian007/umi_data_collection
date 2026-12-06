@@ -20,8 +20,8 @@ from umi.store.coordinates import (
 )
 
 
-TCP_COLUMNS = ('t_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
-SCENE_RESULT_VERSION = 8
+POSE_COLUMNS = ('t_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
+SCENE_RESULT_VERSION = 9
 _ROUTING_FIELDS = ('attempts', 'fallback', 'front_natural_selection', 'recording_trim')
 
 
@@ -222,7 +222,7 @@ def read_arm_summary(directory: Path, manifest: dict | None = None) -> dict:
     if 'position_support' in arm_metadata:
         summary['position_support'] = arm_metadata['position_support']
     summary.update(status=manifest['status'], arm=arm, scene=_scene_record(manifest, coordinates),
-        video=manifest['inputs']['cameras'][arm]['serial'], tcp_frame=manifest['tcp_frames'][arm],
+        video=manifest['inputs']['cameras'][arm]['serial'], flange_frame=manifest['flange_frames'][arm],
         video_time_offset_s=arm_metadata.get('video_time_offset_s', manifest['synchronization']['offsets_s'][arm]))
     if coordinates.scope == 'local':
         summary.update(mode='local', notes=[*summary['notes'], '独立回退：局部坐标，不与场景共享。'])
@@ -254,18 +254,18 @@ def read_arm_settings(directory: Path, manifest: dict | None = None) -> dict:
         else recon_parameters['recording']['video']
     )
     return dict(scene=scene_reference(manifest), camera=inputs['cameras'][arm],
-        measurements=arm_metadata['measurements'], cad_status=arm_metadata['cad_status'],
-        T_camera_tcp=arm_metadata['T_camera_tcp'], tcp_frame=manifest['tcp_frames'][arm],
+        measurements=arm_metadata['measurements'], extrinsic_status=arm_metadata.get('extrinsic_status'),
+        T_camera_flange=arm_metadata['T_camera_flange'], flange_frame=manifest['flange_frames'][arm],
         video_time_offset_s=arm_metadata.get('video_time_offset_s', manifest['synchronization']['offsets_s'][arm]),
         video_parameters=video_parameters, frame_geometry=arm_metadata['frame_geometry'])
 
 
 def pose_rows(path: Path) -> Iterator[list[str]]:
-    """按相同顺序提供 TCP 数值列；无需为查看器引入数值计算依赖。"""
+    """按相同顺序提供法兰位姿数值列；无需为查看器引入数值计算依赖。"""
     with path.open(encoding='utf-8', newline='') as stream:
         if path.suffix == '.csv':
             for row in csv.DictReader(stream):
-                yield [row[column] for column in TCP_COLUMNS]
+                yield [row[column] for column in POSE_COLUMNS]
         else:
             for line in stream:
                 if line.strip() and not line.lstrip().startswith('#'):
@@ -337,8 +337,8 @@ def published_episode_arms(paths: ResultPaths, manifest: dict) -> dict[str, Path
         if relative != arm:
             raise ValueError('共享场景手路径无效')
         path = (paths.published / relative).resolve()
-        tcp_path = path / 'trajectory.csv'
-        if not path.is_relative_to(paths.published) or not tcp_path.is_file():
+        pose_path = path / 'trajectory.csv'
+        if not path.is_relative_to(paths.published) or not pose_path.is_file():
             raise ValueError('共享场景手路径缺失或越界')
         arms[arm] = path
     return arms

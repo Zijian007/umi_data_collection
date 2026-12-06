@@ -15,7 +15,7 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import LEROBOT_VERSIONS, POSE_TARGETS, default_export_output, default_repo_id
+from umi.export import LEROBOT_VERSIONS, default_export_output, default_repo_id
 from umi.infra.terminal import display_path, use_color
 from umi.scene import schedule as scene_run
 from umi.scene import status as scene_status
@@ -92,8 +92,6 @@ def build_parser() -> argparse.ArgumentParser:
                         help='自动导出帧率，正整数（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
     parser.add_argument('--export-lerobot-version', choices=LEROBOT_VERSIONS, default=None,
                         help='自动导出的 LeRobot 格式版本（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
-    parser.add_argument('--export-pose-target', choices=POSE_TARGETS, default=None,
-                        help='自动导出的位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（默认读 config/operations/export.yaml）')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--status', action='store_true', help='查看已记录的地图和任务状态')
     mode.add_argument('--show-config', action='store_true', help='查看生效配置及其来源')
@@ -107,7 +105,6 @@ class _AutoExportConfig:
     repo_id: str
     fps: int
     lerobot_version: str
-    pose_target: str
     python_bin: str
 
 
@@ -152,12 +149,11 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         args.export_repo_id,
         args.export_fps,
         args.export_lerobot_version,
-        args.export_pose_target,
     )
     triggered = args.export or args.export_output is not None
     if not triggered:
         if any(value is not None for value in secondary):
-            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version / --export-pose-target 时必须同时指定 --export 或 --export-output')
+            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version 时必须同时指定 --export 或 --export-output')
         return None
     if args.status or args.show_config:
         raise ValueError('--export / --export-output 不能与 --status 或 --show-config 同时使用')
@@ -169,8 +165,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         explicit['fps'] = args.export_fps
     if args.export_lerobot_version is not None:
         explicit['lerobot_version'] = args.export_lerobot_version
-    if args.export_pose_target is not None:
-        explicit['pose_target'] = args.export_pose_target
     export_settings = settings.load('export', overrides=explicit)
 
     if args.export_output is not None:
@@ -191,7 +185,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
 
     fps = export_settings.values['fps']
     lerobot_version = export_settings.values['lerobot_version']
-    pose_target = export_settings.values['pose_target']
     python_bin = settings.resolve_export_python(
         export_settings.values['python'],
         fallback_python=os.environ.get('_UMI_CALLER_PYTHON3'),
@@ -205,7 +198,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         repo_id=repo_id,
         fps=fps,
         lerobot_version=lerobot_version,
-        pose_target=pose_target,
         python_bin=python_bin,
     )
 
@@ -251,7 +243,7 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
     if dry_run:
         scene_run.console.write(
             f'预览：运行完成后将导出 LeRobot {export_config.lerobot_version}'
-            f'（{export_config.pose_target}，{export_config.fps} fps，repo_id={export_config.repo_id}）'
+            f'（flange，{export_config.fps} fps，repo_id={export_config.repo_id}）'
             f' → {display_path(export_config.output)}',
             state='导出',
         )
@@ -277,7 +269,6 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         '--repo-id', export_config.repo_id,
         '--fps', str(export_config.fps),
         '--lerobot-version', export_config.lerobot_version,
-        '--pose-target', export_config.pose_target,
     ]
     scene_run.console.write(
         f'开始自动导出 {len(export_inputs)} 个已发布任务 → {display_path(export_config.output)}',

@@ -12,7 +12,6 @@ from umi.infra.files import read_yaml
 from umi.infra.paths import DEFAULT_GRIPPER_CONFIG as DEFAULT_GRIPPER
 from umi.infra.paths import GRIPPERS_ROOT as GRIPPERS
 from umi.infra.paths import KITS_ROOT as KITS
-from umi.infra.paths import PROJECT_ROOT
 from umi.scene.collection.resolve import BATCH_FIELDS
 from umi.scene.collection.resolve import require_keys
 from umi.scene.collection.resolve import validate_name
@@ -39,16 +38,6 @@ def _resolve_asset_path(
         raise ValueError('资产快照需要已解析的绝对路径')
     if path.exists():
         return path
-    # 兼容历史批次快照保存的旧目录路径（kits/、hardware/kits/shared/ -> hardware/grippers/）。
-    for old_root in (PROJECT_ROOT / 'kits', KITS):
-        if path.is_relative_to(old_root):
-            relative = path.relative_to(old_root)
-            if relative.parent in (Path('.'), Path('kit_001'), Path('shared')) and relative.name == 'tcp_camera.json':
-                return GRIPPERS / 'tcp_camera.json'
-            if old_root == PROJECT_ROOT / 'kits':
-                if relative.parent in (Path('.'), Path('kit_001')) and relative.name == 'tag_distance.json':
-                    return KITS / 'shared' / 'tag_distance.json'
-                return KITS / relative
     return path
 
 
@@ -92,9 +81,10 @@ def _validate_base_tag(
     return entry
 
 
-def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
-    """解析夹爪资产路径及内联标签声明；路径可引用当前套件或共享 hardware/grippers/ 资产。"""
-    require_keys(declaration, {'tcp', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, 'gripper')
+def gripper_paths(declaration: dict, directory: Path | None = None, *, require_flange: bool = True) -> dict:
+    """解析夹爪与手眼外参路径及内联标签声明；路径可引用当前套件或共享 hardware/grippers/ 资产。"""
+    required = {'flange_camera'} if require_flange else set()
+    require_keys(declaration, {'flange_camera', 'mask', 'tag_distance', 'base_tag'}, required, 'gripper')
     allowed_roots = (directory.resolve().parent, GRIPPERS.resolve()) if directory is not None else ()
     resolved = {}
     for asset, value in declaration.items():
@@ -115,7 +105,7 @@ def gripper_paths(declaration: dict, directory: Path | None = None) -> dict:
 
 
 def resolve_gripper_profile_path(declaration: dict, kit_dir: Path) -> Path | None:
-    """解析套件共享的 gripper.yaml 路径；若所有手均显式声明完整 standalone tcp 则返回 None。"""
+    """解析套件共享的 gripper.yaml 路径；若所有手均显式声明独立 flange_camera 则返回 None。"""
     raw = declaration.get('gripper')
     if raw is not None:
         if not isinstance(raw, str) or not raw.strip():
@@ -131,24 +121,45 @@ def resolve_gripper_profile_path(declaration: dict, kit_dir: Path) -> Path | Non
     if isinstance(arms, dict) and any(
         not isinstance(binding, dict)
         or not isinstance(binding.get('gripper'), dict)
-        or 'tcp' not in binding['gripper']
+        or 'flange_camera' not in binding['gripper']
         for binding in arms.values()
     ):
         if not DEFAULT_GRIPPER.is_file():
-            raise ValueError(f'未配置单手 gripper.tcp，且默认夹爪配置不存在：{DEFAULT_GRIPPER}')
+            raise ValueError(f'未配置单手 gripper.flange_camera，且默认夹爪配置不存在：{DEFAULT_GRIPPER}')
         return DEFAULT_GRIPPER.resolve()
     return None
 
 
 def _load_gripper_profile(profile_path: Path, arm: str) -> dict:
-    """读取共享 gripper.yaml 并解析指定手（left/right）的默认夹爪资产。"""
+    """读取共享 gripper.yaml 并解析指定手（left/right）的默认夹爪与法兰外参资产。"""
     document = read_yaml(profile_path)
-    require_keys(document, {'tcp', 'mask', 'tag_distance', 'base_tag'}, {'tcp'}, f'夹爪配置 {profile_path.name}')
+    require_keys(
+        document,
+        {'flange_camera', 'mask', 'tag_distance', 'base_tag'},
+        {'flange_camera'},
+        f'夹爪配置 {profile_path.name}',
+    )
     profile_dir = profile_path.parent
     allowed_roots = (profile_dir.resolve(), GRIPPERS.resolve())
     resolved: dict = {}
     for asset, value in document.items():
         if value is None:
+            continue
+        if asset == 'flange_camera':
+            if isinstance(value, dict):
+                if not value or value.keys() - set(ARMS):
+                    raise ValueError('gripper.flange_camera 映射只能包含 left/right 键')
+                arm_value = value.get(arm)
+                if arm_value is None:
+                    continue
+                path = _resolve_asset_path(
+                    arm_value, profile_dir, allowed_roots=allowed_roots, label=f'gripper.flange_camera.{arm}'
+                )
+            else:
+                path = _resolve_asset_path(value, profile_dir, allowed_roots=allowed_roots, label='gripper.flange_camera')
+            if path.suffix.lower() != '.json':
+                raise ValueError('gripper.flange_camera 需要 .json 文件')
+            resolved[asset] = str(path)
             continue
         if asset == 'tag_distance':
             if isinstance(value, dict):
@@ -184,11 +195,11 @@ def _load_gripper_profile(profile_path: Path, arm: str) -> dict:
 
 
 def resolve_arm_gripper(declaration: dict, arm: str, kit_dir: Path | None) -> dict:
-    """解析单手最终夹爪资产：共享 gripper.yaml（如有）与单手局部覆盖合并。"""
+    """解析单手最终夹爪与法兰外参资产：共享 gripper.yaml（如有）与单手局部覆盖合并。"""
     binding = declaration['arms'][arm]
     arm_override = binding.get('gripper')
     if kit_dir is None:
-        return gripper_paths(arm_override, None)
+        return gripper_paths(arm_override, None, require_flange=False)
     profile_path = resolve_gripper_profile_path(declaration, kit_dir)
     if profile_path is None:
         return gripper_paths(arm_override, kit_dir)
@@ -197,12 +208,12 @@ def resolve_arm_gripper(declaration: dict, arm: str, kit_dir: Path | None) -> di
         return merged
     if not isinstance(arm_override, dict):
         raise ValueError('gripper 必须为映射配置')
-    require_keys(arm_override, {'tcp', 'mask', 'tag_distance', 'base_tag'}, set(), 'gripper')
+    require_keys(arm_override, {'flange_camera', 'mask', 'tag_distance', 'base_tag'}, set(), 'gripper')
     allowed_roots = (kit_dir.resolve().parent, GRIPPERS.resolve())
     for asset, value in arm_override.items():
         if value is None:
-            if asset == 'tcp':
-                raise ValueError('gripper.tcp 不能设为 null')
+            if asset == 'flange_camera':
+                raise ValueError('gripper.flange_camera 不能设为 null')
             merged.pop(asset, None)
             continue
         if asset == 'base_tag':
@@ -360,4 +371,10 @@ def select_kit(declaration: dict, *, intrinsics_source: str | None = None) -> Ki
         calibration_assets.validate_intrinsics_source(intrinsics_source)
     kit = read_kit(declaration['kit'], intrinsics_source=intrinsics_source)
     expected_arms = read_arms(declaration['arms'], kit['arms'])
+    for arm in expected_arms:
+        if 'flange_camera' not in (kit['arms'][arm].get('gripper') or {}):
+            raise ValueError(
+                f"套件 {kit['id']} 的 {arm} 手未配置实测法兰外参 gripper.flange_camera"
+                f"（请先完成手眼标定并在 hardware/grippers/gripper.yaml 或 kit.yaml 中配置）"
+            )
     return KitSelection(kit, expected_arms, intrinsics_source)

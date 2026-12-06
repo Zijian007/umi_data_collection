@@ -1,7 +1,11 @@
 # hardware/grippers/gripper.yaml
-# 所有套件默认共享的夹爪硬件配置；单个套件或单只手可在 kit.yaml 中局部覆盖任意字段。
+# 所有套件默认共享的夹爪与手眼安装配置；单个套件或单只手可在 kit.yaml 中局部覆盖任意字段。
 
-tcp: tcp_camera.json  # 相机–TCP 安装变换（米制 JSON）
+# 相机光心 ↔ 机械臂末端法兰实测外参（米制 JSON，按左右手独立手眼标定；可由 tools/hand_eye_calibration 生成）
+flange_camera:
+  right: flange_camera_right.json  # 右手实测外参（T_camera_flange，arm_r_end_link）
+  left: flange_camera_left.json    # 左手实测外参（T_camera_flange，arm_l_end_link）
+
 mask: masks/front_hand_mask.png  # 工作镜头通用遮手图（1920×1920 灰度 PNG，非零像素为遮挡）
 
 # 指尖开合测距标签（ID 0/1，实测黑色外框边长 mm，不含白边）

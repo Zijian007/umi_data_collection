@@ -66,11 +66,11 @@ def _compute_localization(recording, lens, map_archive, map_index, *, cache_dir:
 
 def _localization_camera_identity(camera, lens: str) -> dict:
     """Restrict ORB localization cache identity to optical assets that actually affect visual SLAM,
-    so installing or updating base_tag / TCP extrinsics never invalidates cached ORB localizations."""
+    so installing or updating base_tag / flange_camera extrinsics never invalidates cached ORB localizations."""
     full = camera.trajectory_identity()
     if not isinstance(full, dict) or not isinstance(full.get('assets'), dict):
         return full
-    irrelevant = {'base_tag', 'base_tag_extrinsic', 'tcp'}
+    irrelevant = {'base_tag', 'base_tag_extrinsic', 'flange_camera'}
     if lens == 'front':
         irrelevant.add('rear')
     filtered_assets = {k: v for k, v in full['assets'].items() if k not in irrelevant}

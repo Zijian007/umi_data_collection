@@ -123,7 +123,7 @@ def crop_recording(recording, begin, end, *, directory=None):
 
 
 def prepare(inputs):
-    """Find one synchronized interval for task backends using poster edge trim."""
+    """Trim long tag-free head/tail per arm independently; keep full valid overlap for reconstruction."""
     policy = inputs.episode.scene.edge_trim
     if not policy.enabled:
         return inputs, None
@@ -143,6 +143,7 @@ def prepare(inputs):
     snapshots = dict(zip(arms, measurements.prepare_detection_group(inputs, arms, parallel=True)))
     starts, ends = [], []
     pnp_candidates = {}
+    ranges = {}
     for arm, recording in inputs.recordings.items():
         snapshot = snapshots[arm]
         if snapshot is None:
@@ -155,28 +156,31 @@ def prepare(inputs):
             tags = stable_interval(times)
         except ValueError as error:
             raise reject(f'{arm} {error}') from error
-        original = (float(recording.video_times_s[0]), float(recording.video_times_s[-1]))
+        video_times = recording.video_times_s
+        original = (float(video_times[0]), float(video_times[-1]))
         start, end = retained_interval(original, tags, policy.minimum_missing_duration_s)
-        report['arms'][arm].update(original_video_interval_s=list(original),
-            stable_tag_video_interval_s=list(tags), requested_video_interval_s=[start, end])
-        starts.append(start + inputs.offsets_s[arm])
-        ends.append(end + inputs.offsets_s[arm])
-    start, end = max(starts), min(ends)
-    report.update(common_episode_interval_s=[start, end])
-    if start >= end:
-        raise reject('首尾裁剪失败：各手稳定标签区间没有共同有效时间')
-    ranges = {}
-    for arm, recording in inputs.recordings.items():
-        times = recording.video_times_s + inputs.offsets_s[arm]
-        begin = int(np.searchsorted(times, start - 1e-9))
-        stop = int(np.searchsorted(times, end + 1e-9, side='right'))
+        begin = int(np.searchsorted(video_times, start - 1e-9))
+        stop = int(np.searchsorted(video_times, end + 1e-9, side='right'))
         if stop - begin < 3:
             raise reject(f'{arm} 首尾裁剪后不足三个输出帧')
+        kept_start = float(video_times[begin])
+        kept_end = float(video_times[stop - 1])
         ranges[arm] = (begin, stop)
-        report['arms'][arm].update(kept_frame_range=[begin, stop],
-            kept_video_interval_s=[float(recording.video_times_s[begin]), float(recording.video_times_s[stop - 1])],
-            removed_head_s=float(recording.video_times_s[begin] - recording.video_times_s[0]),
-            removed_tail_s=float(recording.video_times_s[-1] - recording.video_times_s[stop - 1]))
+        report['arms'][arm].update(
+            original_video_interval_s=list(original),
+            stable_tag_video_interval_s=list(tags),
+            requested_video_interval_s=[start, end],
+            kept_frame_range=[begin, stop],
+            kept_video_interval_s=[kept_start, kept_end],
+            removed_head_s=float(kept_start - video_times[0]),
+            removed_tail_s=float(video_times[-1] - kept_end),
+        )
+        starts.append(kept_start + inputs.offsets_s[arm])
+        ends.append(kept_end + inputs.offsets_s[arm])
+    common_start, common_end = max(starts), min(ends)
+    report.update(common_episode_interval_s=[common_start, common_end])
+    if common_start >= common_end:
+        raise reject('首尾裁剪失败：各手稳定标签区间没有共同有效时间')
     # Save the chosen window before preparing the cropped time tables.
     report['status'] = 'selected'
     write_json(report_path, report)
@@ -186,9 +190,18 @@ def prepare(inputs):
                   for arm, recording in inputs.recordings.items()}
     report['status'] = 'applied'
     write_json(report_path, report)
-    inputs.console.write(
-        f'环境标签首尾裁剪 · 共同时间 {start:.2f}–{end:.2f}s · ' + ' · '.join(
-            f'{arm_label(arm)} 去头 {item["removed_head_s"]:.2f}s / 去尾 {item["removed_tail_s"]:.2f}s'
-            for arm, item in report['arms'].items()),
-        recording=episode.root.name, step=(2, 3))
+    trimmed_any = any(
+        item['removed_head_s'] > 0.0 or item['removed_tail_s'] > 0.0
+        for item in report['arms'].values()
+    )
+    if trimmed_any:
+        inputs.console.write(
+            f'环境标签首尾裁剪 · 共同时间 {common_start:.2f}–{common_end:.2f}s · ' + ' · '.join(
+                f'{arm_label(arm)} 去头 {item["removed_head_s"]:.2f}s / 去尾 {item["removed_tail_s"]:.2f}s'
+                for arm, item in report['arms'].items()),
+            recording=episode.root.name, step=(2, 3))
+    else:
+        inputs.console.write(
+            f'环境标签首尾裁剪 · 无需裁剪（各手首尾均有稳定海报，共同时间 {common_start:.2f}–{common_end:.2f}s）',
+            recording=episode.root.name, step=(2, 3))
     return replace(inputs, recordings=recordings, detections=snapshots, poster_pnp_candidates=pnp_candidates), report

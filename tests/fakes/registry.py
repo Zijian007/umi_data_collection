@@ -61,10 +61,10 @@ def write_kit(name: str, arms: dict, *, description: str = '') -> dict:
                 binding['gripper'][asset] = source.name
                 if source.exists() and source.resolve() != (directory / source.name).resolve():
                     shutil.copyfile(source, directory / source.name)
-        tcp = directory / binding['gripper']['tcp']
-        if not tcp.exists():
-            tcp.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(FIXTURES_DIR / 'tcp_camera.json', tcp)
+        flange = directory / binding['gripper']['flange_camera']
+        if not flange.exists():
+            flange.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(FIXTURES_DIR / 'flange_camera.json', flange)
     data = dict(arms=arms)
     if description:
         data['description'] = description

@@ -18,6 +18,7 @@ from fractions import Fraction
 PROFILE = "x3_360_4k_60"
 SRC_W, SRC_H = 3840, 1920
 CROP = 1920
+VALID_TAG_DISTANCE_SOURCES = frozenset({'two_tags', 'single_tag_0', 'single_tag_1'})
 STEP = 2
 T0_S = 1.0                                  # EuRoC files shift the clock by one second
 GRAVITY_M_S2 = 9.81

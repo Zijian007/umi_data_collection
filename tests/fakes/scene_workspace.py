@@ -86,7 +86,7 @@ class SceneWorkflowWorkspace:
         for arm, video in self.recording_paths.items():
             video.write_bytes(arm.encode())
         self.device_pins = {
-            f'SERIAL_{arm}': dict(calibration='test', gripper=dict(tcp=str(self.source / arm / 'tcp.json')))
+            f'SERIAL_{arm}': dict(calibration='test', gripper=dict(flange_camera=str(self.source / arm / 'flange_camera.json')))
             for arm in ARMS
         }
         self._stack.enter_context(patch.object(registry, 'current_camera', side_effect=lambda serial, **kwargs: dict(
@@ -130,20 +130,20 @@ class SceneWorkflowWorkspace:
             data['T_imu_cam'] = [dict(px=0., py=0., pz=0., qx=0., qy=0., qz=0., qw=1.)]
             data['cam_time_offset_ns'] = 0
             write_json(asset_dir / 'front.json', front)
-            write_json(asset_dir / 'tcp.json', dict(
-                units='metres', T_camera_tcp=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]), status='test'
+            write_json(asset_dir / 'flange_camera.json', dict(
+                units='metres', T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]), status='test'
             ))
             (asset_dir / 'mask.png').write_bytes(b'mask')
-            assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'tcp.json', asset_dir / 'mask.png')
+            assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'flange_camera.json', asset_dir / 'mask.png')
             selected = selection.SelectedCalibration(
                 assets, asset_dir, 'calib-' + arm, 'SERIAL_' + arm,
                 'registry', 'scene_registry', 'active', 0,
-                geometry=json.loads(assets.tcp_geometry.read_text()),
+                geometry=json.loads(assets.flange_camera.read_text()),
             )
             camera = CalibratedCamera(
                 'SERIAL_' + arm, selected,
                 dict(front=calibration_assets.read_basalt(assets.camera_json)),
-                dict(front=assets.camera_json, tcp=assets.tcp_geometry, mask=assets.front_mask),
+                dict(front=assets.camera_json, flange_camera=assets.flange_camera, mask=assets.front_mask),
             )
             self.cameras[self.recording_paths[arm]] = camera
             times, poses, imu = scene_motion(baseline=.6 if arm == 'right' else 0.)
@@ -189,9 +189,9 @@ class SceneWorkflowWorkspace:
         self._stack.close()
 
     def select_camera(self, video, scene):
-        from umi.devices.gripper_assets import read_tcp_geometry
+        from umi.devices.gripper_assets import read_flange_camera_geometry
         camera = self.cameras[video]
-        return replace(camera, selected=replace(camera.selected, geometry=read_tcp_geometry(camera.files['tcp'])))
+        return replace(camera, selected=replace(camera.selected, geometry=read_flange_camera_geometry(camera.files['flange_camera'])))
 
     def ref(self, arm: str) -> dict:
         video = self.recording_paths[arm]
@@ -269,7 +269,7 @@ class ProcessingWorkspace:
         ):
             self._stack.enter_context(override)
         write_kit_fixture('rig', {
-            arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json'))
+            arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(flange_camera='flange_camera.json'))
             for arm, serial in dict(left='SERIAL_left', right='SERIAL_right').items()
         })
         self.batch = self.f.scene.root / 'prepared'
