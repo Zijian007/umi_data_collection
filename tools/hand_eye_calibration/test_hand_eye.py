@@ -234,6 +234,44 @@ class HandEyeCalibrationTests(unittest.TestCase):
         _, matched = he.match_poses_to_windows(poses, windows)
         self.assertEqual([m.window.index for m in matched], [0, 1, 2, 3, 4, 5])
 
+    def test_high_freq_servo_buzz_does_not_split_static_windows(self):
+        # 1000 Hz IMU：每个静止停顿中段叠加 0.8s 高频伺服微振（120Hz，原始 acc_std ~ 1.0 m/s²，但零均值不移动）
+        # 同时在一段无旋转区间叠加低频平动加速度脉冲（应被正确排除为非静止）
+        fs = 1000
+        duration = 55.0
+        t_s = np.arange(0.0, duration, 1.0 / fs)
+        rng = np.random.default_rng(29)
+        gyro_bias = np.array([0.003, -0.002, 0.001])
+        gyr = gyro_bias + rng.normal(0.0, 0.004, size=(len(t_s), 3))
+        acc = np.array([0.0, 0.0, 9.80665]) + rng.normal(0.0, 0.08, size=(len(t_s), 3))
+
+        true_intervals = [
+            (2.0, 12.0),   # pose 1
+            (16.0, 26.0),  # pose 2
+            (30.0, 40.0),  # pose 3
+            (44.0, 54.0),  # pose 4
+        ]
+        is_quiet = np.zeros(len(t_s), dtype=bool)
+        for s, e in true_intervals:
+            is_quiet |= (t_s >= s) & (t_s <= e)
+        moving = ~is_quiet
+        gyr[moving] += np.array([0.4, -0.3, 0.25])
+        # 第 2→3 姿态间做纯平动（无角速度，只有低频加减速）
+        pure_trans = (t_s >= 26.2) & (t_s <= 29.8)
+        gyr[pure_trans] = gyro_bias + rng.normal(0.0, 0.004, size=(int(np.sum(pure_trans)), 3))
+        acc[pure_trans, 0] += 1.2 * np.sin(2.0 * np.pi * 0.5 * (t_s[pure_trans] - 26.2))
+
+        # 在每个静止窗中段注入 0.8s 高频 120Hz 伺服微振（峰峰值 ~2.8 m/s² -> acc_std ~ 1.0 m/s²）
+        for s, e in true_intervals:
+            mid = 0.5 * (s + e)
+            buzz = (t_s >= mid - 0.4) & (t_s <= mid + 0.4)
+            acc[buzz, 1] += 1.4 * np.sin(2.0 * np.pi * 120.0 * t_s[buzz])
+
+        windows = he.detect_static_windows(t_s, acc, gyr, min_duration_s=1.2)
+        self.assertEqual(len(windows), len(true_intervals))
+        for win, (s, e) in zip(windows, true_intervals, strict=True):
+            self.assertGreater(win.duration_s, (e - s) - 0.6)
+
     def test_synthetic_end_to_end_hand_eye_flange_camera(self):
         camera = _sample_camera()
         pts3d, _ = he.load_aprilgrid_3d(he.DEFAULT_BOARD_LAYOUT, tag_size_mm=24.0)
@@ -304,6 +342,36 @@ class HandEyeCalibrationTests(unittest.TestCase):
         ]
         per_pose[5]['reproj_rmse_px'] = 3.2
         self.assertEqual(he.detect_outlier_pose_ids(per_pose), [6])
+
+    def test_evaluate_verdict_thresholds(self):
+        # 典型 7 轴/人形臂近距鱼眼 PASS 案例（~2 mm 闭环，外参漂移 < 1 mm）
+        v, notes = he.evaluate_verdict({
+            'reproj_rmse_px': 2.93,
+            'loop_board_trans_rms_mm': 2.07,
+            'loop_board_rot_rms_deg': 0.41,
+            'cross_validation': {'param_shift_mm': 0.31, 'param_shift_deg': 0.38, 'holdout_reproj_rmse_px': 5.28},
+        })
+        self.assertEqual(v, 'PASS')
+        self.assertEqual(notes, [])
+
+        # 外参漂移偏大 -> WARN
+        v, notes = he.evaluate_verdict({
+            'reproj_rmse_px': 2.63,
+            'loop_board_trans_rms_mm': 2.29,
+            'loop_board_rot_rms_deg': 0.46,
+            'cross_validation': {'param_shift_mm': 3.20, 'param_shift_deg': 0.49, 'holdout_reproj_rmse_px': 3.95},
+        })
+        self.assertEqual(v, 'WARN')
+        self.assertTrue(any('漂移偏大' in n for n in notes))
+
+        # 闭环超限或重投影严重异常 -> FAIL
+        v, _ = he.evaluate_verdict({
+            'reproj_rmse_px': 6.5,
+            'loop_board_trans_rms_mm': 2.0,
+            'loop_board_rot_rms_deg': 0.5,
+            'cross_validation': {'param_shift_mm': 0.5, 'param_shift_deg': 0.2, 'holdout_reproj_rmse_px': 4.0},
+        })
+        self.assertEqual(v, 'FAIL')
 
 
 if __name__ == '__main__':

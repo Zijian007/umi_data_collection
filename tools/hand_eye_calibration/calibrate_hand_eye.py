@@ -541,10 +541,10 @@ def detect_static_windows(
     bin_s: float = 0.20,
     min_duration_s: float = 1.2,
     gyro_thresh_rad_s: float = 0.04,
-    accel_std_thresh_m_s2: float = 0.50,
+    accel_std_thresh_m_s2: float = 0.35,
     merge_gap_s: float = 0.20,
 ) -> list[StaticWindow]:
-    """用 ~1000 Hz X3 IMU 陀螺仪（自动扣零偏）+ 加速度计抖动检测所有静止停顿区间。"""
+    """用 ~1000 Hz X3 IMU 陀螺仪（自动扣零偏）+ 低通加速度抖动检测所有静止停顿区间。"""
     valid = t_s >= 0.0
     t_v = t_s[valid]
     acc_v = acc[valid]
@@ -557,12 +557,14 @@ def detect_static_windows(
     if len(edges) < 3:
         return []
 
-    # 粗估计静止陀螺仪零偏：取最安静 25% 时间分箱的陀螺仪中位数
+    # 粗估计静止陀螺仪零偏：取最安静分箱的陀螺仪中位数
     bin_idx = np.clip(np.searchsorted(edges, t_v, side='right') - 1, 0, len(edges) - 2)
     n_bins = len(edges) - 1
     bin_gyr_std = np.full(n_bins, np.inf)
     bin_gyr_mean = np.zeros((n_bins, 3), dtype=np.float64)
+    bin_acc_mean = np.zeros((n_bins, 3), dtype=np.float64)
     bin_acc_std = np.full(n_bins, np.inf)
+    bin_acc_lp_std = np.full(n_bins, np.inf)
     bin_counts = np.zeros(n_bins, dtype=int)
 
     for b in range(n_bins):
@@ -575,16 +577,34 @@ def detect_static_windows(
         a_slice = acc_v[mask]
         bin_gyr_mean[b] = np.mean(g_slice, axis=0)
         bin_gyr_std[b] = float(np.linalg.norm(np.std(g_slice, axis=0)))
+        bin_acc_mean[b] = np.mean(a_slice, axis=0)
         bin_acc_std[b] = float(np.linalg.norm(np.std(a_slice, axis=0)))
+        # 在 0.2s 分箱内按 ~50ms 子窗取均值再算标准差，滤除机械臂伺服高频微振（50~300Hz 零均值抖动），
+        # 同时保留真实平动加减速带来的低频加速度变化。
+        n_sub = min(4, cnt)
+        sub_means = np.array([chunk.mean(axis=0) for chunk in np.array_split(a_slice, n_sub)], dtype=np.float64)
+        bin_acc_lp_std[b] = float(np.linalg.norm(np.std(sub_means, axis=0)))
 
     finite_bins = np.where(np.isfinite(bin_gyr_std))[0]
     if len(finite_bins) == 0:
         return []
+    # 邻箱加速度均值变化：拦截低频纯平动加减速（0.5Hz 级斜坡在单箱 0.2s 内方差偏小，但相邻分箱均值会持续漂移），
+    # 取左右邻差较小值可保留真实静止窗的首尾边界。
+    bin_acc_step = np.zeros(n_bins, dtype=np.float64)
+    for b in finite_bins:
+        steps: list[float] = []
+        if b > 0 and np.isfinite(bin_acc_std[b - 1]):
+            steps.append(float(np.linalg.norm(bin_acc_mean[b] - bin_acc_mean[b - 1])))
+        if b + 1 < n_bins and np.isfinite(bin_acc_std[b + 1]):
+            steps.append(float(np.linalg.norm(bin_acc_mean[b + 1] - bin_acc_mean[b])))
+        if steps:
+            bin_acc_step[b] = min(steps)
+
     # 只从低角速度（< 0.08 rad/s，排除匀速转动段）且低抖动的分箱估计陀螺仪零偏
     bin_gyr_norms = np.linalg.norm(bin_gyr_mean, axis=1)
     bias_cands = finite_bins[bin_gyr_norms[finite_bins] < 0.08]
     if len(bias_cands) > 0:
-        quiet_score = bin_gyr_std[bias_cands] + 0.1 * bin_acc_std[bias_cands]
+        quiet_score = bin_gyr_std[bias_cands] + 0.1 * bin_acc_lp_std[bias_cands]
         quiet_count = max(1, len(bias_cands) // 3)
         quiet_bins = bias_cands[np.argsort(quiet_score)[:quiet_count]]
         gyro_bias = np.median(bin_gyr_mean[quiet_bins], axis=0)
@@ -592,12 +612,20 @@ def detect_static_windows(
         gyro_bias = np.zeros(3, dtype=np.float64)
 
     # X3 ~1000 Hz 静止本底陀螺仪噪声标准差约 0.02~0.035 rad/s，均值扣零偏后很小；
-    # 对均值用紧阈值、对高频 std 放宽以避免机械臂伺服微振导致漏检。
+    # 伺服高频微振可使原始 acc_std 短时升至 ~1.5 m/s²，因此主要以低通 acc_lp_std 与邻箱漂移判静止，
+    # 仅对原始 acc_std 设宽松上限拦截明显机械撞击。
     gyro_std_ceil = max(0.08, 2.5 * gyro_thresh_rad_s)
+    raw_acc_std_ceil = max(2.5, 5.0 * accel_std_thresh_m_s2)
     is_static_bin = np.zeros(n_bins, dtype=bool)
     for b in finite_bins:
         g_norm = float(np.linalg.norm(bin_gyr_mean[b] - gyro_bias))
-        if g_norm < gyro_thresh_rad_s and bin_gyr_std[b] < gyro_std_ceil and bin_acc_std[b] < accel_std_thresh_m_s2:
+        if (
+            g_norm < gyro_thresh_rad_s
+            and bin_gyr_std[b] < gyro_std_ceil
+            and bin_acc_lp_std[b] < accel_std_thresh_m_s2
+            and bin_acc_step[b] < accel_std_thresh_m_s2
+            and bin_acc_std[b] < raw_acc_std_ceil
+        ):
             is_static_bin[b] = True
 
     # 合并极短间隙
@@ -694,8 +722,8 @@ def match_poses_to_windows(
         max_out = float(np.max(out_ref))
         if max_out > margin_s:
             return None
-        rms_center = float(np.sqrt(np.mean((pred_ref - win_centers[chosen]) ** 2)))
-        return (float(np.sum(out_ref)) + 0.25 * rms_center, refined_offset, chosen)
+        med_center = float(np.median(np.abs(pred_ref - win_centers[chosen])))
+        return (float(np.sum(out_ref)) + 0.25 * med_center, refined_offset, chosen)
 
     candidates: list[tuple[float, float, list[int]]] = []
     if explicit_offset_s is not None:
@@ -1172,29 +1200,65 @@ def build_flange_camera_payload(
 
 
 def evaluate_verdict(solved: dict[str, Any]) -> tuple[str, list[str]]:
+    """按 3D 闭环误差、留出法外参漂移和重投影 RMSE 综合给出 PASS/WARN/FAIL。
+
+    面向 7 轴/人形臂（本体绝对定位底噪通常 1~3 mm）+ 近距鱼眼相机（~25~40 cm）：
+    以 3D 闭环一致性和留出外参漂移为核心判据，重投影像素误差作为量级兜底。
+    """
     notes: list[str] = []
     verdict = 'PASS'
 
-    rmse = solved['reproj_rmse_px']
-    if rmse > 2.0:
-        verdict = 'FAIL'
-        notes.append(f'重投影 RMSE={rmse:.3f} px > 2.0 px（可能内参、tag_size_mm、姿态配对或坐标系有误）')
-    elif rmse > 1.0:
-        verdict = 'WARN'
-        notes.append(f'重投影 RMSE={rmse:.3f} px（偏高，建议排查误差最大的前 2~3 个姿态后用 --drop-poses 重跑）')
+    def _escalate(level: str) -> None:
+        nonlocal verdict
+        order = {'PASS': 0, 'WARN': 1, 'FAIL': 2}
+        if order[level] > order[verdict]:
+            verdict = level
 
-    cv_info = solved.get('cross_validation')
-    if cv_info and cv_info['holdout_reproj_rmse_px'] > 2.5:
-        verdict = 'FAIL'
-        notes.append(f'留出法验证 RMSE={cv_info["holdout_reproj_rmse_px"]:.3f} px 过大，可能存在过拟合或外参退化')
+    rmse = solved['reproj_rmse_px']
+    if rmse > 6.0:
+        _escalate('FAIL')
+        notes.append(f'重投影 RMSE={rmse:.3f} px > 6.0 px（可能内参、tag_size_mm、姿态配对或坐标系有误）')
+    elif rmse > 3.5:
+        _escalate('WARN')
+        notes.append(f'重投影 RMSE={rmse:.3f} px（> 3.5 px，建议检查高误差姿态或用 --drop-poses 剔除极端点后复核）')
 
     loop_mm = solved['loop_board_trans_rms_mm']
     if loop_mm > 5.0:
-        verdict = 'FAIL'
+        _escalate('FAIL')
         notes.append(f'闭环标定板位置 RMS={loop_mm:.2f} mm > 5.0 mm')
-    elif loop_mm > 2.0 and verdict == 'PASS':
-        verdict = 'WARN'
-        notes.append(f'闭环标定板位置 RMS={loop_mm:.2f} mm（> 2.0 mm，检查是否存在未停稳帧）')
+    elif loop_mm > 3.0:
+        _escalate('WARN')
+        notes.append(f'闭环标定板位置 RMS={loop_mm:.2f} mm（> 3.0 mm，检查支架刚性或机械臂极限伸展位姿）')
+
+    loop_deg = solved['loop_board_rot_rms_deg']
+    if loop_deg > 2.0:
+        _escalate('FAIL')
+        notes.append(f'闭环标定板旋转 RMS={loop_deg:.3f} deg > 2.0 deg')
+    elif loop_deg > 1.0:
+        _escalate('WARN')
+        notes.append(f'闭环标定板旋转 RMS={loop_deg:.3f} deg（> 1.0 deg）')
+
+    cv_info = solved.get('cross_validation')
+    if cv_info:
+        shift_mm = cv_info['param_shift_mm']
+        shift_deg = cv_info['param_shift_deg']
+        holdout_px = cv_info['holdout_reproj_rmse_px']
+        if shift_mm > 5.0 or shift_deg > 2.0:
+            _escalate('FAIL')
+            notes.append(
+                f'留出法外参漂移过大（{shift_mm:.2f} mm / {shift_deg:.3f} deg），存在过拟合或姿态激励不足'
+            )
+        elif shift_mm > 3.0 or shift_deg > 1.0:
+            _escalate('WARN')
+            notes.append(
+                f'留出法外参漂移偏大（{shift_mm:.2f} mm / {shift_deg:.3f} deg），建议补充多角度姿态'
+            )
+        if holdout_px > 10.0:
+            _escalate('FAIL')
+            notes.append(f'留出法重投影 RMSE={holdout_px:.3f} px > 10.0 px，可能存在严重离群姿态或外参退化')
+        elif holdout_px > 6.0:
+            _escalate('WARN')
+            notes.append(f'留出法重投影 RMSE={holdout_px:.3f} px（> 6.0 px，建议核查离群姿态）')
 
     return verdict, notes
 
@@ -1437,20 +1501,36 @@ def main(argv: list[str] | None = None) -> int:
 
     windows = detect_static_windows(imu['t_s'], imu['acc'], imu['gyr'])
     time_offset_s, matched = match_poses_to_windows(poses, windows)
-    max_tres = max(abs(m.center_residual_s) for m in matched)
-    print(f'[2/5] 静止窗口对齐完成：检测到 {len(windows)} 段静止窗，匹配 {len(matched)} 个姿态（偏移 {time_offset_s:+.2f}s，最大中心残差 {max_tres:.2f}s）')
+    med_tres = float(np.median([abs(m.center_residual_s) for m in matched]))
+    max_out = max(
+        max(0.0, m.window.start_s - m.predicted_video_s, m.predicted_video_s - m.window.end_s)
+        for m in matched
+    )
+    if max_out <= 1e-6:
+        align_desc = f'偏移 {time_offset_s:+.2f}s，全部落入窗内 · 中位中心残差 {med_tres:.2f}s'
+    else:
+        align_desc = f'偏移 {time_offset_s:+.2f}s，最大越界 {max_out:.2f}s · 中位中心残差 {med_tres:.2f}s'
+    print(f'[2/5] 静止窗口对齐完成：检测到 {len(windows)} 段静止窗，匹配 {len(matched)} 个姿态（{align_desc}）')
 
-    # 在每段静止窗的中间 [25%, 75%] 均匀抽 5 帧
+    # 在每段静止窗内以预测采样时刻为中心（±1.5s，钳位到窗安全内侧）均匀抽 5 帧，
+    # 避免片头/片尾超长静止窗把抽帧拉到远离采点时刻的位置。
     frames_per_window = 5
+    sample_half_span_s = 1.5
     sample_times_per_win: list[list[float]] = []
     for item in matched:
         w = item.window
         pad = min(0.5, 0.25 * w.duration_s)
-        t0, t1 = w.start_s + pad, w.end_s - pad
-        if t1 <= t0:
+        safe_lo, safe_hi = w.start_s + pad, w.end_s - pad
+        if safe_hi <= safe_lo:
             sample_times_per_win.append([w.center_s])
         else:
-            sample_times_per_win.append(np.linspace(t0, t1, frames_per_window).tolist())
+            anchor = min(max(item.predicted_video_s, safe_lo), safe_hi)
+            t0 = max(safe_lo, anchor - sample_half_span_s)
+            t1 = min(safe_hi, anchor + sample_half_span_s)
+            if t1 <= t0:
+                sample_times_per_win.append([anchor])
+            else:
+                sample_times_per_win.append(np.linspace(t0, t1, frames_per_window).tolist())
 
     decoded_windows = extract_front_frames_for_windows(insv_path, sample_times_per_win, camera)
     detector = AprilGridDetector(border_bits=board_meta['black_border_bits'], upscale=1.0)

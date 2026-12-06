@@ -13,6 +13,8 @@ umi_calib_out/
 calibration_result/
 *_calibration_verification/
 umi_calib_rear_out/
+tools/hand_eye_calibration/recording*/
+hand_eye_out_*/
 .*.calibration.lock
 .pytest_cache/
 scenes/**/maps/
