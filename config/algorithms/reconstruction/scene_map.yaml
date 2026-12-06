@@ -1,44 +1,57 @@
-# 共享地图的建立、逐帧定位和固定地图融合。
-# 单次专家覆盖写在 scene_map 下（例如 scene_map.fusion.base_tag_enabled）。
+# ==============================================================================
+# scene_map 场景地图建图与定位参数
+# ==============================================================================
+# 生效前提：仅在「场景建图 / 固定地图定位」模式下使用。
+#          当前默认无地图模式（poster_vio）完全不读取本文件。
+# 覆盖方式：单次实验用 --expert-config 写在 scene_map: 下。
+# ==============================================================================
 
-# 发布米制场景地图。是否用海报尺度由 collection.yaml 的 map.poster_scale 决定。
-mapping_alignment:
-  node_interval_s: 0.25  # 对齐节点的最小时间间隔，单位 s。
-  maximum_gap_s: 0.15  # 视觉中断超过此时长时不参与连续对齐，单位 s。
-  minimum_nodes: 12  # 对齐至少需要的可靠视觉节点数；至少 5。
-  maximum_condition: 100000000.0  # 对齐设计矩阵允许的最大条件数；必须 >1。
-  maximum_scale_relative_std: 0.2  # 米制尺度相对标准差上限，无量纲；0.2 即 20%。
-  gravity_tolerance_m_s2: 0.5  # 自由估计重力与参考重力允许的差值，单位 m/s²。
-  maximum_rms_m: 0.05  # 对齐位置方程 RMS 上限，单位 m。
-  maximum_acc_bias_m_s2: 2.0  # 对齐得到的加速度零偏分量上限，单位 m/s²；同时作为发布门限。
-mapping_placement:
-  minimum_pose_pairs: 10  # 双镜头放置至少需要的共同位姿对数量；至少 3。
-  position_sigma_m: 0.015  # 放置位置观测标准差，单位 m。
-  rotation_sigma_deg: 1.0  # 放置旋转观测标准差，单位 deg。
-  maximum_rms_m: 0.05  # 放置位置 RMS 上限，单位 m。
-  maximum_rotation_deg: 5.0  # 放置旋转 RMS 上限，单位 deg。
-mapping_poster_scale:
-  minimum_observation_times: 6  # 海报尺度估计至少需要的有效观测时刻数。
-  minimum_motion_m: 0.15  # 看到海报期间建图镜头中心的最小移动范围，单位 m。
-  minimum_board_extent_m: 0.08  # 海报角点在板面方向的最小跨度，单位 m。
-  maximum_relative_std: 0.15  # 海报尺度相对标准差上限，无量纲。
-  imu_std_floor: 0.03  # IMU 尺度相对不确定度下限，无量纲。
-  poster_std_floor: 0.02  # 海报尺度相对不确定度下限，无量纲。
-  compatibility_sigma: 3.0  # 两类尺度兼容性检查的标准差倍数。
-  maximum_scale_difference: 0.20  # 海报尺度与 IMU 尺度相对差值上限，无量纲。
 
-# 在固定地图上定位及检查视觉覆盖。
+# ── 1. 固定地图定位与盲区反向补全（日常跑地图定位优先看这里） ─────────────────
 localization:
-  minimum_localized_fraction: 0.5  # 每只手获得地图位置约束的最低帧比例，范围 (0, 1]。
-  maximum_visual_gap_s: 2.0  # 允许的最长连续无视觉时长，单位 s；也是单手局部回退的位置支持门槛。
-reverse_fill:
-  enabled: true  # true=有缺帧时尝试反向补全；false=仅正向定位。
-  context_s: 1.0  # 反向处理缺口两侧附带的上下文，单位 s。
-  minimum_overlap_frames: 3  # 正反向结果接受前必须共享的最少帧数。
-  maximum_position_difference_m: 0.03  # 正反向共同帧位置差上限，单位 m。
-  maximum_rotation_difference_deg: 3.0  # 正反向共同帧旋转差上限，单位 deg。
+  minimum_localized_fraction: 0.5  # [验收红线] 每手地图定位最低覆盖比例 (0, 1]
+  maximum_visual_gap_s: 2.0        # [验收红线] 允许的最长连续无视觉缺口（s）；也作单手局部回退门槛
 
+reverse_fill:
+  enabled: true                    # true=正向跟踪有缺口时，自动反向跑 ORB 补全缺帧
+  context_s: 1.0                   # 反向补全时向缺口两侧多带的上下文时长（s）
+  minimum_overlap_frames: 3        # 正反向拼接所需的最少重叠帧数
+  maximum_position_difference_m: 0.03   # 正反向重叠帧位置差上限（m）
+  maximum_rotation_difference_deg: 3.0  # 正反向重叠帧旋转差上限（deg）
+
+
+# ── 2. 固定地图融合权重与跨手开关 ────────────────────────────────────────────
 fusion:
-  front_position_sigma_m: 0.015  # 工作镜头位置观测标准差，单位 m。
-  visual_factor_period_s: 0.0  # 连续跟踪段内部一元视觉先验最小时间间隔（设为 0.08–0.10 s 可参照 KIWI 保留各段首尾端点并消除帧间自相关过信），单位 s；0 保持逐帧先验。
-  base_tag_enabled: true  # true=双手任务启用套件声明的夹爪基座标签跨手相对位姿耦合（受批次 base_tag 开关控制），false=仅按单手独立融合。
+  front_position_sigma_m: 0.015    # 工作镜头地图定位位置噪声标准差（m）；越小越信任地图
+  visual_factor_period_s: 0.0      # 视觉先验最小抽样间隔（s）；0=逐帧，0.08–0.10 可抑帧间过信
+  base_tag_enabled: true           # true=双手任务启用夹爪基座标签跨手耦合（受批次开关控制）
+
+
+# ── 3. 场景建图尺度对齐与双镜头标定（仅建图阶段生效，通常勿改） ──────────────
+mapping_alignment:
+  node_interval_s: 0.25            # 对齐节点最小间隔（s）
+  maximum_gap_s: 0.15              # 视觉中断超过此时长则不参与连续对齐（s）
+  minimum_nodes: 12                # 最少可靠视觉节点数（>= 5）
+  maximum_condition: 100000000.0   # 对齐矩阵最大条件数（> 1）
+  maximum_scale_relative_std: 0.2  # [验收红线] 米制尺度相对标准差上限（0.2 = 20%）
+  gravity_tolerance_m_s2: 0.5      # [验收红线] 重力偏差上限（m/s²）
+  maximum_rms_m: 0.05              # [验收红线] 对齐位置方程 RMS 上限（m）
+  maximum_acc_bias_m_s2: 2.0       # [验收红线] 加速度零偏分量上限（m/s²）
+
+mapping_placement:
+  minimum_pose_pairs: 10           # 双镜头放置最少共同位姿对（>= 3）
+  position_sigma_m: 0.015          # 放置位置标准差（m）
+  rotation_sigma_deg: 1.0          # 放置旋转标准差（deg）
+  maximum_rms_m: 0.05              # [验收红线] 放置位置 RMS 上限（m）
+  maximum_rotation_deg: 5.0        # [验收红线] 放置旋转 RMS 上限（deg）
+
+# 仅当批次开启 map.poster_scale 校验/修正地图尺度时生效。
+mapping_poster_scale:
+  minimum_observation_times: 6     # 最少有效海报观测时刻数
+  minimum_motion_m: 0.15           # 看到海报期间镜头最小移动范围（m）
+  minimum_board_extent_m: 0.08     # 海报角点在板面的最小跨度（m）
+  maximum_relative_std: 0.15       # [验收红线] 海报尺度相对标准差上限
+  imu_std_floor: 0.03              # IMU 尺度不确定度下限
+  poster_std_floor: 0.02           # 海报尺度不确定度下限
+  compatibility_sigma: 3.0         # 海报尺度与 IMU 尺度兼容性检验倍数
+  maximum_scale_difference: 0.20   # [验收红线] 两类尺度相对差上限（20%）

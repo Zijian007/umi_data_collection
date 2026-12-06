@@ -218,12 +218,12 @@ def _format_completion_line(completed: int, total: int, label: str, result: dict
     if backend := _backend_label(result):
         parts.append(backend)
     arms = list(_arm_quality(result))
-    if rms := _metric_values(arms, 'environment_poster_rms_px'):
-        parts.append(f'海报最大 RMS {max(rms):.2f}px')
+    if gaps := _metric_values(arms, 'longest_position_support_gap_s'):
+        parts.append(f'定位缺口 {max(gaps):.2f}s')
     elif visual := _metric_values(arms, 'visual_constraint_fraction'):
         parts.append(f'视觉最低 {min(visual):.1%}')
-    if gaps := _metric_values(arms, 'longest_position_support_gap_s'):
-        parts.append(f'最长缺口 {max(gaps):.2f}s')
+    if rms := _metric_values(arms, 'environment_poster_rms_px'):
+        parts.append(f'海报最大 {max(rms):.2f} px' if len(rms) > 1 else f'海报 {rms[0]:.2f} px')
     if any(map(_distance_failed, arms)):
         parts.append('夹爪测距未通过')
     if (elapsed := result.get('elapsed_s')) is not None and math.isfinite(elapsed):
@@ -238,11 +238,12 @@ def _needs_attention(item: dict) -> bool:
 
 def _quality_overview(items: list[dict]) -> list[str]:
     arms = [arm for item in items if item.get('status') in _SUCCESS_STATUSES for arm in _arm_quality(item)]
+    limits = batch_summary.acceptance_limits()
     fields = []
-    if rms := _metric_values(arms, 'environment_poster_rms_px'):
-        fields.append(f'海报 RMS 中位 {median(rms):.2f}px / 最大 {max(rms):.2f}px')
     if gaps := _metric_values(arms, 'longest_position_support_gap_s'):
-        fields.append(f'最长无约束 中位 {median(gaps):.2f}s / 最大 {max(gaps):.2f}s')
+        fields.append(f'定位缺口 中位 {median(gaps):.2f}s / 最大 {max(gaps):.2f}s（上限 {limits["poster_gap_s"]:g}s）')
+    if rms := _metric_values(arms, 'environment_poster_rms_px'):
+        fields.append(f'海报误差 中位 {median(rms):.2f} px / 最大 {max(rms):.2f} px（上限 {limits["poster_rms_px"]:g} px）')
     distances = [distance for arm in arms if (distance := arm.get('tag_distance'))]
     if distances:
         passed = sum(distance.get('passed') is True for distance in distances)
@@ -340,33 +341,35 @@ def format_batch_summary(
             if compact and (log := _task_log_path(item)):
                 lines.append(f'    日志  {log}')
 
+        backend = item.get('backend') or quality.get('backend')
         for arm, metrics in quality.get('arms', {}).items():
             fields = []
             poster = metrics.get('environment_poster_status')
             poster_rms = metrics.get('environment_poster_rms_px')
-            support_fraction = ((metrics.get('position_support') or {}).get('fractions') or {}).get('position_supported')
             support_gap = metrics.get('longest_position_support_gap_s')
-            if poster == 'fused' and (support_fraction is not None or support_gap is not None):
-                if support_fraction is not None:
-                    fields.append(f'位置约束 {support_fraction:.1%}')
-                if support_gap is not None:
-                    fields.append(f'最长无约束 {support_gap:.2f}s')
+            if poster == 'fused' and support_gap is not None:
+                fields.append(f'定位缺口 {support_gap:.2f}s')
+                if backend != 'poster_vio' and (visual := metrics.get('visual_constraint_fraction')) is not None:
+                    fields.append(f'视觉 {visual:.1%}')
             else:
                 if (visual := metrics.get('visual_constraint_fraction')) is not None:
                     fields.append(f'视觉 {visual:.1%}')
                 if (gap := metrics.get('longest_visual_gap_s')) is not None:
-                    fields.append(f'最长视觉缺口 {gap:.2f}s')
+                    fields.append(f'定位缺口 {gap:.2f}s')
             if poster:
                 poster_label = {'fused': '已融合', 'diagnostics_only': '仅诊断',
                                 'not_observed': '未观测', 'disabled': '关闭'}.get(poster, poster)
                 if poster == 'fused' and poster_rms is not None:
-                    fields.append(f'海报 {poster_label}（{poster_rms:.2f}px）')
+                    fields.append(f'海报 {poster_rms:.2f} px')
                 else:
                     fields.append(f'海报 {poster_label}')
             if distance := metrics.get('tag_distance'):
                 longest = distance.get('longest_missing_frames')
-                extra = f'，最长缺 {longest} 帧' if longest is not None else ''
-                fields.append(f'夹爪测距 {"通过" if distance["passed"] else "未通过"}（有效 {distance["valid_fraction"]:.1%}{extra}）')
+                if distance['passed'] and not longest:
+                    fields.append(f'夹爪测距 通过（{distance["valid_fraction"]:.1%}）')
+                else:
+                    extra = f'，最长缺 {longest} 帧' if longest is not None else ''
+                    fields.append(f'夹爪测距 {"通过" if distance["passed"] else "未通过"}（有效 {distance["valid_fraction"]:.1%}{extra}）')
             if fields:
                 lines.append(f'    {arm_label(arm)}  ' + ' · '.join(fields))
         if status in ('local_ok', 'local_skipped'):

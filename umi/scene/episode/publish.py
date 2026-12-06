@@ -245,37 +245,40 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
             intervals.append(f'{arm_label(arm)} {first:.3f}–{last:.3f} s')
         lines.append('首尾裁剪后保留：' + '，'.join(intervals))
 
+    params = episode.scene.parameters
+    gap_limit_s = params.poster.acceptance.maximum_position_support_gap_s
+    rms_limit_px = params.poster.acceptance.maximum_reprojection_rms_px
+    is_poster_vio = coordinates.backend == 'poster_vio'
     for arm, track in tracks.items():
         metadata = track.metadata
         fusion = metadata['fusion']
-        visual = '地图位置约束' if coordinates.uses_map else '本录像视觉约束'
         lines.extend([
             '',
             f'{arm_label(arm)}：{metadata["duration_s"]:.2f} s · TCP 路程 {metadata["path_length_m"]:.3f} m',
-            f'{visual} {metadata["constraint_fraction"]["full"]:.1%} · '
-            f'最长无视觉 {fusion["maximum_visual_gap_s"]:.3f} s',
         ])
-        if coordinates.uses_map:
-            lines.append(f'视觉一致性 RMS {fusion["visual_consistency_rms_m"] * 1000:.2f} mm（内部指标）')
+        if not is_poster_vio:
+            visual = '场景地图定位' if coordinates.uses_map else '本录像视觉定位'
+            lines.append(
+                f'{visual} {metadata["constraint_fraction"]["full"]:.1%} · '
+                f'最长定位缺口 {fusion["maximum_visual_gap_s"]:.3f} s'
+            )
+            if coordinates.uses_map:
+                lines.append(f'视觉一致性 RMS {fusion["visual_consistency_rms_m"] * 1000:.2f} mm（内部指标）')
         poster = fusion.get('environment_poster')
         if poster is not None:
-            status = '已融合' if poster['status'] == 'fused' else poster['status']
-            rms = poster.get('final_reprojection_rms_px')
-            detail = f' · 重投影 RMS {rms:.3f} px' if rms is not None else ''
-            lines.append(f'环境海报：{status}{detail}')
             if poster['status'] == 'fused':
-                support_fraction = ((metadata.get('position_support') or {}).get('fractions') or {}).get(
-                    'position_supported')
                 support_gap = fusion.get('maximum_position_support_gap_s')
                 if support_gap is None:
                     support_gap = fusion.get('independent', {}).get('maximum_position_support_gap_s')
-                joint_parts = []
-                if support_fraction is not None:
-                    joint_parts.append(f'{support_fraction:.1%}')
                 if support_gap is not None:
-                    joint_parts.append(f'最长无约束 {support_gap:.3f} s')
-                if joint_parts:
-                    lines.append('共同位置约束：' + ' · '.join(joint_parts))
+                    lines.append(f'定位缺口（含海报）：最长 {support_gap:.3f} s（上限 {gap_limit_s:g} s）')
+                rms = poster.get('final_reprojection_rms_px')
+                detail = f' · 重投影误差 {rms:.3f} px（上限 {rms_limit_px:g} px）' if rms is not None else ''
+                lines.append(f'环境海报：已融合{detail}')
+            else:
+                rms = poster.get('final_reprojection_rms_px')
+                detail = f' · 重投影误差 {rms:.3f} px' if rms is not None else ''
+                lines.append(f'环境海报：{poster["status"]}{detail}')
             if 'reason' in poster:
                 lines.append(f'海报诊断：{poster["reason"]}')
         for lens, recovery in metadata.get('localization', {}).items():
@@ -284,13 +287,13 @@ def _format_episode_report(episode: Episode, tracks: dict[str, ArmTrajectory], *
         measurements = []
         if arm in tag_distance:
             distance = tag_distance[arm]
-            text = f'标签中心间距有效 {distance["valid_fraction"]:.1%}'
+            text = f'有效帧 {distance["valid_fraction"]:.1%}'
             if not distance.get('acceptance', {}).get('passed', True):
                 longest = distance['acceptance']['longest_missing_frames']
                 text += f'（未通过测距验收，最长缺失 {longest} 帧）'
             measurements.append(text)
         if measurements:
-            lines.append('夹爪测量：' + ' · '.join(measurements))
+            lines.append('夹爪测距：' + ' · '.join(measurements))
     accuracy = '轨迹实际误差：未测量。'
     if any(track.metadata.get('cad_status') == 'NOMINAL_CAD_CANDIDATE_UNVERIFIED' for track in tracks.values()):
         accuracy += ' TCP 使用 CAD 名义几何。'

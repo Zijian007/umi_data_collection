@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 
+from umi.config.reconstruction import load_reconstruction
 from umi.core.arms import arm_label
 from umi.infra.files import atomic_file, publish_link, write_json
 from umi.infra.provenance import git_revision
@@ -25,6 +27,18 @@ BATCH_SUMMARY_KIND = 'umi_scene_batch_summary'
 BATCH_SUMMARY_SCHEMA_VERSION = 1
 SUMMARY_TEXT_NAME = 'summary.txt'
 SUMMARY_JSON_NAME = 'summary.json'
+PERCENTILE_MIN_SAMPLES = 20
+
+
+@lru_cache(maxsize=1)
+def acceptance_limits() -> dict[str, float]:
+    """Return default quality acceptance thresholds for user-facing reports."""
+    params = load_reconstruction()
+    return dict(
+        poster_gap_s=float(params.poster.acceptance.maximum_position_support_gap_s),
+        poster_rms_px=float(params.poster.acceptance.maximum_reprojection_rms_px),
+        tag_min_valid=float(params.gripper_tags.minimum_valid_fraction),
+    )
 
 SUCCESS_STATUSES = frozenset({'ok', 'skipped', 'local_ok', 'local_skipped'})
 FAILED_STATUSES = frozenset({'failed', 'rejected_preflight'})
@@ -219,17 +233,23 @@ def build_batch_summary(
                              failures=failures, tasks=tasks))
 
 
-def _distribution(stats: dict, spec: str, unit: str, *, percentile: bool = True) -> str:
+def _distribution(stats: dict, spec: str, unit: str, *, percentile: bool | None = None) -> str:
     def show(value):
         return '—' if value is None else f'{value:{spec}}{unit}'
 
+    if stats.get('count', 0) == 1:
+        if 'p95' in stats:
+            return f'{show(stats["max"])}（{stats["max_task"]}）'
+        return f'{show(stats["min"])}（{stats["min_task"]}）'
+
+    show_percentile = (stats.get('count', 0) >= PERCENTILE_MIN_SAMPLES) if percentile is None else percentile
     parts = [f'中位 {show(stats["median"])}']
     if 'p95' in stats:
-        if percentile:
+        if show_percentile:
             parts.append(f'P95 {show(stats["p95"])}')
         parts.append(f'最大 {show(stats["max"])}（{stats["max_task"]}）')
     else:
-        if percentile:
+        if show_percentile:
             parts.append(f'P05 {show(stats["p05"])}')
         parts.append(f'最低 {show(stats["min"])}（{stats["min_task"]}）')
     return ' · '.join(parts)
@@ -247,48 +267,61 @@ def _localization_label(row: dict) -> str:
             return '视觉定位'
 
 
+def _short_localization_label(row: dict) -> str:
+    match row.get('backend'):
+        case 'poster_independent' | 'independent':
+            return 'ORB '
+        case 'scene_map':
+            return '场景地图'
+        case _:
+            return '视觉'
+
+
 def _quality_lines(summary: dict) -> list[str]:
     metrics = summary['metrics']
-    sections = []
+    limits = acceptance_limits()
+    lines = []
     samples = list(_arm_samples(summary['tasks']))
-    for key, label, spec, unit, extremum in (
-        ('position_supported_fraction', '位置观测覆盖率（含海报）', '.1%', '', 'min'),
-        ('longest_position_support_gap_s', '最长位置观测缺口（含海报）', '.2f', ' 秒', 'max'),
-    ):
-        pairs = [(task_label, values[key]) for _, task_label, values in samples if values['poster_status'] == 'fused']
-        if stats := _metric_stats(pairs, extremum=extremum):
-            sections.extend((label, '  ' + _distribution(stats, spec, unit)))
 
+    poster_gap_pairs = [(task_label, values['longest_position_support_gap_s'])
+                        for _, task_label, values in samples if values['poster_status'] == 'fused']
+    if poster_gap := _metric_stats(poster_gap_pairs, extremum='max'):
+        lines.append(
+            f'定位最长缺口（含海报）：{_distribution(poster_gap, ".2f", "s")}  [上限 {limits["poster_gap_s"]:g}s]'
+        )
+    if rms := metrics['poster_rms_px']:
+        lines.append(
+            f'海报重投影误差：{_distribution(rms, ".2f", " px")}  [上限 {limits["poster_rms_px"]:g} px]'
+        )
+
+    # 逐帧定位后端（ORB / 场景地图）展示定位覆盖率与最长缺口；
+    # poster_vio 采用关键帧抽稀 + holdout，不以逐帧占比展示，以免误导。
     by_backend: dict[str, dict[str, list]] = {}
     for row, task_label, values in samples:
+        if row.get('backend') == 'poster_vio':
+            continue
         groups = by_backend.setdefault(row['backend'], {})
         groups.setdefault(_localization_label(row), []).append((task_label, values))
-    for backend, groups in by_backend.items():
-        lines = []
+    for groups in by_backend.values():
         for source, pairs in groups.items():
             coverage = _metric_stats([(label, data['visual_constraint_fraction']) for label, data in pairs], extremum='min')
             gap = _metric_stats([(label, data['longest_visual_gap_s']) for label, data in pairs], extremum='max')
             if coverage:
-                lines.append(f'  {source}覆盖率   {_distribution(coverage, ".1%", "", percentile=False)}')
+                lines.append(f'{source}覆盖率：{_distribution(coverage, ".1%", "", percentile=False)}')
             if gap:
-                label = f'最长{source.removeprefix("本段")}缺口'
-                lines.append(f'  {label}   {_distribution(gap, ".2f", " 秒", percentile=False)}')
-        if lines:
-            sections.extend(('', backend, *lines))
+                lines.append(f'{source}最长缺口：{_distribution(gap, ".2f", "s", percentile=False)}')
 
-    diagnostics = []
-    if rms := metrics['poster_rms_px']:
-        diagnostics.append('海报重投影 RMS：' + _distribution(rms, '.2f', ' px'))
     if distance := metrics['tag_distance']:
         label = f'夹爪测距：{distance["passed_arms"]}/{distance["total_arms"]} 手通过'
         if valid := distance['valid_fraction']:
             label += ' · 有效帧率 ' + _distribution(valid, '.1%', '')
-        diagnostics.append(label)
+        if distance.get('failed_tasks'):
+            label += ' · 未通过 ' + '、'.join(distance['failed_tasks'])
+        label += f'  [下限 {limits["tag_min_valid"]:.0%}]'
+        lines.append(label)
     if summary['overview']['trimmed_count']:
-        diagnostics.append(f'首尾裁剪：{summary["overview"]["trimmed_count"]} 条任务触发裁剪')
-    if diagnostics and sections:
-        sections.append('')
-    return sections + diagnostics or ['暂无可汇总的质量指标']
+        lines.append(f'首尾裁剪：{summary["overview"]["trimmed_count"]} 条任务触发裁剪')
+    return lines or ['暂无可汇总的质量指标']
 
 
 def _arm_values(arms: dict, key: str, spec: str, unit: str, *, dual: bool) -> str:
@@ -310,32 +343,29 @@ def _task_lines(row: dict) -> list[str]:
     if row.get('fallback'):
         fields[-1] += '（回退）'
     if (duration := row.get('duration_s')) is not None:
-        fields.append(f'有效时长 {duration:.2f} 秒')
+        fields.append(f'{duration:.2f}s')
     if row.get('trimmed'):
-        fields.append('首尾已裁剪')
-    lines = [' · '.join(fields)]
+        fields.append('已裁剪')
     arms = (row['quality'] or {}).get('arms', {})
     poster_arms = {arm: data for arm, data in arms.items() if data['poster_status'] == 'fused'}
     dual = len(arms) > 1
-    for label, data, coverage_key, gap_key in (
-        ('含海报的位置观测', poster_arms, 'position_supported_fraction', 'longest_position_support_gap_s'),
-        (_localization_label(row), arms, 'visual_constraint_fraction', 'longest_visual_gap_s'),
-    ):
-        details = []
-        if coverage := _arm_values(data, coverage_key, '.1%', '', dual=dual):
-            details.append(f'覆盖 {coverage}')
-        if gap := _arm_values(data, gap_key, '.2f', ' 秒', dual=dual):
-            details.append(f'最长缺口 {gap}')
-        if details:
-            lines.append(f'  {label}   ' + ' · '.join(details))
-    diagnostics = []
-    if rms := _arm_values(poster_arms, 'poster_rms_px', '.2f', ' px', dual=dual):
-        diagnostics.append(f'海报重投影 RMS {rms}')
+    if poster_arms:
+        if gap := _arm_values(poster_arms, 'longest_position_support_gap_s', '.2f', 's', dual=dual):
+            fields.append(f'定位缺口 {gap}')
+        if row.get('backend') != 'poster_vio':
+            if coverage := _arm_values(arms, 'visual_constraint_fraction', '.1%', '', dual=dual):
+                fields.append(f'{_short_localization_label(row)}覆盖 {coverage}')
+        if rms := _arm_values(poster_arms, 'poster_rms_px', '.2f', ' px', dual=dual):
+            fields.append(f'海报 {rms}')
+    else:
+        if coverage := _arm_values(arms, 'visual_constraint_fraction', '.1%', '', dual=dual):
+            fields.append(f'{_short_localization_label(row)}覆盖 {coverage}')
+        if gap := _arm_values(arms, 'longest_visual_gap_s', '.2f', 's', dual=dual):
+            fields.append(f'定位缺口 {gap}')
     if distance := _arm_values(arms, 'tag_distance_valid_fraction', '.1%', '', dual=dual):
-        diagnostics.append(f'夹爪测距有效帧 {distance}')
-    if diagnostics:
-        lines.append('  ' + ' · '.join(diagnostics))
-    return lines
+        failed = any(data.get('tag_distance_passed') is False for data in arms.values())
+        fields.append(f'夹爪 未通过（{distance}）' if failed else f'夹爪 {distance}')
+    return [' · '.join(fields)]
 
 
 def format_batch_report(summary: dict) -> str:
@@ -373,7 +403,7 @@ def format_batch_report(summary: dict) -> str:
         epochs = '、'.join(f'{item["epoch"]} {item["map_version"] or "待建图"}' for item in epoch_maps)
         lines.append(f'场景地图：{maps.get("version") or "默认地图尚未绑定"}' + (f' · {epochs}' if epochs else ''))
 
-    lines.extend(('', '[质量分布（已发布任务）]', '', *_quality_lines(summary)))
+    lines.extend(('', '[质量总览（已发布任务）]', *_quality_lines(summary)))
 
     failures = summary['failures']
     if failures:
@@ -385,8 +415,8 @@ def format_batch_report(summary: dict) -> str:
     tasks = summary['tasks']
     lines.extend(('', f'[任务明细（{len(tasks)}）]'))
     for task in tasks:
-        lines.extend(('', *_task_lines(task)))
-    lines.extend(('', '说明：这些指标反映流水线自检和观测覆盖。独立物理精度需另行测量。结构化数据见 .pipeline/summary.json。'))
+        lines.extend(_task_lines(task))
+    lines.extend(('', '说明：以上为流水线内部自检指标（完整分项见 .pipeline/summary.json），物理绝对精度需另行实测。'))
     return '\n'.join(lines)
 
 

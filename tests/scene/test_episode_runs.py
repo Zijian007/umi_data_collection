@@ -417,7 +417,7 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertTrue((paths.evidence / 'devices/SERIAL_left/mask.png').samefile(
             paths.evidence / 'devices/SERIAL_right/mask.png'))
         text = (output / 'report.txt').read_text()
-        for value in ('左手：', '右手：', '最长无视觉', '开头静止质量不足'):
+        for value in ('左手：', '右手：', '最长定位缺口', '开头静止质量不足'):
             self.assertIn(value, text)
         self.assertNotIn('TCP 自身坐标', text)
         self.assertNotIn(metadata['coordinates']['frame_id'], text)
@@ -1091,7 +1091,7 @@ class SceneWorkflowTests(unittest.TestCase):
         text = workflow.format_batch_summary(summaries)
         self.assertIn('take_001', text)
         self.assertIn('12.35s', text)
-        self.assertIn('左手  视觉 95.0% · 最长视觉缺口 0.12s', text)
+        self.assertIn('左手  视觉 95.0% · 定位缺口 0.12s', text)
         self.assertIn('take_002 · 复用 · 有效 12.00s\n    结果  /out/2', text)
         self.assertIn('快门过慢', text)
         self.assertIn('共 4 项 · 成功 1 · 复用 1 · 失败 1 · 预览 1', text)
@@ -1114,8 +1114,9 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(report_paths, [report])
 
         text = workflow.format_batch_summary(items, summary_paths=report_paths)
-        for entry in ('共 16 项', '需关注任务（3 项）', '已折叠 13 项', '海报 RMS 中位 1.05px / 最大 1.05px',
-                      '最长无约束 中位 0.80s / 最大 0.80s', '夹爪测距通过 0/1',
+        for entry in ('共 16 项', '需关注任务（3 项）', '已折叠 13 项',
+                      '定位缺口 中位 0.80s / 最大 0.80s（上限 2s）',
+                      '海报误差 中位 1.05 px / 最大 1.05 px（上限 5 px）', '夹爪测距通过 0/1',
                       f'日志  {log}', f'批次明细  {report}', 'take_001', 'take_002', 'take_003'):
             self.assertIn(entry, text)
         self.assertNotIn('take_004', text)
@@ -1258,7 +1259,8 @@ class SceneWorkflowTests(unittest.TestCase):
             ),
         ])
         self.assertIn('take_002 · 复用 · poster_vio · 有效 10.00s', poster_summary)
-        self.assertIn('左手  位置约束 53.9% · 最长无约束 0.20s · 海报 已融合（1.70px）', poster_summary)
+        self.assertIn('左手  定位缺口 0.20s · 海报 1.70 px', poster_summary)
+        self.assertNotIn('位置约束', poster_summary)
         self.assertIn('take_003 · 局部成功 · 独立局部（回退） · 有效 5.00s', poster_summary)
 
     def _register_second_task(self):
@@ -1301,10 +1303,10 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(summary['last_run']['scope'], 'full_batch')
         self.assertEqual(summary['metrics']['visual_constraint_fraction']['count'], 4)
         report = text_path.read_text()
-        for heading in ('[整体总览]', '[质量分布（已发布任务）]', '[任务明细（2）]', '场景地图：'):
+        for heading in ('[整体总览]', '[质量总览（已发布任务）]', '[任务明细（2）]', '场景地图：'):
             self.assertIn(heading, report)
         self.assertIn('场景地图定位覆盖率', report)
-        self.assertRegex(report, r'场景地图定位 +覆盖 左 [\d.]+%/右 [\d.]+%')
+        self.assertRegex(report, r'场景地图覆盖 左 [\d.]+%/右 [\d.]+%')
         self.assertNotIn('\x1b', report)
 
     def test_batch_report_groups_localization_by_published_backend(self):
@@ -1341,18 +1343,18 @@ class SceneWorkflowTests(unittest.TestCase):
 
         text = summary_module.format_batch_report(report)
         for line in (
-            '位置观测覆盖率（含海报）', '最低 40.4%（take_001）',
-            '最长位置观测缺口（含海报）', '最大 1.60 秒（take_001）',
-            '自然特征定位覆盖率   中位 50.1%',
-            '本段 ORB 地图定位覆盖率   中位 100.0%', '最长 ORB 地图定位缺口   中位 0.00 秒',
-            '场景地图定位覆盖率   中位 10.0%',
-            'take_003 · 成功 · poster_independent（回退） · 有效时长 9.14 秒',
-            '含海报的位置观测   覆盖 100.0% · 最长缺口 0.03 秒', '海报重投影 RMS 0.99 px · 夹爪测距有效帧 99.6%',
+            '定位最长缺口（含海报）：中位 0.18s · 最大 1.60s（take_001）  [上限 2s]',
+            '海报重投影误差：中位 0.99 px · 最大 0.99 px（take_001）  [上限 5 px]',
+            '本段 ORB 地图定位覆盖率：100.0%（take_003）',
+            '本段 ORB 地图定位最长缺口：0.00s（take_003）',
+            '场景地图定位覆盖率：10.0%（take_004）',
+            'take_001 · 成功 · poster_vio · 9.14s · 定位缺口 1.60s · 海报 0.99 px · 夹爪 99.6%',
+            'take_003 · 成功 · poster_independent（回退） · 9.14s · 定位缺口 0.03s · ORB 覆盖 100.0% · 海报 0.99 px · 夹爪 99.6%',
+            'take_004 · 成功 · scene_map · 9.14s · 场景地图覆盖 10.0% · 定位缺口 9.00s · 夹爪 99.6%',
         ):
             self.assertIn(line, text)
-        self.assertNotIn('含海报', text.rsplit('take_004 ·', 1)[1])
-        for legacy in ('视觉约束占比', '最长无位置约束', '最长无视觉约束', ' | '):
-            self.assertNotIn(legacy, text)
+        for hidden in ('位置观测覆盖率', '自然特征定位覆盖率', 'P95', 'P05', '视觉约束占比', '最长无位置约束', '最长无视觉约束', ' | '):
+            self.assertNotIn(hidden, text)
         self.assertEqual(report['metrics']['visual_constraint_fraction']['count'], 4)
 
     def test_partial_task_rerun_preserves_full_batch_summary(self):

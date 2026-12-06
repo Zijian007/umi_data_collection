@@ -1,189 +1,232 @@
-# 录像准备、共享算法、逐段引擎、独立海报、基座标签与夹爪测量的默认值。
-# poster_vio 与 scene_map 各自独有参数放在同目录同名文件（加载后位于同名顶层段）。
-# sigma 表示标准差，协方差另有注明。
-schema_version: 5  # 公开配置文件版本（<=3 层扁平结构）。
+# ==============================================================================
+# 重建共享算法参数（公共基础 + 海报 + 夹爪 + 回退引擎）
+# ==============================================================================
+# 结构导览（高频调整在前，底层常数与回退引擎在后）：
+#   第一部分（日常高频）   ：poster（环境海报）· gripper_tags（夹爪测距）· video · 预检/配对
+#   第二部分（仅双手生效） ：base_tag（跨手基座标签耦合）
+#   第三部分（底层常数）   ：imu · visual · solver · alignment · zupt（通常不动）
+#   第四部分（回退/ORB专用）：poster_independent · orb · segment_engine（poster_vio 默认不走）
+#
+# 提示：
+#   - 标注 [验收红线] 的项只改变“通不通过”，放宽不会让定位更准。
+#   - 单次调参建议用 --expert-config 覆盖，不直接改默认文件。
+#   - poster_vio / scene_map 各自独有参数见同目录同名 YAML。
+# ==============================================================================
+schema_version: 5  # 配置结构版本（固定整数 5，<=3 层扁平结构）
 
-# pending/ 中同一套件多路原片的候选配对。
-recording_pairing:
-  start_tolerance_s: 2.0  # 文件名起始时间允许的最大差值，单位 s。
-  duration_tolerance_s: 1.0  # 同套件录像允许的最大时长差，单位 s。
 
-# 原片完整性和开头静止质量检查。
-recording_preflight:
-  minimum_duration_s: 3.0  # 原片允许进入流水线的最短有效时长，单位 s。
-  static_window_s: 2.0  # 开头静止质量检查窗口，单位 s。
-  maximum_static_gyro_rad_s: 1.0  # 静止窗口角速度 P95 上限，单位 rad/s。
-  maximum_static_gravity_deviation_m_s2: 2.0  # 静止窗口加速度模长偏离重力的上限，单位 m/s²。
-  maximum_static_acc_std_m_s2: 0.8  # 静止窗口加速度模长标准差上限，单位 m/s²。
-  maximum_shutter_s: 0.020  # 快门时长中位数上限，单位 s。
-  maximum_shutter_variation: 0.25  # 快门时长变异系数上限，无量纲。
+# ==============================================================================
+# 第一部分 · 日常最可能调整的参数
+# ==============================================================================
 
-# 镜头视频用于建图、定位和查看；frame_step 也决定处理后的帧计数。
-video:
-  crop_size_px: 1440  # 偶数，2–1920；默认 1440 居中视野供训练/查看，1920 为完整标定半幅。
-  crop_offset_x_px: 0  # 相对居中位置的水平偏移，单位 px，正数向右，可为负。
-  crop_offset_y_px: 0  # 垂直偏移，单位 px，正数向下；需保证裁切仍在标定视野内。
-  frame_step: 2  # 每 N 帧保留一帧，输出 fps 为 (60000/1001) / N。
-  size_px: 720  # 输出正方形边长，单位 px，偶数；不能大于 crop_size_px。
-  resize_filter: area  # area / bilinear / bicubic / lanczos / neighbor。
-  codec: libx264  # libx264（H.264）或 libx265（HEVC）；容器统一 MP4。
-  pixel_format: yuv420p  # yuv420p 或 yuv444p；常规查看与训练用 yuv420p。
-  crf: 10  # 0–51，越小压缩损失越少、文件通常越大。
-  preset: medium  # ultrafast / superfast / veryfast / faster / fast / medium / slow / slower / veryslow。
-  keep_audio: false  # true=保留原片已有音轨（AAC）；无音轨不会伪造。
-  audio_bitrate_kbps: 128  # 保留音轨时的 AAC 目标码率，单位 kbps；正整数。
-
-# ORB 提取和标签辅助初始化。
-orb:
-  features: 1250  # 每帧目标特征数；正整数，越大通常计算量越高。
-  scale_factor: 1.2  # 相邻金字塔层缩放因子；必须 >1，越接近 1 尺度采样越密。
-  levels: 8  # 金字塔层数；正整数，越大覆盖更多尺度但计算量增加。
-  initial_fast: 20  # 首次 FAST 阈值；正整数，越大角点筛选更严格。
-  minimum_fast: 7  # 局部角点不足时的重试 FAST 阈值；正整数且 <= initial_fast。
-  far_points_map_units: 20.0  # 远点过滤距离，单位为单目地图坐标；正数。
-  # 两视图初始化失败时辅助初始化。标定 C 用 --tag-size-mm 覆盖边长。
-  initial_tag:
-    dictionary: 20  # OpenCV 标记字典编号，0–20；20 对应 DICT_APRILTAG_36h11。
-    id: 13  # 辅助初始化使用的标签 ID；非负整数。
-    size_m: 0.024  # 标签黑框边长，单位 m；0.024 即 24 mm。
-
-# IMU 模型、初始零偏估计和惯性先验（重力常数在 umi/core/frame.py）。
-imu:
-  # noise 也供标定 B 使用。
-  noise:
-    acc_noise: 0.002  # 加速度噪声密度，单位 (m/s²)/√Hz；正数，调大降低对加速度的信任。
-    gyro_noise: 0.0002  # 角速度噪声密度，单位 (rad/s)/√Hz；正数。
-    acc_bias_rw: 0.003  # 加速度零偏随机游走，单位 (m/s²)/√s；正数。
-    gyro_bias_rw: 0.00002  # 陀螺零偏随机游走，单位 (rad/s)/√s；正数。
-    integration_covariance: 0.00000001  # 预积分位置误差协方差系数，直接乘单位矩阵，不平方。
-  initial_gyro_bias:
-    static_gyro_rad_s: 0.02  # 角速度模长小于此值的样本视为静止，单位 rad/s。
-    minimum_samples: 200  # 静止样本数严格大于此值才采用均值，否则从零开始；<= maximum_samples。
-    maximum_samples: 2000  # 最多使用的静止样本数，按时间顺序取最先满足条件的样本。
-  priors:
-    velocity_sigma_m_s: 0.5  # 首个图节点速度先验标准差，单位 m/s。
-    acc_bias_sigma_m_s2: 0.1  # 首个图节点加速度零偏先验标准差，单位 m/s²。
-    gyro_bias_sigma_rad_s: 0.01  # 首个图节点陀螺零偏先验标准差，单位 rad/s。
-
-# 尺度、重力与零偏的公共对齐设置。固定地图的发布门槛见 scene_map.mapping_alignment。
-alignment:
-  step_frames: 30  # 对齐区间端点间隔，单位为处理后的帧；默认约 1 s。
-  minimum_pairs: 5  # 一次线性对齐最少运动区间数；不足时无解。
-  maximum_relative_scale_std: 0.2  # 链提供位置约束时的尺度相对标准差上限，无量纲。
-  gravity_tolerance_m_s2: 0.5  # 自由估计重力与 GRAVITY_M_S2 的差值上限，单位 m/s²。
-  maximum_acc_bias_m_s2: 1.0  # 单位 m/s²。逐段线性对齐按零偏分量检查，VIO 初始化与最终验收按零偏模长检查。
-  # 视觉跟踪连续段的划分与最低支持。
-  chains:
-    split_rotation_deg: 15.0  # 视觉与陀螺旋转差超过此角度时断链，单位 deg；0 关闭此判据。
-    refine_pairs: 8  # 失败链细分规模 W（区间对数）；达到 2W 对先独立检查，仍失败才二分；0 关闭。
-    minimum_pairs: 3  # 链被接受为位置约束至少需要的运动区间对数。
-
-# 地图位置权重及海报惯性初值使用的基础位姿标准差。
-visual:
-  position_sigma_m: 0.004  # 视觉位置观测基础标准差，单位 m；越小越信任视觉。
-  rotation_sigma_deg: 0.5  # 视觉旋转观测标准差，单位 deg。
-  # 固定地图观测和 VIO 尾段初值共用的位姿权重。
-  map_pose:
-    rear_position_sigma_m: 0.020  # 环境镜头位置观测标准差，单位 m。
-    rotation_sigma_deg: 1.0  # 视觉旋转观测标准差，单位 deg。
-    huber: 2.5  # 白化残差的 Huber 阈值，无量纲。
-
-# 公共采样和求解预算。
-solver:
-  node_stride: 5  # 每隔多少处理帧设一个图节点，中间帧由 IMU 补全；不影响输出轨迹点数。
-  linear_iterations: 50000  # 线性对齐 LSQR 最大迭代次数。
-  linear_tolerance: 0.000000000001  # LSQR 的 atol/btol 相对停止容差，无量纲；不是米制误差阈值。
-  lm_iterations: 100  # 非线性 LM 图优化最大迭代次数。
-
-# 零速度约束。独立海报后端额外检查前镜头是否静止。
-zupt:
-  enabled: true  # true=在静止节点加入零速度先验；不要求录像必须有静止段。
-  half_window_s: 0.25  # 每个视频时刻前后各取的 IMU 窗口，单位 s；0.25 即总长约 0.5 s。
-  minimum_samples: 20  # 静止窗口最少 IMU 样本数。
-  maximum_gyro_rad_s: 0.03  # 窗口内角速度模长上限，单位 rad/s。
-  maximum_acc_norm_std_m_s2: 0.08  # 窗口内加速度模长标准差上限，单位 m/s²。
-  velocity_sigma_m_s: 0.01  # 零速度先验标准差，单位 m/s；越小越强地把速度拉向零。
-
-# 共用海报检测、像素噪声与几何质量门槛。海报布局和用途由批次声明。
+# ── 1. 环境海报（检测、权重、验收红线与异常剔除） ────────────────────────────
 poster:
+  # · 检测筛选
   detection:
-    minimum_side_px: 8.0  # 单个标签的最短投影边长，单位 px。
-    minimum_pose_observation_times: 3  # 海报位姿估计至少需要的独立观测时刻数。
-    minimum_decision_margin: 8.0  # 标记格最小灰度判别裕量（仅作用于前置单标签 base_tag，后置多标签环境海报不使用），0 关闭。
+    minimum_side_px: 8.0              # 标签最短投影边长（px）；海报较远时可略调小，过小会引入噪点
+    minimum_pose_observation_times: 3 # 估计位姿所需的最少独立观测时刻数
+    minimum_decision_margin: 8.0      # 标记格灰度判别裕量（仅作用于前置单标签 base_tag，0 关闭）
+
+  # · 像素权重（直接影响优化器有多信任海报 vs IMU/自然特征）
   corners:
-    sigma_px: 1.0  # 角点基础像素标准差，单位 px。
-    sigma_per_radius_px: 12.0  # 远离主点后的角点噪声增量系数，单位 px；0 关闭。
-    huber: 1.345  # 角点鲁棒核阈值，作用于归一化残差。
+    sigma_px: 1.0               # 图像中心角点噪声标准差（px）；越小越强拉向海报
+    sigma_per_radius_px: 12.0   # 鱼眼边缘噪声增量系数（px，0 关闭）；自动降权边缘大畸变标签
+    huber: 1.345                # 归一化残差 Huber 鲁棒核阈值
+
+  # · 验收红线（只决定是否通过发布，调宽不会变准）
   acceptance:
-    maximum_reprojection_rms_px: 5.0  # 海报角点重投影 RMS 上限，单位 px。
-    maximum_position_std_m: 0.05  # 位置支持的局部线性化标准差上限，单位 m；不代表实际精度。
-    maximum_rotation_std_deg: 5.0  # 对应旋转标准差上限，单位 deg。
-    maximum_position_support_gap_s: 2.0  # 两个海报后端的共同位置支持缺口，单位 s；可在对应后端覆盖。
+    maximum_reprojection_rms_px: 5.0     # [验收红线] 海报重投影 RMS 上限（px）
+    maximum_position_support_gap_s: 2.0  # [验收红线] 最长定位缺口上限（s）；可在后端文件单独覆盖
+    maximum_position_std_m: 0.05         # [验收红线] 单帧局部线性化位置标准差上限（m，非真实误差）
+    maximum_rotation_std_deg: 5.0        # [验收红线] 单帧局部线性化旋转标准差上限（deg）
+
+  # · 异常标签剔除预算
   culling:
-    maximum_fraction: 0.15  # 每手标签剔除预算，数量上限向上取整；0 关闭。
-    minimum_retained_time_fraction: 0.8  # 剔除后至少保留原海报观测时间跨度的比例。
-  # 使用可变外参的海报求解中，允许环境镜头外参的小旋转修正。VIO 固定该外参。
+    maximum_fraction: 0.15               # 每手最多可剔除的标签观测比例（0 关闭）
+    minimum_retained_time_fraction: 0.8  # 剔除后至少保留原观测时间跨度的比例
+
+  # · 后视外参旋转微调（仅用于非固定外参路径；实测 rear 的 poster_vio 固定外参）
   rear_rotation_refinement:
-    enabled: true  # false=严格固定 rear 外参，不创建修正变量。
-    prior_sigma_rad: 0.2  # 零均值旋转先验强度，单位 rad；实验默认值，不代替标定精度测量。
-    maximum_correction_deg: 5.0  # 修正角超限则拒绝融合，不裁剪后发布，单位 deg。
+    enabled: true               # false=严格固定 rear 外参，不建修正变量
+    prior_sigma_rad: 0.2        # 零均值旋转先验强度（rad）
+    maximum_correction_deg: 5.0 # [验收红线] 修正角超限即拒收（deg）
 
-# 夹爪基座标签跨手安装耦合与离线外参先验（由 poster_vio 与 scene_map 共享）。
+
+# ── 2. 夹爪标签测距（工作镜头双标签 3D 间距） ────────────────────────────────
+# 标签物理边长与行程（closed_mm / open_mm）在 hardware/grippers/gripper.yaml。
+gripper_tags:
+  roi_px: [0, 920, 1920, 1360]      # 检测 ROI [左, 上, 右, 下]（px，1920 半幅坐标）；换夹爪/视角时优先查此项
+  verified_gap_recovery: true       # true=对缺失帧做原片增强与双向模板补检
+  full_search_interval_frames: 30   # 每隔多少输出帧做一次全 ROI 扫描（帧）
+  candidate_limit: 96               # 常规检测单帧候选区域上限
+  recovery_candidate_limit: 16      # 补检阶段单帧放大候选上限
+  recovery_batch_size: 32           # 补检批大小 / 短缺口复查上限（帧）
+  maximum_reprojection_error_px: 2.0 # 单标签角点重投影误差上限（px）
+  maximum_center_ambiguity_mm: 2.0   # 平面双解中心距歧义上限（mm）；超限则弃用该帧
+  minimum_valid_fraction: 0.5       # [验收红线] 有效测距帧最低比例 (0, 1]
+  maximum_missing_frames: 15        # [验收红线] 允许连续缺失的最大帧数（0=不允许缺失）
+
+
+# ── 3. 输出视频规格（front.mp4 裁切、帧率与编码） ─────────────────────────────
+video:
+  crop_size_px: 1440       # 半幅内方形裁切边长（px，偶数 2–1920）；1440 居中视野，1920 为完整半幅
+  crop_offset_x_px: 0      # 相对居中水平偏移（px，正向右）
+  crop_offset_y_px: 0      # 相对居中垂直偏移（px，正向下）
+  frame_step: 2            # 每 N 原始帧取 1 帧（60fps 原片下 2 → 约 30fps）
+  size_px: 720             # 输出正方形边长（px，偶数且 <= crop_size_px）
+  resize_filter: area      # 缩放算法：area / bilinear / bicubic / lanczos / neighbor
+  codec: libx264           # 视频编码：libx264（H.264）或 libx265（HEVC）
+  pixel_format: yuv420p    # 像素格式：yuv420p（通用）或 yuv444p
+  crf: 10                  # 压缩质量 0–51（越小画质越高、文件越大）
+  preset: medium           # 编码速度预设：ultrafast … veryslow
+  keep_audio: false        # true=保留原片音轨（AAC）
+  audio_bitrate_kbps: 128  # 仅 keep_audio: true 时生效，AAC 码率（kbps）
+
+
+# ── 4. 原片预检与双手文件配对 ────────────────────────────────────────────────
+recording_preflight:
+  minimum_duration_s: 3.0                # [验收红线] 原片最短允许时长（s）
+  static_window_s: 2.0                   # 开头静止质检窗口时长（s）
+  maximum_static_gyro_rad_s: 1.0         # [验收红线] 静止窗角速度 P95 上限（rad/s）
+  maximum_static_gravity_deviation_m_s2: 2.0 # [验收红线] 静止窗加速度模长偏离重力上限（m/s²）
+  maximum_static_acc_std_m_s2: 0.8       # [验收红线] 静止窗加速度模长标准差上限（m/s²）
+  maximum_shutter_s: 0.020               # [验收红线] 快门时长中位数上限（s）；快门太慢会导致拖影
+  maximum_shutter_variation: 0.25        # [验收红线] 快门变异系数上限
+
+recording_pairing:
+  start_tolerance_s: 2.0     # pending/ 自动配对时，文件名起始时间最大差值（s）
+  duration_tolerance_s: 1.0  # 自动配对时，左右手录像最大时长差（s）
+
+
+# ==============================================================================
+# 第二部分 · 双手跨手基座标签约束（单手任务完全跳过）
+# ==============================================================================
+
+# 当一只手进入盲区但看到对侧夹爪基座标签时，借由对侧把轨迹拉回全局坐标。
 base_tag:
-  minimum_cross_frames: 5  # 无离线外参时，拟合所需的双端海报锚定跨手时刻数。
-  cross_reproj_sigma_px: 3.5  # 跨手基座标签角点基础噪声标准差，单位 px。
-  cross_prior_rotation_sigma_rad: 0.5  # 跨手安装种子的旋转先验标准差，单位 rad。
-  cross_prior_translation_sigma_m: 0.15  # 跨手安装种子的平移先验标准差，单位 m。
-  cross_maximum_rotation_correction_deg: 35.0  # 跨手安装种子的最大旋转修正，单位 deg。
-  cross_maximum_translation_correction_m: 0.08  # 跨手安装种子的最大平移修正，单位 m。
-  anchor_support_max_dt_s: 0.25  # 每端到最近有效训练海报时刻的最大间距，单位 s。
-  cross_maximum_dt_s: 0.0  # 跨手基座标签约束采样最小间隔，单位 s；0 沿用 keyframes.maximum_dt_s。
-  calibrated_prior_rotation_sigma_rad: 0.0175  # 离线标定安装外参旋转先验标准差（约 1.0°），单位 rad。
-  calibrated_prior_translation_sigma_m: 0.002  # 离线标定安装外参平移先验标准差（2 mm），单位 m。
-  calibrated_maximum_rotation_correction_deg: 5.0  # 离线标定外参允许的最大旋转修正，单位 deg；超出提示贴纸松动/错配。
-  calibrated_maximum_translation_correction_m: 0.01  # 离线标定外参允许的最大平移修正（1 cm），单位 m。
-  maximum_single_tag_rms_px: 4.0  # 入图前单标签 IPPE 几何门控的最大 KB4 重投影 RMS，单位 px；0 关闭。
-  cross_maximum_grazing_deg: 80.0  # 跨手观测允许的最大法线掠射角，单位 deg，(0, 90)。
-  cross_gyro_sigma_px_per_rad_s: 1.2  # 跨手观测按双臂角速度之和放大的快门模糊标准差，单位 px/(rad/s)；0 关闭。
+  # · 观测筛选与动态模糊权重
+  maximum_single_tag_rms_px: 4.0    # 入图前单标签 IPPE 重投影门控上限（px，0 关闭）
+  cross_maximum_grazing_deg: 80.0   # 允许的最大法线掠射角（deg，过滤斜看严重帧）
+  cross_reproj_sigma_px: 3.5        # 跨手基座标签角点基础噪声标准差（px）
+  cross_gyro_sigma_px_per_rad_s: 1.2 # 按双臂角速度之和放大的快门模糊标准差（px/(rad/s)，0 关闭）
+  cross_maximum_dt_s: 0.0           # 跨手约束最小采样间隔（s）；0 沿用 keyframes.maximum_dt_s
 
-# 独立 ORB + 海报坐标后端参数（poster_independent）。
+  # · 离线标定安装外参先验与防松动门控
+  calibrated_prior_rotation_sigma_rad: 0.0175     # 离线标定外参旋转先验（rad，约 1.0°）
+  calibrated_prior_translation_sigma_m: 0.002     # 离线标定外参平移先验（m，2 mm）
+  calibrated_maximum_rotation_correction_deg: 5.0 # [验收红线] 超限提示贴纸松动或错配（deg）
+  calibrated_maximum_translation_correction_m: 0.01 # [验收红线] 超限提示贴纸松动或错配（m，1 cm）
+
+  # · 无离线外参时的在线拟合参数
+  minimum_cross_frames: 5                   # 在线拟合所需最少双端锚定跨手帧数
+  anchor_support_max_dt_s: 0.25             # 每端到最近有效海报时刻的最大间隔（s）
+  cross_prior_rotation_sigma_rad: 0.5       # 在线种子旋转先验（rad）
+  cross_prior_translation_sigma_m: 0.15     # 在线种子平移先验（m）
+  cross_maximum_rotation_correction_deg: 35.0 # 在线种子最大旋转修正（deg）
+  cross_maximum_translation_correction_m: 0.08 # 在线种子最大平移修正（m）
+
+
+# ==============================================================================
+# 第三部分 · 底层传感器与通用优化常数（硬件/数学默认，通常勿改）
+# ==============================================================================
+
+# IMU 连续时间噪声与先验（imu.noise 同时供标定 B 段使用；换硬件前勿改）。
+imu:
+  noise:
+    acc_noise: 0.002                 # 加速度噪声密度 ((m/s²)/√Hz)；调大降低对加速度信任
+    gyro_noise: 0.0002               # 角速度噪声密度 ((rad/s)/√Hz)
+    acc_bias_rw: 0.003               # 加速度零偏随机游走 ((m/s²)/√s)
+    gyro_bias_rw: 0.00002            # 陀螺零偏随机游走 ((rad/s)/√s)
+    integration_covariance: 0.00000001 # 预积分位置误差协方差系数（直接乘单位阵）
+  initial_gyro_bias:
+    static_gyro_rad_s: 0.02          # 判为静止的角速度模长上限（rad/s）
+    minimum_samples: 200             # 静止样本数大于此值才估均值，否则从零起步
+    maximum_samples: 2000            # 估计初始陀螺零偏最多采用的静止样本数
+  priors:
+    velocity_sigma_m_s: 0.5          # 首节点速度先验标准差（m/s）
+    acc_bias_sigma_m_s2: 0.1         # 首节点加速度零偏先验标准差（m/s²）
+    gyro_bias_sigma_rad_s: 0.01      # 首节点陀螺零偏先验标准差（rad/s）
+
+# 地图位置观测与 VIO 尾段初值共用的位姿权重。
+visual:
+  position_sigma_m: 0.004       # 视觉位置观测基础标准差（m）；越小越信任视觉
+  rotation_sigma_deg: 0.5       # 视觉旋转观测标准差（deg）
+  map_pose:
+    rear_position_sigma_m: 0.020 # 环境镜头位置观测标准差（m）
+    rotation_sigma_deg: 1.0      # 视觉旋转观测标准差（deg）
+    huber: 2.5                   # 白化残差 Huber 阈值
+
+# 线性对齐与非线性图优化迭代预算。
+solver:
+  lm_iterations: 100              # 非线性 LM 图优化最大迭代次数
+  linear_iterations: 50000        # 线性对齐 LSQR 最大迭代次数
+  linear_tolerance: 0.000000000001 # LSQR 相对停止容差（无量纲）
+  node_stride: 5                  # 逐段/固定地图引擎每隔多少帧设一个图节点（poster_vio 不读此项）
+
+# 尺度、重力与零偏公共对齐门槛。
+alignment:
+  step_frames: 30                # 对齐区间步长（处理帧，约 1s）
+  minimum_pairs: 5               # 线性对齐最少运动区间数
+  maximum_relative_scale_std: 0.2 # 链尺度相对标准差上限
+  gravity_tolerance_m_s2: 0.5    # [验收红线] 自由重力相对 9.81 的差值上限（m/s²）
+  maximum_acc_bias_m_s2: 1.0     # [验收红线] 加速度零偏上限（m/s²）
+  chains:
+    split_rotation_deg: 15.0     # 视觉与陀螺旋转差超此值断链（deg，0 关闭）
+    refine_pairs: 8              # 失败链细分窗口大小（区间对数，0 关闭）
+    minimum_pairs: 3             # 单条链最少运动区间对数
+
+# 零速度先验（ZUPT，用于独立海报/固定地图/标定 C）。
+zupt:
+  enabled: true                  # true=静止节点加零速度先验
+  half_window_s: 0.25            # 静止判定半窗口时长（s，总长约 0.5s）
+  minimum_samples: 20            # 静止窗口最少 IMU 样本数
+  maximum_gyro_rad_s: 0.03       # 静止窗口角速度上限（rad/s）
+  maximum_acc_norm_std_m_s2: 0.08 # 静止窗口加速度模长标准差上限（m/s²）
+  velocity_sigma_m_s: 0.01       # 零速度先验标准差（m/s）；越小越强拉向零
+
+
+# ==============================================================================
+# 第四部分 · 回退后端与 ORB 逐段引擎专用（poster_vio 正常跑通时不走这里）
+# ==============================================================================
+
+# 独立 ORB + 海报后端（poster_independent，auto 模式下作为 poster_vio 的回退）。
 poster_independent:
-  maximum_gravity_difference_deg: 5.0  # 两手在海报坐标中的重力夹角上限，单位 deg。
+  maximum_gravity_difference_deg: 5.0  # [验收红线] 双手在海报系下的重力夹角上限（deg）
 
-# 本地 ORB 重建的地图尺度与放置模型、重建选轮和诊断。供独立录像、回退和标定 C 等路径复用。
+# ORB-SLAM3 特征提取与单标签辅助初始化（用于 poster_independent / scene_map / 标定 C）。
+orb:
+  features: 1250             # 每帧目标特征数（越大越耗时）
+  scale_factor: 1.2          # 金字塔缩放因子（> 1）
+  levels: 8                  # 金字塔层数
+  initial_fast: 20           # 首次 FAST 角点阈值
+  minimum_fast: 7            # 低纹理重试 FAST 阈值（<= initial_fast）
+  far_points_map_units: 20.0 # 单目地图坐标下的远点过滤距离
+  initial_tag:               # 两视图初始化失败时的辅助标签（标定 C 用 --tag-size-mm 覆盖）
+    dictionary: 20           # OpenCV 字典编号（20 = DICT_APRILTAG_36h11）
+    id: 13                   # 辅助初始化标签 ID
+    size_m: 0.024            # 标签黑框边长（m，0.024 = 24 mm）
+
+# 逐段 ORB 引擎（独立局部重建、回退与标定 C 复用）。
 segment_engine:
   chains:
-    group_scale_ratio: 1.25  # 尺度分组倍率；0 或 1 不分组，否则必须 >1。
+    group_scale_ratio: 1.25  # 尺度分组倍率（0 或 1 关闭，否则 > 1）
   dual_lens:
-    minimum_common_frames: 10  # 两镜头共同位置帧数下限；单镜头不使用。
-    maximum_rms_m: 0.05  # 另一镜头对齐后的位置 RMS 上限，单位 m；超过只保留旋转约束。
-    maximum_rotation_deg: 1.0  # 另一镜头旋转差中位数上限，单位 deg；超过整条链不参与融合。
+    minimum_common_frames: 10 # 双镜头对齐最少共同帧数
+    maximum_rms_m: 0.05       # 副镜头对齐位置 RMS 上限（m）；超限降级为纯旋转
+    maximum_rotation_deg: 1.0 # 副镜头旋转差中位数上限（deg）；超限整链弃用
   visual:
-    huber: 1.345  # 视觉残差 Huber 阈值，作用于归一化残差，无量纲。
+    huber: 1.345             # 视觉残差 Huber 阈值
   lever:
-    sigma_m: 0.01  # 可优化杆臂的初值先验标准差，单位 m。
+    sigma_m: 0.01            # 杆臂初值先验标准差（m）
   placement_priors:
-    scale_sigma: 0.5  # 每条位置链首段 log(scale) 初值标准差，无量纲；不是 50% 误差上限。
-    gauge_rotation_sigma_rad: 0.05  # 锚定参考段旋转先验标准差，单位 rad。
-    gauge_position_sigma_m: 0.001  # 锚定参考段位置先验标准差，单位 m。
-    rotation_sigma_rad: 0.5  # 非锚定链首段旋转先验标准差，单位 rad。
-    position_sigma_m: 1.0  # 非锚定链首段位置先验标准差，单位 m。
+    scale_sigma: 0.5                # 首段 log(scale) 初值先验（无量纲，非 50% 上限）
+    gauge_rotation_sigma_rad: 0.05  # 参考段旋转先验（rad）
+    gauge_position_sigma_m: 0.001   # 参考段位置先验（m）
+    rotation_sigma_rad: 0.5         # 非锚定链旋转先验（rad）
+    position_sigma_m: 1.0           # 非锚定链位置先验（m）
   retry:
-    maximum_tries: 3  # 完整重建总尝试次数上限，含第一次；1 表示不重试。
-    target_localized_fraction: 0.95  # 地图位置约束覆盖帧比例的目标，0–1；低于则重试，不会直接让轨迹更准。
-    use_poster_position_support: true  # true=有完整几何证据时把合格海报位置支持计入覆盖。
-    maximum_placements: 1  # 可接受的独立地图放置数上限；多轮有效结果优先选放置数少的。
-    maximum_scale_change_ratio: 2.0  # 融合后尺度相对初始化的最大双向倍率；必须 >1。
-
-# 独立验收夹爪标签中心距。
-gripper_tags:
-  roi_px: [0, 920, 1920, 1360]  # 原始工作镜头半幅 LEFT TOP RIGHT BOTTOM，单位 px；横向放满 0–1920 以兼容大张开态，可用 --expert-config 覆盖。
-  full_search_interval_frames: 30  # 每隔多少个输出帧执行一次全 ROI 搜索，单位帧，正整数。
-  candidate_limit: 96  # 单帧完整检测最多保留的候选区域数，正整数。
-  recovery_candidate_limit: 16  # 补检阶段单帧最多放大的候选区域数，正整数。
-  recovery_batch_size: 32  # 常规补检窗口大小，也是每手额外复查的短缺口帧数上限，正整数。
-  verified_gap_recovery: true  # 用原片增强及双向模板补检超限长缺口，并有界补检短缺口；可用 --expert-config 覆盖。
-  maximum_reprojection_error_px: 2.0  # 标签角点重投影 RMS 上限，单位 px。
-  maximum_center_ambiguity_mm: 2.0  # 平面两解重投影误差相近时，中心距离超过此值则拒绝该测量，单位 mm。
-  minimum_valid_fraction: 0.5  # 有效中心距帧的最低比例，(0, 1]。
-  maximum_missing_frames: 15  # 允许连续缺失的最大输出帧数；0 不允许缺失。
+    maximum_tries: 3                # 重建总尝试次数上限（含首次，1=不重试）
+    target_localized_fraction: 0.95 # 覆盖率低于此值则重试（0–1）
+    use_poster_position_support: true # true=将合格海报支持计入覆盖判定
+    maximum_placements: 1           # 优先选择的独立地图放置数上限
+    maximum_scale_change_ratio: 2.0 # [验收红线] 融合前后尺度双向变化上限（> 1）
