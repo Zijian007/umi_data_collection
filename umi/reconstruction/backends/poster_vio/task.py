@@ -34,6 +34,7 @@ from umi.reconstruction.backends.poster_vio.prepare import (
     VioTaskInput,
     augment_front_bridge,
     prepare_task_inputs,
+    upgrade_flow_backend_on_rejection,
 )
 from umi.reconstruction.estimation.constraint_quality import longest_gap, maximum_support_gap
 from umi.reconstruction.backend_result import BackendResult
@@ -50,6 +51,19 @@ def execute_task(inputs: VioTaskInput, *, fallback=None, jobs=None) -> BackendRe
     try:
         return _solve_task(inputs, request, arms, board_seed, fallback=fallback)
     except PosterVioQualityError as error:
+        upgraded = upgrade_flow_backend_on_rejection(
+            inputs,
+            request,
+            arms,
+            initial_error=str(error),
+            rejection_quality=error.rejection_quality,
+        )
+        if upgraded is not None:
+            request, arms = upgraded
+            try:
+                return _solve_task(inputs, request, arms, board_seed, fallback=fallback)
+            except PosterVioQualityError as upgraded_error:
+                error = upgraded_error
         bridged = augment_front_bridge(
             inputs,
             request,

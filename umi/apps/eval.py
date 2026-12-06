@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, astuple
 import json
 import math
 import os
@@ -157,7 +157,7 @@ def _resolve_kit_and_arm(
 
 def _decode_and_solve_reference_frames(
     video: Path,
-    kb4: tuple[float, ...],
+    kb4: board_pnp.Kb4Model,
     pts3d: dict,
     board,
     *,
@@ -236,7 +236,7 @@ def _extract_board_reference(
     identity = dict(
         version=2,
         video_sha256=provenance.file_hash(video),
-        front_kb4=list(kb4),
+        front_kb4=list(astuple(kb4)),
         grid=grid,
         board=asdict(board),
         ref_hz=float(ref_hz),

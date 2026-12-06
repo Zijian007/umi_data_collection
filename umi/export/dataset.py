@@ -15,8 +15,19 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from umi.export import DEFAULT_LEROBOT_VERSION, DEFAULT_POSE_TARGET, LEROBOT_VERSIONS, POSE_TARGETS
-from umi.export.episode import ARMS, discover_results, load_episode
+from umi.devices.gripper_assets import validate_gripper_range_mm
+from umi.export import (
+    DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
+    DEFAULT_GRIPPER_ACTION_LEAD_S,
+    DEFAULT_GRIPPER_ACTION_OPEN_THRESHOLD,
+    DEFAULT_GRIPPER_MODE,
+    DEFAULT_LEROBOT_VERSION,
+    DEFAULT_POSE_TARGET,
+    GRIPPER_MODES,
+    LEROBOT_VERSIONS,
+    POSE_TARGETS,
+)
+from umi.export.episode import ARMS, discover_results, load_episode, validate_gripper_action_params
 from umi.export.frames import POSE_FRAME
 from umi.export.video import prepare_v21_episode
 from umi.infra.execution import available_cpu_count
@@ -103,6 +114,12 @@ def _validate_export_options(
     fps: int,
     lerobot_version: str,
     pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
     image_size: int | None,
     workers: int | None,
 ) -> tuple[Path, list[tuple[Path, object]], list[Path]]:
@@ -112,6 +129,19 @@ def _validate_export_options(
         raise ValueError(f'不支持的 LeRobot 数据集版本：{lerobot_version}')
     if pose_target not in POSE_TARGETS:
         raise ValueError(f'不支持的导出位姿目标：{pose_target}')
+    if gripper_mode not in GRIPPER_MODES:
+        raise ValueError(f'不支持的导出夹爪模式：{gripper_mode}')
+    validate_gripper_action_params(
+        close_threshold=gripper_action_close_threshold,
+        open_threshold=gripper_action_open_threshold,
+        lead_s=gripper_action_lead_s,
+    )
+    if (gripper_closed_mm is None) != (gripper_open_mm is None):
+        raise ValueError('--gripper-closed-mm 与 --gripper-open-mm 必须同时指定')
+    if gripper_closed_mm is not None:
+        if gripper_mode == 'binary':
+            raise ValueError('binary 模式不支持 --gripper-closed-mm / --gripper-open-mm')
+        validate_gripper_range_mm(gripper_closed_mm, gripper_open_mm)
     if image_size is not None and (type(image_size) is not int or image_size <= 0 or image_size % 2 != 0):
         raise ValueError('导出图像尺寸必须是大于 0 的偶数')
     if workers is not None and (type(workers) is not int or workers <= 0):
@@ -126,16 +156,23 @@ def _validate_export_options(
     return resolved_output, sources, skipped
 
 
-def _episode_shapes(episode) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
+def _episode_contract(episode) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], tuple[str, str]]:
     active_arms = episode.active_arms
-    return active_arms, {arm: episode.arms[arm].image_shape for arm in active_arms}
+    coords = episode.provenance['coordinates']
+    return (
+        active_arms,
+        {arm: episode.arms[arm].image_shape for arm in active_arms},
+        (coords['scope'], coords['axes']),
+    )
 
 
 def _check_episode_compatibility(
     active_arms: tuple[str, ...],
     shapes: dict[str, tuple[int, int, int]],
+    coord_spec: tuple[str, str],
     dataset_arms: tuple[str, ...],
     camera_shapes: dict[str, tuple[int, int, int]],
+    dataset_coords: tuple[str, str],
 ) -> None:
     if active_arms != dataset_arms:
         raise ValueError(
@@ -143,6 +180,8 @@ def _check_episode_compatibility(
         )
     if shapes != camera_shapes:
         raise ValueError(f'视频分辨率 {shapes} 与数据集已有的分辨率 {camera_shapes} 不一致')
+    if coord_spec != dataset_coords:
+        raise ValueError(f'坐标系约定 {coord_spec} 与数据集已有的 {dataset_coords} 不一致，不能混导进同一数据集')
 
 
 def _target_shapes(
@@ -173,18 +212,41 @@ def _record_episode(
 
 
 def _preflight_v21_sources(
-    sources: list[tuple[Path, object]], fps: int, pose_target: str, ffmpeg_error: type[Exception]
+    sources: list[tuple[Path, object]],
+    fps: int,
+    pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
+    ffmpeg_error: type[Exception],
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
+    dataset_coords: tuple[str, str] = ('', '')
     for index, (publication, paths) in enumerate(sources):
         try:
-            episode = load_episode(publication, paths, fps, pose_target=pose_target)
-            active_arms, shapes = _episode_shapes(episode)
+            episode = load_episode(
+                publication,
+                paths,
+                fps,
+                pose_target=pose_target,
+                gripper_mode=gripper_mode,
+                gripper_closed_mm=gripper_closed_mm,
+                gripper_open_mm=gripper_open_mm,
+                gripper_action_close_threshold=gripper_action_close_threshold,
+                gripper_action_open_threshold=gripper_action_open_threshold,
+                gripper_action_lead_s=gripper_action_lead_s,
+            )
+            active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
-                dataset_arms, camera_shapes = active_arms, shapes
+                dataset_arms, camera_shapes, dataset_coords = active_arms, shapes, coord_spec
             else:
-                _check_episode_compatibility(active_arms, shapes, dataset_arms, camera_shapes)
+                _check_episode_compatibility(
+                    active_arms, shapes, coord_spec, dataset_arms, camera_shapes, dataset_coords
+                )
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, ffmpeg_error) as error:
             raise ValueError(f'{publication} 导出失败：{error or type(error).__name__}') from error
     return dataset_arms, camera_shapes
@@ -197,6 +259,12 @@ def _prepare_v21_episodes(
     *,
     fps: int,
     pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
     image_size: int | None,
     workers: int | None,
     output: Path,
@@ -215,6 +283,8 @@ def _prepare_v21_episodes(
             item = prepare_v21_episode(
                 index, publication, paths, fps, pose_target,
                 video_targets_list[index], camera_keys, encoder_threads, image_size,
+                gripper_mode, gripper_closed_mm, gripper_open_mm,
+                gripper_action_close_threshold, gripper_action_open_threshold, gripper_action_lead_s,
             )
             prepared[index] = item
             print(
@@ -229,6 +299,8 @@ def _prepare_v21_episodes(
                 executor.submit(
                     prepare_v21_episode, index, publication, paths, fps, pose_target,
                     video_targets_list[index], camera_keys, encoder_threads, image_size,
+                    gripper_mode, gripper_closed_mm, gripper_open_mm,
+                    gripper_action_close_threshold, gripper_action_open_threshold, gripper_action_lead_s,
                 ): (index, publication, time.monotonic())
                 for index, (publication, paths) in enumerate(sources)
             }
@@ -260,6 +332,12 @@ def _export_v21_episodes(
     repo_id: str,
     fps: int,
     pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
     image_size: int | None,
     workers: int | None,
     dataset_arms: tuple[str, ...],
@@ -280,7 +358,12 @@ def _export_v21_episodes(
     ]
     prepared = _prepare_v21_episodes(
         sources, video_targets_list, camera_keys,
-        fps=fps, pose_target=pose_target, image_size=image_size, workers=workers, output=output,
+        fps=fps, pose_target=pose_target,
+        gripper_mode=gripper_mode, gripper_closed_mm=gripper_closed_mm, gripper_open_mm=gripper_open_mm,
+        gripper_action_close_threshold=gripper_action_close_threshold,
+        gripper_action_open_threshold=gripper_action_open_threshold,
+        gripper_action_lead_s=gripper_action_lead_s,
+        image_size=image_size, workers=workers, output=output,
     )
     episode_records: list[dict] = []
     endpoints: list[tuple[int, str, np.ndarray, np.ndarray]] = []
@@ -303,11 +386,18 @@ def _export_v30_episodes(
     repo_id: str,
     fps: int,
     pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
     image_size: int | None,
     ffmpeg_error: type[Exception],
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
+    dataset_coords: tuple[str, str] = ('', '')
     output_shapes: dict[str, tuple[int, int, int]] = {}
     dataset = None
     episode_records: list[dict] = []
@@ -317,10 +407,21 @@ def _export_v30_episodes(
     for index, (publication, paths) in enumerate(sources):
         started = time.monotonic()
         try:
-            episode = load_episode(publication, paths, fps, pose_target=pose_target)
-            active_arms, shapes = _episode_shapes(episode)
+            episode = load_episode(
+                publication,
+                paths,
+                fps,
+                pose_target=pose_target,
+                gripper_mode=gripper_mode,
+                gripper_closed_mm=gripper_closed_mm,
+                gripper_open_mm=gripper_open_mm,
+                gripper_action_close_threshold=gripper_action_close_threshold,
+                gripper_action_open_threshold=gripper_action_open_threshold,
+                gripper_action_lead_s=gripper_action_lead_s,
+            )
+            active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
-                dataset_arms, camera_shapes = active_arms, shapes
+                dataset_arms, camera_shapes, dataset_coords = active_arms, shapes, coord_spec
                 output_shapes = _target_shapes(shapes, image_size)
                 dataset = dataset_class.create(
                     repo_id=repo_id,
@@ -331,7 +432,9 @@ def _export_v30_episodes(
                 )
                 writer.callback(dataset.finalize)
             else:
-                _check_episode_compatibility(active_arms, shapes, dataset_arms, camera_shapes)
+                _check_episode_compatibility(
+                    active_arms, shapes, coord_spec, dataset_arms, camera_shapes, dataset_coords
+                )
 
             for state, action, frames in zip(
                 episode.state, episode.action, episode.images(image_size=image_size), strict=True
@@ -403,6 +506,52 @@ def _verify_exported_dataset(
                 raise ValueError(f'LeRobot 第 {index} 帧的 {arm} 视频图像尺寸无效')
 
 
+def _batch_label(source: str) -> str:
+    path = Path(source)
+    if path.name == 'results' and path.parent.parent.name:
+        return path.parent.parent.name
+    return path.parent.name or source
+
+
+def _warn_saturated_grippers(episode_records: list[dict]) -> None:
+    grouped: dict[tuple[str, str], dict] = {}
+    for record in episode_records:
+        batch = _batch_label(str(record.get('source', '')))
+        for arm, info in (record.get('gripper') or {}).items():
+            diag = info.get('diagnostics') if isinstance(info, dict) else None
+            if not isinstance(diag, dict):
+                continue
+            bucket = grouped.setdefault(
+                (batch, arm),
+                dict(
+                    total=0,
+                    saturated=0,
+                    closed_mm=info.get('closed_mm'),
+                    open_mm=info.get('open_mm'),
+                    p1_values=[],
+                    p99_values=[],
+                ),
+            )
+            bucket['total'] += 1
+            if diag.get('saturated'):
+                bucket['saturated'] += 1
+            bucket['p1_values'].append(float(diag['raw_p1_mm']))
+            bucket['p99_values'].append(float(diag['raw_p99_mm']))
+    arm_labels = {'left': '左手', 'right': '右手'}
+    for (batch, arm), stats in grouped.items():
+        if stats['saturated'] <= 0:
+            continue
+        p1 = min(stats['p1_values'])
+        p99 = max(stats['p99_values'])
+        print(
+            f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["saturated"]}/{stats["total"]} 条 episode '
+            f'超过 95% 帧被截断为单一端值（当前 [{stats["closed_mm"]:g}, {stats["open_mm"]:g}] mm，'
+            f'实测有效 tag_distance p1~p99 约 {p1:.1f}~{p99:.1f} mm）；'
+            '如非刻意保持单态，请检查 hardware/grippers/gripper.yaml 或传 --gripper-closed-mm / --gripper-open-mm',
+            file=sys.stderr,
+        )
+
+
 def export_dataset(
     inputs: list[Path],
     output: Path,
@@ -411,12 +560,23 @@ def export_dataset(
     fps: int = 30,
     lerobot_version: str = DEFAULT_LEROBOT_VERSION,
     pose_target: str = DEFAULT_POSE_TARGET,
+    gripper_mode: str = DEFAULT_GRIPPER_MODE,
+    gripper_closed_mm: float | None = None,
+    gripper_open_mm: float | None = None,
+    gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
+    gripper_action_open_threshold: float = DEFAULT_GRIPPER_ACTION_OPEN_THRESHOLD,
+    gripper_action_lead_s: float = DEFAULT_GRIPPER_ACTION_LEAD_S,
     image_size: int | None = None,
     workers: int | None = None,
 ) -> ExportResult:
     output, sources, skipped = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
-        pose_target=pose_target, image_size=image_size, workers=workers,
+        pose_target=pose_target, gripper_mode=gripper_mode,
+        gripper_closed_mm=gripper_closed_mm, gripper_open_mm=gripper_open_mm,
+        gripper_action_close_threshold=gripper_action_close_threshold,
+        gripper_action_open_threshold=gripper_action_open_threshold,
+        gripper_action_lead_s=gripper_action_lead_s,
+        image_size=image_size, workers=workers,
     )
     os.environ.setdefault('SVT_LOG', '1')
     from av.error import FFmpegError
@@ -425,7 +585,11 @@ def export_dataset(
     uses_v3 = lerobot_version == 'v3.0'
     if not uses_v3:
         # Fail fast across all episodes before allocating worker processes or encoding videos.
-        dataset_arms, camera_shapes = _preflight_v21_sources(sources, fps, pose_target, FFmpegError)
+        dataset_arms, camera_shapes = _preflight_v21_sources(
+            sources, fps, pose_target, gripper_mode, gripper_closed_mm, gripper_open_mm,
+            gripper_action_close_threshold, gripper_action_open_threshold, gripper_action_lead_s,
+            FFmpegError,
+        )
         output_shapes = _target_shapes(camera_shapes, image_size)
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -434,13 +598,23 @@ def export_dataset(
         if not uses_v3:
             episode_records, endpoints, frame_count = _export_v21_episodes(
                 dataset_class, sources, staged, output,
-                repo_id=repo_id, fps=fps, pose_target=pose_target, image_size=image_size, workers=workers,
+                repo_id=repo_id, fps=fps, pose_target=pose_target,
+                gripper_mode=gripper_mode, gripper_closed_mm=gripper_closed_mm, gripper_open_mm=gripper_open_mm,
+                gripper_action_close_threshold=gripper_action_close_threshold,
+                gripper_action_open_threshold=gripper_action_open_threshold,
+                gripper_action_lead_s=gripper_action_lead_s,
+                image_size=image_size, workers=workers,
                 dataset_arms=dataset_arms, output_shapes=output_shapes, ffmpeg_error=FFmpegError,
             )
         else:
             dataset_arms, output_shapes, episode_records, endpoints, frame_count = _export_v30_episodes(
                 dataset_class, sources, staged, writer,
-                repo_id=repo_id, fps=fps, pose_target=pose_target, image_size=image_size, ffmpeg_error=FFmpegError,
+                repo_id=repo_id, fps=fps, pose_target=pose_target,
+                gripper_mode=gripper_mode, gripper_closed_mm=gripper_closed_mm, gripper_open_mm=gripper_open_mm,
+                gripper_action_close_threshold=gripper_action_close_threshold,
+                gripper_action_open_threshold=gripper_action_open_threshold,
+                gripper_action_lead_s=gripper_action_lead_s,
+                image_size=image_size, ffmpeg_error=FFmpegError,
             )
 
         writer.close()
@@ -453,12 +627,25 @@ def export_dataset(
             pose_target=pose_target,
             rotation='rot6d',
             rot6d_convention='first_two_columns_fortran',
+            gripper_mode=gripper_mode,
             gripper_semantics='close_ratio_0_open_1_closed',
+            gripper_state_representation='continuous_0_1' if gripper_mode == 'continuous' else 'binary_0_1',
+            gripper_action_representation='binary_0_1',
             action_shift_frames=1,
             action_last_frame='clamp',
             episodes=episode_records,
             skipped=list(map(str, skipped)),
         )
+        if gripper_mode == 'continuous':
+            export_meta['gripper_filter'] = 'median_3'
+            export_meta['gripper_action_inference'] = dict(
+                method='hysteresis_onset_lead',
+                close_threshold=float(gripper_action_close_threshold),
+                open_threshold=float(gripper_action_open_threshold),
+                lead_s=float(gripper_action_lead_s),
+                lead_frames=int(round(gripper_action_lead_s * fps)),
+            )
+            _warn_saturated_grippers(episode_records)
         if not uses_v3:
             export_meta['video_codec'] = 'h264'
         if image_size is not None:

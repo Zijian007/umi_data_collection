@@ -14,7 +14,11 @@ from types import MappingProxyType
 
 from ruamel.yaml.error import YAMLError
 
-from umi.config.parameter_models import ReconstructionParameters, reconstruction_leaf_paths
+from umi.config.parameter_models import (
+    POSTER_VIO_FLOW_BACKENDS,
+    ReconstructionParameters,
+    reconstruction_leaf_paths,
+)
 from umi.core.frame import validate_roi, validate_video_parameters
 from umi.infra.files import read_yaml
 from umi.infra.paths import CONFIG_ROOT
@@ -329,6 +333,10 @@ def validate_reconstruction(parameters: ReconstructionParameters) -> Reconstruct
         raise ValueError('poster_vio.minimum_training_observation_times 至少为 3')
     if vio.maximum_gravity_difference_deg > 180:
         raise ValueError('poster_vio.maximum_gravity_difference_deg 不能超过 180')
+    if vio.frontend.flow_backend not in POSTER_VIO_FLOW_BACKENDS:
+        raise ValueError(f'poster_vio.frontend.flow_backend 必须为 {" / ".join(POSTER_VIO_FLOW_BACKENDS)} 之一')
+    if not 0 < vio.frontend.cuda_flow_scale <= 1.0:
+        raise ValueError('poster_vio.frontend.cuda_flow_scale 必须在 (0, 1] 内')
     if not 2 <= vio.frontend.minimum_track_length <= vio.frontend.maximum_track_length:
         raise ValueError('poster_vio.frontend 轨迹长度必须满足 2 <= minimum <= maximum')
     if not 2 <= vio.frontend.front_minimum_track_length <= vio.frontend.maximum_track_length:

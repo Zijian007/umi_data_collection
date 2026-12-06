@@ -201,7 +201,7 @@ kit 的 `intrinsics.front/rear` 是唯一来源选择，由 `collection.kit.vali
 
 ## 场景配置的唯一来源
 
-`collection.yaml` 集中声明 `arms`、`sync`、`poster`、`map`、`backend` 和任务覆盖。任务 `tasks.<take>` 可覆盖指令、使用手、同步、地图选择和部分后端选项，由 `umi/config/collection_schema.py` 的 `normalize_collection()` 校验。`map.layout` 的用户取值为 `auto`、`shared` 或 `per_arm`，解析为 `shared_front` 或 `dual`。后端阈值按算法默认值、批次、任务、专家配置的顺序覆盖。设备配置来自 kit.yaml，建图录像来自批次 mapping/。
+`collection.yaml`（v2）将采集事实置于 `capture:`，并在 `processing:` 中声明 `sync`、`poster`、`map`、`edge_trim`、`backend` 和任务覆盖（`processing` 全部继承默认值时可整体省略）。任务 `processing.tasks.<take>` 可覆盖指令、使用手、同步、地图选择、首尾裁剪和部分后端选项，由 `umi/config/collection_schema.py` 的 `normalize_collection()` 校验。`map.layout` 的用户取值为 `auto`、`shared` 或 `per_arm`，解析为 `shared_front` 或 `dual`。设备配置来自 kit.yaml，建图录像来自批次 mapping/。
 
 `kit.yaml` 由采集者维护，`collection.yaml` 可手工填写或由 Organizer 生成。原片按 take 分组或放入 `pending/`。`run` 登记原片并处理；`--dry-run` 使用同一规划逻辑预览，实际运行写入 schema 5 的 `manifest.yaml` 和 `episode.yaml`。
 
@@ -221,4 +221,4 @@ kit 的 `intrinsics.front/rear` 是唯一来源选择，由 `collection.kit.vali
 
 ### 海报后端首尾裁剪
 
-`backend.edge_trim` 默认关闭。开启时，`umi/scene/episode/inputs/trim.py` 在首个适用的后端前计算同步后的保留区间，供两个海报后端和启用海报约束的 `scene_map` 共用。边界由可靠多标签 PnP 和局部陀螺仪连续性确定，内部缺口保留。裁剪视图保留原片时钟与完整 IMU，按帧区间缓存镜头编码与地图定位。各候选复用任务内的环境标签观测，夹爪中心距补检和验收使用保留区间。裁剪与 VIO 初始化复用输入相同的 PnP 候选。`PreparedRecording.source_frame_start` 将前镜头特征和结果帧表映射回 INSV。每手结果的 `video_time_offset_s` 记录发布视频起点在任务时钟中的位置。裁剪规则纳入任务配置指纹。
+`processing.edge_trim` 默认关闭。开启时，`umi/scene/episode/inputs/trim.py` 在首个适用的后端前计算同步后的保留区间，供两个海报后端和启用海报约束的 `scene_map` 共用。边界由可靠多标签 PnP 和局部陀螺仪连续性确定，内部缺口保留。裁剪视图保留原片时钟与完整 IMU，按帧区间缓存镜头编码与地图定位。各候选复用任务内的环境标签观测，夹爪中心距补检和验收使用保留区间。裁剪与 VIO 初始化复用输入相同的 PnP 候选。`PreparedRecording.source_frame_start` 将前镜头特征和结果帧表映射回 INSV。每手结果的 `video_time_offset_s` 记录发布视频起点在任务时钟中的位置。裁剪规则纳入任务配置指纹。

@@ -10,15 +10,18 @@ from pathlib import Path
 
 from umi.config import collection_schema, reconstruction
 from umi.config.collection_schema import (
+    BackendPolicy,
+    CollectionSpec,
     MODES,
     POSTER_BACKENDS,
+    TaskPolicy,
     apply_backend_options,
     apply_task_backend,
     normalize_collection,
 )
 from umi.config.parameter_models import ReconstructionParameters
 from umi.config.reconstruction import apply_overlay, load_reconstruction, validate_fusion_method
-from umi.core.arms import ARMS, resolve_arms
+from umi.core.arms import ARMS, read_arms, resolve_arms
 from umi.devices import registry
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
@@ -134,7 +137,8 @@ def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[
     return parameters, tag_layout, values['enabled']
 
 
-def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collection: dict | None = None) -> Scene:
+def read_scene(path: Path, *, overrides: SceneOverrides | None = None,
+               collection: CollectionSpec | None = None) -> Scene:
     path = path.expanduser().resolve()
     if path.is_dir():
         path /= 'collection.yaml'
@@ -146,8 +150,16 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
     base = path.parent.parent
     if collection is None:
         collection = normalize_collection(read_yaml(path))
+    raw_scene = {
+        'layout': collection.map.layout,
+        'map_reference_arm': collection.map.reference_arm,
+        'description': collection.description,
+    }
+    tags = collection.poster.to_scene_tags(collection.map.poster_scale)
+    if tags is not None:
+        raw_scene['tags'] = tags
     # scene_definition 拒绝 scene 内的 trajectory / parameters，算法参数只来自默认值和 overrides。
-    scene_document = scene_definition(collection['scene'], base.name, default_mode='auto')
+    scene_document = scene_definition(raw_scene, base.name, default_mode='auto')
     if scene_document['mode'] not in ('shared_front', 'dual', 'auto'):
         raise ValueError('场景 mode 必须为 shared_front、dual 或 auto')
     if scene_document['reference_arm'] not in ARMS:
@@ -172,8 +184,9 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
                   recordings={}, rear_calibrations={}, parameters=parameters,
                   tag_layout=tag_layout, overrides=overrides, parameter_sources=parameter_sources,
                   poster_detection_enabled=poster_detection_enabled,
+                  edge_trim=collection.edge_trim,
                   position_support_gap_sources=gap_sources)
-    scene = apply_backend_options(scene, collection['reconstruction'], source=f'{path}:backend')
+    scene = apply_backend_options(scene, collection.backend)
     if overrides is not None and overrides.backend is not None:
         if overrides.backend in POSTER_BACKENDS and scene.tag_layout is None:
             from umi.perception.poster.layout import load as load_poster_layout
@@ -181,7 +194,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None, collectio
             default_layout = ENVIRONMENT_POSTER_LAYOUT.expanduser().resolve()
             load_poster_layout(default_layout)
             scene = replace(scene, tag_layout=default_layout, poster_detection_enabled=True)
-        scene = apply_backend_options(scene, {'backend': overrides.backend}, source='--backend')
+        scene = apply_backend_options(scene, BackendPolicy(mode=overrides.backend))
     return scene
 
 
@@ -359,7 +372,7 @@ class ResolvedTaskConfiguration:
 def resolve_task_configuration(root: Path, scene: Scene, batch_arms: tuple[str, ...],
                                batch_map_version: str | None = None, *,
                                map_epoch_override: str | None = None,
-                               collection: dict | None = None,
+                               collection: CollectionSpec | None = None,
                                epoch_plan: epoch_selection.EpochPlan | None = None) -> ResolvedTaskConfiguration:
     """Read declarations and the epoch plan, never recordings or map assets."""
     if (root / 'task.yaml').is_file():
@@ -367,20 +380,26 @@ def resolve_task_configuration(root: Path, scene: Scene, batch_arms: tuple[str, 
     validate_episode_name(root.name)
     if collection is None:
         collection = normalize_collection(read_yaml(scene.path))
-    declaration = collection['tasks'].get(root.name, {})
-    scene = apply_backend_options(scene, declaration.get('reconstruction'),
-                                  source=f'{scene.path}:tasks.{root.name}.backend')
+    declaration = collection.tasks.get(root.name, TaskPolicy())
+    scene = apply_backend_options(scene, declaration.backend, edge_trim=declaration.edge_trim)
     if scene.overrides is not None and scene.overrides.backend is not None:
-        scene = apply_backend_options(scene, {'backend': scene.overrides.backend}, source='--backend')
+        scene = apply_backend_options(scene, BackendPolicy(mode=scene.overrides.backend))
     mode = scene.reconstruction_mode
-    scene = apply_task_backend(scene, collection.get('disabled_poster_switches', ()))
-    arms = resolve_arms(declaration, batch_arms)
-    if len(arms) < 2 and 'base_tag' not in (declaration.get('reconstruction') or {}):
+    scene = apply_task_backend(scene, collection.disabled_poster_switches)
+    arms = read_arms(declaration.arms, batch_arms) if declaration.arms is not None else read_arms(batch_arms, batch_arms)
+    if len(arms) < 2 and (declaration.backend is None or declaration.backend.poster_vio_base_tag is None):
         scene = replace(scene, poster_vio_base_tag_enabled=False)
-    synchronization = read_synchronization(declaration.get('synchronization'), arms,
-        audio_sync_enabled=collection.get('audio_sync_enabled'),
-        audio_sync_algorithm=collection['audio_sync_algorithm'])
-    map_request = {key: declaration[key] for key in ('map_version', 'map_epoch') if key in declaration}
+    synchronization = read_synchronization(
+        declaration.synchronization,
+        arms,
+        audio_sync_enabled=collection.sync.audio_enabled,
+        audio_sync_algorithm=collection.sync.algorithm,
+    )
+    map_request: dict[str, str] = {}
+    if declaration.map_version is not None:
+        map_request['map_version'] = declaration.map_version
+    if declaration.map_epoch is not None:
+        map_request['map_epoch'] = declaration.map_epoch
     if map_epoch_override is not None:
         if not isinstance(map_epoch_override, str) or not map_epoch_override.strip():
             raise ValueError('命令行 map_epoch 必须为非空字符串')
@@ -397,18 +416,18 @@ def resolve_task_configuration(root: Path, scene: Scene, batch_arms: tuple[str, 
                 epoch_plan = epoch_selection.read_plan(plan_path)
             selection = epoch_selection.resolve_task_map(epoch_plan, root.name,
                 task_map_version=map_request.get('map_version'), task_map_epoch=map_request.get('map_epoch'),
-                batch_map_version=collection.get('map_version') or batch_map_version)
+                batch_map_version=collection.map.version or batch_map_version)
             if selection and selection['status'] == 'pending':
                 selection = dict(selection, reason=f'任务 {root.name} 选择的地图 epoch 尚未构建：{selection["epoch"]}')
         except epoch_selection.MapEpochError as error:
             selection = dict(status='unavailable', map_version=None, reason=str(error))
         if selection and selection['map_version'] is not None:
             registry.validate_id(selection['map_version'])
-    return ResolvedTaskConfiguration(scene, arms, declaration.get('instruction', collection['instruction']),
-                                     synchronization, selection, map_request)
+    instruction = declaration.instruction if declaration.instruction is not None else collection.instruction
+    return ResolvedTaskConfiguration(scene, arms, instruction, synchronization, selection, map_request)
 
 
-def read_collection(batch: Path) -> tuple[Path, dict, dict]:
+def read_collection(batch: Path) -> tuple[Path, dict, CollectionSpec]:
     """Read the raw declaration and its validated values together."""
     collection = batch / 'collection.yaml'
     retired = batch / 'batch.yaml'
@@ -420,11 +439,18 @@ def read_collection(batch: Path) -> tuple[Path, dict, dict]:
     raise ValueError(f'批次缺少 collection.yaml：{batch}')
 
 
-def batch_declaration(collection: dict) -> dict:
-    return {key: value for key, value in collection.items() if key in BATCH_FIELDS}
+def batch_declaration(collection: CollectionSpec) -> dict:
+    declaration = {
+        'kit': collection.kit,
+        'arms': list(collection.arms),
+        'map_policy': collection.map.policy,
+    }
+    if collection.map.version is not None:
+        declaration['map_version'] = collection.map.version
+    return declaration
 
 
-def configuration_identity(batch_root: Path, *, collection: dict | None = None) -> str | None:
+def configuration_identity(batch_root: Path, *, collection: CollectionSpec | None = None) -> str | None:
     from umi.scene.collection import kit as kit_inputs
 
     legacy = batch_root / 'batch.yaml'
@@ -435,9 +461,9 @@ def configuration_identity(batch_root: Path, *, collection: dict | None = None) 
         if not path.is_file():
             return None
         collection = normalize_collection(read_yaml(path))
-    kit_paths = kit_inputs.kit_declaration_paths(collection['kit'])
+    kit_paths = kit_inputs.kit_declaration_paths(collection.kit)
     kit = read_yaml(kit_paths[0])
-    payload = dict(batch=collection, kit=kit)
+    payload = dict(batch=collection.to_fingerprint_dict(), kit=kit)
     if len(kit_paths) > 1:
         payload['gripper'] = read_yaml(kit_paths[1])
     return artifact_identity.canonical_hash(payload)

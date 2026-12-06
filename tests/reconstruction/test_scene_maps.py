@@ -1156,11 +1156,15 @@ class PosterScaleIdentityTests(unittest.TestCase):
             path = Path(temporary)/'batch/collection.yaml'
             board_path = Path(temporary)/'board.json'
             board_path.write_bytes(poster_layout.DEFAULT_LAYOUT.read_bytes())
-            write_yaml(path, dict(kit='rig', arms=['left', 'right'],
-                                 description='',
-                                 map=dict(layout='shared', reference_arm='left'),
-                                 poster=dict(layout=str(board_path), detection=True),
-                                 backend=dict(mode='scene_map')))
+            write_yaml(path, dict(
+                schema_version=2,
+                processing=dict(
+                    map=dict(layout='shared', reference_arm='left'),
+                    poster=dict(layout=str(board_path), detection=True),
+                    backend=dict(mode='scene_map'),
+                ),
+                capture=dict(kit='rig', arms=['left', 'right'], description=''),
+            ))
             scene = scene_inputs.read_scene(path)
             before = map_repository.definition(scene)
             scene = replace(scene, parameters=scene.parameters.with_overrides({
@@ -1204,10 +1208,15 @@ class PosterScaleIdentityTests(unittest.TestCase):
                 load_reconstruction().with_overrides({'scene_map.poster.tag_mapping_scale_enabled': True}))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
-            write_yaml(path, dict(kit='rig', arms=['left'],
-                                 description='', poster=None,
-                                 map=dict(layout='shared', reference_arm='left', poster_scale='correct'),
-                                 backend=dict(mode='scene_map')))
+            write_yaml(path, dict(
+                schema_version=2,
+                processing=dict(
+                    poster=None,
+                    map=dict(layout='shared', reference_arm='left', poster_scale='correct'),
+                    backend=dict(mode='scene_map'),
+                ),
+                capture=dict(kit='rig', arms=['left'], description=''),
+            ))
             with self.assertRaisesRegex(ValueError, 'map.poster_scale 需要 poster.layout'):
                 scene_inputs.read_scene(path)
 
@@ -1220,8 +1229,8 @@ class PosterMappingWorkflowTests(unittest.TestCase):
     def configure(self, helper, *, correction):
         declaration_path = helper.batch_root / 'collection.yaml'
         declaration = read_yaml(declaration_path)
-        declaration['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
-        declaration.setdefault('map', {})['poster_scale'] = 'correct' if correction else 'diagnose'
+        declaration['processing']['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
+        declaration['processing'].setdefault('map', {})['poster_scale'] = 'correct' if correction else 'diagnose'
         write_yaml(declaration_path, declaration)
         expert = helper.root / 'expert.yaml'
         write_yaml(expert, dict(scene_map=dict(mapping_poster_scale=dict(minimum_observation_times=6))))

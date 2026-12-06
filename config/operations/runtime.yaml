@@ -10,3 +10,4 @@ arm_min_cpus: 4  # 双手并行处理时每只手所需的最低 CPU 数量。
 slam_timeout_base_s: 300  # 每次 SLAM 运行的基础超时时间，单位 s。
 slam_timeout_per_30_frames_s: 16  # 每 30 帧额外增加的 SLAM 超时时间，单位 s。
 map_export_timeout_s: 180  # 地图导出和转换的超时时间，单位 s。
+video_hwaccel: auto  # 视频硬件编解码策略：auto（可用时自动启用 NVIDIA 硬编解码）/ cuda（强制硬编解码）/ cpu（纯软编解码）。

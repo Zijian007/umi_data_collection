@@ -13,8 +13,12 @@ keyframes:
   minimum_translation_m: 0.03  # 初值平移超过此值时保留关键帧，单位 m。
   minimum_rotation_deg: 3.0  # 初值旋转超过此值时保留关键帧，单位 deg。
 frontend:
-  maximum_features: 200  # 每镜头同时活动的特征点上限。
-  maximum_tracks: 500  # 每镜头保留给联合图的轨迹总预算，按录像时间分配。
+  flow_backend: auto  # 自然特征光流后端：auto（默认先跑轻量 lk_cpu；遇盲区且具备 PyTorch CUDA 时按需升级 dis_cuda，无显卡不升级）/ lk_cpu / dis_cuda。
+  maximum_features: 200  # lk_cpu 模式下每镜头同时活动的特征点上限；正整数。
+  cuda_maximum_features: 1200  # dis_cuda 模式下每镜头同时活动的候选特征点上限（宽跟踪池）；正整数。
+  cuda_flow_scale: 0.5  # dis_cuda 稠密光流计算缩放比例，(0, 1]；0.5 对应 960×960 输入（配合全幅亚像素精修）。
+  cuda_fb_threshold_px: 0.6  # dis_cuda 正反向光流一致性误差上限，单位 px（全半幅 1920 坐标）；正数。
+  maximum_tracks: 600  # 每镜头保留给联合图的轨迹总预算（严入图上限），按录像时间分配。
   minimum_track_length: 3  # 三角化所需的最少观测数；至少 2。
   maximum_track_length: 40  # 单条轨迹的观测数上限，达到后重新检测。
   maximum_observations_per_track: 8  # 联合图每条轨迹最多保留的观测数；保留首尾和均匀中间观测。

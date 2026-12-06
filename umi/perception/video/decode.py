@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
 from umi.config import operational_settings as settings
+from umi.perception.video import hwaccel
 
 ResultT = TypeVar('ResultT')
 
@@ -43,8 +44,9 @@ class _DecodedFrame:
         if key not in self._arrays:
             if (self._reformatter is not None and not args and kwargs == {'format': 'gray'}
                     and hasattr(self._frame, 'format') and hasattr(self._frame, 'planes')):
+                src_frame = hwaccel.wrap_nv12_full_range_luma(self._frame)
                 converted = self._reformatter.reformat(
-                    self._frame, format='gray', threads=self._reformat_threads)
+                    src_frame, format='gray', threads=self._reformat_threads)
                 self._arrays[key] = converted.to_ndarray()
             else:
                 self._arrays[key] = self._frame.to_ndarray(*args, **kwargs)
@@ -106,8 +108,7 @@ class VideoDecode:
                 for consumer, _, _ in self._consumers:
                     consumer.validate(container.streams.video)
                 stream = container.streams.video[0]
-                configure_decoder(stream)
-                frames = enumerate(container.decode(stream))
+                frames = enumerate(hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder))
                 foreground = [consumer for consumer, _, background in self._consumers if not background]
                 background = [consumer for consumer, _, background in self._consumers if background]
                 threads = _reformat_threads()

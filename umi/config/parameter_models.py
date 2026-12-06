@@ -498,9 +498,16 @@ class PosterVioRevisitOptions:
     maximum_reprojection_px: float
 
 
+POSTER_VIO_FLOW_BACKENDS = ('auto', 'lk_cpu', 'dis_cuda')
+
+
 @dataclass(frozen=True)
 class PosterVioFrontendOptions:
+    flow_backend: str
     maximum_features: int
+    cuda_maximum_features: int
+    cuda_flow_scale: float
+    cuda_fb_threshold_px: float
     maximum_tracks: int
     minimum_track_length: int
     maximum_track_length: int

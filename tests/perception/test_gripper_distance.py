@@ -416,6 +416,14 @@ class DistanceConfigurationTests(unittest.TestCase):
             parsed = read_tag_sizes(path)
             self.assertEqual(parsed['tag_sizes_mm'], {'0': 6., '1': 8.})
             self.assertEqual(parsed['close_threshold_mm'], 20.)
+            self.assertNotIn('closed_mm', parsed)
+            self.assertNotIn('open_mm', parsed)
+
+            write_json(path, dict(tag_sizes_mm={'0': 6, '1': 8}, close_threshold_mm=20, closed_mm=16, open_mm=43.5))
+            parsed_with_range = read_tag_sizes(path)
+            self.assertEqual(parsed_with_range['closed_mm'], 16.)
+            self.assertEqual(parsed_with_range['open_mm'], 43.5)
+
             for invalid in (
                 {},
                 dict(tag_sizes_mm={'0': 6, '1': 8}),
@@ -427,6 +435,12 @@ class DistanceConfigurationTests(unittest.TestCase):
                 dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=-5),
                 dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=True),
                 dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=float('nan')),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=20),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=43, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=45, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=0, open_mm=43),
+                dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, closed_mm=True, open_mm=43),
                 dict(tag_sizes_mm={'0': 6, '1': 6}, close_threshold_mm=20, anchors=[]),
             ):
                 path.write_text(json.dumps(invalid))

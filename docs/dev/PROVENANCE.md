@@ -11,8 +11,9 @@
 | Pangolin | 提交 `dd801d244db3a8e27b7fe8020cd751404aa818fd`（v0.6） | ORB-SLAM3 链接依赖，运行时不开窗口 | 无 |
 | Basalt | 标签 `0.1.7`（提交 `6d8637b9d68ea18a1a63c1baa72818779e156932`），BSD 3-Clause | 相机内参 A 与相机–IMU B 标定 | 预编译包、补丁与逐文件哈希见 [setup/calibration/basalt/PROVENANCE.md](../../setup/calibration/basalt/PROVENANCE.md) |
 | GTSAM | PyPI `gtsam==4.3.0` | 融合、固定地图与 poster_vio 的因子图优化 | 无；版本锁定在 [setup/trajectory/env/requirements.txt](../../setup/trajectory/env/requirements.txt) |
+| PyTorch / Triton（可选 GPU 加速） | PyPI `torch==2.12.1`（含 `triton==3.7.1`） | `poster_vio` 盲区按需升级（`flow_backend: auto`）或显式 `dis_cuda` 时的批量稠密 DIS 光流、角点检测与 Hamming 搜索 | `install.sh` 检测到 NVIDIA GPU 时按需安装，无 GPU 默认不升级并保持纯 CPU |
 | KIWI 0.1.0（`TToTMooN/KIWI_software`） | 提交 `22860a30dc1c2e9e5f9a2e55c4955a4fba84646e`，Apache-2.0 | 共享地图米制对齐、镜头放置、固定场景融合与 KIWI 音频同步的参考实现 | 改编范围与许可见 [KIWI 改编说明](#kiwi)与[许可证](LICENSE.kiwi) |
-| specialist（本地参考实现） | 见 NOTICE | poster_vio 初始化、特征几何与重关联、关键帧恢复的参考 | 改编范围与许可见 [umi/reconstruction/backends/poster_vio/NOTICE.md](../../umi/reconstruction/backends/poster_vio/NOTICE.md) |
+| specialist（本地参考实现） | 见 NOTICE | poster_vio 初始化、特征几何与重关联、GPU DIS 光流、关键帧恢复的参考 | 改编范围与许可见 [umi/reconstruction/backends/poster_vio/NOTICE.md](../../umi/reconstruction/backends/poster_vio/NOTICE.md) |
 
 ORB-SLAM3 与 Pangolin 先从组织下的镜像仓库拉取，失败时退回原作者仓库；两种来源都按上表提交号校验，由 [build_orbslam3.sh](../../setup/trajectory/orbslam3/build_orbslam3.sh) 构建。
 

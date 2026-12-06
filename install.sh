@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # install.sh -- 一次性安装 X3 场景轨迹工具（umi-scene.sh）的全部依赖。
 #
-#   bash install.sh                        # 装到 ./.deps（约 5 GB，首次 15-40 分钟，取决于网速和 CPU）
+#   bash install.sh                        # 装到 ./.deps（约 5 GB，首次 15-40 分钟；检测到 NVIDIA GPU 自动加装 PyTorch CUDA）
+#   bash install.sh --no-cuda              # 跳过可选的 PyTorch CUDA 安装，保持纯 CPU 依赖
+#   bash install.sh --cuda                 # 强制安装 PyTorch CUDA 依赖
 #   UMI_DEPS=/some/dir bash install.sh     # 装到别处
 #   JOBS=8 bash install.sh                 # 限制编译并行数（默认 = CPU 核数）
 #
@@ -10,6 +12,18 @@
 # 需要：Linux x86_64（aarch64 能装但未实测）、bash、curl、tar、能访问 github.com / conda.anaconda.org / pypi.org。
 # 中途失败可以直接重跑，已完成的步骤会跳过；ORB-SLAM3 每次都会增量构建，以应用仓库更新的补丁。每一步的完整日志在 <deps>/logs/。
 set -euo pipefail
+CUDA_MODE=${UMI_CUDA:-auto}
+for arg in "$@"; do
+  case "$arg" in
+    --cuda) CUDA_MODE=1 ;;
+    --no-cuda) CUDA_MODE=0 ;;
+    -h|--help)
+      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) echo "未知选项：$arg（支持 --cuda / --no-cuda / --help）" >&2; exit 2 ;;
+  esac
+done
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 T=$ROOT/setup/trajectory
 DEPS=${UMI_DEPS:-$ROOT/.deps}
@@ -79,6 +93,22 @@ elif ! "$ENV/bin/python" -c "import ruamel.yaml" 2>/dev/null; then
   run_logged "$DEPS/logs/3_pip.log" "$ENV/bin/python" -m pip install --no-cache-dir "$YAML_REQUIREMENT"
 fi
 "$ENV/bin/python" -c "import gtsam, numpy, scipy, av, matplotlib, ruamel.yaml; print('gtsam ok, numpy', numpy.__version__, 'yaml', ruamel.yaml.__version__)"
+
+WANT_CUDA=0
+if [ "$CUDA_MODE" = "1" ]; then
+  WANT_CUDA=1
+elif [ "$CUDA_MODE" = "auto" ] && [ "$PLAT" = "linux-64" ] && command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  WANT_CUDA=1
+fi
+if [ "$WANT_CUDA" = "1" ]; then
+  if ! "$ENV/bin/python" -c "import torch; assert torch.cuda.is_available() or '$CUDA_MODE' == '1'" 2>/dev/null; then
+    echo "检测到 NVIDIA GPU（或指定 --cuda），安装可选 PyTorch CUDA 支持（torch==2.12.1）..."
+    run_logged "$DEPS/logs/3_torch_cuda.log" "$ENV/bin/python" -m pip install --no-cache-dir "torch==2.12.1"
+  fi
+  "$ENV/bin/python" -c "import torch; print('torch ok:', torch.__version__, 'cuda_available=', torch.cuda.is_available())"
+else
+  echo "跳过可选 PyTorch CUDA 安装（CUDA_MODE=$CUDA_MODE；无 GPU 时自动回退 CPU）"
+fi
 
 run_logged "$DEPS/logs/3_gtsam_factors.log" bash "$T/gtsam/build.sh" "$DEPS"
 

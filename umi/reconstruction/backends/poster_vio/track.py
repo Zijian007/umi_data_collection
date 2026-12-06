@@ -18,6 +18,7 @@ import numpy as np
 
 from umi.config.parameter_models import PosterVioOptions
 from umi.core.frame import CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, crop_xywh
+from umi.perception.video.hwaccel import resolve_flow_backend
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 
 # cv2.setRNGSeed 修改进程全局随机状态；并发跟踪双镜头时仅需保护 RANSAC 调用段。
@@ -315,7 +316,8 @@ FrameReader = Callable[[set[int]], AbstractContextManager[GrayFrames]]
 def track_frames(cameras: tuple[FeatureCameraInput, ...], read_frames: FrameReader, *,
                  parameters: PosterVioOptions, max_features=200, maximum_tracks=2000,
                  minimum_track_length=3, maximum_track_length=40,
-                 maximum_observations_per_track=None, diagnostics=None):
+                 maximum_observations_per_track=None, diagnostics=None,
+                 device_index: int | None = None):
     """Track selected grayscale exposures, releasing the source on success or failure."""
     if (any(type(value) is not int or value < 1 for value in
             (max_features, maximum_tracks, minimum_track_length, maximum_track_length))
@@ -327,18 +329,43 @@ def track_frames(cameras: tuple[FeatureCameraInput, ...], read_frames: FrameRead
         raise ValueError('poster_vio 自然特征观测上限必须为整数且不少于最短轨迹长度')
     if not cameras or len({camera_input.camera for camera_input in cameras}) != len(cameras):
         raise ValueError('poster_vio 自然特征需要不重复的相机输入')
-    trackers = [_FeatureTracker(camera_input, max_features=max_features, maximum_tracks=maximum_tracks,
-                minimum_track_length=minimum_track_length, maximum_track_length=maximum_track_length,
-                maximum_observations_per_track=maximum_observations_per_track, parameters=parameters)
-                for camera_input in cameras]
-    selected_frames = {int(index) for tracker in trackers for index in tracker.frames}
-    if selected_frames:
-        with read_frames(selected_frames) as frames:
-            _dispatch_frames(frames, trackers)
-    result = {tracker.camera_input.camera: tracker.finish() for tracker in trackers}
+    effective_backend = resolve_flow_backend(parameters.frontend.flow_backend)
+    if effective_backend == 'dis_cuda':
+        from umi.reconstruction.backends.poster_vio.gpu_tracker import GpuFeatureTracker
+
+        trackers = [
+            GpuFeatureTracker(
+                camera_input,
+                max_features=max_features,
+                maximum_tracks=maximum_tracks,
+                minimum_track_length=minimum_track_length,
+                maximum_track_length=maximum_track_length,
+                maximum_observations_per_track=maximum_observations_per_track,
+                parameters=parameters,
+                device_index=device_index,
+            )
+            for camera_input in cameras
+        ]
+    else:
+        trackers = [_FeatureTracker(camera_input, max_features=max_features, maximum_tracks=maximum_tracks,
+                    minimum_track_length=minimum_track_length, maximum_track_length=maximum_track_length,
+                    maximum_observations_per_track=maximum_observations_per_track, parameters=parameters)
+                    for camera_input in cameras]
+    try:
+        selected_frames = {int(index) for tracker in trackers for index in tracker.frames}
+        if selected_frames:
+            with read_frames(selected_frames) as frames:
+                _dispatch_frames(frames, trackers)
+        result = {tracker.camera_input.camera: tracker.finish() for tracker in trackers}
+    finally:
+        for tracker in trackers:
+            if hasattr(tracker, 'close'):
+                tracker.close()
     if diagnostics is not None:
         diagnostics.update({tracker.camera_input.camera: dict(
             tracker.stats,
+            flow_backend=effective_backend,
+            max_features=tracker.max_features,
             retained_tracks=len(result[tracker.camera_input.camera]),
             retained_observations=sum(len(track['node_indices']) for track in result[tracker.camera_input.camera]),
             maximum_observations_per_track=tracker.maximum_observations_per_track)

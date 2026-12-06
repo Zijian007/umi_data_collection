@@ -38,6 +38,8 @@ class _RequiredTagMeasurement(TypedDict):
 
 class TagMeasurement(_RequiredTagMeasurement, total=False):
     close_threshold_mm: float
+    closed_mm: float
+    open_mm: float
 
 
 @dataclass(frozen=True)
@@ -240,6 +242,9 @@ def _result(request, detections, inputs, distances, sources, valid, stop_reason,
                        stop_reason=stop_reason, elapsed_s=time.monotonic() - started))
     if 'close_threshold_mm' in request.measurement:
         report['close_threshold_mm'] = float(request.measurement['close_threshold_mm'])
+    if 'closed_mm' in request.measurement and 'open_mm' in request.measurement:
+        report['closed_mm'] = float(request.measurement['closed_mm'])
+        report['open_mm'] = float(request.measurement['open_mm'])
     if verified is not None:
         report['detection']['verified_gap_recovery'] = verified.gaps
         if verified.short is not None:

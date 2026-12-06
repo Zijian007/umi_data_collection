@@ -456,7 +456,15 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['pose_target'], 'g2_flange')
+        self.assertEqual(export_defaults.values['gripper_mode'], 'continuous')
+        self.assertEqual(export_defaults.values['gripper_action_close_threshold'], 0.6)
+        self.assertEqual(export_defaults.values['gripper_action_open_threshold'], 0.4)
+        self.assertEqual(export_defaults.values['gripper_action_lead_s'], 0.1)
         self.assertEqual(export_defaults.values['image_size_px'], 384)
+        self.overlay('export', gripper_action_lead_s=0)
+        zero_lead = settings.load('export', environment={})
+        self.assertEqual(zero_lead.values['gripper_action_lead_s'], 0.0)
+        self.assertIs(type(zero_lead.values['gripper_action_lead_s']), float)
         overridden_export = settings.load('export', environment={'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'})
         self.assertEqual(overridden_export.values['python'], '/opt/lerobot/bin/python')
         self.assertEqual(overridden_export.origins['python'], 'environment:UMI_EXPORT_PYTHON')
@@ -477,7 +485,14 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('viewer', {'preview_width_px': 721}), ('viewer', {'map_max_points': 50001}),
                  ('viewer', {'host': ''}), ('viewer', {'preview_timeout_s': float('inf')}),
                  ('export', {'fps': 0}), ('export', {'lerobot_version': 'v1.0'}),
-                 ('export', {'pose_target': 'other'}), ('export', {'output_root': ''}),
+                 ('export', {'pose_target': 'other'}), ('export', {'gripper_mode': 'other'}),
+                 ('export', {'gripper_action_close_threshold': 1.0}),
+                 ('export', {'gripper_action_open_threshold': 0.0}),
+                 ('export', {'gripper_action_open_threshold': 0.6, 'gripper_action_close_threshold': 0.6}),
+                 ('export', {'gripper_action_open_threshold': 0.7, 'gripper_action_close_threshold': 0.6}),
+                 ('export', {'gripper_action_lead_s': -0.1}),
+                 ('export', {'gripper_action_lead_s': True}),
+                 ('export', {'output_root': ''}),
                  ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '}),
                  ('export', {'image_size_px': 0}), ('export', {'image_size_px': 225}), ('export', {'image_size_px': True})]
         for kind, overlay in cases:

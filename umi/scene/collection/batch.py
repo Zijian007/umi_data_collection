@@ -14,6 +14,7 @@ from umi.devices import registry
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml, write_yaml
 from umi.scene.collection import task as task_manifest
+from umi.config.collection_schema import CollectionSpec, auto_order
 from umi.scene.collection.resolve import (
     SceneOverrides,
     batch_declaration,
@@ -47,14 +48,14 @@ def mapping_records(source: dict) -> dict:
 
 
 def read_batch(path: Path, *, verify_mapping=False, overrides: SceneOverrides | None = None,
-               collection: dict | None = None) -> Session:
+               collection: CollectionSpec | None = None) -> Session:
     path = layout.manifest(path, 'manifest.yaml')
     return batch_from_record(path, read_yaml(path), verify_mapping=verify_mapping, overrides=overrides,
                              collection=collection)
 
 
 def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False,
-                      overrides: SceneOverrides | None = None, collection: dict | None = None) -> Session:
+                      overrides: SceneOverrides | None = None, collection: CollectionSpec | None = None) -> Session:
     """Parse the same resolved batch record in read-only previews and persisted runs."""
     root = layout.owner(path)
     require_keys(manifest_record, {'schema_version', 'scene', 'resolved_mode', 'map_policy', 'map', 'mapping', 'mapping_reference_arm', 'kit', 'expected_arms', 'description', 'intrinsics_source'},
@@ -213,7 +214,7 @@ def _infer_mode(batch: Path, declaration: dict, clips: list[Path] | None = None)
     raise ValueError('scene.layout=auto 无法确定地图布局；请先放置 mapping/ 或生成 map_epochs.yaml')
 
 
-def mapping_requirements(collection: dict, *, has_mapping: bool) -> tuple[bool, bool]:
+def mapping_requirements(collection: CollectionSpec, *, has_mapping: bool) -> tuple[bool, bool]:
     """Return whether this batch should ingest mapping sources.
 
     ``auto`` can use a batch's mapping recordings to build the preferred
@@ -222,20 +223,25 @@ def mapping_requirements(collection: dict, *, has_mapping: bool) -> tuple[bool, 
     their modes describe the tasks that need preparation; otherwise the batch
     default applies.
     """
-    from umi.config.collection_schema import auto_order
-
-    batch = collection['reconstruction']
-    default_order = auto_order()
-    policies = [{**batch, **task.get('reconstruction', {})} for task in collection['tasks'].values()] or [batch]
-    uses_scene_map = any(policy['backend'] == 'scene_map' for policy in policies)
+    batch = collection.backend
+    default_order = batch.auto_order or auto_order()
+    policies = [
+        (
+            task.backend.mode if task.backend and task.backend.mode is not None else batch.mode,
+            task.backend.auto_order if task.backend and task.backend.auto_order is not None else default_order,
+        )
+        for task in collection.tasks.values()
+    ] or [(batch.mode, default_order)]
+    uses_scene_map = any(mode == 'scene_map' for mode, _ in policies)
     uses_auto_with_mapping = has_mapping and any(
-        policy['backend'] == 'auto' and 'scene_map' in policy.get('auto_order', default_order) for policy in policies)
+        mode == 'auto' and 'scene_map' in order for mode, order in policies
+    )
     return uses_scene_map or uses_auto_with_mapping, uses_scene_map
 
 
 def read_inputs(batch: Path, *, require_mapping: bool = True, include_mapping: bool = True,
                 intrinsics_source: str | None = None, overrides: SceneOverrides | None = None,
-                collection_source: tuple[Path, dict, dict] | None = None,
+                collection_source: tuple[Path, dict, CollectionSpec] | None = None,
                 mapping_clips: list[Path] | None = None,
                 epoch_maps: list[dict] | None = None) -> BatchInputs:
     validate_batch_name(batch.name)
@@ -405,7 +411,7 @@ def prepare_epoch_plan(batch: Path, *, dry_run: bool, overrides: SceneOverrides 
     single_pair = (len(mapping_clips) == 2
                    and all(sum(clip.is_relative_to(map_root / arm) for clip in mapping_clips) == 1
                            for arm in ARMS))
-    if len(mapping_clips) < 2 or (single_pair and collection['scene']['layout'] != 'shared'):
+    if len(mapping_clips) < 2 or (single_pair and collection.map.layout != 'shared'):
         return None  # 单地图，包括每手一段录像组成的一对。
     draft = _draft_epoch_plan(batch, write=not dry_run, overrides=overrides,
                              intrinsics_source=intrinsics_source)
@@ -437,7 +443,7 @@ def prepare_batch(batch: Path, *, dry_run: bool = False, intrinsics_source: str 
     # 批量 CLI 运行无故失败。
     record_path = layout.metadata(batch, 'manifest.yaml')
     previous = read_yaml(record_path) if record_path.is_file() else {}
-    has_bound_map = bool(previous.get('map') or collection.get('map_version'))
+    has_bound_map = bool(previous.get('map') or collection.map.version)
     batch_inputs = read_inputs(
         batch,
         require_mapping=not epoch_mode and not has_bound_map and map_required,

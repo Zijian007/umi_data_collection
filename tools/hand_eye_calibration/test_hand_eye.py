@@ -269,13 +269,41 @@ class HandEyeCalibrationTests(unittest.TestCase):
             solved['T_flange_camera'],
             solved['T_camera_flange'],
             serial='TEST_SERIAL',
+            verdict=verdict,
         )
         self.assertEqual(payload['status'], 'MEASURED_HAND_EYE')
+        self.assertEqual(payload['verdict'], 'PASS')
         self.assertEqual(len(payload['T_flange_camera']['R_rows']), 3)
         self.assertEqual(len(payload['T_flange_camera']['t_m']), 3)
         self.assertEqual(len(payload['T_flange_camera']['quat_xyzw']), 4)
-        self.assertEqual(len(payload['T_camera_flange']['matrix_4x4']), 4)
+        self.assertNotIn('euler_xyz_deg', payload['T_flange_camera'])
+        self.assertNotIn('matrix_4x4', payload['T_camera_flange'])
         json.dumps(payload, allow_nan=False)
+
+    def test_resolve_io_paths_and_outlier_suggestions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'session_01'
+            folder.mkdir()
+            insv = folder / 'VID_001.insv'
+            csv_file = folder / 'poses.csv'
+            insv.write_bytes(b'')
+            csv_file.write_text('pose_id\n', encoding='utf-8')
+
+            got_insv, got_csv, got_out = he.resolve_io_paths(folder)
+            self.assertEqual(got_insv, insv.resolve())
+            self.assertEqual(got_csv, csv_file.resolve())
+            self.assertEqual(got_out, folder.resolve() / 'hand_eye_out_VID_001')
+
+            (folder / 'VID_002.insv').write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, '找到 2 个 .insv'):
+                he.resolve_io_paths(folder)
+
+        per_pose = [
+            {'pose_id': i + 1, 'reproj_rmse_px': 0.4}
+            for i in range(8)
+        ]
+        per_pose[5]['reproj_rmse_px'] = 3.2
+        self.assertEqual(he.detect_outlier_pose_ids(per_pose), [6])
 
 
 if __name__ == '__main__':

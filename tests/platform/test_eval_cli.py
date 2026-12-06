@@ -15,6 +15,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from umi import evaluation
 from umi.apps import eval as eval_cli
+from umi.core.geometry import poster_plane_frame_transform
 from umi.infra import provenance
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.store.task_results import SCENE_RESULT_VERSION
@@ -164,7 +165,7 @@ class OpticalCenterScoringTests(unittest.TestCase):
                     backend='poster_vio',
                     source_map=None,
                     T_output_map=None,
-                    T_output_board=np.eye(4).tolist(),
+                    T_output_board=poster_plane_frame_transform((1.0, 1.5)).tolist(),
                     axes='poster_plane',
                     units='metres',
                 ),
@@ -355,5 +356,35 @@ class EvalCliTests(unittest.TestCase):
                 self.assertEqual(report['runs']['poster_independent']['status'], 'ok')
                 self.assertLess(report['runs']['poster_independent']['accuracy']['optical_center_mm']['rmse'], 1e-9)
                 self.assertTrue((out_dir / 'accuracy.json').is_file())
+
+    def test_ensure_board_reference_accepts_kb4_model_dataclass(self):
+        from umi.devices.x3.factory_geometry import Kb4Model
+
+        kb4 = Kb4Model(500., 501., 960., 961., 0.08, -0.02, 0.008, -0.002)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / 'clip.insv'
+            video.write_bytes(b'video')
+            front = root / 'front.json'
+            front.write_text('{}', encoding='utf-8')
+            out_dir = root / 'out'
+            ref_t = np.array([0.0, 0.1, 0.2])
+            ref_p = _se3_series(ref_t)
+            rows = [(i, float(ref_t[i]), ref_p[i], 16, 0.05) for i in range(len(ref_t))]
+            with patch.object(eval_cli.board_pnp, 'read_kb4', return_value=kb4), \
+                 patch.object(eval_cli.calibration_inputs, 'load_board', return_value={
+                     'tagCols': 6, 'tagRows': 6, 'tagSpacing': 0.3, 'tagSize': 0.024,
+                 }), \
+                 patch.object(eval_cli, '_MINIMUM_REFERENCE_FRAMES', 3), \
+                 patch.object(eval_cli, '_decode_and_solve_reference_frames', return_value=rows):
+                times, poses, meta = eval_cli._extract_board_reference(
+                    video, front, out_dir=out_dir, ref_hz=10.0, tag_size_mm=24.0,
+                    workers=1, force_reference=False, console=eval_cli.Console('评测'),
+                )
+            np.testing.assert_allclose(times, ref_t)
+            np.testing.assert_allclose(poses, ref_p)
+            self.assertEqual(meta['source'], 'extracted')
+            marker = json.loads((out_dir / 'board_reference.json').read_text(encoding='utf-8'))
+            self.assertEqual(marker['inputs']['front_kb4'], [500., 501., 960., 961., 0.08, -0.02, 0.008, -0.002])
 
 

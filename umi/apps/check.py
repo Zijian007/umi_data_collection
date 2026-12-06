@@ -37,8 +37,27 @@ def check() -> int:
     try:
         enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10).stdout
         line("libx264" in enc, "FFmpeg 编码器 libx264")
+        nvenc_ok = "h264_nvenc" in enc
     except Exception as error:
         line(False, "FFmpeg 编码器 libx264", repr(error))
+        nvenc_ok = False
+    try:
+        dec = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True, timeout=10).stdout
+        cuvid_ok = "h264_cuvid" in dec
+    except Exception:
+        cuvid_ok = False
+    try:
+        import torch  # type: ignore[import-not-found]
+        if torch.cuda.is_available():
+            gpu_count = torch.cuda.device_count()
+            gpu_name = torch.cuda.get_device_name(0) if gpu_count else "unknown"
+            gpu_detail = f"PyTorch {torch.__version__} · {gpu_count}x {gpu_name}"
+        else:
+            gpu_detail = f"PyTorch {torch.__version__}（CUDA 不可用，自动回退 CPU）"
+    except Exception:
+        gpu_detail = "未安装 PyTorch（自动回退 CPU）"
+    hw_detail = f"cuvid={'是' if cuvid_ok else '否'}, nvenc={'是' if nvenc_ok else '否'}；{gpu_detail}"
+    console.write(f"GPU 加速（可选）；{hw_detail}", state="正常")
     if not os.environ.get("ORB3_DIR"):
         line(False, "ORB3_DIR", "请通过已配置运行环境的命令入口启动")
     orb = orb_directory(os.environ).resolve()

@@ -2,31 +2,72 @@
 
 from __future__ import annotations
 
-from tests.fakes.scene_workspace import SceneWorkflowWorkspace
+from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.scene_workspace import (
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
+)
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import io
 import json
+import math
 import os
+import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import patch
-from tests.fakes.registry import write_batch, write_task_configuration
+import numpy as np
+from tests.fakes.registry import read_task_configuration, write_batch, write_kit, write_task_configuration
 from umi.apps import scene as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
+from umi.devices import registry
+from umi.infra import provenance as artifact_identity
+from umi.infra.cache import mark_used
 from umi.infra.files import read_yaml, write_json, write_yaml
+from umi.perception.audio.specialist import AudioSyncEstimate
+from umi.reconstruction.backends.scene_map import task as episode_execution
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
-from umi.scene.episode import backend_inputs
-from umi.store import runs as episodes
+from umi.reconstruction.estimation.fixed_map import poster
+from umi.reconstruction.backend_result import BackendResult
+from umi.reconstruction.backend_result import FusedTrajectory
+from umi.scene.episode.inputs import detections as measurements
+from umi.scene.maps import epochs as map_epoch_selection
+from umi.scene.episode import backend_inputs, routing
+from umi.store import retention as cleanup, runs as episodes
+from umi.scene.episode import run as trajectory_writers
+from umi.scene import schedule as processing
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
+from umi.scene.collection import batch as batches
 from umi.scene.collection import task as episode_inputs
+from umi.scene.collection import batch as processing_batch
 from umi.scene.collection import ingest
+from umi.scene.collection import kit as kit_inputs
+from umi.config.reconstruction import load_reconstruction
+from umi.scene.collection.resolve import read_synchronization
+from umi.scene.episode.inputs import preflight
+from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.episode.inputs import sync as synchronization
+from umi.scene.maps import binding as map_lifecycle_binding
+from umi.scene.maps import epochs as processing_epochs
+from umi.scene.collection.batch import episode_paths as discover_episode_paths
 from umi.scene.collection.task import read_episode as read_task_episode
+from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
+from umi.store import layout as processing_layout
 from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.store.task_results import pose_rows
 from umi.store.task_results import result_paths
 
 
@@ -73,7 +114,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
         session_data['kit'] = self.f.write_kit('other_kit', batch_inputs.read_batch(self.f.session_path).kit['arms'])
         collection = other_session.parent.parent / 'collection.yaml'
         source_collection = read_yaml(self.f.batch_root / 'collection.yaml')
-        source_collection['kit'] = 'other_kit'
+        source_collection['capture']['kit'] = 'other_kit'
         write_yaml(collection, source_collection)
         write_yaml(other_session, session_data)
         other_episode = layout.owner(other_session) / '.pipeline/tasks/take_001/episode.yaml'
@@ -443,4 +484,22 @@ class TaskCleanupTests(unittest.TestCase):
         episodes.restore_task_log_link(self.task)
         self.assertEqual((self.task / 'run.log').resolve(), log)
 
+    def test_omitted_edge_trim_matches_explicit_disabled_reuse_identity(self):
+        from umi.infra.provenance import canonical_hash
+        from umi.scene.episode.reuse import episode_inputs as reuse_episode_inputs, result_reuse_identity
+
+        collection_path = self.f.batch_root / 'collection.yaml'
+        base_doc = read_yaml(collection_path)
+
+        def build_reuse_hash():
+            episode = read_task_episode(self.f.episode_path, verify=False)
+            cameras = {arm: self.f.cameras[video] for arm, video in episode.recordings.items()}
+            identity = reuse_episode_inputs(episode, cameras, None)
+            return canonical_hash(result_reuse_identity(episode, identity, ('poster_vio',)))
+
+        omitted_hash = build_reuse_hash()
+        disabled_doc = dict(base_doc)
+        disabled_doc['processing'] = dict(base_doc.get('processing', {}), edge_trim=dict(enabled=False))
+        write_yaml(collection_path, disabled_doc)
+        self.assertEqual(build_reuse_hash(), omitted_hash)
 

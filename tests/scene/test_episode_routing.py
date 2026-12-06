@@ -3,58 +3,169 @@
 from __future__ import annotations
 
 from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.scene_workspace import SceneWorkflowWorkspace
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.scene_workspace import (
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
+)
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
+import copy
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+import av
+import cv2
+import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
+from umi.config.collection_schema import EdgeTrimPolicy
+from umi.core.geometry import resample_pose_series
+from umi.infra import provenance
+from umi.infra.files import read_yaml, write_yaml
+from umi.perception.poster import detection as poster_detection
+from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as poster_layout
+from umi.perception.poster.layout import DEFAULT_LAYOUT, load
+from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
+from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
+from umi.reconstruction.backends.poster_independent import task as poster_independent
 from umi.reconstruction.backends.poster_vio import task as poster_vio
 from umi.reconstruction.backends.poster_vio.initialize import PosterInitializationQualityError
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
+from umi.reconstruction.estimation import poster_factors
+from umi.reconstruction.estimation.fixed_map import fusion, poster
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
+from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
+from umi.reconstruction.estimation.fusion import poster as fusion_poster
+from umi.reconstruction.estimation.fusion import solver as fusion_solver
+from umi.reconstruction.estimation.fusion.models import FusionInputs
 from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import routing
+from umi.scene.episode import backend_inputs, routing
 from umi.scene import schedule as workflow
+from umi.scene.collection import batch as batches
 from umi.scene.collection import task as episode_inputs
 from umi.config.reconstruction import load_reconstruction
+from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.errors import MapCompatibilityError, MapUnavailableError
 from umi.scene.maps import binding as map_lifecycle_binding
+from umi.scene.maps import binding as map_repository_binding
+from umi.scene.maps import versions as map_repository
 from umi.scene.maps.binding import MapSelection
 from umi.store.coordinates import OutputCoordinates
 from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.store.task_results import read_arm_summary
+from umi.store.task_results import result_paths
+from umi.store.task_results import scene_reference
+import csv
 import io
 import os
-from unittest.mock import patch
+import struct
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
+from threading import Event
+from unittest.mock import MagicMock, patch
+from tests.fakes.collection_defaults import defaults_document, patched_defaults
+from tests.fakes.registry import v2_calibration_bundle, write_batch, write_task
+from tests.fakes.trajectory import FakeEngines
+from tests.fakes.registry import SAMPLE_CAMERA_JSON
+from umi.apps import calib as calib_cli
 from umi.apps import scene as cli
+from umi.viewer.recordings import RecordingCatalog
+from umi.calibration import devices as inventory
+from umi.calibration.validation import trajectory as calibration_trajectory
+from umi.calibration import result_io
+from umi.calibration import workflow as calibration_workflow
+from umi.calibration.models import (
+    CalibrationInputs,
+    CameraImuResult,
+    Decision,
+    GravityResult,
+    IntrinsicsResult,
+    SegmentPaths,
+)
+from umi.calibration.pipeline import board_detection
+from umi.calibration.pipeline import recordings as calibration_recordings
+from umi.calibration.solve import basalt, board_pnp
+from umi.calibration.validation import gravity
 from umi.config import audio_sync as sync_config
+from umi.core.geometry import imu_from_camera
+from umi.devices import calibration_assets
 from umi.devices import registry
 from umi.devices import camera_selection as selection
-from umi.infra.files import read_yaml, write_yaml
+from umi.infra import provenance as artifact_identity
+from umi.infra.files import read_yaml, write_json, write_yaml
+from umi.infra.terminal import Console
 from umi.perception.audio import kiwi as landmark_audio
-from umi.perception.audio.specialist import AUDIO_SYNC_RECIPES, AudioSyncError
+from umi.perception.audio.specialist import AUDIO_SYNC_RECIPES, AudioSyncError, AudioSyncEstimate, estimate_offset
+from umi.perception.orb.slam import MapAtlas, OrbEngine
+from umi.perception.video.lens import LensSettings, LensVideo
+from umi.perception.video.recording import RecordingData, RecordingPaths
+from umi.reconstruction import orb_mapping as slam
+from umi.reconstruction.estimation.fixed_map import fusion, geometry
+from umi.reconstruction.estimation.inertial import integrate_samples
+from umi.reconstruction.local_orb import fusion_runner
+from umi.reconstruction.local_orb import attempts as runtime
+from umi.scene.collection import batch as batch_inputs
+from umi.scene.collection import resolve as scene_inputs
 from umi.scene.collection import kit
+from umi.scene.collection import kit as kit_inputs
+from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader
 from umi.scene.episode.inputs import sync as synchronization
+from umi.scene.episode.inputs import preflight as recording_checks
+from umi.scene.episode.inputs.prepare import select_camera
+from umi.scene.episode.inputs.sync import estimate_audio_sync
+from umi.scene.episode.inputs.sync import load_ready_audio_sync
+from umi.scene.maps import build as map_build
+from umi.scene.collection.batch import episode_paths
 from umi.scene.collection.task import read_episode as read_task_episode
 from umi.store import layout
+from umi.core.arms import ARMS
+from umi.devices.camera_selection import CalibratedCamera
+from umi.reconstruction.prepare_recording import PreparedRecording
+from umi.store.task_results import (
+    pose_rows,
+    read_arm_settings,
+    read_arm_summary,
+    result_paths,
+    validate_result,
+)
 import math
+import time
 from contextlib import redirect_stdout
 from threading import Barrier, Event
-from tests.fakes.registry import read_task_configuration, write_task_configuration
+from tests.fakes.registry import read_task_configuration, write_batch, write_kit, write_task_configuration
+from umi.viewer.recordings import capture_status
+from umi.infra.cache import mark_used
 from umi.perception.audio.specialist import AudioSyncEstimate
 from umi.reconstruction.backends.scene_map import task as episode_execution
 from umi.reconstruction.estimation.fixed_map import poster
-from umi.store import runs as episodes
+from umi.scene.maps import epochs as map_epoch_selection
+from umi.store import retention as cleanup, runs as episodes
 from umi.scene.episode import run as trajectory_writers
+from umi.scene import schedule as processing
+from umi.scene.collection import batch as processing_batch
+from umi.scene.collection import ingest
 from umi.scene.collection.resolve import read_synchronization
+from umi.scene.episode.inputs import preflight
 from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.maps import epochs as processing_epochs
+from umi.scene.collection.batch import episode_paths as discover_episode_paths
+from umi.store import layout as processing_layout
 from umi.store.task_results import pose_rows
 
 
@@ -110,7 +221,7 @@ class AutomaticBackendChainTests(unittest.TestCase):
             root = Path(root)
             calls = []
             console = SimpleNamespace(messages=[], write=lambda message, **_: console.messages.append(message))
-            policy = SimpleNamespace(reconstruction_mode='auto', recording_trim={},
+            policy = SimpleNamespace(reconstruction_mode='auto', edge_trim=EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.),
                                      auto_order=('scene_map', 'poster_vio', 'poster_independent'))
             inputs = EpisodeInputs(SimpleNamespace(root=root, scene=policy), {}, {}, root, None, None, console)
             expected = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
@@ -148,7 +259,8 @@ class AutomaticBackendChainTests(unittest.TestCase):
 
     def test_last_candidate_retains_its_quality_error(self):
         from umi.scene.episode import routing as estimation
-        scene = SimpleNamespace(reconstruction_mode='auto', recording_trim={}, auto_order=('poster_vio',))
+        scene = SimpleNamespace(reconstruction_mode='auto', edge_trim=EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.),
+                                auto_order=('poster_vio',))
         with tempfile.TemporaryDirectory() as root:
             inputs = EpisodeInputs(SimpleNamespace(scene=scene), {}, {}, Path(root), None, None, None)
             error = PosterVioQualityError('poster support too low')
@@ -182,8 +294,11 @@ class SceneSyncTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text(arm)
             self.recordings[arm] = path
-        self.collection = dict(kit='rig', scene={}, backend=dict(mode='scene_map'),
-                               arms=['left', 'right'], audio_sync=dict(enabled=True))
+        self.collection = dict(
+            schema_version=2,
+            processing=dict(sync=dict(mode='audio_auto'), backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        )
         write_yaml(self.batch / 'collection.yaml', self.collection)
         self.enterContext(patch.object(kit, 'KITS', self.root / 'kits'))
         write_yaml(kit.KITS / 'rig/kit.yaml', dict(arms={arm: dict(serial=arm) for arm in self.recordings}))
@@ -333,7 +448,7 @@ class SceneSyncWorkflowTests(unittest.TestCase):
         write_task_configuration(fixture.task_root, dict(sync=dict(mode='audio_auto')))
         batch_config = fixture.task_root.parent / 'collection.yaml'
         config = read_yaml(batch_config)
-        config['sync'] = dict(algorithm='kiwi')
+        config['processing']['sync'] = dict(algorithm='kiwi')
         write_yaml(batch_config, config)
         with patch.object(landmark_audio.RecordingPair, 'read') as read, \
              patch.object(insv_reader, 'video_duration_s', return_value=8.), redirect_stdout(io.StringIO()):
@@ -430,7 +545,7 @@ class EpisodeAnnotationTests(unittest.TestCase):
             mode='audio_auto', confirmed=False)))
         collection_path = self.f.batch_root / 'collection.yaml'
         collection = read_yaml(collection_path)
-        collection['sync'] = dict(mode='audio_auto', algorithm='specialist')
+        collection['processing']['sync'] = dict(mode='audio_auto', algorithm='specialist')
         write_yaml(collection_path, collection)
         self.f.build_scene()
         audio = AudioSyncEstimate(other_started_later_s=.42, peak_ratio=2.4, peak_value=.8,
@@ -738,15 +853,15 @@ class SceneSchedulingTests(unittest.TestCase):
         second = self.second_task()
         path = self.f.batch_root / 'collection.yaml'
         collection = read_yaml(path)
-        collection['poster'] = dict(layout=str(
+        processing = collection.setdefault('processing', {})
+        processing['poster'] = dict(layout=str(
             PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json'))
-        collection['backend'] = dict(mode='auto', edge_trim=dict(enabled=True),
-                                     scene_map=dict(poster_constraint='off'))
-        collection['tasks'] = dict(
+        processing['edge_trim'] = dict(enabled=True)
+        processing['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
+        processing['tasks'] = dict(
             take_001=dict(backend=dict(mode='scene_map', scene_map=dict(
                 poster_constraint='joint'))),
-            take_002=dict(backend=dict(poster_vio=dict(base_tag=False),
-                                       edge_trim=dict(enabled=False))))
+            take_002=dict(edge_trim=dict(enabled=False), backend=dict(poster_vio=dict(base_tag=False))))
         write_yaml(path, collection)
         episodes = [episode_inputs.read_episode(path) for path in (self.f.episode_path, second)]
         binding = map_lifecycle_binding.BatchMap(None, False)
@@ -756,10 +871,10 @@ class SceneSchedulingTests(unittest.TestCase):
         self.assertEqual(first_scene.reconstruction_mode, 'scene_map')
         self.assertEqual(first_scene.parameters.scene_map.poster.tag_fusion_method, 'joint')
         self.assertTrue(first_scene.parameters.scene_map.poster.tag_fusion_enabled)
-        self.assertTrue(first_scene.recording_trim['enabled'])
+        self.assertTrue(first_scene.edge_trim.enabled)
         self.assertEqual(second_scene.reconstruction_mode, 'auto')
         self.assertFalse(second_scene.scene_map_poster_constraint_enabled)
-        self.assertFalse(second_scene.recording_trim['enabled'])
+        self.assertFalse(second_scene.edge_trim.enabled)
         self.assertFalse(second_scene.poster_vio_base_tag_enabled)
 
     def test_bound_map_detects_configuration_and_asset_changes(self):
@@ -878,6 +993,7 @@ class AutoExportCliTests(unittest.TestCase):
                     '--fps', '30',
                     '--lerobot-version', 'v2.1',
                     '--pose-target', 'g2_flange',
+                    '--gripper-mode', 'continuous',
                 ],
             )
             self.assertEqual(sub_mock.call_args.kwargs['env']['UMI_EXPORT_PYTHON'], '/opt/lerobot/bin/python')
@@ -910,6 +1026,7 @@ class AutoExportCliTests(unittest.TestCase):
                         '--fps', '30',
                         '--lerobot-version', 'v2.1',
                         '--pose-target', 'g2_flange',
+                        '--gripper-mode', 'continuous',
                     ],
                 )
                 self.assertIsNone(sub_mock.call_args.kwargs['stdout'])
@@ -924,6 +1041,7 @@ class AutoExportCliTests(unittest.TestCase):
                         '--export-fps', '15',
                         '--export-lerobot-version', 'v3.0',
                         '--export-pose-target', 'tcp',
+                        '--export-gripper-mode', 'binary',
                     ]),
                     0,
                 )
@@ -937,6 +1055,7 @@ class AutoExportCliTests(unittest.TestCase):
                         '--fps', '15',
                         '--lerobot-version', 'v3.0',
                         '--pose-target', 'tcp',
+                        '--gripper-mode', 'binary',
                     ],
                 )
 

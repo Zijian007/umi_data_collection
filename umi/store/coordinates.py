@@ -102,6 +102,13 @@ def validate_poster_placement(matrix) -> None:
         raise ValueError('海报坐标旋转必须为右手正交矩阵')
 
 
+def validate_poster_plane_board_transform(matrix) -> None:
+    """核对 poster_plane 的 T_output_board 满足 +X 垂直海报正面朝外（-Z_board -> +X_output）。"""
+    validate_poster_placement(matrix)
+    if any(abs(actual - expected) > 1e-6 for actual, expected in zip(matrix[0][:3], (0.0, 0.0, -1.0))):
+        raise ValueError('海报平面坐标变换与当前 +X 朝海报外约定不一致，请重新运行该任务')
+
+
 def task_poster_frame(recording_hashes: dict[str, str], layout_hash: str, *,
                       T_output_board: list[list[float]] | None = None) -> dict:
     identity = provenance.canonical_hash(dict(recordings=recording_hashes, layout=layout_hash))

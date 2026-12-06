@@ -89,24 +89,30 @@ def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None
         source = read_yaml((seed or candidates)[0]) if (seed or candidates) else {}
 
     batch = root / name
-    source_map = dict(source.get('map') or {})
+    source_processing = dict(source.get('processing') or {})
+    source_capture = dict(source.get('capture') or {})
+    source_map = dict(source_processing.get('map') or {})
     layout = source_map.get('layout', 'shared')
     if layout == 'auto' and not (batch / 'mapping').exists():
         layout = 'shared'
     selected_arms = list(arms) if arms is not None else list(kit_inputs.read_kit(kit)['arms'])
-    data = dict(
+    capture = dict(
         kit=kit,
         arms=selected_arms,
-        description=source.get('description', ''),
-        map=dict(layout=layout, reference_arm=source_map.get('reference_arm', 'left')),
-        backend=deepcopy(source.get('backend') or dict(mode='scene_map')),
+        description=source_capture.get('description', ''),
     )
-    if 'poster' in source:
-        data['poster'] = deepcopy(source['poster'])
+    map_cfg = dict(layout=layout, reference_arm=source_map.get('reference_arm', 'left'))
     if 'poster_scale' in source_map:
-        data['map']['poster_scale'] = source_map['poster_scale']
+        map_cfg['poster_scale'] = source_map['poster_scale']
     if map_version is not None:
-        data['map']['version'] = map_version
+        map_cfg['version'] = map_version
+    processing = dict(
+        map=map_cfg,
+        backend=deepcopy(source_processing.get('backend') or dict(mode='scene_map')),
+    )
+    if 'poster' in source_processing:
+        processing['poster'] = deepcopy(source_processing['poster'])
+    data = dict(schema_version=2, processing=processing, capture=capture)
     write_yaml(batch / 'collection.yaml', data)
     return batches.save_record(batches.read_inputs(batch, require_mapping=False))
 
@@ -131,9 +137,11 @@ def write_task(session, name: str, recording_paths: dict, *, arms=None, instruct
     if task_cfg:
         collection_path = session.root / 'collection.yaml'
         collection = read_yaml(collection_path) if collection_path.is_file() else dict(
-            kit=session.kit['id'], arms=list(session.expected_arms),
-            description='', backend=dict(mode='scene_map'))
-        collection.setdefault('tasks', {})[name] = task_cfg
+            schema_version=2,
+            processing=dict(backend=dict(mode='scene_map')),
+            capture=dict(kit=session.kit['id'], arms=list(session.expected_arms), description=''),
+        )
+        collection.setdefault('processing', {}).setdefault('tasks', {})[name] = task_cfg
         write_yaml(collection_path, collection)
     path = layout.metadata(directory, 'episode.yaml')
     write_yaml(path, task_record)
@@ -156,13 +164,16 @@ def write_task_configuration(task: Path, data: dict) -> Path:
     batch, task_name = _owner_batch(task)
     path = batch / 'collection.yaml'
     collection = read_yaml(path) if path.is_file() else dict(
-        kit='rig', arms=['left', 'right'], description='', backend=dict(mode='scene_map'))
-    collection.setdefault('tasks', {})[task_name] = deepcopy(data)
+        schema_version=2,
+        processing=dict(backend=dict(mode='scene_map')),
+        capture=dict(kit='rig', arms=['left', 'right'], description=''),
+    )
+    collection.setdefault('processing', {}).setdefault('tasks', {})[task_name] = deepcopy(data)
     write_yaml(path, collection)
     return path
 
 
 def read_task_configuration(task: Path) -> dict:
     batch, task_name = _owner_batch(task)
-    tasks = read_yaml(batch / 'collection.yaml').get('tasks') or {}
+    tasks = (read_yaml(batch / 'collection.yaml').get('processing') or {}).get('tasks') or {}
     return deepcopy(tasks.get(task_name, {}))

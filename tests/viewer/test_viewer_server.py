@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
-from tests.fakes.scene_workspace import SceneWorkflowWorkspace
+from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.scene_workspace import (
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
+)
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import csv
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +28,7 @@ from unittest.mock import patch
 import numpy as np
 from tests.fakes.registry import write_batch, write_kit, write_task
 from scipy.spatial.transform import Rotation
+from umi.core.geometry import poster_plane_frame_transform
 from umi.viewer import ViewerDataError
 from umi.viewer import cache
 from umi.viewer import video as media
@@ -33,7 +45,8 @@ from umi.devices import registry
 from umi.infra import provenance
 from umi.evaluation import evaluate_rigid_pair
 from umi.infra import provenance as artifact_identity
-from umi.infra.files import write_json, write_yaml
+from umi.infra.files import publish_link, write_json, write_yaml
+from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batch_inputs_task_manifest
 from umi.scene.collection import batch as batches
@@ -44,6 +57,9 @@ from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader as metadata
 from umi.store import layout
+from umi.store.task_results import arm_evidence
+from umi.store.task_results import result_paths
+from umi.store.task_results import scene_reference
 
 
 def _write_scene_episode(root: Path) -> tuple[Path, Path]:
@@ -73,7 +89,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
         routing={'requested_mode': 'poster_vio'},
         coordinates={'frame_id': 'poster:abc', 'scope': 'task_poster', 'backend': 'poster_vio',
                      'axes': 'poster_plane', 'units': 'metres', 'source_map': None,
-                     'T_output_map': None, 'T_output_board': np.eye(4).tolist()},
+                     'T_output_map': None, 'T_output_board': poster_plane_frame_transform((1.0, 1.5)).tolist()},
         inputs={'cameras': {'left': {'serial': 'camera'}},
                 'reconstruction_parameters': {'video': {'frame_step': 2}}},
         arm_results={'left': {
@@ -123,9 +139,22 @@ class ViewerDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '坐标声明无效'):
             read_coordinates(manifest)
         manifest['coordinates']['T_output_board'] = np.eye(4).tolist()
+        with self.assertRaisesRegex(ValueError, r'\+X 朝海报外'):
+            read_coordinates(manifest)
+        # 旧版 +Y 朝海报外变换同样应被拦截。
+        manifest['coordinates']['T_output_board'] = [
+            [0.0, -1.0, 0.0, 0.75],
+            [0.0, 0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0, -0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        with self.assertRaisesRegex(ValueError, r'\+X 朝海报外'):
+            read_coordinates(manifest)
+        valid_board = poster_plane_frame_transform((1.0, 1.5)).tolist()
+        manifest['coordinates']['T_output_board'] = valid_board
         coordinates = read_coordinates(manifest)
         self.assertEqual(coordinates.axes, 'poster_plane')
-        self.assertEqual(coordinates.T_output_board, np.eye(4).tolist())
+        self.assertEqual(coordinates.T_output_board, valid_board)
 
     def test_playback_exposes_poster_board_geometry_and_poster_quality_summary(self):
         from umi.core.geometry import poster_plane_frame_transform
@@ -194,7 +223,7 @@ class ViewerDataTests(unittest.TestCase):
     def test_capture_manifests_use_the_shared_yaml_version_check(self):
         task = self.root / 'scene/batch/take_001'
         task.mkdir(parents=True)
-        write_yaml(task.parent / 'collection.yaml', dict(kit='test', arms=['left']))
+        write_yaml(task.parent / 'collection.yaml', dict(schema_version=2, capture=dict(kit='test', arms=['left'])))
         write_yaml(layout.metadata(task.parent, 'manifest.yaml'), dict(kit=dict(id='test', arms={'left': {}})))
         manifest = layout.metadata(task, 'episode.yaml')
         write_yaml(manifest, {'recordings': {'left': {}}})
@@ -575,8 +604,11 @@ class SceneVideoLayoutTests(unittest.TestCase):
         mapping = batch / 'mapping/map.insv'
         mapping.parent.mkdir(parents=True)
         mapping.write_text('mapping')
-        collection = normalize_collection(dict(kit='rig', arms=['left'],
-            backend=dict(mode='auto', auto_order=['scene_map', 'poster_vio'])))
+        collection = normalize_collection(dict(
+            schema_version=2,
+            processing=dict(backend=dict(mode='auto', auto_order=['scene_map', 'poster_vio'])),
+            capture=dict(kit='rig', arms=['left']),
+        ))
         for directory, expected in ((batch, True), (self.f.scene.root / 'auto_without_mapping', False)):
             with self.subTest(directory=directory):
                 has_mapping = bool(raw_recordings.insv_files(directory / 'mapping'))
@@ -596,10 +628,11 @@ class SceneVideoLayoutTests(unittest.TestCase):
             path.write_text(arm)
             infos.append(ingest.RecordingMetadata(path, 'SERIAL_' + arm, artifact_identity.file_hash(path), 1000., 8.))
         before = {path: (path.read_bytes(), path.stat().st_ino) for path in scene.rglob('*.insv')}
-        write_yaml(batch / 'collection.yaml', dict(description='', kit='rig',
-                   arms=['left', 'right'],
-                   map=dict(layout='auto', reference_arm='left'),
-                   backend=dict(mode='scene_map')))
+        write_yaml(batch / 'collection.yaml', dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='auto', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='', kit='rig', arms=['left', 'right']),
+        ))
         with patch.object(ingest, 'scan_raw_videos', return_value=(infos, [])):
             preview = processing_batch.prepare_batch(batch, dry_run=True)
         self.assertEqual(len(preview['episodes']), 1)
@@ -840,7 +873,8 @@ class RelativeEvaluationTests(unittest.TestCase):
         manifest = dict(kind='umi_scene_episode', schema_version=8, status='ok', scene_name='fixture',
             routing={},
             coordinates=dict(frame_id='poster:fixture', scope='task_poster', backend='poster_vio',
-                             source_map=None, T_output_map=None, T_output_board=np.eye(4).tolist(),
+                             source_map=None, T_output_map=None,
+                             T_output_board=poster_plane_frame_transform((1.0, 1.5)).tolist(),
                              axes='poster_plane', units='metres'),
             arms=dict(left='left', right='right'), assets=assets,
             evidence_assets={'diagnostics.json': provenance.file_hash(diagnostics)},

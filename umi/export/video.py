@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from umi.export.episode import ArmRecording, load_episode, selected_frames
+from umi.perception.video import hwaccel
 from umi.store.task_results import ResultPaths
 
 VIDEO_CODEC = 'libx264'
@@ -52,20 +53,37 @@ def encode_arm_video_and_stats(
     height, width = (image_size, image_size) if image_size is not None else recording.image_shape[:2]
     sampled_array: np.ndarray | None = None
 
-    av.logging.set_level(av.logging.ERROR)
-    try:
+    hw_mode = hwaccel.configured_hwaccel()
+    want_nvenc = (width >= 160 and height >= 160) and hwaccel.use_pyav_nvenc(hw_mode)
+
+    def _run_encode(use_nvenc: bool) -> None:
+        nonlocal sampled_array
+        sampled_array = None
         with av.open(str(recording.video)) as src, av.open(str(output_path), 'w') as dst:
-            stream = dst.add_stream(
-                VIDEO_CODEC,
-                rate=fps,
-                options={
-                    'g': str(VIDEO_GOP),
-                    'crf': str(VIDEO_CRF),
-                    'preset': VIDEO_PRESET,
-                    'threads': str(threads),
-                    'x264-params': 'log-level=none',
-                },
-            )
+            if use_nvenc:
+                stream = dst.add_stream(
+                    'h264_nvenc',
+                    rate=fps,
+                    options={
+                        'g': str(VIDEO_GOP),
+                        'bf': '0',
+                        'rc': 'constqp',
+                        'qp': str(VIDEO_CRF),
+                        'preset': 'p4',
+                    },
+                )
+            else:
+                stream = dst.add_stream(
+                    VIDEO_CODEC,
+                    rate=fps,
+                    options={
+                        'g': str(VIDEO_GOP),
+                        'crf': str(VIDEO_CRF),
+                        'preset': VIDEO_PRESET,
+                        'threads': str(threads),
+                        'x264-params': 'log-level=none',
+                    },
+                )
             stream.width = width
             stream.height = height
             stream.pix_fmt = VIDEO_PIX_FMT
@@ -86,6 +104,16 @@ def encode_arm_video_and_stats(
 
             for packet in stream.encode():
                 dst.mux(packet)
+
+    av.logging.set_level(av.logging.ERROR)
+    try:
+        try:
+            _run_encode(want_nvenc)
+        except Exception:
+            if not want_nvenc or hw_mode != 'auto':
+                raise
+            Path(output_path).unlink(missing_ok=True)
+            _run_encode(False)
     finally:
         av.logging.restore_default_callback()
 
@@ -114,10 +142,27 @@ def prepare_v21_episode(
     camera_keys: dict[str, str],
     encoder_threads: int,
     image_size: int | None = None,
+    gripper_mode: str = 'continuous',
+    gripper_closed_mm: float | None = None,
+    gripper_open_mm: float | None = None,
+    gripper_action_close_threshold: float = 0.6,
+    gripper_action_open_threshold: float = 0.4,
+    gripper_action_lead_s: float = 0.1,
 ) -> tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]:
     """在独立 worker 中加载轨迹、直编 H.264 视频并计算视频统计量。"""
     try:
-        episode = load_episode(publication, paths, fps, pose_target=pose_target)
+        episode = load_episode(
+            publication,
+            paths,
+            fps,
+            pose_target=pose_target,
+            gripper_mode=gripper_mode,
+            gripper_closed_mm=gripper_closed_mm,
+            gripper_open_mm=gripper_open_mm,
+            gripper_action_close_threshold=gripper_action_close_threshold,
+            gripper_action_open_threshold=gripper_action_open_threshold,
+            gripper_action_lead_s=gripper_action_lead_s,
+        )
         video_stats: dict[str, dict[str, np.ndarray]] = {}
         for arm in episode.active_arms:
             video_stats[camera_keys[arm]] = encode_arm_video_and_stats(

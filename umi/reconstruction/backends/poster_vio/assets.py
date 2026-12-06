@@ -17,6 +17,7 @@ from umi.infra.execution import available_cpu_count, daemon_map
 from umi.infra.files import write_json
 from umi.infra.provenance import file_hash
 from umi.perception.poster import detection
+from umi.perception.video import hwaccel
 from umi.perception.video.decode import configure_decoder
 from umi.reconstruction.backends.poster_vio.models import natural_camera
 from umi.reconstruction.backends.poster_vio.track import track_frames
@@ -160,7 +161,18 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
     return polygons_by_source
 
 
-def _selected_exposures(frames, selected):
+def _frame_to_gray(frame, reformatter, threads: int, *, fast_luma: bool = False) -> np.ndarray:
+    import av
+
+    if fast_luma and isinstance(frame, av.VideoFrame):
+        return hwaccel.extract_luma_gray(frame, reformatter=reformatter, threads=threads)
+    if isinstance(frame, av.VideoFrame):
+        src = hwaccel.wrap_nv12_full_range_luma(frame)
+        return reformatter.reformat(src, format='gray', threads=threads).to_ndarray()
+    return frame.to_ndarray(format='gray')
+
+
+def _selected_exposures(frames, selected, *, fast_luma: bool = False):
     import av
 
     reformatter = av.video.reformatter.VideoReformatter()
@@ -169,10 +181,83 @@ def _selected_exposures(frames, selected):
     for index, frame in enumerate(frames):
         if index in selected:
             timestamp = float(frame.pts * frame.time_base) if frame.pts is not None and frame.time_base else None
-            gray = (reformatter.reformat(frame, format='gray', threads=threads).to_ndarray()
-                    if isinstance(frame, av.VideoFrame) else frame.to_ndarray(format='gray'))
+            gray = _frame_to_gray(frame, reformatter, threads, fast_luma=fast_luma)
             yield index, gray, timestamp
             if index == max_index:
+                break
+
+
+def _seeked_selected_exposures(container, stream, selected: set[int], time_by_frame: dict[int, float], *,
+                               fast_luma: bool = False):
+    """Jump to the nearest preceding I-frame when the earliest requested exposure is far into the clip."""
+    import av
+
+    min_index = min(selected)
+    max_index = max(selected)
+    if min_index <= 60 or min_index not in time_by_frame or not stream.time_base:
+        frames = hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder)
+        yield from _selected_exposures(frames, selected, fast_luma=fast_luma)
+        return
+
+    target_pairs = sorted((time_by_frame[idx], idx) for idx in selected if idx in time_by_frame)
+    if len(target_pairs) != len(selected):
+        frames = hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder)
+        yield from _selected_exposures(frames, selected, fast_luma=fast_luma)
+        return
+
+    target_times = np.array([pair[0] for pair in target_pairs], dtype=np.float64)
+    target_indices = np.array([pair[1] for pair in target_pairs], dtype=np.int64)
+    first_time = float(target_times[0])
+    seek_time = max(0.0, first_time - 1.0)
+    seek_pts = int(seek_time / float(stream.time_base))
+    try:
+        container.seek(seek_pts, stream=stream, backward=True, any_frame=False)
+    except Exception:
+        container.seek(0)
+        frames = hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder)
+        yield from _selected_exposures(frames, selected, fast_luma=fast_luma)
+        return
+
+    reformatter = av.video.reformatter.VideoReformatter()
+    threads = min(4, max(1, settings.values('runtime')['decode_threads']))
+    decoded_iter = iter(hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder))
+    try:
+        first_frame = next(decoded_iter)
+    except StopIteration:
+        first_frame = None
+
+    first_ts = (
+        float(first_frame.pts * first_frame.time_base)
+        if first_frame is not None and first_frame.pts is not None and first_frame.time_base
+        else None
+    )
+    if first_frame is None or first_ts is None or first_ts > first_time + 1e-7:
+        container.seek(0)
+        frames = hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder)
+        yield from _selected_exposures(frames, selected, fast_luma=fast_luma)
+        return
+
+    def _chain_first():
+        yield first_frame
+        yield from decoded_iter
+
+    delivered = 0
+    for frame in _chain_first():
+        if frame.pts is None or not frame.time_base:
+            continue
+        ts = float(frame.pts * frame.time_base)
+        pos = int(np.searchsorted(target_times, ts))
+        matched_pos = None
+        for cand in (pos - 1, pos):
+            if 0 <= cand < len(target_times) and abs(float(target_times[cand]) - ts) <= 1e-6:
+                matched_pos = cand
+                break
+        if matched_pos is not None:
+            src_idx = int(target_indices[matched_pos])
+            gray = _frame_to_gray(frame, reformatter, threads, fast_luma=fast_luma)
+            yield src_idx, gray, ts
+            delivered += 1
+            if src_idx == max_index or delivered == len(target_indices):
                 break
 
 
@@ -183,6 +268,16 @@ def track_cameras(video, cameras, *, masks=None, **options):
     masks = masks or {}
     cameras = tuple(replace(camera_input, feature_mask=_read_feature_mask(masks[camera_input.camera]))
                     if camera_input.camera in masks else camera_input for camera_input in cameras)
+    time_by_frame = {
+        int(idx): float(ts)
+        for cam in cameras
+        for idx, ts in zip(cam.source_frames, cam.video_times_s)
+    }
+    parameters = options.get('parameters')
+    fast_luma = (
+        parameters is not None
+        and hwaccel.resolve_flow_backend(parameters.frontend.flow_backend) == 'dis_cuda'
+    )
 
     @contextmanager
     def read_frames(selected):
@@ -192,8 +287,9 @@ def track_cameras(video, cameras, *, masks=None, **options):
             stream = container.streams.video[0]
             if (stream.codec_context.width, stream.codec_context.height) != (SRC_W, SRC_H):
                 raise ValueError('poster_vio 自然特征需要原始 3840×1920 X3 录像')
-            configure_decoder(stream)
-            yield _selected_exposures(container.decode(stream), selected)
+            yield _seeked_selected_exposures(
+                container, stream, set(selected), time_by_frame, fast_luma=fast_luma
+            )
 
     return track_frames(cameras, read_frames, **options)
 

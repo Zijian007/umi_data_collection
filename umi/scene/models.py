@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 
 from umi.config import collection_schema
+from umi.config.collection_schema import EdgeTrimPolicy
 from umi.config.parameter_models import ReconstructionParameters
 from umi.core.arms import ARMS
 from umi.store import layout
@@ -52,10 +53,9 @@ class Scene:
     poster_detection_enabled: bool = False
     reconstruction_mode: str = 'scene_map'
     poster_vio_base_tag_enabled: bool = field(default_factory=collection_schema.poster_vio_base_tag_enabled)
-    recording_trim: dict = field(default_factory=dict)
+    edge_trim: EdgeTrimPolicy = field(default_factory=collection_schema.edge_trim_defaults)
     scene_map_poster_constraint_enabled: bool = False
     scene_map_tag_detection_enabled: bool | None = None
-    scene_map_edge_trim: bool = False
     auto_order: tuple[str, ...] = field(default_factory=collection_schema.auto_order)
 
     # 3. 配置来源追溯

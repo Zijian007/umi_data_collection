@@ -93,15 +93,17 @@ class SceneWorkflowWorkspace:
             serial=serial, **{k: v for k, v in self.device_pins.get(serial, {'calibration': 'test'}).items() if k != 'gripper'}
         )))
         write_yaml(self.scene_path, dict(
-            kit='test_kit', arms=['left', 'right'], description='test',
-            map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map'),
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(kit='test_kit', arms=['left', 'right'], description='test'),
         ))
         self.scene = scene_inputs.read_scene(self.scene_path)
         kit = self.write_kit('test_kit', {arm: dict(serial='SERIAL_' + arm, **self.device_pins['SERIAL_' + arm]) for arm in ARMS})
         self.batch_root = self.scene.root / '20261025_001'
         write_yaml(self.batch_root / 'collection.yaml', dict(
-            description='test', map=dict(layout='shared', reference_arm='left'),
-            kit='test_kit', arms=['left', 'right'], backend=dict(mode='scene_map'),
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='test_kit', arms=['left', 'right']),
         ))
         self.session_path = self.batch_root / '.pipeline/manifest.yaml'
         mapping_reference = dict(self.ref('left'), **{k: v for k, v in kit['arms']['left'].items() if k != 'serial'})
@@ -243,7 +245,7 @@ class SceneWorkflowWorkspace:
         document = read_yaml(self.episode_path)
         document['recordings'] = {'right': self.ref('right')}
         collection = read_yaml(self.batch_root / 'collection.yaml')
-        collection.setdefault('tasks', {})['take_001'] = dict(arms=['right'])
+        collection.setdefault('processing', {}).setdefault('tasks', {})['take_001'] = dict(arms=['right'])
         write_yaml(self.batch_root / 'collection.yaml', collection)
         write_yaml(self.episode_path, document)
 
@@ -272,8 +274,9 @@ class ProcessingWorkspace:
         })
         self.batch = self.f.scene.root / 'prepared'
         write_yaml(self.batch / 'collection.yaml', dict(
-            description='test', kit='rig', arms=['left', 'right'],
-            map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map'),
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='rig', arms=['left', 'right']),
         ))
         mapping = self.batch / 'mapping/map.INSV'
         mapping.parent.mkdir()
@@ -528,11 +531,12 @@ class PosterIndependentWorkspace:
         h = self.helper
         collection = h.batch_root / 'collection.yaml'
         doc = read_yaml(collection)
-        doc['backend'] = dict(mode=mode, scene_map=dict(poster_constraint='joint'))
+        processing = doc.setdefault('processing', {})
+        processing['backend'] = dict(mode=mode, scene_map=dict(poster_constraint='joint'))
         if mode == 'auto':
-            doc['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
-        doc['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
-        doc['tasks'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
+            processing['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
+        processing['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
+        processing['tasks'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
             mode='manual', offsets_s=dict(left=0., right=0.), confirmed=confirmed,
             note='fixture common clock' if confirmed else '')))
         write_yaml(collection, doc)

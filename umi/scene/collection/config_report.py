@@ -8,11 +8,11 @@ from pathlib import Path
 from umi.config import audio_sync as sync_config
 from umi.config import reconstruction
 from umi.config.collection_schema import (
-    collection_declaration,
-    edge_trim_defaults,
+    apply_task_backend,
     normalize_collection,
     task_modes,
     uses_edge_trim,
+    validate_v2_document,
 )
 from umi.config.reconstruction import load_reconstruction
 from umi.core.arms import resolve_arms
@@ -27,7 +27,6 @@ from umi.scene.collection.resolve import (
     read_scene,
     resolve_task_configuration,
 )
-from umi.config.collection_schema import apply_task_backend
 from umi.scene.collection.kit import KitSelection, select_kit, validate_kit
 from umi.store import layout
 from umi.store.layout import configured_batches
@@ -39,21 +38,19 @@ DEFAULT_SOURCES = tuple(map(str, reconstruction.DEFAULT_PATHS))
 def _backend_report(scene) -> dict:
     parameters = scene.parameters
     map_uses_poster = scene.scene_map_poster_constraint_enabled
-    trim = scene.recording_trim
-    default_trim = edge_trim_defaults()
-
     return dict(
         mode=scene.reconstruction_mode,
         **(dict(auto_order=list(scene.auto_order)) if scene.reconstruction_mode == 'auto' else {}),
         scene_map=dict(poster_constraint=parameters.scene_map.poster.tag_fusion_method if map_uses_poster else 'off'),
-        poster_vio=dict(base_tag=scene.poster_vio_base_tag_enabled,
-                        maximum_observation_gap_s=parameters.poster_vio.maximum_observation_gap_s),
-        poster_independent=dict(maximum_position_support_gap_s=parameters.poster_independent.maximum_position_support_gap_s,
-                                maximum_gravity_difference_deg=parameters.poster_independent.maximum_gravity_difference_deg),
-        edge_trim=dict(enabled=trim.get('enabled', default_trim['enabled']),
-                       minimum_missing_duration_s=trim.get('minimum_missing_duration_s',
-                                                           default_trim['minimum_missing_duration_s']),
-                       scene_map_applies=uses_edge_trim(scene, 'scene_map')),
+        poster_vio=dict(base_tag=scene.poster_vio_base_tag_enabled),
+    )
+
+
+def _edge_trim_report(scene) -> dict:
+    return dict(
+        enabled=scene.edge_trim.enabled,
+        minimum_missing_duration_s=scene.edge_trim.minimum_missing_duration_s,
+        scene_map_applies=uses_edge_trim(scene, 'scene_map'),
     )
 
 
@@ -107,7 +104,7 @@ def _report_targets(paths: list[Path]) -> list[Path]:
 
 # collection.yaml 省略时取 config/collection_defaults.yaml 的字段；任务级同名声明也算显式声明。
 DEFAULTABLE_FIELDS = (('backend', 'mode'), ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag'),
-                      ('backend', 'edge_trim', 'enabled'), ('backend', 'edge_trim', 'minimum_missing_duration_s'),
+                      ('edge_trim', 'enabled'), ('edge_trim', 'minimum_missing_duration_s'),
                       ('map', 'layout'), ('map', 'reference_arm'), ('sync', 'mode'), ('sync', 'algorithm'))
 
 
@@ -124,20 +121,19 @@ def _project_defaults_used(document: dict | None, task: str | None, *, auto_enab
                            cli_backend: str | None = None) -> list[str]:
     if document is None:
         return []
-    document = collection_declaration(document)
-    task_document = (document.get('tasks') or {}).get(task) if task else None
+    _, processing = validate_v2_document(document)
+    task_document = (processing.get('tasks') or {}).get(task) if task else None
     task_paths = {('backend', 'mode'): ('backend', 'mode'),
                   ('backend', 'auto_order'): ('backend', 'auto_order'),
                   ('backend', 'poster_vio', 'base_tag'): ('backend', 'poster_vio', 'base_tag'),
-                  ('backend', 'edge_trim', 'enabled'): ('backend', 'edge_trim', 'enabled'),
-                  ('backend', 'edge_trim', 'minimum_missing_duration_s'): (
-                      'backend', 'edge_trim', 'minimum_missing_duration_s'),
+                  ('edge_trim', 'enabled'): ('edge_trim', 'enabled'),
+                  ('edge_trim', 'minimum_missing_duration_s'): ('edge_trim', 'minimum_missing_duration_s'),
                   ('sync', 'mode'): ('sync',)}
     return ['.'.join(path) for path in DEFAULTABLE_FIELDS
             if (auto_enabled or path != ('backend', 'auto_order'))
-            and (edge_trim_enabled or path != ('backend', 'edge_trim', 'minimum_missing_duration_s'))
+            and (edge_trim_enabled or path != ('edge_trim', 'minimum_missing_duration_s'))
             and not (cli_backend is not None and path[0] == 'backend' and path[:2] in (('backend', 'mode'), ('backend', 'auto_order')))
-            and not _declares(document, path)
+            and not _declares(processing, path)
             and not (path in task_paths and _declares(task_document, task_paths[path]))]
 
 
@@ -171,11 +167,11 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
     if scene_path.is_file():
         declaration_path, document, collection = read_collection(directory)
         selection = select_kit(batch_declaration(collection), intrinsics_source=intrinsics_source)
-        map_version = collection.get('map_version')
+        map_version = collection.map.version
         batch_record_path = layout.metadata(directory, 'manifest.yaml')
         if map_version is None and batch_record_path.is_file():
             map_version = (read_yaml(batch_record_path).get('map') or {}).get('version')
-        declarations = [str(declaration_path), *(str(p) for p in kit_inputs.kit_declaration_paths(collection['kit']))]
+        declarations = [str(declaration_path), *(str(p) for p in kit_inputs.kit_declaration_paths(collection.kit))]
     elif layout.manifest(directory, 'manifest.yaml').is_file():
         manifest = read_yaml(layout.manifest(directory, 'manifest.yaml'))
         frozen_mapping = mapping_records(manifest.get('mapping', {}))
@@ -210,13 +206,13 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
                               task_map_request=resolved.map_request, map_selection=resolved.map_selection,
                               position_support=_position_support_report(scene, task_arms))
     else:
-        scene = apply_task_backend(scene, collection.get('disabled_poster_switches', ()))
+        scene = apply_task_backend(scene, collection.disabled_poster_switches)
         if scene.reconstruction_mode in ('poster_independent', 'poster_vio'):
             map_version = None
     if frozen_mapping and scene.reconstruction_mode not in ('poster_independent', 'poster_vio'):
         scene = replace(scene, mode='shared_front' if len(frozen_mapping) == 1 else 'dual',
                         reference_arm=manifest.get('mapping_reference_arm', next(iter(frozen_mapping))))
-    audio_algorithm = collection['audio_sync_algorithm']
+    audio_algorithm = collection.sync.algorithm
     audio_parameters, audio_sources = sync_config.load_with_sources(audio_algorithm)
     effective_tree = scene.parameters.public_dict()
     default_tree = load_reconstruction().public_dict()
@@ -228,22 +224,22 @@ def _target_report(directory: Path, *, overrides: SceneOverrides | None,
             override=overrides.snapshot() if overrides else None),
         effective=dict(mode=scene.mode, reconstruction_mode=scene.reconstruction_mode,
             backend=_backend_report(scene),
-            batch_audio_sync_enabled=default_audio_sync_enabled(collection.get('audio_sync_enabled')),
+            edge_trim=_edge_trim_report(scene),
+            batch_audio_sync_enabled=default_audio_sync_enabled(collection.sync.audio_enabled),
             batch_audio_sync_algorithm=audio_algorithm,
             audio_sync_parameters=sync_config.snapshot(audio_parameters),
             poster_vio_base_tag_enabled=scene.poster_vio_base_tag_enabled,
-            recording_trim=scene.recording_trim,
             **task_effective,
             task_reconstruction_modes=modes,
             reference_arm=scene.reference_arm,
-            map_layout=collection['scene']['layout'],
+            map_layout=collection.map.layout,
             tag_layout=str(scene.tag_layout) if scene.tag_layout else None,
             environment_tag_policy=scene.environment_tag_policy,
             project_defaults_used=_project_defaults_used(
                 document,
                 task_root.name if task_root else None,
                 auto_enabled=scene.reconstruction_mode == 'auto',
-                edge_trim_enabled=bool(scene.recording_trim.get('enabled', edge_trim_defaults()['enabled'])),
+                edge_trim_enabled=scene.edge_trim.enabled,
                 cli_backend=overrides.backend if overrides else None,
             ),
             changed_from_defaults=_changed_values(effective_tree, default_tree),

@@ -1,6 +1,6 @@
 # 感知与视觉执行
 
-`video/recording.py` 读取原片时间戳和 IMU，`video/lens.py` 准备标定设置、遮手图和镜头视频，`video/decode.py` 向多个检测器交付同一批原始帧。
+`video/recording.py` 读取原片时间戳和 IMU，`video/hwaccel.py` 负责 NVIDIA 硬编解码（`h264_cuvid` / `h264_nvenc`）探测、直接 Y 平面灰度提取与软解回退，`video/lens.py` 准备标定设置、遮手图和镜头视频（硬件就绪时支持全 GPU 裁切缩放编码），`video/decode.py` 向多个检测器交付同一批原始帧。
 
 `orb/slam.py` 接收镜头视频与 `OrbContext`，执行建图和固定地图定位。`orb/merge.py` 合并逐图定位，`orb/atlas.py` 读取图集并准备展示几何。`orb/settings.py` 将标定与镜头几何转换为 ORB 配置。引擎路径与能力由 `umi/perception/orb/install.py` 提供，通用进程日志与取消在 `umi/infra/execution.py`。镜头准备只使用所选镜头的设置文本、裁切和遮手图。建图和定位的调用方在运行时提供引擎。
 

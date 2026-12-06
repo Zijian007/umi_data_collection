@@ -3,24 +3,58 @@
 from __future__ import annotations
 
 from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.scene_workspace import SceneWorkflowWorkspace, scene_motion
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.scene_workspace import (
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
+)
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import csv
 import io
 import json
 import os
+import struct
+import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+import cv2
 import numpy as np
 from tests.fakes.collection_defaults import defaults_document, patched_defaults
+from tests.fakes.registry import v2_calibration_bundle, write_batch, write_task
 from scipy.spatial.transform import Rotation
+from tests.fakes.trajectory import FakeEngines
 from tests.fakes.registry import SAMPLE_CAMERA_JSON
+from umi.apps import calib as calib_cli
 from umi.apps import scene as cli
 from umi.viewer.recordings import RecordingCatalog
+from umi.calibration import devices as inventory
+from umi.calibration.validation import trajectory as calibration_trajectory
+from umi.calibration import result_io
+from umi.calibration import workflow as calibration_workflow
+from umi.calibration.models import (
+    CalibrationInputs,
+    CameraImuResult,
+    Decision,
+    GravityResult,
+    IntrinsicsResult,
+    SegmentPaths,
+)
+from umi.calibration.pipeline import board_detection
+from umi.calibration.pipeline import recordings as calibration_recordings
+from umi.calibration.solve import basalt, board_pnp
+from umi.calibration.validation import gravity
+from umi.config import audio_sync as sync_config
 from umi.core.geometry import imu_from_camera
 from umi.devices import calibration_assets
 from umi.devices import registry
@@ -29,6 +63,8 @@ from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.terminal import Console
+from umi.perception.audio import kiwi as landmark_audio
+from umi.perception.audio.specialist import AUDIO_SYNC_RECIPES, AudioSyncError, AudioSyncEstimate, estimate_offset
 from umi.perception.orb.slam import MapAtlas, OrbEngine
 from umi.perception.video.lens import LensSettings, LensVideo
 from umi.perception.video.recording import RecordingData, RecordingPaths
@@ -37,6 +73,8 @@ from umi.reconstruction import orb_mapping as slam
 from umi.reconstruction.estimation.fixed_map import fusion, geometry
 from umi.reconstruction.estimation.inertial import integrate_samples
 from umi.reconstruction.backend_result import FusedTrajectory
+from umi.reconstruction.local_orb import fusion_runner
+from umi.reconstruction.local_orb import attempts as runtime
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import task as episode_inputs
@@ -44,31 +82,53 @@ from umi.scene.collection import resolve as scene_inputs
 from umi.scene.collection import kit
 from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.collection import recordings as raw_recordings
+from umi.devices.x3 import insv_reader
+from umi.scene.episode.inputs import sync as synchronization
 from umi.scene.episode.inputs import preflight as recording_checks
 from umi.scene.episode.inputs.prepare import select_camera
+from umi.scene.episode.inputs.sync import estimate_audio_sync
+from umi.scene.episode.inputs.sync import load_ready_audio_sync
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import build as map_build
 from umi.scene.maps import versions as map_repository
+from umi.scene.collection.batch import episode_paths
 from umi.scene.collection.task import read_episode as read_task_episode
 from umi.store import layout
 from umi.core.arms import ARMS
 from umi.devices.camera_selection import CalibratedCamera
 from umi.reconstruction.prepare_recording import PreparedRecording
-from umi.store.task_results import read_arm_settings, read_arm_summary, validate_result
+from umi.store.task_results import (
+    pose_rows,
+    read_arm_settings,
+    read_arm_summary,
+    result_paths,
+    validate_result,
+)
+import math
+import time
 from contextlib import redirect_stdout
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import patch
-from tests.fakes.registry import write_kit
+from tests.fakes.registry import read_task_configuration, write_batch, write_kit, write_task_configuration
+from umi.viewer.recordings import capture_status
+from umi.infra.cache import mark_used
+from umi.perception.audio.specialist import AudioSyncEstimate
+from umi.reconstruction.backends.scene_map import task as episode_execution
+from umi.reconstruction.estimation.fixed_map import poster
 from umi.reconstruction.backend_result import BackendResult
 from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import routing
-from umi.store import runs as episodes
+from umi.scene.maps import epochs as map_epoch_selection
+from umi.scene.episode import backend_inputs, routing
+from umi.store import retention as cleanup, runs as episodes
 from umi.scene import schedule as processing
 from umi.scene.collection import batch as batches
 from umi.scene.collection import batch as processing_batch
 from umi.scene.collection import ingest
 from umi.config.reconstruction import load_reconstruction
+from umi.scene.collection.resolve import read_synchronization
 from umi.scene.episode.inputs import preflight
+from umi.scene.episode.inputs import prepare as recordings
 from umi.scene.maps import epochs as processing_epochs
 from umi.scene.collection.batch import episode_paths as discover_episode_paths
 from umi.store.coordinates import OutputCoordinates
@@ -185,19 +245,19 @@ class SceneWorkflowTests(unittest.TestCase):
             dict(serial=serial, **{key: value for key, value in self.device_pins.get(serial, {'calibration': 'test'}).items()
                                   if key != 'gripper'}))
         current_camera.start(); self.addCleanup(current_camera.stop)
-        write_yaml(self.scene_path, dict(kit='test_kit',
-                   arms=['left', 'right'],
-                   description='test',
-                   map=dict(layout='shared', reference_arm='left'),
-                   backend=dict(mode='scene_map')))
+        write_yaml(self.scene_path, dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(kit='test_kit', arms=['left', 'right'], description='test'),
+        ))
         self.scene = scene_inputs.read_scene(self.scene_path)
         kit = self.write_kit('test_kit', {arm: dict(serial='SERIAL_'+arm, **self.device_pins['SERIAL_'+arm]) for arm in ARMS})
         self.batch_root = self.scene.root / '20261025_001'
         write_yaml(self.batch_root / 'collection.yaml', dict(
-                   description='test',
-                   map=dict(layout='shared', reference_arm='left'),
-                   kit='test_kit', arms=['left', 'right'],
-                   backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='test_kit', arms=['left', 'right']),
+        ))
         self.session_path = self.batch_root / '.pipeline/manifest.yaml'
         mapping_reference = dict(self.ref('left'), **{key: value for key, value in kit['arms']['left'].items() if key != 'serial'})
         write_yaml(self.session_path, dict(schema_version=5, scene='collection.yaml',
@@ -384,7 +444,7 @@ class SceneWorkflowTests(unittest.TestCase):
         document = read_yaml(self.episode_path)
         document['recordings'] = {'right': self.ref('right')}
         collection = read_yaml(self.batch_root / 'collection.yaml')
-        collection.setdefault('tasks', {})['take_001'] = dict(arms=['right'])
+        collection.setdefault('processing', {}).setdefault('tasks', {})['take_001'] = dict(arms=['right'])
         write_yaml(self.batch_root / 'collection.yaml', collection)
         write_yaml(self.episode_path, document)
 
@@ -588,8 +648,9 @@ class SceneWorkflowTests(unittest.TestCase):
         # A task with only a front camera prepared can select a published dual map.
         collection = self.batch_root / 'collection.yaml'
         settings = read_yaml(collection)
-        settings['backend'] = dict(mode='auto', auto_order=['scene_map'])
-        settings['map']['version'] = built['version']
+        processing = settings.setdefault('processing', {})
+        processing['backend'] = dict(mode='auto', auto_order=['scene_map'])
+        processing.setdefault('map', {})['version'] = built['version']
         write_yaml(collection, settings)
         session_data = read_yaml(self.session_path)
         del session_data['mapping']
@@ -1429,10 +1490,10 @@ class ProcessingTests(unittest.TestCase):
         write_kit('rig', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
         self.batch = self.f.scene.root / 'prepared'
         write_yaml(self.batch / 'collection.yaml', dict(
-                   description='test', kit='rig',
-                   arms=['left', 'right'],
-                   map=dict(layout='shared', reference_arm='left'),
-                   backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='rig', arms=['left', 'right']),
+        ))
         mapping = self.batch / 'mapping/map.INSV'
         mapping.parent.mkdir()
         mapping.write_text('left_mapping')
@@ -1466,7 +1527,10 @@ class ProcessingTests(unittest.TestCase):
 
     def test_collection_auto_layout_uses_mapping_directory_shape(self):
         write_yaml(self.batch / 'collection.yaml', dict(
-            kit='rig', arms=['left', 'right'], map=dict(layout='auto'), backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='auto'), backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        ))
         prepared = batches.read_inputs(self.batch)
         self.assertEqual(prepared.scene.mode, 'shared_front')
 
@@ -1624,7 +1688,10 @@ class ProcessingTests(unittest.TestCase):
         processing_batch.prepare_batch(self.batch)
         write_kit('another_kit', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(left='SERIAL_left', right='SERIAL_right')).items()})
         write_yaml(self.batch / 'collection.yaml', dict(
-            kit='another_kit', arms=['left', 'right'], map=dict(layout='shared'), backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
+            capture=dict(kit='another_kit', arms=['left', 'right']),
+        ))
         processing_batch.prepare_batch(self.batch)
         self.assertEqual(batch_inputs.read_batch(self.batch).kit['id'], 'another_kit')
 
@@ -1717,7 +1784,10 @@ class ProcessingTests(unittest.TestCase):
         processing_batch.prepare_batch(self.batch)
         write_kit('single', {arm: dict(serial=serial, intrinsics=dict(front='measured', rear='factory'), gripper=dict(tcp='tcp_camera.json')) for arm, serial in (dict(right='SERIAL_right')).items()})
         write_yaml(self.batch / 'collection.yaml', dict(
-            kit='single', arms=['right'], map=dict(layout='shared'), backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
+            capture=dict(kit='single', arms=['right']),
+        ))
         before = {p: p.read_bytes() for p in self.batch.rglob('*') if p.is_file()}
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(['run', str(self.batch), '--dry-run', '--json']), 1)
@@ -1776,8 +1846,9 @@ class ProcessingTests(unittest.TestCase):
         declaration = self.batch / 'collection.yaml'
         document = read_yaml(declaration)
         order = ['poster_vio', 'poster_independent', 'scene_map']
-        document['backend'] = dict(mode='auto', auto_order=order, scene_map=dict(poster_constraint='off'))
-        document['poster'] = dict(layout=str(DEFAULT_LAYOUT))
+        proc_cfg = document.setdefault('processing', {})
+        proc_cfg['backend'] = dict(mode='auto', auto_order=order, scene_map=dict(poster_constraint='off'))
+        proc_cfg['poster'] = dict(layout=str(DEFAULT_LAYOUT))
         write_yaml(declaration, document)
         for arm in ('left', 'right'):
             video = self.batch / 'take_002' / arm / 'VID.insv'
@@ -1847,10 +1918,12 @@ class ProcessingTests(unittest.TestCase):
                 for arm in ('left', 'right')}
         collection = self.batch / 'collection.yaml'
         document = read_yaml(collection)
-        document['backend']['scene_map'] = dict(poster_constraint='off')
-        document.update(mapping=dict(epoch_001=dict(sequence=0, recordings=dict(
-            shared=dict(path='mapping/epoch_001/map.INSV', sha256=sha(mapping))))),
-            tasks=dict(take_001=dict(sequence=1, recordings=take)))
+        document.setdefault('processing', {}).setdefault('backend', {})['scene_map'] = dict(poster_constraint='off')
+        document['capture'].update(
+            mapping=dict(epoch_001=dict(sequence=0, recordings=dict(
+                shared=dict(path='mapping/epoch_001/map.INSV', sha256=sha(mapping))))),
+            tasks=dict(take_001=dict(sequence=1, recordings=take)),
+        )
         write_yaml(collection, document)
         preview = processing.run([self.batch], dry_run=True)
         self.assertEqual(preview[0]['status'], 'planned')
@@ -1919,7 +1992,7 @@ class ProcessingTests(unittest.TestCase):
 
     def test_dual_reference_is_resolved_from_scene_options_into_batch_record(self):
         batch_document = read_yaml(self.batch / 'collection.yaml')
-        batch_document['map'] = dict(layout='per_arm', reference_arm='right')
+        batch_document.setdefault('processing', {})['map'] = dict(layout='per_arm', reference_arm='right')
         write_yaml(self.batch / 'collection.yaml', batch_document)
         left = self.batch / 'mapping/left/VID.insv'
         left.parent.mkdir()
@@ -1946,8 +2019,10 @@ class ProcessingTests(unittest.TestCase):
         built = self.f.build_scene()
         (self.batch / 'mapping/map.INSV').unlink()
         write_yaml(self.batch / 'collection.yaml', dict(
-            kit='rig', arms=['left', 'right'], map=dict(layout='shared', version=built['version']),
-            backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', version=built['version']), backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        ))
         with patch.object(map_lifecycle_binding, 'build_scene', side_effect=AssertionError('unexpected map build')):
             result = processing.run([self.batch])
         self.assertEqual([item['status'] for item in result], ['ok'])
@@ -1957,8 +2032,10 @@ class ProcessingTests(unittest.TestCase):
         first = self.f.build_scene()
         (self.batch / 'mapping/map.INSV').unlink()
         write_yaml(self.batch / 'collection.yaml', dict(
-            kit='rig', arms=['left', 'right'], map=dict(layout='shared', version=first['version']),
-            backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', version=first['version']), backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        ))
         processing.run([self.batch])
         second = self.f.build_scene(force=True)
         result = processing.run([self.batch], map_version=second['version'])

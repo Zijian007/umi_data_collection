@@ -554,10 +554,9 @@ class BatchSourceTests(unittest.TestCase):
             write_yaml(kits/'rig/kit.yaml',dict(arms=dict(left=dict(serial='camera',gripper=dict(tcp='tcp.json'),
                 intrinsics=dict(front='measured',rear='factory')))))
             write_yaml(batch/'collection.yaml',dict(
-                description='',
-                map=dict(layout='shared', reference_arm='left'),
-                backend=dict(mode='scene_map'),
-                kit='rig', arms=['left']))
+                schema_version=2,
+                processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+                capture=dict(description='', kit='rig', arms=['left'])))
             def current_camera(serial, *, front, rear):
                 return dict(serial=serial, calibration='001' if front == 'measured' else '002',
                     rear_calibration='rear_001' if rear == 'measured' else 'rear_002',
@@ -580,10 +579,9 @@ class BatchSourceTests(unittest.TestCase):
                 archives=path.parent/'snapshots'
                 self.assertFalse(archives.exists())
                 self.assertEqual(read_yaml(batch/'collection.yaml'), dict(
-                    description='',
-                    map=dict(layout='shared', reference_arm='left'),
-                    backend=dict(mode='scene_map'),
-                    kit='rig', arms=['left']))
+                    schema_version=2,
+                    processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+                    capture=dict(description='', kit='rig', arms=['left'])))
 
     def test_fixed_map_source_is_checked_without_task_reconstruction(self):
         kit=dict(arms=dict(left=dict(serial='camera',calibration='002',intrinsics_source='factory')))
@@ -646,10 +644,9 @@ class CurrentLensSelectionTests(unittest.TestCase):
     def test_install_updates_current_without_editing_kit_or_frozen_batch(self):
         batch = self.root/'scene/batch'
         write_yaml(batch/'collection.yaml', dict(
-            description='',
-            map=dict(layout='shared', reference_arm='left'),
-            backend=dict(mode='scene_map'),
-            kit='rig', arms=['right']))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='', kit='rig', arms=['right'])))
         first = batches.read_inputs(batch, require_mapping=False)
         path = batches.save_record(first)
         frozen = path.read_bytes()

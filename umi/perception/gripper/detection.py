@@ -424,6 +424,17 @@ def _crop_gray_uncached(frame: av.VideoFrame, roi: tuple[int, int, int, int],
     aligned_left, aligned_top = left // alignment_x * alignment_x, top // alignment_y * alignment_y
     aligned_right = (right + alignment_x - 1) // alignment_x * alignment_x
     aligned_bottom = (bottom + alignment_y - 1) // alignment_y * alignment_y
+    if frame.format.name == 'nv12' and getattr(frame, 'color_range', 0) == 2:
+        cropped = av.VideoFrame(aligned_right - aligned_left, aligned_bottom - aligned_top, 'yuvj420p')
+        source = frame.planes[0]
+        target = cropped.planes[0]
+        source_pixels = np.ndarray((source.height, source.width), np.uint8, buffer=source, strides=(source.line_size, 1))
+        target_pixels = np.ndarray((target.height, target.width), np.uint8, buffer=target, strides=(target.line_size, 1))
+        target_pixels[:] = source_pixels[aligned_top:aligned_top + target.height, aligned_left:aligned_left + target.width]
+        for chroma in (cropped.planes[1], cropped.planes[2]):
+            np.ndarray((chroma.height, chroma.line_size), np.uint8, buffer=chroma).fill(128)
+        gray = converter.reformat(cropped, format='gray', threads=1).to_ndarray()
+        return gray[top - aligned_top:bottom - aligned_top, left - aligned_left:right - aligned_left]
     cropped = av.VideoFrame(aligned_right - aligned_left, aligned_bottom - aligned_top, frame.format.name)
     cropped.colorspace, cropped.color_range = frame.colorspace, frame.color_range
     for index, (source, target) in enumerate(zip(frame.planes, cropped.planes)):

@@ -22,13 +22,13 @@
 - `prepare.py` 准备每手初值、组装视觉观测、统一重力并对齐跨手标签时刻。`task.py` 负责冻结输入回放、局部自然特征桥接和结果交付。
 - `initialize.py` 从整板或多标签子集生成 KB4 PnP 候选，检查整标签一致性、平面多解、跨帧 IMU 旋转连续性和累计剔除预算。先按保留标签旋转与陀螺仪积分拟合零偏，再估计速度、加速度零偏和海报坐标重力。
 - 被初始化拒绝的弱标签观测不会伪造相机姿态；相邻有效种子之间的输出节点仍由 IMU 链连接，明确作为无直接海报支持的桥接状态。
-- `assets.py` 读取冻结遮手图，顺序解码一次原始 INSV，把选中的灰度曝光交给 `track.py`。跟踪使用每个镜头的 1920 全半幅（自动屏蔽 r > 880 px 鱼眼暗角）、前后向光流、KB4 视线极几何、确定性本质矩阵 RANSAC、分批三角化和 ORB 描述子重关联。
+- `assets.py` 读取冻结遮手图，支持 `h264_cuvid` 硬件解码与窗口任务的前驱 I 帧按需跳转，把选中的灰度曝光交给 `track.py`。跟踪使用每个镜头的 1920 全半幅（自动屏蔽 r > 880 px 鱼眼暗角）、`flow_backend: auto`（默认首轮先用零启动开销的稀疏 `lk_cpu` 光流；仅当出现位置盲区/留出拒绝且具备 PyTorch CUDA 时自动按需升级 `gpu_dis.py` / `gpu_tracker.py` 批量稠密 DIS 光流与宽跟踪候选池，无 GPU 机器默认不升级）、KB4 视线极几何、确定性本质矩阵 RANSAC、分批三角化和 ORB 描述子重关联。
 - `constraints/graph.py` 建立每手的位姿、速度和零偏变量，自然点按手、镜头和特征 ID 索引。`constraints/base_tag.py` 管理刚性安装变量、跨手像素因子和异步时间节点。
 - `solve.py` 联合两手优化，各轮保留相同图节点和物理时间，以原始训练观测为基准检查累计剔除预算。优化后固定图节点状态恢复全帧轨迹，再检查留出观测和实际位置支持。
 
 `umi/reconstruction/estimation/poster_factors.py` 为每条自然轨迹按最多四个观测建立一个 Huber 因子。Linux x86_64 上的 `install.sh` 会为项目锁定的 GTSAM 4.3.0 wheel 编译 `setup/trajectory/gtsam/natural_factor.cpp`，直接在 C++ 中计算 KB4 残差和解析雅可比。其他环境以及自定义相机模型使用 Python 实现。两种实现使用相同的分组、噪声和 GTSAM 右扰动约定。海报角点和深度因子也可用同一原生扩展。角点沿用当前配置的 Huber 分组。标签噪声、因子和条件几何支持诊断复用 `umi/perception/poster/`。只靠 IMU 安静不能确认零速度，因此当前不添加 ZUPT。
 
-specialist 参考实现的来源、局部改编和 MIT 许可见 [NOTICE](NOTICE.md)，运行不依赖 specialist 包、MEI 因子或其 GPU 环境。
+specialist 参考实现的来源、局部改编和 MIT 许可见 [NOTICE](NOTICE.md)，运行不依赖 specialist 包或 MEI 因子；PyTorch/Triton CUDA 仅在启用 `dis_cuda` 时惰性加载。
 
 ## 惯性初始化
 
@@ -60,7 +60,7 @@ backends:
 
 front 使用相机冻结资产中的原始遮手图，按最近邻缩放到标定裁切。资产中非零表示遮挡，转换成 OpenCV 的允许区域掩膜后，既限制新建特征，也终止进入遮挡区的已有轨迹。遮手图缺失或损坏会拒绝输入；静态遮手图不能替代动态物体筛除。
 
-每镜头默认最多同时跟踪 200 点，一段活动跟踪最多 40 次观测；轨迹结束后持续补点。进入联合图前，每条自然轨迹默认最多保留 8 次观测，保留首尾并均匀抽取中间观测，三角化和留出分类使用抽取后的观测。给联合图保留的 500 条轨迹预算按整段录像的时间区间分配，每区间优先保留较长且通过三角化的轨迹。退役候选按长度分组、每批最多 64 条三角化，检查正深度、视差、条件数和重投影。无纹理或训练观测不足的区间可以低于保留预算。
+每镜头在 `lk_cpu` 下默认最多同时跟踪 200 点，在 `dis_cuda` 下默认宽跟踪最多 1200 点（正反向一致性阈值 0.6 px），一段活动跟踪最多 40 次观测；轨迹结束后持续补点。进入联合图前，每条自然轨迹默认最多保留 8 次观测，保留首尾并均匀抽取中间观测，三角化和留出分类使用抽取后的观测。给联合图保留的 600 条轨迹预算按整段录像的时间区间分配，每区间优先保留较长且通过三角化的轨迹。退役候选按长度分组、每批最多 64 条三角化，检查正深度、视差、条件数和重投影。无纹理或训练观测不足的区间可以低于保留预算。
 
 LK 前后向检查之外，匹配还需通过米制初值的视线极几何，观测足够时增加确定性本质矩阵 RANSAC；近纯旋转时采用旋转一致性检查。该筛选能排除与相机运动不一致的点，不具备物体语义分割能力，也不能保证识别所有动态物体。
 
@@ -108,7 +108,7 @@ LM 在接受一步后按相对目标函数下降提前停止，当前阈值为 `
 
 ## 配置和边界
 
-在 `collection.yaml` 设置 `processing.backend.mode: poster_vio`。海报观测间隔使用 `backend.poster_vio.maximum_observation_gap_s`。专家配置可覆盖 [poster_vio.yaml](../../../../config/algorithms/reconstruction/poster_vio.yaml) 的 `poster_vio` 参数及 `common.yaml` 的 `base_tag` 参数。`culling.maximum_rounds: 0` 关闭剔除重求解，`holdout.stride: 0` 和 `holdout.natural_stride: 0` 分别关闭标签和自然点留出。
+在 `collection.yaml` 设置 `processing.backend.mode: poster_vio`。专家配置可覆盖 [poster_vio.yaml](../../../../config/algorithms/reconstruction/poster_vio.yaml) 的 `poster_vio` 参数（含 `maximum_observation_gap_s` 等初始化/求解门槛）及 `common.yaml` 的 `base_tag` 参数。`culling.maximum_rounds: 0` 关闭剔除重求解，`holdout.stride: 0` 和 `holdout.natural_stride: 0` 分别关闭标签和自然点留出。
 
 `auto` 按 `backend.auto_order` 尝试后端，轮到 `scene_map` 时才准备共享地图。见[场景配置与运行](../../../../docs/03-场景配置与运行.md#选择轨迹估计后端)。
 

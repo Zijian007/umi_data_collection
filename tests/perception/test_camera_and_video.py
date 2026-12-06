@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    PosterVioWorkspace,
-    SceneWorkflowWorkspace,
-    bright_markers,
-    poster_fusion_fixture,
-    poster_layout_fixture,
-    poster_recording,
-    vio_input,
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion, vio_input,
 )
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import csv
 import json
 import shutil
@@ -20,10 +21,12 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 import av
+import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
+from umi.config import reconstruction
 from umi.config.collection_schema import normalize_collection
 from umi.config.reconstruction import load_reconstruction
 from umi.core import frame
@@ -41,10 +44,11 @@ from umi.infra.files import write_yaml
 from umi.infra.terminal import Console
 from umi.perception.video.decode import VideoDecode
 from umi.perception.gripper import sampling
-from umi.perception.gripper.detection import FrameDetector, crop_gray
+from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector, crop_gray
 from umi.perception.video.recording import RecordingData, RecordingPaths
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import layout as poster_layout
+from umi.perception.orb import merge as merge_frames
 from umi.perception.video import lens as make_lens_video
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
@@ -371,7 +375,9 @@ class SharedDecodingTests(unittest.TestCase):
     def test_scene_prepares_all_caches_then_consumers_need_no_more_decode(self):
         batch = self.root / 'shelf/batch_001'
         write_yaml(batch / 'collection.yaml', dict(
-            kit='fixture', arms=['left'], map=dict(layout='shared'), backend=dict(mode='scene_map')))
+            schema_version=2,
+            processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
+            capture=dict(kit='fixture', arms=['left'])))
         episode = SimpleNamespace(root=batch / 'take_001', recordings=dict(left=self.video),
             recording_refs=dict(left=dict(sha256=self.digest)),
             scene=SimpleNamespace(tag_layout=poster_layout.DEFAULT_LAYOUT,
@@ -437,19 +443,21 @@ class SharedDecodingTests(unittest.TestCase):
 
 class TagTrimmingTests(unittest.TestCase):
     def test_configuration_defaults_and_invalid_values(self):
-        doc = dict(kit='rig', arms=['right'], backend=dict(mode='poster_vio'))
-        self.assertNotIn('poster_edge_trim', normalize_collection(doc)['reconstruction'])
-        doc['trim'] = dict(enabled=True)
+        from umi.config.collection_schema import EdgeTrimPolicy
+
+        doc = dict(schema_version=2, capture=dict(kit='rig', arms=['right']), processing=dict(backend=dict(mode='poster_vio')))
+        self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.0))
+        doc['processing']['trim'] = dict(enabled=True)
         with self.assertRaisesRegex(ValueError, '未知字段'):
             normalize_collection(doc)
-        doc.pop('trim')
-        doc['backend']['edge_trim'] = dict(enabled=True)
-        self.assertEqual(normalize_collection(doc)['reconstruction']['poster_edge_trim'], dict(enabled=True))
+        doc['processing'].pop('trim')
+        doc['processing']['edge_trim'] = dict(enabled=True)
+        self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
         for value in (False, 0, -1, float('nan'), float('inf'), '1'):
-            doc['backend']['edge_trim']['minimum_missing_duration_s'] = value
+            doc['processing']['edge_trim']['minimum_missing_duration_s'] = value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_collection(doc)
-        doc['backend']['edge_trim'] = dict(enabled='true')
+        doc['processing']['edge_trim'] = dict(enabled='true')
         with self.assertRaises(ValueError):
             normalize_collection(doc)
 
@@ -513,8 +521,10 @@ class TagTrimmingTests(unittest.TestCase):
             trim.stable_interval(accepted)
 
     def inputs(self, root, mode='poster_vio', arms=('left', 'right')):
-        scene = SimpleNamespace(recording_trim=dict(enabled=True, minimum_missing_duration_s=1.),
-                                scene_map_edge_trim=False, scene_map_poster_constraint_enabled=False,
+        from umi.config.collection_schema import EdgeTrimPolicy
+
+        scene = SimpleNamespace(edge_trim=EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.),
+                                scene_map_poster_constraint_enabled=False,
                                 auto_order=('scene_map', 'poster_vio', 'poster_independent'),
                                 environment_tag_detection=True,
                                 reconstruction_mode=mode, tag_layout='board',
@@ -546,11 +556,13 @@ class TagTrimmingTests(unittest.TestCase):
             self.assertEqual(json.loads((Path(temporary) / 'tag_trim.json').read_text()), report)
 
     def test_disabled_requires_no_detector_and_scene_map_bypasses_trim(self):
+        from umi.config.collection_schema import EdgeTrimPolicy
+
         with tempfile.TemporaryDirectory() as temporary:
             inputs = self.inputs(Path(temporary), mode='scene_map')
-            inputs.episode.scene.recording_trim = {}
+            inputs.episode.scene.edge_trim = EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.)
             self.assertEqual(trim.prepare(inputs), (inputs, None))
-            inputs.episode.scene.recording_trim = dict(enabled=True)
+            inputs.episode.scene.edge_trim = EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.)
             result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
             with patch.object(trim, 'prepare', side_effect=AssertionError('must not trim')), \
                  patch.dict(estimation.ESTIMATORS, scene_map=lambda *args: result):
@@ -586,7 +598,6 @@ class TagTrimmingTests(unittest.TestCase):
             with self.subTest(constraint=constraint), tempfile.TemporaryDirectory() as temporary:
                 inputs = self.inputs(Path(temporary), mode='auto')
                 scene = inputs.episode.scene
-                scene.scene_map_edge_trim = True
                 scene.scene_map_poster_constraint_enabled = constraint
                 cropped = replace(inputs, recordings={'left': object(), 'right': object()})
                 result = BackendResult({}, {}, OutputCoordinates.from_record({'scope': 'shared_scene'}))
@@ -757,5 +768,89 @@ class TagTrimmingTests(unittest.TestCase):
             yuv, reformatter=av.video.reformatter.VideoReformatter(), reformat_threads=4
         ).to_ndarray(format='gray')
         np.testing.assert_array_equal(actual, expected)
+
+    def test_nv12_luma_and_roi_crop_match_yuvj420p_bit_exact(self):
+        import av
+        from umi.perception.gripper.detection import _crop_gray_uncached
+        from umi.perception.video import hwaccel
+        from umi.perception.video.decode import _DecodedFrame
+        from umi.core.frame import SRC_H, SRC_W
+
+        rng = np.random.default_rng(42)
+        luma = rng.integers(0, 256, size=(SRC_H, SRC_W), dtype=np.uint8)
+        yuvj = av.VideoFrame(SRC_W, SRC_H, 'yuvj420p')
+        yuvj.color_range = 2
+        nv12 = av.VideoFrame(SRC_W, SRC_H, 'nv12')
+        nv12.color_range = 2
+        np.ndarray((SRC_H, yuvj.planes[0].line_size), np.uint8, buffer=yuvj.planes[0])[:, :SRC_W] = luma
+        for chroma in (yuvj.planes[1], yuvj.planes[2]):
+            np.ndarray((chroma.height, chroma.line_size), np.uint8, buffer=chroma).fill(128)
+        np.ndarray((SRC_H, nv12.planes[0].line_size), np.uint8, buffer=nv12.planes[0])[:, :SRC_W] = luma
+        np.ndarray((nv12.planes[1].height, nv12.planes[1].line_size), np.uint8, buffer=nv12.planes[1]).fill(128)
+
+        np.testing.assert_array_equal(hwaccel.extract_luma_gray(yuvj), luma)
+        np.testing.assert_array_equal(hwaccel.extract_luma_gray(nv12), luma)
+
+        reformatter = av.video.reformatter.VideoReformatter()
+        dec_sw = _DecodedFrame(yuvj, reformatter=reformatter, reformat_threads=2).to_ndarray(format='gray')
+        dec_hw = _DecodedFrame(nv12, reformatter=reformatter, reformat_threads=2).to_ndarray(format='gray')
+        np.testing.assert_array_equal(dec_hw, dec_sw)
+
+        roi = (200, 300, 720, 860)
+        crop_sw = _crop_gray_uncached(yuvj, roi, reformatter)
+        crop_hw = _crop_gray_uncached(nv12, roi, reformatter)
+        np.testing.assert_array_equal(crop_hw, crop_sw)
+
+    def test_hwaccel_resolution_and_iframe_seek_match_sequential_decode(self):
+        import os
+        import av
+        from fractions import Fraction
+        from umi.perception.video import hwaccel
+        from umi.reconstruction.backends.poster_vio.assets import _selected_exposures, _seeked_selected_exposures
+
+        with patch.object(hwaccel, '_nvidia_driver_ready', return_value=False):
+            hwaccel.clear_caches()
+            self.assertFalse(hwaccel.use_pyav_cuvid('auto'))
+            self.assertEqual(hwaccel.use_ffmpeg_nvenc('auto'), (False, False))
+            with self.assertRaisesRegex(RuntimeError, 'h264_cuvid'):
+                hwaccel.use_pyav_cuvid('cuda')
+            self.assertEqual(hwaccel.resolve_flow_backend('auto'), 'lk_cpu')
+        hwaccel.clear_caches()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / 'multi_gop.mp4'
+            n_frames = 90
+            with av.open(str(clip), 'w') as dst:
+                stream = dst.add_stream('libx264', rate=30, options={'g': '15', 'crf': '0', 'preset': 'ultrafast'})
+                stream.width = 128
+                stream.height = 64
+                stream.pix_fmt = 'yuv420p'
+                stream.time_base = Fraction(1, 30)
+                for idx in range(n_frames):
+                    img = np.full((64, 128, 3), (idx * 2) % 255, dtype=np.uint8)
+                    vf = av.VideoFrame.from_ndarray(img, format='rgb24')
+                    vf.pts = idx
+                    for pkt in stream.encode(vf):
+                        dst.mux(pkt)
+                for pkt in stream.encode():
+                    dst.mux(pkt)
+
+            selected = {65, 72, 84}
+            with av.open(str(clip)) as c_seq:
+                s_seq = c_seq.streams.video[0]
+                all_times = {}
+                for i, f in enumerate(c_seq.decode(s_seq)):
+                    all_times[i] = float(f.pts * f.time_base)
+            with av.open(str(clip)) as c_seq:
+                s_seq = c_seq.streams.video[0]
+                seq_out = list(_selected_exposures(c_seq.decode(s_seq), selected, fast_luma=True))
+            with patch.dict(os.environ, {'UMI_VIDEO_HWACCEL': 'cpu'}), av.open(str(clip)) as c_seek:
+                s_seek = c_seek.streams.video[0]
+                seek_out = list(_seeked_selected_exposures(c_seek, s_seek, selected, all_times, fast_luma=True))
+
+            self.assertEqual([item[0] for item in seek_out], [item[0] for item in seq_out])
+            for (_, g_seek, t_seek), (_, g_seq, t_seq) in zip(seek_out, seq_out):
+                self.assertAlmostEqual(t_seek, t_seq, places=9)
+                np.testing.assert_array_equal(g_seek, g_seq)
 
 

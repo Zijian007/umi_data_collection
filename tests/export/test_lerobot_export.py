@@ -10,6 +10,7 @@ from unittest.mock import patch
 import av
 import numpy as np
 from scipy.spatial.transform import Rotation
+from umi.core.geometry import poster_plane_frame_transform
 from umi.export.dataset import ACTION_KEY, CAMERAS, POSE_NAMES, STATE_KEY, export_dataset
 from umi.export.episode import discover_results, load_episode
 from umi.export.frames import G2_END_TO_TCP_Z_M, G2_OMNIPICKER_TCP_CONVENTION, IDENTITY_ARM_POSE
@@ -50,7 +51,10 @@ def write_take(
     include_tag_columns=True,
     include_tag_report=True,
     close_threshold_mm=20.0,
+    closed_mm=None,
+    open_mm=None,
     evidence_threshold_mm=None,
+    evidence_range_mm=None,
     kit_tag_json=None,
 ):
     take = batch / name
@@ -60,13 +64,17 @@ def write_take(
     evidence = run / 'evidence'
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / 'diagnostics.json').write_text('{}')
-    if evidence_threshold_mm is not None:
+    if evidence_threshold_mm is not None or evidence_range_mm is not None:
         for arm in arms:
             device_dir = evidence / 'devices' / f'SERIAL_{arm}'
             device_dir.mkdir(parents=True, exist_ok=True)
-            (device_dir / 'tag_distance.json').write_text(
-                json.dumps(dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=evidence_threshold_mm))
+            payload = dict(
+                tag_sizes_mm={'0': 6.0, '1': 6.0},
+                close_threshold_mm=20.0 if evidence_threshold_mm is None else evidence_threshold_mm,
             )
+            if evidence_range_mm is not None:
+                payload['closed_mm'], payload['open_mm'] = evidence_range_mm
+            (device_dir / 'tag_distance.json').write_text(json.dumps(payload))
 
     specs = {'left': (0.0, 0.0), 'right': (0.04, 5.0)}
     for arm in arms:
@@ -106,7 +114,7 @@ def write_take(
         units='metres',
     )
     if scope != 'local':
-        frame['T_output_board'] = np.eye(4).tolist()
+        frame['T_output_board'] = poster_plane_frame_transform((1.0, 1.5)).tolist()
     fusion = dict(scene_map_priors_used=False, environment_poster=dict(status='fused'))
     default_tcp_frames = {
         arm: dict(
@@ -134,7 +142,12 @@ def write_take(
         inputs=dict(cameras={arm: dict(serial=f'SERIAL_{arm}') for arm in arms}),
     )
     if include_tag_report:
-        manifest['tag_distance'] = {arm: dict(close_threshold_mm=close_threshold_mm) for arm in arms}
+        arm_report = dict(close_threshold_mm=close_threshold_mm)
+        if closed_mm is not None:
+            arm_report['closed_mm'] = closed_mm
+        if open_mm is not None:
+            arm_report['open_mm'] = open_mm
+        manifest['tag_distance'] = {arm: dict(arm_report) for arm in arms}
     if kit_tag_json is not None:
         manifest['kit'] = dict(
             id='rig',
@@ -172,15 +185,33 @@ class ExportTests(unittest.TestCase):
         expected_rot6d = np.concatenate((expected_rot[:, 0], expected_rot[:, 1]))
         np.testing.assert_allclose(episode.state[2, 3:9], expected_rot6d, atol=1e-6)
 
-        # tag_distance = 30 - 50 * (t - offset), threshold = 20.0:
-        # Left (offset=0.0): valid at [0.04..0.29], crosses 20 mm at t = 0.20 s -> indices 0..3 open (0), 4..5 closed (1).
-        # Right (offset=0.04): crosses 20 mm at t = 0.24 s -> indices 0..3 open (0), 4..5 closed (1).
-        np.testing.assert_array_equal(episode.state[:, 9], [0, 0, 0, 0, 1, 1])
-        np.testing.assert_array_equal(episode.state[:, 19], [0, 0, 0, 0, 1, 1])
+        # 默认 continuous 模式（回退 gripper.yaml 的 closed_mm=16.0, open_mm=34.0）：
+        # tag_distance = 30 - 50 * (t - offset)，单调下降故 3 帧中值滤波不改变数值：
+        # Left (offset=0.0): t=[0.04..0.29] -> d=[28.0, 25.5, 23.0, 20.5, 18.0, 15.5]
+        # Right (offset=0.04): d=[30.0, 27.5, 25.0, 22.5, 20.0, 17.5]
+        expected_left = np.clip((34.0 - np.array([28.0, 25.5, 23.0, 20.5, 18.0, 15.5])) / 18.0, 0.0, 1.0)
+        expected_right = np.clip((34.0 - np.array([30.0, 27.5, 25.0, 22.5, 20.0, 17.5])) / 18.0, 0.0, 1.0)
+        np.testing.assert_allclose(episode.state[:, 9], expected_left, atol=1e-6)
+        np.testing.assert_allclose(episode.state[:, 19], expected_right, atol=1e-6)
+        self.assertEqual(episode.provenance['gripper_mode'], 'continuous')
+        self.assertEqual(episode.provenance['gripper']['left']['range_source'], 'default:hardware/grippers/gripper.yaml')
 
-        # Action shifts forward by 1 frame and clamps the final frame.
-        np.testing.assert_array_equal(episode.action[:-1], episode.state[1:])
-        np.testing.assert_array_equal(episode.action[-1], episode.state[-1])
+        # Pose columns shift forward by 1 frame and clamp the final frame; active gripper action is inferred binary 0/1.
+        pose_cols = [*range(0, 9), *range(10, 19)]
+        np.testing.assert_array_equal(episode.action[:-1, pose_cols], episode.state[1:, pose_cols])
+        np.testing.assert_array_equal(episode.action[-1, pose_cols], episode.state[-1, pose_cols])
+        self.assertTrue(set(episode.action[:, 9].tolist()).issubset({0.0, 1.0}))
+        self.assertTrue(set(episode.action[:, 19].tolist()).issubset({0.0, 1.0}))
+        np.testing.assert_array_equal(episode.action[:, 9], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        np.testing.assert_array_equal(episode.action[:, 19], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+
+        # binary 兼容模式保持原有 0/1 行为（state 与 action 均按 close_threshold_mm 二值化且错 1 帧）。
+        binary_episode = load_episode(*results[0], fps=20, pose_target='tcp', gripper_mode='binary')
+        np.testing.assert_array_equal(binary_episode.state[:, 9], [0, 0, 0, 0, 1, 1])
+        np.testing.assert_array_equal(binary_episode.state[:, 19], [0, 0, 0, 0, 1, 1])
+        np.testing.assert_array_equal(binary_episode.action[:-1], binary_episode.state[1:])
+        np.testing.assert_array_equal(binary_episode.action[-1], binary_episode.state[-1])
+        self.assertEqual(binary_episode.provenance['gripper_mode'], 'binary')
 
         self.assertEqual(episode.provenance['pose_target'], 'tcp')
         self.assertEqual(episode.provenance['pose_frame'], 'world')
@@ -207,17 +238,22 @@ class ExportTests(unittest.TestCase):
                 3: (np.nan, False),
             }[index]
 
-        take = write_take(self.batch, tag_distances_fn=custom_tags)
+        take = write_take(self.batch, tag_distances_fn=custom_tags, closed_mm=10.0, open_mm=30.0)
         results, _ = discover_results([take / 'results'])
         episode = load_episode(*results[0], fps=20, pose_target='tcp')
         # Shrunk interval: [0.10, 0.24] at 20 Hz -> t = [0.10, 0.15, 0.20]
         self.assertEqual(episode.provenance['sampled_interval_s'], [0.1, 0.2])
         self.assertEqual(episode.state.shape, (3, 20))
+        # Continuous [10, 30]: Left d=[25, 20, 15] -> [0.25, 0.5, 0.75]
+        np.testing.assert_allclose(episode.state[:, 9], [0.25, 0.5, 0.75], atol=1e-6)
+        # Right linear interp (0.04->30, 0.24->10 => 100 mm/s drop): d=[24, 19, 14] -> [0.3, 0.55, 0.8]
+        np.testing.assert_allclose(episode.state[:, 19], [0.3, 0.55, 0.8], atol=1e-6)
+
+        binary_episode = load_episode(*results[0], fps=20, pose_target='tcp', gripper_mode='binary')
         # Left: t=0.10 (25 -> 0), t=0.15 (20 -> <=20 -> 1), t=0.20 (15 -> 1)
-        np.testing.assert_array_equal(episode.state[:, 9], [0, 1, 1])
-        # Right linear interp (0.04->30, 0.24->10 => 100 mm/s drop):
-        # t=0.10 -> 24 (>20 -> 0), t=0.15 -> 19 (<=20 -> 1), t=0.20 -> 14 (<=20 -> 1)
-        np.testing.assert_array_equal(episode.state[:, 19], [0, 1, 1])
+        np.testing.assert_array_equal(binary_episode.state[:, 9], [0, 1, 1])
+        # Right: t=0.10 -> 24 (>20 -> 0), t=0.15 -> 19 (<=20 -> 1), t=0.20 -> 14 (<=20 -> 1)
+        np.testing.assert_array_equal(binary_episode.state[:, 19], [0, 1, 1])
 
         no_tag_cols = write_take(self.batch, 'take_002', include_tag_columns=False)
         with self.assertRaisesRegex(ValueError, '夹爪测距列'):
@@ -229,7 +265,7 @@ class ExportTests(unittest.TestCase):
 
         no_threshold = write_take(self.batch, 'take_004', include_tag_report=False)
         with self.assertRaisesRegex(ValueError, 'close_threshold_mm'):
-            load_episode(*discover_results([no_threshold / 'results'])[0][0], fps=20)
+            load_episode(*discover_results([no_threshold / 'results'])[0][0], fps=20, gripper_mode='binary')
 
     def test_close_threshold_resolution_fallbacks(self):
         evidence_take = write_take(
@@ -238,16 +274,151 @@ class ExportTests(unittest.TestCase):
             include_tag_report=False,
             evidence_threshold_mm=25.0,
         )
-        ep_evidence = load_episode(*discover_results([evidence_take / 'results'])[0][0], fps=20, pose_target='tcp')
+        ep_evidence = load_episode(
+            *discover_results([evidence_take / 'results'])[0][0], fps=20, pose_target='tcp', gripper_mode='binary'
+        )
         self.assertEqual(ep_evidence.provenance['gripper']['left']['close_threshold_mm'], 25.0)
         self.assertEqual(ep_evidence.provenance['gripper']['left']['threshold_source'], 'evidence:SERIAL_left')
 
         kit_json = self.root / 'tag_distance.json'
         kit_json.write_text(json.dumps(dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=18.0)))
         kit_take = write_take(self.batch, 'take_002', include_tag_report=False, kit_tag_json=kit_json)
-        ep_kit = load_episode(*discover_results([kit_take / 'results'])[0][0], fps=20, pose_target='tcp')
+        ep_kit = load_episode(
+            *discover_results([kit_take / 'results'])[0][0], fps=20, pose_target='tcp', gripper_mode='binary'
+        )
         self.assertEqual(ep_kit.provenance['gripper']['right']['close_threshold_mm'], 18.0)
         self.assertTrue(ep_kit.provenance['gripper']['right']['threshold_source'].startswith('kit:'))
+
+    def test_continuous_gripper_median_filter_clipping_and_range_precedence(self):
+        from umi.export import episode as episode_mod
+
+        # 左手第 1 帧注入单帧毛刺 96.0 mm（其余均为 20.0 mm），3 帧中值滤波应将其完全抹平为 20.0 mm；
+        # 右手测试单调变化与超界截断：idx 0 为 50.0 (>40 -> 0.0)，idx 3 为 10.0 (<20 -> 1.0)。
+        def spiked_tags(arm, index, _t):
+            if arm == 'left':
+                return ([20.0, 96.0, 20.0, 20.0][index], True)
+            return ([50.0, 35.0, 25.0, 10.0][index], True)
+
+        take = write_take(
+            self.batch,
+            'take_spike',
+            tag_distances_fn=spiked_tags,
+            closed_mm=20.0,
+            open_mm=40.0,
+        )
+        results, _ = discover_results([take / 'results'])
+        # 10 Hz 采样网格 t = [0.04, 0.14, 0.24]：
+        # Left 有效点 t=[0.0, 0.1, 0.2, 0.3], 滤波后=[20, 20, 20, 20] -> 全程 1.0
+        # Right 有效点 t=[0.04, 0.14, 0.24, 0.34], 单调下降滤波后不变=[50, 35, 25, 10] -> [0.0, 0.25, 0.75]
+        ep = load_episode(*results[0], fps=10, pose_target='tcp')
+        np.testing.assert_allclose(ep.state[:, 9], [1.0, 1.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(ep.state[:, 19], [0.0, 0.25, 0.75], atol=1e-6)
+        self.assertEqual(ep.provenance['gripper']['left']['range_source'], 'episode.tag_distance')
+        self.assertEqual(ep.provenance['gripper']['left']['filter'], 'median_3')
+
+        # CLI 覆盖优先级最高（覆盖 episode.json 的 20..40）。
+        ep_cli = load_episode(
+            *results[0], fps=10, pose_target='tcp', gripper_closed_mm=15.0, gripper_open_mm=45.0
+        )
+        self.assertEqual(ep_cli.provenance['gripper']['left']['range_source'], 'command_line')
+        self.assertEqual(ep_cli.provenance['gripper']['left']['closed_mm'], 15.0)
+        self.assertEqual(ep_cli.provenance['gripper']['left']['open_mm'], 45.0)
+
+        # evidence 回退优先级。
+        ev_take = write_take(
+            self.batch, 'take_ev', include_tag_report=False, evidence_range_mm=(16.0, 36.0)
+        )
+        ep_ev = load_episode(*discover_results([ev_take / 'results'])[0][0], fps=10, pose_target='tcp')
+        self.assertEqual(ep_ev.provenance['gripper']['left']['closed_mm'], 16.0)
+        self.assertEqual(ep_ev.provenance['gripper']['left']['open_mm'], 36.0)
+        self.assertEqual(ep_ev.provenance['gripper']['left']['range_source'], 'evidence:SERIAL_left')
+
+        # kit.tag_distance 回退优先级。
+        kit_json = self.root / 'kit_range.json'
+        kit_json.write_text(
+            json.dumps(dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0, closed_mm=18.0, open_mm=38.0))
+        )
+        kit_take = write_take(self.batch, 'take_kit', include_tag_report=False, kit_tag_json=kit_json)
+        ep_kit = load_episode(*discover_results([kit_take / 'results'])[0][0], fps=10, pose_target='tcp')
+        self.assertEqual(ep_kit.provenance['gripper']['right']['closed_mm'], 18.0)
+        self.assertEqual(ep_kit.provenance['gripper']['right']['open_mm'], 38.0)
+        self.assertTrue(ep_kit.provenance['gripper']['right']['range_source'].startswith('kit:'))
+
+        # 旧批次缺失 closed_mm/open_mm 时回退读取默认 hardware/grippers/gripper.yaml；若默认文件也缺失则报错。
+        legacy_take = write_take(self.batch, 'take_legacy', include_tag_report=False)
+        ep_legacy = load_episode(*discover_results([legacy_take / 'results'])[0][0], fps=10, pose_target='tcp')
+        self.assertEqual(ep_legacy.provenance['gripper']['left']['closed_mm'], 16.0)
+        self.assertEqual(ep_legacy.provenance['gripper']['left']['open_mm'], 34.0)
+        self.assertEqual(
+            ep_legacy.provenance['gripper']['left']['range_source'], 'default:hardware/grippers/gripper.yaml'
+        )
+        missing_yaml = self.root / 'no_gripper.yaml'
+        with patch.object(episode_mod, 'DEFAULT_GRIPPER_CONFIG', missing_yaml):
+            with self.assertRaisesRegex(ValueError, 'closed_mm / open_mm'):
+                load_episode(*discover_results([legacy_take / 'results'])[0][0], fps=10, pose_target='tcp')
+
+        # 参数非法组合校验。
+        with self.assertRaisesRegex(ValueError, '必须同时指定'):
+            load_episode(*results[0], fps=10, gripper_closed_mm=16.0)
+        with self.assertRaisesRegex(ValueError, 'binary 模式不支持'):
+            load_episode(*results[0], fps=10, gripper_mode='binary', gripper_closed_mm=16.0, gripper_open_mm=36.0)
+        with self.assertRaisesRegex(ValueError, '必须小于'):
+            load_episode(*results[0], fps=10, gripper_closed_mm=40.0, gripper_open_mm=40.0)
+
+    def test_continuous_action_inference_hysteresis_onset_lead_and_saturation(self):
+        import io
+        from contextlib import redirect_stderr
+        from umi.export.dataset import _warn_saturated_grippers
+        from umi.export.episode import infer_binary_gripper_action
+
+        # 30 Hz 下：0..9 张开 (0.05) -> 10..16 平滑闭合至厚物停在 0.72 -> 17..24 稳态 0.72（含中间死区小抖动不误触）
+        # -> 25..31 平滑松开至 0.05 -> 32..37 稳态 0.05。
+        series = np.array(
+            [0.05] * 10
+            + [0.10, 0.20, 0.35, 0.50, 0.62, 0.70, 0.72]
+            + [0.72, 0.71, 0.55, 0.52, 0.68, 0.72, 0.72, 0.72]  # 0.52 在死区 (0.4, 0.6) 内，不应触发张开
+            + [0.65, 0.55, 0.45, 0.35, 0.22, 0.12, 0.05]
+            + [0.05] * 6,
+            dtype=float,
+        )
+        # lead_s=0.1 -> 3 frames before onset (close onset=9 -> trigger=6; open onset=24 -> trigger=21)
+        action = infer_binary_gripper_action(series, fps=30, close_threshold=0.6, open_threshold=0.4, lead_s=0.1)
+        self.assertEqual(set(action.tolist()), {0.0, 1.0})
+        np.testing.assert_array_equal(action[:6], np.zeros(6))
+        np.testing.assert_array_equal(action[6:21], np.ones(15))
+        np.testing.assert_array_equal(action[21:], np.zeros(len(series) - 21))
+
+        # lead_s=0.0 时在起跳点本身触发。
+        action_zero_lead = infer_binary_gripper_action(series, fps=30, close_threshold=0.6, open_threshold=0.4, lead_s=0.0)
+        np.testing.assert_array_equal(action_zero_lead[:9], np.zeros(9))
+        np.testing.assert_array_equal(action_zero_lead[9:24], np.ones(15))
+        np.testing.assert_array_equal(action_zero_lead[24:], np.zeros(len(series) - 24))
+
+        # 全程死区内部不抛错，按中点决定稳态。
+        np.testing.assert_array_equal(
+            infer_binary_gripper_action(np.full(5, 0.45), fps=30, close_threshold=0.6, open_threshold=0.4, lead_s=0.1),
+            np.zeros(5),
+        )
+
+        # 全程被截断为 1.0 时 diagnostics['saturated'] 为 True 且汇总告警打印实测 p1/p99。
+        sat_take = write_take(
+            self.batch,
+            'take_sat',
+            arms=('right',),
+            tag_distances_fn=lambda _arm, idx, _t: (16.0 + idx * 5.0, True),  # 16..31 mm
+            closed_mm=38.0,
+            open_mm=43.0,
+        )
+        ep_sat = load_episode(*discover_results([sat_take / 'results'])[0][0], fps=10, pose_target='tcp')
+        diag = ep_sat.provenance['gripper']['right']['diagnostics']
+        self.assertTrue(diag['saturated'])
+        self.assertEqual(diag['clipped_high_fraction'], 1.0)
+        self.assertLess(diag['raw_p99_mm'], 32.0)
+        with redirect_stderr(io.StringIO()) as err_buf:
+            _warn_saturated_grippers([ep_sat.provenance])
+        warning_text = err_buf.getvalue()
+        self.assertIn('超过 95% 帧被截断为单一端值', warning_text)
+        self.assertIn('38, 43', warning_text)
 
     def test_g2_flange_alignment_and_mirror_symmetry(self):
         r_tcp_l = Rotation.from_euler('xyz', [0.3, -0.4, 0.25]).as_matrix()
@@ -295,9 +466,16 @@ class ExportTests(unittest.TestCase):
         self.assertIsNone(default_args.fps)
         self.assertIsNone(default_args.lerobot_version)
         self.assertIsNone(default_args.pose_target)
+        self.assertIsNone(default_args.gripper_mode)
+        self.assertIsNone(default_args.gripper_closed_mm)
+        self.assertIsNone(default_args.gripper_open_mm)
         self.assertFalse(default_args.show_config)
-        tcp_args = parser.parse_args(['batch', '--output', 'out', '--repo-id', 'local/test', '--pose-target', 'tcp'])
+        tcp_args = parser.parse_args([
+            'batch', '--output', 'out', '--repo-id', 'local/test',
+            '--pose-target', 'tcp', '--gripper-mode', 'binary',
+        ])
         self.assertEqual(tcp_args.pose_target, 'tcp')
+        self.assertEqual(tcp_args.gripper_mode, 'binary')
 
         missing_take = write_take(self.batch, 'take_002', tcp_frames={})
         results, _ = discover_results([missing_take / 'results'])
@@ -525,8 +703,11 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(tuple(sample[ACTION_KEY].shape), (20,))
         np.testing.assert_allclose(sample[STATE_KEY][[0, 10]], [0.14, 5.14], atol=1e-6)
         np.testing.assert_allclose(sample[STATE_KEY][[2, 12]], [-G2_END_TO_TCP_Z_M, -G2_END_TO_TCP_Z_M], atol=1e-6)
-        np.testing.assert_allclose(sample[ACTION_KEY].numpy(), next_sample[STATE_KEY].numpy(), atol=1e-6)
-        np.testing.assert_allclose(last_sample[ACTION_KEY].numpy(), last_sample[STATE_KEY].numpy(), atol=1e-6)
+        pose_cols = [*range(0, 9), *range(10, 19)]
+        np.testing.assert_allclose(sample[ACTION_KEY].numpy()[pose_cols], next_sample[STATE_KEY].numpy()[pose_cols], atol=1e-6)
+        np.testing.assert_allclose(last_sample[ACTION_KEY].numpy()[pose_cols], last_sample[STATE_KEY].numpy()[pose_cols], atol=1e-6)
+        self.assertIn(float(sample[ACTION_KEY].numpy()[9]), (0.0, 1.0))
+        self.assertIn(float(sample[ACTION_KEY].numpy()[19]), (0.0, 1.0))
         if find_spec('g2_policy_protocol') is not None:
             from g2_policy_protocol.contracts.dataset import G2
             from g2_policy_protocol.processing.geometry import rotation_to_matrix
@@ -541,10 +722,16 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(provenance['schema_id'], 'g2_lerobot_keys_v3')
         self.assertEqual(provenance['pose_frame'], 'world')
         self.assertEqual(provenance['pose_target'], 'g2_flange')
+        self.assertEqual(provenance['gripper_mode'], 'continuous')
+        self.assertEqual(provenance['gripper_filter'], 'median_3')
+        self.assertEqual(provenance['gripper_state_representation'], 'continuous_0_1')
+        self.assertEqual(provenance['gripper_action_representation'], 'binary_0_1')
+        self.assertEqual(provenance['gripper_action_inference']['method'], 'hysteresis_onset_lead')
         self.assertEqual(provenance['action_shift_frames'], 1)
         self.assertEqual(provenance['episodes'][0]['pose_frame'], 'world')
         self.assertEqual(provenance['episodes'][0]['coordinates']['frame_id'], 'poster:take_001')
-        self.assertEqual(provenance['episodes'][0]['gripper']['left']['close_threshold_mm'], 20.0)
+        self.assertEqual(provenance['episodes'][0]['gripper']['left']['closed_mm'], 16.0)
+        self.assertEqual(provenance['episodes'][0]['gripper']['left']['open_mm'], 34.0)
         self.assertEqual(
             provenance['episodes'][1]['video_rows'], {'left': [0, 1, 1, 2, 2, 3], 'right': [0, 0, 1, 1, 2, 2]}
         )
@@ -578,10 +765,19 @@ class ExportTests(unittest.TestCase):
             default_export_output([batch_dir, other_batch], out_root)
 
         with redirect_stdout(io.StringIO()) as stdout_buf:
-            self.assertEqual(export_cli.main([str(batch_dir), '--show-config', '--fps', '15', '--image-size', '224']), 0)
+            self.assertEqual(
+                export_cli.main([
+                    str(batch_dir), '--show-config', '--fps', '15', '--image-size', '224',
+                    '--gripper-closed-mm', '16', '--gripper-open-mm', '35',
+                ]),
+                0,
+            )
         report = json.loads(stdout_buf.getvalue())
         self.assertEqual(report['program'], 'umi-export')
         self.assertEqual(report['effective']['fps'], 15)
+        self.assertEqual(report['effective']['gripper_mode'], 'continuous')
+        self.assertEqual(report['effective']['gripper_closed_mm'], 16.0)
+        self.assertEqual(report['effective']['gripper_open_mm'], 35.0)
         self.assertEqual(report['effective']['image_size_px'], 224)
         self.assertEqual(report['effective']['output'].endswith('exports/test_shelf_20261109_002'), True)
         self.assertEqual(report['effective']['repo_id'], 'local/test_shelf_20261109_002')
@@ -627,5 +823,36 @@ class ExportTests(unittest.TestCase):
                 np.testing.assert_allclose(sample[camera].mean(), 20 / 255, atol=5 / 255)
         provenance = json.loads((output / 'meta/umi_export.json').read_text())
         self.assertEqual(provenance['image_size_px'], 16)
+
+    def test_batch_discover_skips_stale_failed_attempt_and_rejects_legacy_poster_board(self):
+        good = write_take(self.batch, 'take_001', arms=('right',))
+        stale_failed = write_take(self.batch, 'take_002', arms=('right',))
+        state_path = self.batch / '.pipeline/tasks/take_002/state.json'
+        state_path.write_text(json.dumps({
+            'attempt': {'status': 'failed', 'run': '../.pipeline/tasks/take_002/runs/failed_run'},
+            'published_run': '../.pipeline/tasks/take_002/runs/example',
+        }))
+        stale_mismatch = write_take(self.batch, 'take_003', arms=('right',))
+        (self.batch / '.pipeline/tasks/take_003/state.json').write_text(json.dumps({
+            'attempt': {'status': 'ok', 'run': '../.pipeline/tasks/take_003/runs/newer_run'},
+            'published_run': '../.pipeline/tasks/take_003/runs/example',
+        }))
+
+        sources, skipped = discover_results([self.batch])
+        self.assertEqual([pub for pub, _ in sources], [good / 'results'])
+        self.assertEqual(skipped, (stale_failed, stale_mismatch))
+
+        # 旧版 +Y 朝海报外的 T_output_board 在加载阶段即被拦截。
+        legacy_manifest_path = stale_failed / 'results/episode.json'
+        legacy_manifest = json.loads(legacy_manifest_path.read_text())
+        legacy_manifest['coordinates']['T_output_board'] = [
+            [0.0, -1.0, 0.0, 0.75],
+            [0.0, 0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0, -0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        legacy_manifest_path.write_text(json.dumps(legacy_manifest))
+        with self.assertRaisesRegex(ValueError, r'\+X 朝海报外'):
+            load_episode(*discover_results([stale_failed / 'results'])[0][0], fps=20)
 
 

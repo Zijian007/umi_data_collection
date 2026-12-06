@@ -241,8 +241,9 @@ def select_map(episode, requested_map_version, *, batch_map=None, dry_run=False,
             raise MapUnavailableError(decision['reason'])
         if force and allow_build:
             _, _, collection = read_collection(episode.session.root)
-            task = collection['tasks'].get(episode.root.name, {})
-            if ('map_version' in task or ('map_version' in collection and not decision.get('epoch'))
+            task = collection.tasks.get(episode.root.name)
+            if ((task is not None and task.map_version is not None)
+                    or (collection.map.version is not None and not decision.get('epoch'))
                     or (requested_map_version is not None and not decision.get('epoch'))):
                 raise MapUnavailableError('--force 需要建图原片；请取消固定的 map.version 后重新运行')
             forced = batch_map or BatchMap(requested_map_version, dry_run, cores=cores, force=True)

@@ -271,9 +271,14 @@ class CaptureOrderTests(unittest.TestCase):
         mapping.write_bytes(b'mapping')
         task.write_bytes(b'task')
         write_yaml(batch / 'collection.yaml', dict(
-            kit='fixture', arms=['left'],
-            mapping={'epoch_001': self.entry(batch, 0, shared=mapping)},
-            tasks={'take_001': dict(self.entry(batch, 1, left=task), map=dict(epoch='epoch_001'))}))
+            schema_version=2,
+            capture=dict(
+                kit='fixture', arms=['left'],
+                mapping={'epoch_001': self.entry(batch, 0, shared=mapping)},
+                tasks={'take_001': self.entry(batch, 1, left=task)},
+            ),
+            processing=dict(tasks={'take_001': dict(map=dict(epoch='epoch_001'))}),
+        ))
         return batch
 
     def entry(self, batch, sequence, **recordings):
@@ -297,7 +302,7 @@ class CaptureOrderTests(unittest.TestCase):
             self.assertEqual(read_capture_order(batch)['maps'][0]['epoch'], 'epoch_001')
             collection = batch / 'collection.yaml'
             document = read_yaml(collection)
-            del document['mapping']
+            del document['capture']['mapping']
             write_yaml(collection, document)
             with self.assertRaisesRegex(ValueError, 'collection.yaml 的 mapping 和 tasks'):
                 read_capture_order(batch)
@@ -312,8 +317,8 @@ class CaptureOrderTests(unittest.TestCase):
         task.write_bytes(b'task 2')
         declaration = batch / 'collection.yaml'
         payload = read_yaml(declaration)
-        payload['mapping']['epoch_002'] = self.entry(batch, 2, shared=mapping)
-        payload['tasks']['take_002'] = self.entry(batch, 3, left=task)
+        payload['capture']['mapping']['epoch_002'] = self.entry(batch, 2, shared=mapping)
+        payload['capture']['tasks']['take_002'] = self.entry(batch, 3, left=task)
         if mutate is not None:
             mutate(batch, payload)
         write_yaml(declaration, payload)
@@ -333,10 +338,11 @@ class CaptureOrderTests(unittest.TestCase):
 
     def test_later_commit_cannot_change_or_drop_registered_entries(self):
         def change_sequence(_batch, payload):
-            payload['mapping']['epoch_001']['sequence'] = 5
+            payload['capture']['mapping']['epoch_001']['sequence'] = 5
 
         def drop_task(batch, payload):
-            item = payload['tasks'].pop('take_001')
+            item = payload['capture']['tasks'].pop('take_001')
+            (payload.get('processing') or {}).get('tasks', {}).pop('take_001', None)
             source = batch / item['recordings']['left']['path']
             source.unlink()
 
@@ -471,8 +477,9 @@ class RecordingImportTests(unittest.TestCase):
             batch = f.scene.root / '20261205_001'
             batch.mkdir()
             write_yaml(batch / 'collection.yaml', dict(
-                kit='test_kit', arms=['left', 'right'], description='test',
-                map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map'),
+                schema_version=2,
+                processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+                capture=dict(kit='test_kit', arms=['left', 'right'], description='test'),
             ))
             text = batch / 'summary.txt'
             text.write_text('old summary')

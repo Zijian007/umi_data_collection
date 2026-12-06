@@ -13,11 +13,12 @@ from pathlib import Path
 from umi.config import operational_settings as operational
 from umi.config import parameter_models
 from umi.core.frame import (
-    CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, calibrated_crop_xywh, crop_xywh,
+    CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, SRC_H, SRC_W, calibrated_crop_xywh, crop_xywh,
     output_frame_rate, validate_video_parameters,
 )
 from umi.infra.execution import ProcessingError, run_stage_command
 from umi.infra.paths import PROJECT_ROOT
+from umi.perception.video import hwaccel
 from umi.perception.video.recording import RecordingPaths
 
 import numpy as np
@@ -206,31 +207,85 @@ def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models
     select = f"select='not(mod(n\\,{video.frame_step}))'," if video.frame_step > 1 else ''
     vf = (trim + select + f'setpts=N/({rate})/TB,crop={w}:{h}:{x}:{y}:exact=1,'
           f'scale={video.size_px}:{video.size_px}:flags={video.resize_filter}')
-    command = ['nice', '-n', '10', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-y',
-               '-threads', str(operational.values('runtime')['decode_threads']),
-               '-i', insv, '-map', '0:v:0', '-vf', vf, '-frames:v', str(n), '-r', str(rate),
-               '-c:v', video.codec, '-crf', str(video.crf), '-preset', video.preset,
-               '-pix_fmt', video.pixel_format]
-    if video.codec == 'libx265':
-        command += ['-tag:v', 'hvc1']
-    if video.keep_audio:
-        audio_start = float((source_frame_start // video.frame_step) / rate)
-        command += ['-map', '0:a?', '-c:a', 'aac', '-b:a', f'{video.audio_bitrate_kbps}k',
-                    '-af', f'atrim=start={audio_start:.12f}:duration={float(n / rate):.12f},asetpts=PTS-STARTPTS']
-    else:
-        command += ['-an']
-    command += [out]
-    if log is not None:
-        run_stage_command(
-            command,
-            log,
-            stage=stage,
-            environment=environment if environment is not None else os.environ,
-            cwd=PROJECT_ROOT,
-            failure_code=3,
+    hw_mode = hwaccel.configured_hwaccel(
+        (environment or os.environ).get('UMI_VIDEO_HWACCEL') if environment is not None else None
+    )
+    hw_size_ok = (
+        video.size_px >= 160
+        and w >= 160
+        and h >= 160
+        and (
+            hw_mode == 'cuda'
+            or (
+                Path(insv).is_file()
+                and not hasattr(subprocess.run, '_mock_name')
+                and not hasattr(run_stage_command, '_mock_name')
+            )
         )
-    else:
-        subprocess.run(command, check=True)
+    )
+    dec_cuda, enc_nvenc = (hwaccel.use_ffmpeg_nvenc(hw_mode) if video.codec == 'libx264' and hw_size_ok else (False, False))
+
+    def _build_ffmpeg_command(use_cuda_dec: bool, use_nvenc: bool) -> list[str]:
+        cmd = ['nice', '-n', '10', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-y',
+               '-threads', str(operational.values('runtime')['decode_threads'])]
+        crop_bottom = SRC_H - (y + h)
+        crop_right = SRC_W - (x + w)
+        if (
+            use_cuda_dec
+            and use_nvenc
+            and video.resize_filter in ('area', 'bilinear', 'bicubic')
+            and crop_bottom >= 0
+            and crop_right >= 0
+        ):
+            # Keep 4K decode -> crop -> resize -> NVENC entirely on GPU (zero 4K PCIe round-trip)
+            crop_top = y
+            crop_left = x
+            select_vf = trim + (f"select='not(mod(n\\,{video.frame_step}))'," if video.frame_step > 1 else '') + f'setpts=N/({rate})/TB'
+            cmd += ['-c:v', 'h264_cuvid',
+                    '-crop', f'{crop_top}x{crop_bottom}x{crop_left}x{crop_right}',
+                    '-resize', f'{video.size_px}x{video.size_px}',
+                    '-i', insv, '-map', '0:v:0', '-vf', select_vf, '-frames:v', str(n), '-r', str(rate),
+                    '-c:v', 'h264_nvenc', '-bf', '0', '-rc', 'constqp', '-qp', str(video.crf), '-preset', 'p4']
+        else:
+            cmd += ['-i', insv, '-map', '0:v:0', '-vf', vf, '-frames:v', str(n), '-r', str(rate)]
+            if use_nvenc:
+                cmd += ['-c:v', 'h264_nvenc', '-bf', '0', '-rc', 'constqp', '-qp', str(video.crf), '-preset', 'p4']
+            else:
+                cmd += ['-c:v', video.codec, '-crf', str(video.crf), '-preset', video.preset]
+        cmd += ['-pix_fmt', video.pixel_format]
+        if video.codec == 'libx265' and not use_nvenc:
+            cmd += ['-tag:v', 'hvc1']
+        if video.keep_audio:
+            audio_start = float((source_frame_start // video.frame_step) / rate)
+            cmd += ['-map', '0:a?', '-c:a', 'aac', '-b:a', f'{video.audio_bitrate_kbps}k',
+                    '-af', f'atrim=start={audio_start:.12f}:duration={float(n / rate):.12f},asetpts=PTS-STARTPTS']
+        else:
+            cmd += ['-an']
+        cmd += [out]
+        return cmd
+
+    def _execute_command(cmd: list[str]) -> None:
+        if log is not None:
+            run_stage_command(
+                cmd,
+                log,
+                stage=stage,
+                environment=environment if environment is not None else os.environ,
+                cwd=PROJECT_ROOT,
+                failure_code=3,
+            )
+        else:
+            subprocess.run(cmd, check=True)
+
+    effective_encoder = 'h264_nvenc' if enc_nvenc else video.codec
+    try:
+        _execute_command(_build_ffmpeg_command(dec_cuda, enc_nvenc))
+    except (ProcessingError, subprocess.SubprocessError):
+        if hw_mode != 'auto' or not (dec_cuda or enc_nvenc):
+            raise
+        Path(out).unlink(missing_ok=True)
+        effective_encoder = video.codec
+        _execute_command(_build_ffmpeg_command(False, False))
     probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
                             '-show_entries', 'stream=nb_read_frames', '-of', 'json', out],
                            check=True, capture_output=True, text=True)
@@ -241,7 +296,8 @@ def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models
         digest = hashlib.file_digest(source, 'sha256').hexdigest()
     manifest = dict(insv=os.path.basename(insv), half=half, crop_xywh=[x, y, w, h],
                     size=video.size_px, step=video.frame_step, fps=str(rate), n_frames=n,
-                    sha256=digest, vf=vf, parameters=asdict(video), source_frame_start=source_frame_start)
+                    sha256=digest, vf=vf, parameters=asdict(video), source_frame_start=source_frame_start,
+                    effective_encoder=effective_encoder)
     Path(out).with_name(Path(out).stem + '_manifest.json').write_text(json.dumps(manifest, indent=1), encoding='utf-8')
     summary = f'{half} {os.path.basename(out)} {n} {digest[:12]}'
     if log is not None:

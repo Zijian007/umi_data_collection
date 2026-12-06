@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
-# 独立手眼标定启动脚本（光心 ↔ 法兰，透传参数至 calibrate_hand_eye.py）。
-# 常用用法:
-#   bash tools/hand_eye_calibration/run.sh --help
-#   bash tools/hand_eye_calibration/run.sh --insv vid.insv --poses-csv poses.csv --output out/
-# 可选环境变量: UMI_DEPS（默认仓库 .deps），UMI_PY（显式指定 Python 解释器）
+# 独立手眼标定启动脚本（光心 ↔ 法兰，不依赖 umi.* 或 tcp_camera.json）。
+# 用法：填写下方 INPUT_DIR 后执行 `bash tools/hand_eye_calibration/run.sh`，或直接传目录：
+#   bash tools/hand_eye_calibration/run.sh /path/to/hand_eye_data
 set -euo pipefail
+
+INPUT_DIR=""     # 放有 1 个 .insv 和 1 个 .csv 的数据目录
+OUTPUT_DIR=""    # 留空默认输出到 <INPUT_DIR>/hand_eye_out_<录像名>
+DROP_POSES=""    # 可选：按 report.txt 建议剔除离群姿态，如 "3,15"
+TAG_SIZE_MM=""   # 留空默认 24.0（与 X3 标定板一致）
+CALIB_JSON=""    # 留空自动按 .insv 序列号查已安装 front 实测内参
+
+args=()
+if [[ -n $INPUT_DIR ]]; then args+=("$INPUT_DIR"); fi
+if [[ -n $OUTPUT_DIR ]]; then args+=(--output "$OUTPUT_DIR"); fi
+if [[ -n $DROP_POSES ]]; then args+=(--drop-poses "$DROP_POSES"); fi
+if [[ -n $TAG_SIZE_MM ]]; then args+=(--tag-size-mm "$TAG_SIZE_MM"); fi
+if [[ -n $CALIB_JSON ]]; then args+=(--calib "$CALIB_JSON"); fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DEPS_DIR="${UMI_DEPS:-$(cd -- "$SCRIPT_DIR/../.." && pwd)/.deps}"
-PYTHON_BIN="${UMI_PY:-python3}"
-if [ -z "${UMI_PY:-}" ] && [ -x "$DEPS_DIR/env/bin/python" ]; then
-    PYTHON_BIN="$DEPS_DIR/env/bin/python"
+if [[ -n ${UMI_PY-} ]]; then
+  PYTHON_BIN="$UMI_PY"
+elif [[ -n ${HAND_EYE_PYTHON-} ]]; then
+  PYTHON_BIN="$HAND_EYE_PYTHON"
+elif [[ -x "$DEPS_DIR/env/bin/python" ]]; then
+  PYTHON_BIN="$DEPS_DIR/env/bin/python"
+else
+  PYTHON_BIN="python3"
 fi
 
-exec "$PYTHON_BIN" "$SCRIPT_DIR/calibrate_hand_eye.py" "$@"
+exec "$PYTHON_BIN" "$SCRIPT_DIR/calibrate_hand_eye.py" "${args[@]}" "$@"

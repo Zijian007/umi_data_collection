@@ -16,6 +16,7 @@ from umi.store.coordinates import (
     MapReference,
     OutputCoordinates,
     validate_poster_placement,
+    validate_poster_plane_board_transform,
 )
 
 
@@ -159,7 +160,7 @@ def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
             raise ValueError('任务海报坐标声明无效')
         if board_transform is None:
             raise ValueError('任务海报坐标声明无效')
-        validate_poster_placement(board_transform)
+        validate_poster_plane_board_transform(board_transform)
         arms = [manifest['arm_results'][arm]['fusion'] for arm in manifest['arms']]
         fused = [record.get('environment_poster', {}).get('status') == 'fused' for record in arms]
         if source is not None:

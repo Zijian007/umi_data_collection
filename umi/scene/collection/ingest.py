@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from umi.config.collection_schema import collection_declaration
+from umi.config.collection_schema import CollectionSpec, validate_v2_document
 
 import json
 import os
@@ -176,7 +176,7 @@ def _remove_pending_source(source: Path, target: Path, pending: Path, digest: st
 
 def register_recordings(session: Session, *, dry_run: bool = False,
                         preview_recordings: dict[Path, dict] | None = None,
-                        collection: dict | None = None, epoch_plan: EpochPlan | None = None) -> dict:
+                        collection: CollectionSpec | None = None, epoch_plan: EpochPlan | None = None) -> dict:
     """按批次目录规划原片归属；预览返回计划，实际运行再保存任务与报告。"""
     expected_arms = session.expected_arms
     batch = session.root
@@ -308,9 +308,10 @@ def _collection_entry(batch: Path, item: object, label: str, directory: Path, *,
     return sequence, paths
 
 
-def _collection_order(batch: Path, document: dict, *, verify: bool) -> dict:
-    mapping = document['mapping']
-    tasks = document.get('tasks', {})
+def _collection_order(batch: Path, capture: dict, processing: dict, *, verify: bool) -> dict:
+    mapping = capture['mapping']
+    tasks = capture.get('tasks', {})
+    processing_tasks = processing.get('tasks', {})
     if not isinstance(mapping, dict) or not isinstance(tasks, dict):
         raise ValueError('collection.yaml 的 mapping 和 tasks 必须是配置表')
     maps = []
@@ -331,7 +332,7 @@ def _collection_order(batch: Path, document: dict, *, verify: bool) -> dict:
             raise ValueError(f'任务名称无效：{task}')
         sequence, paths = _collection_entry(batch, item, f'collection.yaml.tasks.{task}', Path(task),
                                             mapping=False, verify=verify)
-        task_map = item.get('map', {})
+        task_map = processing_tasks.get(task, {}).get('map', {})
         if not isinstance(task_map, dict):
             raise ValueError(f'collection.yaml.tasks.{task}.map 必须是配置表')
         epoch = task_map.get('epoch')
@@ -354,9 +355,9 @@ def read_capture_order(batch: Path, *, document: dict | None = None, verify: boo
     if document is None and (batch / 'collection.yaml').is_file():
         document = read_yaml(batch / 'collection.yaml')
     if document is not None:
-        declaration = collection_declaration(document)
-        if 'mapping' in declaration:
-            return _collection_order(batch, declaration, verify=verify)
+        capture, processing = validate_v2_document(document)
+        if 'mapping' in capture:
+            return _collection_order(batch, capture, processing, verify=verify)
     if (batch / 'import_manifest.json').is_file():
         raise ValueError('请将采集顺序和原片引用写入 collection.yaml 的 mapping 和 tasks')
     return None

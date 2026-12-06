@@ -275,8 +275,10 @@ class InternalLayoutTests(unittest.TestCase):
             self.assertFalse(layout.is_batch(batch))
             write_yaml(batch / 'batch.yaml', {})
             self.assertFalse(layout.is_batch(batch))
-            write_yaml(batch / 'collection.yaml', dict(kit='rig', arms=['left'], map=dict(layout='shared'),
-                                                       backend=dict(mode='scene_map')))
+            write_yaml(batch / 'collection.yaml', dict(
+                schema_version=2,
+                processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
+                capture=dict(kit='rig', arms=['left'])))
             for old in (task / 'episode.yaml', task / '.pipeline/episode.yaml'):
                 write_yaml(old, {})
                 with self.subTest(path=old), self.assertRaisesRegex(ValueError, '旧清单位置'):
@@ -292,8 +294,10 @@ class InternalLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             batch = Path(temporary) / 'shelf/batch_001'
             task = batch / 'take_001'
-            write_yaml(batch / 'collection.yaml', dict(kit='rig', arms=['left'], map=dict(layout='shared'),
-                                                       backend=dict(mode='scene_map')))
+            write_yaml(batch / 'collection.yaml', dict(
+                schema_version=2,
+                processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
+                capture=dict(kit='rig', arms=['left'])))
             write_yaml(batch / 'batch.yaml', {})
             for old in (task / 'state.json', task / '.pipeline/state.json'):
                 write_json(old, dict(attempt=dict(status='ok')))

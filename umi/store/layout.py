@@ -85,8 +85,10 @@ def task_configuration(root: Path) -> dict:
     if not collection.is_file():
         return {}
     declaration = normalize_collection(read_yaml(collection))
-    fallback = {'instruction': declaration['instruction']} if declaration['instruction'] else {}
-    return declaration['tasks'].get(root.name, fallback)
+    task = declaration.tasks.get(root.name)
+    if task is not None:
+        return task.to_fingerprint_dict()
+    return {'instruction': declaration.instruction} if declaration.instruction else {}
 
 
 def task_configuration_hash(root: Path) -> str:

@@ -9,8 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from umi.config import operational_settings as settings
+from umi.devices.gripper_assets import validate_gripper_range_mm
 from umi.export import (
     DEFAULT_LEROBOT_VERSION,
+    GRIPPER_MODES,
     LEROBOT_VERSIONS,
     POSE_TARGETS,
     default_export_output,
@@ -42,6 +44,26 @@ def build_parser() -> argparse.ArgumentParser:
         choices=POSE_TARGETS,
         default=None,
         help='导出位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（原始夹爪 TCP）；默认读 config/operations/export.yaml',
+    )
+    parser.add_argument(
+        '--gripper-mode',
+        choices=GRIPPER_MODES,
+        default=None,
+        help='导出夹爪模式：continuous（连续 [0, 1]，0=全开/1=全闭）或 binary（按 close_threshold_mm 二值化）；默认读 config/operations/export.yaml',
+    )
+    parser.add_argument(
+        '--gripper-closed-mm',
+        default=None,
+        type=float,
+        metavar='毫米',
+        help='可选临时覆盖 continuous 模式全闭标签中心距（mm，须与 --gripper-open-mm 同时提供）',
+    )
+    parser.add_argument(
+        '--gripper-open-mm',
+        default=None,
+        type=float,
+        metavar='毫米',
+        help='可选临时覆盖 continuous 模式全开标签中心距（mm，须与 --gripper-closed-mm 同时提供）',
     )
     parser.add_argument(
         '--image-size',
@@ -85,6 +107,9 @@ def _build_show_config_report(
         resolved_python=resolved_python,
         resolved_output_root=str(output_root),
     )
+    if args.gripper_closed_mm is not None and args.gripper_open_mm is not None:
+        effective['gripper_closed_mm'] = args.gripper_closed_mm
+        effective['gripper_open_mm'] = args.gripper_open_mm
     if args.inputs:
         normalized_output, repo_id = _resolve_target(args, output_root, configured.values['repo_id_namespace'])
         effective['output'] = str(normalized_output)
@@ -108,6 +133,12 @@ def _run_export_with_cache(
     fps: int,
     lerobot_version: str,
     pose_target: str,
+    gripper_mode: str,
+    gripper_closed_mm: float | None,
+    gripper_open_mm: float | None,
+    gripper_action_close_threshold: float,
+    gripper_action_open_threshold: float,
+    gripper_action_lead_s: float,
     image_size: int | None,
 ):
     with TemporaryDirectory(prefix='umi-export-cache.') as cache:
@@ -124,6 +155,12 @@ def _run_export_with_cache(
                 fps=fps,
                 lerobot_version=lerobot_version,
                 pose_target=pose_target,
+                gripper_mode=gripper_mode,
+                gripper_closed_mm=gripper_closed_mm,
+                gripper_open_mm=gripper_open_mm,
+                gripper_action_close_threshold=gripper_action_close_threshold,
+                gripper_action_open_threshold=gripper_action_open_threshold,
+                gripper_action_lead_s=gripper_action_lead_s,
                 image_size=image_size,
             )
         finally:
@@ -140,13 +177,20 @@ def main(argv=None) -> int:
         parser.error('--fps 必须是正整数')
     if args.image_size is not None and (args.image_size <= 0 or args.image_size % 2 != 0):
         parser.error('--image-size 必须是大于 0 的偶数')
+    if (args.gripper_closed_mm is None) != (args.gripper_open_mm is None):
+        parser.error('--gripper-closed-mm 与 --gripper-open-mm 必须同时指定')
+    if args.gripper_closed_mm is not None:
+        try:
+            validate_gripper_range_mm(args.gripper_closed_mm, args.gripper_open_mm)
+        except ValueError as error:
+            parser.error(str(error))
 
     lerobot_version = DEFAULT_LEROBOT_VERSION
     try:
         defaults = settings.load('export')
         explicit = {
             ('image_size_px' if key == 'image_size' else key): getattr(args, key)
-            for key in ('fps', 'lerobot_version', 'pose_target', 'image_size')
+            for key in ('fps', 'lerobot_version', 'pose_target', 'gripper_mode', 'image_size')
             if getattr(args, key) is not None
         }
         configured = settings.load(
@@ -156,6 +200,9 @@ def main(argv=None) -> int:
             origins={'image_size_px': 'command_line:--image-size'},
         )
         lerobot_version = configured.values['lerobot_version']
+        gripper_mode = configured.values['gripper_mode']
+        if gripper_mode == 'binary' and args.gripper_closed_mm is not None:
+            raise ValueError('binary 模式不支持 --gripper-closed-mm / --gripper-open-mm')
         output_root = settings.resolve_export_output_root(configured.values['output_root'])
         resolved_python = settings.resolve_export_python(
             configured.values['python'],
@@ -181,6 +228,12 @@ def main(argv=None) -> int:
             fps=configured.values['fps'],
             lerobot_version=lerobot_version,
             pose_target=pose_target,
+            gripper_mode=gripper_mode,
+            gripper_closed_mm=args.gripper_closed_mm,
+            gripper_open_mm=args.gripper_open_mm,
+            gripper_action_close_threshold=configured.values['gripper_action_close_threshold'],
+            gripper_action_open_threshold=configured.values['gripper_action_open_threshold'],
+            gripper_action_lead_s=configured.values['gripper_action_lead_s'],
             image_size=configured.values['image_size_px'],
         )
     except KeyboardInterrupt:
@@ -200,7 +253,7 @@ def main(argv=None) -> int:
     for path in result.skipped:
         print(f'跳过未发布的 take · {path}')
     print(
-        f'已导出 LeRobot {lerobot_version}（{pose_target}）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
+        f'已导出 LeRobot {lerobot_version}（{pose_target} · {gripper_mode}）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
     )
     return 0
 

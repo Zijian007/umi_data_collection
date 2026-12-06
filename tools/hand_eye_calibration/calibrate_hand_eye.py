@@ -10,8 +10,7 @@
   4. 相机 KB4 内参 calibration.json（可自动按 .insv 序列号从 hardware/.registry 查找）
 
 输出到 --output 目录：
-  - flange_camera.json    实测标定结果（T_flange_camera 与 T_camera_flange）
-  - hand_eye_result.json  完整标定矩阵、4 种 AX=XB 对比、每姿态误差与留出验证指标
+  - flange_camera.json    唯一 JSON 产物：实测外参（T_flange_camera / T_camera_flange）与完整验收指标
   - report.txt            中文验收报告
   - overlays/*.png        标定板角点重投影可视化叠图
 """
@@ -1117,16 +1116,12 @@ def solve_hand_eye(
 
 
 def _format_transform_block(transform: np.ndarray, *, description: str) -> dict[str, Any]:
-    rot = Rotation.from_matrix(transform[:3, :3])
-    quat = rot.as_quat()  # xyzw
-    euler_xyz = rot.as_euler('xyz', degrees=True)
+    quat = Rotation.from_matrix(transform[:3, :3]).as_quat()  # xyzw
     return {
         'description': description,
         'R_rows': [[float(v) for v in row] for row in transform[:3, :3]],
         't_m': [float(v) for v in transform[:3, 3]],
         'quat_xyzw': [float(v) for v in quat],
-        'euler_xyz_deg': [float(v) for v in euler_xyz],
-        'matrix_4x4': [[float(v) for v in row] for row in transform],
     }
 
 
@@ -1135,9 +1130,18 @@ def build_flange_camera_payload(
     T_camera_flange: np.ndarray,
     *,
     serial: str | None,
+    verdict: str = 'PASS',
+    notes: list[str] | None = None,
+    suggested_drop_poses: list[int] | None = None,
+    inputs: dict[str, Any] | None = None,
+    alignment: dict[str, Any] | None = None,
+    metrics: dict[str, Any] | None = None,
+    per_pose: list[dict[str, Any]] | None = None,
+    overlays: list[str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         'status': 'MEASURED_HAND_EYE',
+        'verdict': verdict,
         'units': 'metres',
         'camera_serial': serial,
         'camera_lens': 'front',
@@ -1150,6 +1154,21 @@ def build_flange_camera_payload(
             description='Pose of flange in camera optical center frame: p_camera = R @ p_flange + t',
         ),
     }
+    if notes is not None:
+        payload['notes'] = notes
+    if suggested_drop_poses is not None:
+        payload['suggested_drop_poses'] = suggested_drop_poses
+    if inputs is not None:
+        payload['inputs'] = inputs
+    if alignment is not None:
+        payload['alignment'] = alignment
+    if metrics is not None:
+        payload['metrics'] = metrics
+    if per_pose is not None:
+        payload['per_pose'] = per_pose
+    if overlays is not None:
+        payload['overlays'] = overlays
+    return payload
 
 
 def evaluate_verdict(solved: dict[str, Any]) -> tuple[str, list[str]]:
@@ -1288,20 +1307,31 @@ def format_text_report(
 
     lines.append('')
     lines.append('--- 3. 标定结果（相机光心 ↔ 法兰）---')
-    lines.append(f'T_flange_camera (光心在法兰系下，p_flange = R @ p_cam + t):')
+    lines.append('常用换算（避免左右乘搞反）:')
+    lines.append('  已知光心位姿求法兰位姿 : T_world_flange = T_world_camera @ T_camera_flange')
+    lines.append('  已知法兰位姿求光心位姿 : T_world_camera = T_world_flange @ T_flange_camera')
+    lines.append('')
+    lines.append('T_flange_camera (光心在法兰系下，p_flange = R @ p_cam + t):')
     lines.append(f'  t (m)        : {[round(float(v), 6) for v in T_fc[:3, 3]]}')
     lines.append(f'  quat (xyzw)  : {[round(float(v), 6) for v in q_fc]}')
     lines.append(f'  euler xyz(°): {[round(float(v), 3) for v in e_fc]}')
-    lines.append(f'T_camera_flange (法兰在光心系下，p_cam = R @ p_flange + t):')
+    lines.append('T_camera_flange (法兰在光心系下，p_cam = R @ p_flange + t):')
     lines.append(f'  t (m)        : {[round(float(v), 6) for v in T_cf[:3, 3]]}')
     lines.append(f'  quat (xyzw)  : {[round(float(v), 6) for v in q_cf]}')
     lines.append(f'  euler xyz(°): {[round(float(v), 3) for v in e_cf]}')
 
-    if notes:
+    outliers = detect_outlier_pose_ids(solved['per_pose'])
+    if notes or outliers:
         lines.append('')
         lines.append('--- 4. 验收提醒 ---')
         for note in notes:
             lines.append(f'  * {note}')
+        if outliers:
+            drop_str = ','.join(str(pid) for pid in outliers)
+            lines.append(
+                f'  * 检测到明显离群姿态 {outliers}，建议在 run.sh 中设置 DROP_POSES="{drop_str}"'
+                f'（或追加 --drop-poses {drop_str}）重跑复核'
+            )
 
     lines.append('')
     lines.append('--- 5. 逐姿态误差明细（按重投影 RMSE 降序）---')
@@ -1316,9 +1346,8 @@ def format_text_report(
 
     lines.append('')
     lines.append('--- 6. 输出产物 ---')
-    lines.append(f'  外参结果 JSON : {output_dir / "flange_camera.json"}')
-    lines.append(f'  完整审计 JSON : {output_dir / "hand_eye_result.json"}')
-    lines.append(f'  重投影叠图    : {output_dir / "overlays"}')
+    lines.append(f'  外参与指标 JSON : {output_dir / "flange_camera.json"}')
+    lines.append(f'  重投影叠图      : {output_dir / "overlays"}')
     return '\n'.join(lines) + '\n'
 
 
@@ -1327,29 +1356,57 @@ def format_text_report(
 # ---------------------------------------------------------------------------
 
 
+def detect_outlier_pose_ids(per_pose: list[dict[str, Any]]) -> list[int]:
+    """找出重投影误差明显高于中位数的离群姿态，给出可直接复制的 --drop-poses 建议。"""
+    if len(per_pose) < 6:
+        return []
+    rmses = np.array([float(row['reproj_rmse_px']) for row in per_pose], dtype=np.float64)
+    med = float(np.median(rmses))
+    thresh = max(1.5, 3.0 * med)
+    flagged = [int(row['pose_id']) for row in per_pose if float(row['reproj_rmse_px']) > thresh]
+    # 最多提示误差最大的前 3 个，且保证剩余姿态数 >= 4
+    max_suggest = min(3, max(0, len(per_pose) - 4))
+    if len(flagged) > max_suggest:
+        ranked = sorted(per_pose, key=lambda r: float(r['reproj_rmse_px']), reverse=True)
+        flagged = [int(r['pose_id']) for r in ranked[:max_suggest]]
+    return sorted(flagged)
+
+
+def resolve_io_paths(
+    input_dir: Path,
+    *,
+    output: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    """从单个目录自动发现唯一的 .insv 和 .csv，并在未指定 --output 时自动推导默认输出目录。"""
+    folder = input_dir.expanduser().resolve()
+    if not folder.is_dir():
+        raise ValueError(f'数据目录不存在：{folder}')
+    insvs = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.insv')
+    if len(insvs) != 1:
+        raise ValueError(f'目录 {folder} 中找到 {len(insvs)} 个 .insv 文件（需要恰好 1 个）')
+    csvs = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == '.csv')
+    if len(csvs) != 1:
+        raise ValueError(f'目录 {folder} 中找到 {len(csvs)} 个 .csv 文件（需要恰好 1 个）')
+    insv_resolved = insvs[0].resolve()
+    csv_resolved = csvs[0].resolve()
+    out_resolved = (
+        output.expanduser().resolve()
+        if output is not None
+        else (folder / f'hand_eye_out_{insv_resolved.stem}')
+    )
+    return insv_resolved, csv_resolved, out_resolved
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='calibrate_hand_eye.py',
-        description='独立手眼标定工具（Insta360 X3 .insv + 机械臂停顿位姿 CSV -> 光心 ↔ 法兰外参 flange_camera.json）',
+        description='独立手眼标定工具（给定含 1 个 .insv 和 1 个 .csv 的目录 -> 光心 ↔ 法兰外参 flange_camera.json）',
     )
-    parser.add_argument('--insv', type=Path, required=True, help='X3 360 4K60 原始 .insv 视频路径')
-    parser.add_argument('--poses-csv', type=Path, required=True, help='机械臂停顿实测法兰位姿 CSV 路径')
-    parser.add_argument(
-        '--tag-size-mm',
-        type=float,
-        default=24.0,
-        help='AprilGrid 单个黑框实测边长（mm），默认 24.0（与 X3 标定板一致）',
-    )
-    parser.add_argument('--output', type=Path, required=True, help='标定报告与 flange_camera.json 输出目录')
-    parser.add_argument('--calib', type=Path, default=None, help='可选：显式指定相机 KB4 calibration.json（省略则按序列号查注册表）')
-    parser.add_argument('--board-layout', type=Path, default=DEFAULT_BOARD_LAYOUT, help='AprilGrid 布局 JSON 路径')
-    parser.add_argument('--drop-poses', default='', help='可选：逗号分隔要剔除的 pose_id，如 3,15')
-    parser.add_argument('--frames-per-window', type=int, default=5, help='每个静止窗口中间抽检帧数（默认 5）')
-    parser.add_argument('--detect-upscale', type=float, default=1.0, help='AprilGrid 检测上采样倍数（默认 1.0，远处小板可设 2.0）')
-    parser.add_argument('--min-static-s', type=float, default=1.2, help='IMU 静止窗口最短时长秒（默认 1.2）')
-    parser.add_argument('--gyro-thresh', type=float, default=0.04, help='IMU 静止判定陀螺仪均值阈值 rad/s（默认 0.04）')
-    parser.add_argument('--time-offset', type=float, default=None, help='可选：手动指定粗偏移 video_s - csv_s')
-    parser.add_argument('--max-pnp-rmse', type=float, default=5.0, help='单帧 PnP 过滤阈值 px（默认 5.0）')
+    parser.add_argument('input_dir', type=Path, help='放有 1 个 .insv 和 1 个 .csv 的数据目录')
+    parser.add_argument('--output', type=Path, default=None, help='输出目录（留空默认输出到 <目录>/hand_eye_out_<录像名>）')
+    parser.add_argument('--drop-poses', default='', help='可选：剔除离群姿态 pose_id，逗号分隔，如 3,15')
+    parser.add_argument('--tag-size-mm', type=float, default=24.0, help='可选：标定板单格黑框边长 mm（默认 24.0）')
+    parser.add_argument('--calib', type=Path, default=None, help='可选：显式指定相机 KB4 calibration.json（默认按序列号查注册表）')
     return parser
 
 
@@ -1362,53 +1419,50 @@ def _parse_drop_poses(raw: str) -> set[int]:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.frames_per_window < 1:
-        parser.error('--frames-per-window 必须 >= 1')
-    if args.detect_upscale <= 0:
-        parser.error('--detect-upscale 必须 > 0')
+
+    try:
+        insv_path, csv_path, out_dir = resolve_io_paths(args.input_dir, output=args.output)
+    except ValueError as error:
+        parser.error(str(error))
 
     drop_ids = _parse_drop_poses(args.drop_poses)
-    poses = load_robot_poses_csv(args.poses_csv, drop_pose_ids=drop_ids)
-    imu = read_insv_imu_and_meta(args.insv)
+    poses = load_robot_poses_csv(csv_path, drop_pose_ids=drop_ids)
+    imu = read_insv_imu_and_meta(insv_path)
     serial = imu['serial']
     calib_path = args.calib if args.calib is not None else discover_installed_front_calib(serial)
     camera = load_kb4_calibration(calib_path)
-    pts3d, board_meta = load_aprilgrid_3d(args.board_layout, args.tag_size_mm)
+    pts3d, board_meta = load_aprilgrid_3d(DEFAULT_BOARD_LAYOUT, args.tag_size_mm)
 
     print(f'[1/5] 读取完成：相机 {serial or "未知"} ({camera.width}x{camera.height}) · CSV {len(poses)} 个姿态 · IMU {imu["n_samples"]} 点')
 
-    windows = detect_static_windows(
-        imu['t_s'],
-        imu['acc'],
-        imu['gyr'],
-        min_duration_s=args.min_static_s,
-        gyro_thresh_rad_s=args.gyro_thresh,
-    )
-    time_offset_s, matched = match_poses_to_windows(poses, windows, explicit_offset_s=args.time_offset)
+    windows = detect_static_windows(imu['t_s'], imu['acc'], imu['gyr'])
+    time_offset_s, matched = match_poses_to_windows(poses, windows)
     max_tres = max(abs(m.center_residual_s) for m in matched)
     print(f'[2/5] 静止窗口对齐完成：检测到 {len(windows)} 段静止窗，匹配 {len(matched)} 个姿态（偏移 {time_offset_s:+.2f}s，最大中心残差 {max_tres:.2f}s）')
 
-    # 在每段静止窗的中间 [25%, 75%] 均匀抽 frames_per_window 帧
+    # 在每段静止窗的中间 [25%, 75%] 均匀抽 5 帧
+    frames_per_window = 5
     sample_times_per_win: list[list[float]] = []
     for item in matched:
         w = item.window
         pad = min(0.5, 0.25 * w.duration_s)
         t0, t1 = w.start_s + pad, w.end_s - pad
-        if args.frames_per_window == 1 or t1 <= t0:
+        if t1 <= t0:
             sample_times_per_win.append([w.center_s])
         else:
-            sample_times_per_win.append(np.linspace(t0, t1, args.frames_per_window).tolist())
+            sample_times_per_win.append(np.linspace(t0, t1, frames_per_window).tolist())
 
-    decoded_windows = extract_front_frames_for_windows(args.insv, sample_times_per_win, camera)
-    detector = AprilGridDetector(border_bits=board_meta['black_border_bits'], upscale=args.detect_upscale)
+    decoded_windows = extract_front_frames_for_windows(insv_path, sample_times_per_win, camera)
+    detector = AprilGridDetector(border_bits=board_meta['black_border_bits'], upscale=1.0)
 
+    max_pnp_rmse = 5.0
     observations: list[PoseObservation] = []
     rejected_poses: list[dict[str, Any]] = []
     for item, frames in zip(matched, decoded_windows, strict=True):
         frame_dets = [detector.detect(gray) for _, gray in frames]
         merged_dets, jitter_px = aggregate_window_detections(frame_dets)
         pnp = solve_board_pnp_kb4(merged_dets, camera, pts3d)
-        if pnp is None or pnp['rmse_px'] > args.max_pnp_rmse:
+        if pnp is None or pnp['rmse_px'] > max_pnp_rmse:
             reason = '可见标签不足或 PnP 失败' if pnp is None else f'单帧 PnP RMSE={pnp["rmse_px"]:.2f}px 超限'
             rejected_poses.append({'pose_id': item.pose.pose_id, 'reason': reason})
             continue
@@ -1431,19 +1485,10 @@ def main(argv: list[str] | None = None) -> int:
 
     solved = solve_hand_eye(observations, camera)
     verdict, notes = evaluate_verdict(solved)
+    suggested_drop_poses = detect_outlier_pose_ids(solved['per_pose'])
     print(f'[4/5] 手眼求解与 KB4 精修完成：RMSE={solved["reproj_rmse_px"]:.3f} px · 结论 [{verdict}]')
 
-    out_dir = args.output.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    flange_payload = build_flange_camera_payload(
-        solved['T_flange_camera'],
-        solved['T_camera_flange'],
-        serial=serial,
-    )
-    (out_dir / 'flange_camera.json').write_text(
-        json.dumps(flange_payload, ensure_ascii=False, indent=2) + '\n',
-        encoding='utf-8',
-    )
     overlays = save_reprojection_overlays(
         observations,
         camera,
@@ -1451,32 +1496,29 @@ def main(argv: list[str] | None = None) -> int:
         solved['T_base_board'],
         out_dir / 'overlays',
     )
-
-    result_json = {
-        'verdict': verdict,
-        'notes': notes,
-        'serial': serial,
-        'inputs': {
-            'insv': str(args.insv.resolve()),
-            'poses_csv': str(args.poses_csv.resolve()),
+    flange_payload = build_flange_camera_payload(
+        solved['T_flange_camera'],
+        solved['T_camera_flange'],
+        serial=serial,
+        verdict=verdict,
+        notes=notes,
+        suggested_drop_poses=suggested_drop_poses,
+        inputs={
+            'insv': str(insv_path),
+            'poses_csv': str(csv_path),
             'calib_json': str(calib_path.resolve()),
-            'board_layout': str(args.board_layout.resolve()),
+            'board_layout': str(DEFAULT_BOARD_LAYOUT.resolve()),
             'tag_size_mm': float(args.tag_size_mm),
             'drop_poses': sorted(drop_ids),
         },
-        'alignment': {
+        alignment={
             'time_offset_s': round(time_offset_s, 4),
             'detected_static_windows': len(windows),
             'matched_poses': len(matched),
             'used_poses': len(observations),
             'rejected_poses': rejected_poses,
         },
-        'transforms': {
-            'T_flange_camera': solved['T_flange_camera'].tolist(),
-            'T_camera_flange': solved['T_camera_flange'].tolist(),
-            'T_base_board': solved['T_base_board'].tolist(),
-        },
-        'metrics': {
+        metrics={
             'init_method': solved['init_method'],
             'init_reproj_rmse_px': solved['init_reproj_rmse_px'],
             'reproj_rmse_px': solved['reproj_rmse_px'],
@@ -1488,11 +1530,11 @@ def main(argv: list[str] | None = None) -> int:
             'axxb_comparison': solved['axxb_comparison'],
             'cross_validation': solved['cross_validation'],
         },
-        'per_pose': solved['per_pose'],
-        'overlays': overlays,
-    }
-    (out_dir / 'hand_eye_result.json').write_text(
-        json.dumps(result_json, ensure_ascii=False, indent=2) + '\n',
+        per_pose=solved['per_pose'],
+        overlays=overlays,
+    )
+    (out_dir / 'flange_camera.json').write_text(
+        json.dumps(flange_payload, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',
     )
 
@@ -1500,8 +1542,8 @@ def main(argv: list[str] | None = None) -> int:
         verdict=verdict,
         notes=notes,
         serial=serial,
-        insv_path=args.insv.resolve(),
-        csv_path=args.poses_csv.resolve(),
+        insv_path=insv_path,
+        csv_path=csv_path,
         calib_path=calib_path.resolve(),
         tag_size_mm=args.tag_size_mm,
         time_offset_s=time_offset_s,

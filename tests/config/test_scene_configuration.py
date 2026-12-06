@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    ProcessingWorkspace,
-    RegistryVersionWorkspace,
-    SceneWorkflowWorkspace,
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
 )
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import io
 import json
 import tempfile
@@ -97,12 +102,20 @@ class SceneConfigurationTests(unittest.TestCase):
             write_yaml(profile, dict(
                 tcp='tcp_camera.json',
                 mask='masks/front_hand_mask.png',
-                tag_distance=dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0),
+                tag_distance=dict(
+                    tag_sizes_mm={'0': 6.0, '1': 6.0},
+                    close_threshold_mm=20.0,
+                    closed_mm=20.0,
+                    open_mm=43.0,
+                ),
                 base_tag=dict(size_mm=22.0, dictionary='DICT_4X4_100', ids=dict(right=2, left=3)),
             ))
             write_yaml(kits / 'shared_rig/kit.yaml', dict(
                 arms=dict(
-                    right=dict(serial='CAM_R', gripper=dict(base_tag=dict(size_mm=21.5))),
+                    right=dict(serial='CAM_R', gripper=dict(
+                        base_tag=dict(size_mm=21.5),
+                        tag_distance=dict(open_mm=38.0),
+                    )),
                     left=dict(serial='CAM_L', gripper=dict(tag_distance=None)),
                 ),
             ))
@@ -123,7 +136,7 @@ class SceneConfigurationTests(unittest.TestCase):
                 self.assertEqual(right_g['base_tag'], dict(id=2, size_mm=21.5, dictionary='DICT_4X4_100'))
                 self.assertEqual(
                     right_g['tag_distance'],
-                    dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0),
+                    dict(tag_sizes_mm={'0': 6.0, '1': 6.0}, close_threshold_mm=20.0, closed_mm=20.0, open_mm=38.0),
                 )
                 self.assertEqual(left_g['base_tag'], dict(id=3, size_mm=22.0, dictionary='DICT_4X4_100'))
                 self.assertNotIn('tag_distance', left_g)
@@ -165,8 +178,14 @@ class SceneConfigurationTests(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
 
     def write_collection(self, **fields):
-        write_yaml(self.path, dict(kit='rig', arms=['left', 'right'], map=dict(layout='shared'),
-                                   backend=dict(mode='scene_map'), **fields))
+        processing = {k: v for k, v in fields.items() if k not in ('kit', 'arms', 'description', 'instruction', 'mapping', 'tasks')}
+        capture_extra = {k: v for k, v in fields.items() if k in ('kit', 'arms', 'description', 'instruction', 'mapping')}
+        doc = dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map'), **processing),
+            capture=dict(kit='rig', arms=['left', 'right'], **capture_extra),
+        )
+        write_yaml(self.path, doc)
 
     def test_collection_rejects_inline_algorithm_settings_and_file_pointers(self):
         for fields, message in (
@@ -181,9 +200,9 @@ class SceneConfigurationTests(unittest.TestCase):
                     scene_inputs.read_scene(self.path)
 
     def test_collection_schema_version_is_rejected_without_rewriting(self):
-        self.write_collection(schema_version=3)
+        write_yaml(self.path, dict(schema_version=3, capture=dict(kit='rig', arms=['left', 'right'])))
         before = self.path.read_bytes()
-        with self.assertRaisesRegex(ValueError, '未知字段.*schema_version'):
+        with self.assertRaisesRegex(ValueError, '不支持 schema_version=3'):
             scene_inputs.read_scene(self.path)
         self.assertEqual(self.path.read_bytes(), before)
 
@@ -264,9 +283,12 @@ class SceneConfigurationTests(unittest.TestCase):
         batch = self.root / '20261113'
         batch.mkdir()
         collection = batch / 'collection.yaml'
-        write_yaml(collection, dict(kit='rig', arms=['left'], description='demo',
-                                    map=dict(layout='shared'), backend=dict(mode='scene_map'),
-                                    tasks=dict(take_001=dict(instruction='pick', arms=['left']))))
+        write_yaml(collection, dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map'),
+                            tasks=dict(take_001=dict(instruction='pick', arms=['left']))),
+            capture=dict(kit='rig', arms=['left'], description='demo'),
+        ))
         scene = scene_inputs.read_scene(collection)
         self.assertEqual(scene.name, self.root.name)
         self.assertEqual(scene.mode, 'shared_front')
@@ -276,7 +298,11 @@ class SceneConfigurationTests(unittest.TestCase):
     def test_collection_yaml_rejects_split_batch_and_task_overrides(self):
         batch = self.root / '20261113'
         batch.mkdir()
-        write_yaml(batch / 'collection.yaml', dict(kit='rig', arms=['left'], backend=dict(mode='scene_map')))
+        write_yaml(batch / 'collection.yaml', dict(
+            schema_version=2,
+            processing=dict(backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left']),
+        ))
         write_yaml(batch / 'batch.yaml', dict(kit='rig'))
         with self.assertRaisesRegex(ValueError, 'batch.yaml 已移除'):
             from umi.scene.collection import resolve as batches_configuration
@@ -298,16 +324,23 @@ class SceneConfigurationTests(unittest.TestCase):
     def test_collection_inherits_map_defaults_and_resolves_explicit_layouts(self):
         defaults = defaults_document()
         defaults['map'] = dict(layout='shared', reference_arm='left')
-        declaration = dict(kit='rig', arms=['left', 'right'], backend=dict(mode='scene_map'))
+        declaration = dict(
+            schema_version=2,
+            processing=dict(backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        )
         with patched_defaults(self.root, defaults):
             write_yaml(self.path, declaration)
             inherited = scene_inputs.read_scene(self.path)
             self.assertEqual((inherited.name, inherited.mode, inherited.reference_arm), ('shelf', 'shared_front', 'left'))
-            write_yaml(self.path, dict(declaration, description='', map=defaults['map']))
+            updated = dict(declaration, capture=dict(declaration['capture'], description=''),
+                           processing=dict(declaration['processing'], map=defaults['map']))
+            write_yaml(self.path, updated)
             self.assertEqual(scene_inputs.read_scene(self.path), inherited)
             for layout_name, mode in (('auto', 'auto'), ('per_arm', 'dual')):
                 with self.subTest(layout=layout_name):
-                    write_yaml(self.path, dict(declaration, map=dict(layout=layout_name, reference_arm='right')))
+                    write_yaml(self.path, dict(declaration, processing=dict(
+                        declaration['processing'], map=dict(layout=layout_name, reference_arm='right'))))
                     scene = scene_inputs.read_scene(self.path)
                     self.assertEqual((scene.mode, scene.reference_arm), (mode, 'right'))
 
@@ -333,10 +366,15 @@ class SceneConfigurationTests(unittest.TestCase):
             self.skipTest('environment poster fixture unavailable')
         collection = self.root / '20261118' / 'collection.yaml'
         collection.parent.mkdir()
-        write_yaml(collection, dict(kit='rig', arms=['left', 'right'],
-                                    map=dict(layout='shared', poster_scale='diagnose'),
-                                    poster=dict(layout=str(board), detection=True),
-                                    backend=dict(mode='scene_map', scene_map=dict(poster_constraint='joint'))))
+        write_yaml(collection, dict(
+            schema_version=2,
+            processing=dict(
+                map=dict(layout='shared', poster_scale='diagnose'),
+                poster=dict(layout=str(board), detection=True),
+                backend=dict(mode='scene_map', scene_map=dict(poster_constraint='joint')),
+            ),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        ))
         from umi.config.collection_schema import apply_task_backend
         scene = apply_task_backend(scene_inputs.read_scene(collection))
         self.assertTrue(scene.environment_tag_detection)
@@ -352,13 +390,19 @@ class SceneConfigurationTests(unittest.TestCase):
             self.skipTest('environment poster fixture unavailable')
         from umi.config.collection_schema import apply_task_backend, normalize_collection
 
-        document = dict(kit='rig', arms=['left', 'right'], poster=dict(layout=str(board), detection=False),
-                        backend=dict(mode='scene_map', scene_map=dict(poster_constraint='staged')))
+        document = dict(
+            schema_version=2,
+            processing=dict(
+                poster=dict(layout=str(board), detection=False),
+                backend=dict(mode='scene_map', scene_map=dict(poster_constraint='staged')),
+            ),
+            capture=dict(kit='rig', arms=['left', 'right']),
+        )
         write_yaml(self.path, document)
         declaration = normalize_collection(document)
         scene = scene_inputs.read_scene(self.path, collection=declaration)
         with self.assertRaisesRegex(ValueError, '冲突'):
-            apply_task_backend(scene, declaration['disabled_poster_switches'])
+            apply_task_backend(scene, declaration.disabled_poster_switches)
 
 
 class KitTests(unittest.TestCase):
@@ -491,10 +535,11 @@ class KitTests(unittest.TestCase):
         })
         batch = self.scene_path / 'morning'
         declaration = batch / 'collection.yaml'
-        write_yaml(declaration, dict(kit='rig',
-            arms=['right'], description='',
-            map=dict(layout='shared', reference_arm='right'),
-            backend=dict(mode='scene_map')))
+        write_yaml(declaration, dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='right'), backend=dict(mode='scene_map')),
+            capture=dict(kit='rig', arms=['right'], description=''),
+        ))
         before = declaration.read_bytes()
         self.assertFalse((batch / '.pipeline').exists())
         resolved = batch_inputs.read_batch(batches.save_record(batches.read_inputs(batch, require_mapping=False)))
@@ -560,10 +605,11 @@ class TaskConfigurationTests(unittest.TestCase):
 
     def configure(self, *, backend='scene_map', task=None, poster=False):
         document = read_yaml(self.collection)
-        document['backend'] = dict(mode=backend)
-        document['tasks'] = dict(take_001=task or {})
+        processing = document.setdefault('processing', {})
+        processing['backend'] = dict(mode=backend)
+        processing['tasks'] = dict(take_001=task or {})
         if poster:
-            document['poster'] = dict(layout=str(
+            processing['poster'] = dict(layout=str(
                 PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json'))
         write_yaml(self.collection, document)
         return document
@@ -606,10 +652,10 @@ class TaskConfigurationTests(unittest.TestCase):
     def test_auto_order_inherits_and_task_override_replaces_the_list(self):
         order = ['poster_vio', 'poster_independent', 'scene_map']
         document = self.configure(backend='auto', poster=True)
-        document['backend']['auto_order'] = order
+        document['processing']['backend']['auto_order'] = order
         write_yaml(self.collection, document)
         self.assertEqual(self.preview()['effective']['backend']['auto_order'], order)
-        task = document['tasks']['take_001']
+        task = document['processing']['tasks']['take_001']
         task['backend'] = dict(auto_order=['poster_independent'])
         write_yaml(self.collection, document)
         self.assertEqual(read_episode(self.helper.episode_path).scene.auto_order, ('poster_independent',))
@@ -625,7 +671,7 @@ class TaskConfigurationTests(unittest.TestCase):
         document = self.configure(task=dict(arms=['right']))
         path = self.helper.episode_path
         before = path.read_bytes()
-        document['tasks']['take_001']['instruction'] = '把盒子放入托盘'
+        document['processing']['tasks']['take_001']['instruction'] = '把盒子放入托盘'
         write_yaml(self.collection, document)
 
         episode = read_episode(path)
@@ -639,7 +685,7 @@ class TaskConfigurationTests(unittest.TestCase):
         sync = dict(mode='manual', offsets_s=dict(left=0., right=-.12), confirmed=True, note='首尾已核验')
         document = self.configure(task=dict(sync=sync))
         path = self.helper.episode_path
-        document['tasks']['take_001']['instruction'] = '双手移动盒子'
+        document['processing']['tasks']['take_001']['instruction'] = '双手移动盒子'
         write_yaml(self.collection, document)
         episode = read_episode(path)
         self.assertEqual(episode.offsets(), sync['offsets_s'])
@@ -668,9 +714,9 @@ class TaskConfigurationTests(unittest.TestCase):
                 with patched_defaults(self.helper.root, user_values):
                     document = self.configure(task=task)
                     if batch_enabled is None:
-                        document.pop('sync', None)
+                        document['processing'].pop('sync', None)
                     else:
-                        document['sync'] = dict(mode='audio_auto' if batch_enabled else 'assumed_simultaneous')
+                        document['processing']['sync'] = dict(mode='audio_auto' if batch_enabled else 'assumed_simultaneous')
                     write_yaml(self.collection, document)
                     episode = read_episode(self.helper.episode_path, verify=False)
                     self.assertEqual(episode.synchronization['method'], expected)
@@ -691,7 +737,7 @@ class TaskConfigurationTests(unittest.TestCase):
 
     def test_auto_retains_pending_decision_for_fallback(self):
         document = self.configure(backend='auto', poster=True)
-        document['backend']['auto_order'] = ['poster_vio', 'scene_map']
+        document['processing']['backend']['auto_order'] = ['poster_vio', 'scene_map']
         write_yaml(self.collection, document)
         self.epoch_plan(pending=True)
         episode = read_episode(self.helper.episode_path, verify=False)
@@ -718,7 +764,7 @@ class TaskConfigurationTests(unittest.TestCase):
 
     def test_explicit_disabled_capabilities_conflict_with_poster_backend(self):
         document = self.configure(backend='poster_vio', poster=True)
-        document['poster']['detection'] = False
+        document['processing']['poster']['detection'] = False
         write_yaml(self.collection, document)
         with self.assertRaisesRegex(ValueError, '冲突'):
             read_episode(self.helper.episode_path, verify=False)
@@ -730,7 +776,7 @@ class TaskConfigurationTests(unittest.TestCase):
         self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
         document = self.configure(poster=True)
         self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
-        document['backend']['scene_map'] = dict(poster_constraint='off')
+        document['processing']['backend']['scene_map'] = dict(poster_constraint='off')
         write_yaml(self.collection, document)
         self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.parameters.scene_map.poster.tag_fusion_enabled)
 
@@ -741,17 +787,17 @@ class TaskConfigurationTests(unittest.TestCase):
 
         with patched_defaults(self.helper.root, user_values):
             document = self.configure(backend='auto', poster=True)
-            document.pop('sync', None)
-            document['backend']['poster_vio'] = dict(maximum_observation_gap_s=4.)
+            document['processing'].pop('sync', None)
+            document['processing']['backend']['poster_vio'] = {}
             write_yaml(self.collection, document)
             for scope, algorithm, base_tag in (('global', 'kiwi', False), ('batch', 'specialist', True),
                                                ('task', 'specialist', False)):
                 with self.subTest(scope=scope):
                     if scope == 'batch':
-                        document['sync'] = dict(algorithm='specialist')
-                        document['backend']['poster_vio']['base_tag'] = True
+                        document['processing']['sync'] = dict(algorithm='specialist')
+                        document['processing']['backend']['poster_vio']['base_tag'] = True
                     if scope == 'task':
-                        document['tasks']['take_001']['backend'] = dict(poster_vio=dict(base_tag=False))
+                        document['processing']['tasks']['take_001']['backend'] = dict(poster_vio=dict(base_tag=False))
                     write_yaml(self.collection, document)
                     episode = read_episode(self.helper.episode_path, verify=False)
                     report = self.preview()['effective']
@@ -766,26 +812,26 @@ class TaskConfigurationTests(unittest.TestCase):
         with patched_defaults(self.helper.root, user_values):
             # Dual-arm kit & batch inherits global base_tag=True.
             document = self.configure(backend='auto', poster=True)
-            document['backend'].pop('poster_vio', None)
+            document['processing']['backend'].pop('poster_vio', None)
             write_yaml(self.collection, document)
             self.assertTrue(read_episode(self.helper.episode_path, verify=False).scene.poster_vio_base_tag_enabled)
             self.assertTrue(self.preview()['effective']['poster_vio_base_tag_enabled'])
 
             # Single-arm task inside a dual-arm batch defaults base_tag=False unless explicitly set.
-            document['tasks']['take_001']['arms'] = ['right']
-            document['tasks']['take_001']['sync'] = 'assumed_simultaneous'
+            document['processing']['tasks']['take_001']['arms'] = ['right']
+            document['processing']['tasks']['take_001']['sync'] = 'assumed_simultaneous'
             write_yaml(self.collection, document)
             self.assertFalse(read_episode(self.helper.episode_path, verify=False).scene.poster_vio_base_tag_enabled)
             self.assertFalse(self.preview()['effective']['poster_vio_base_tag_enabled'])
 
             # Single-arm kit defaults base_tag=False at both batch and task levels.
-            base_kit = read_yaml(kit_inputs.KITS / document['kit'] / 'kit.yaml')
+            base_kit = read_yaml(kit_inputs.KITS / document['capture']['kit'] / 'kit.yaml')
             single_kit_dir = kit_inputs.KITS / 'kit_single'
             single_kit_dir.mkdir(parents=True, exist_ok=True)
             write_yaml(single_kit_dir / 'kit.yaml', dict(arms={'right': base_kit['arms']['right']}))
-            document['kit'] = 'kit_single'
-            document['arms'] = ['right']
-            document['tasks']['take_001'].pop('arms', None)
+            document['capture']['kit'] = 'kit_single'
+            document['capture']['arms'] = ['right']
+            document['processing']['tasks']['take_001'].pop('arms', None)
             write_yaml(self.collection, document)
             batch_report = effective_report([self.helper.batch_root])[0]['effective']
             task_report = self.preview()['effective']
@@ -802,68 +848,63 @@ class TaskConfigurationTests(unittest.TestCase):
             read_episode(self.helper.episode_path, verify=False)
 
     def test_backend_options_apply_through_batch_task_and_expert_configuration(self):
+        from umi.config.collection_schema import EdgeTrimPolicy, uses_edge_trim
+
         document = self.configure(poster=True)
-        document['backend'] = dict(
+        document['processing']['edge_trim'] = dict(enabled=True, minimum_missing_duration_s=1.4)
+        document['processing']['backend'] = dict(
             mode='auto',
             scene_map=dict(poster_constraint='joint'),
-            poster_vio=dict(base_tag=False, maximum_observation_gap_s=4.),
-            poster_independent=dict(maximum_position_support_gap_s=2.5, maximum_gravity_difference_deg=6.),
-            edge_trim=dict(enabled=True, minimum_missing_duration_s=1.4))
-        document['tasks']['take_001']['backend'] = dict(
+            poster_vio=dict(base_tag=False),
+        )
+        document['processing']['tasks']['take_001']['edge_trim'] = dict(minimum_missing_duration_s=1.8)
+        document['processing']['tasks']['take_001']['backend'] = dict(
             mode='poster_independent',
             scene_map=dict(poster_constraint='off'),
-            poster_vio=dict(maximum_observation_gap_s=4.5),
-            poster_independent=dict(maximum_gravity_difference_deg=4.),
-            edge_trim=dict(minimum_missing_duration_s=1.8))
+        )
         write_yaml(self.collection, document)
 
-        batch = effective_report([self.helper.batch_root])[0]['effective']['backend']
-        self.assertEqual(batch['mode'], 'auto')
-        self.assertTrue(batch['edge_trim']['scene_map_applies'])
+        batch_effective = effective_report([self.helper.batch_root])[0]['effective']
+        self.assertEqual(batch_effective['backend']['mode'], 'auto')
+        self.assertTrue(batch_effective['edge_trim']['scene_map_applies'])
         episode = read_episode(self.helper.episode_path, verify=False)
-        task = self.preview()['effective']['backend']
-        self.assertEqual(task['mode'], episode.scene.reconstruction_mode)
-        self.assertEqual(task['scene_map']['poster_constraint'], 'off')
-        self.assertFalse(task['edge_trim']['scene_map_applies'])
-        self.assertTrue(task['edge_trim']['enabled'])
-        self.assertEqual(task['edge_trim']['minimum_missing_duration_s'], 1.8)
+        task_effective = self.preview()['effective']
+        self.assertEqual(task_effective['backend']['mode'], episode.scene.reconstruction_mode)
+        self.assertEqual(task_effective['backend']['scene_map']['poster_constraint'], 'off')
+        self.assertFalse(task_effective['edge_trim']['scene_map_applies'])
+        self.assertTrue(task_effective['edge_trim']['enabled'])
+        self.assertEqual(task_effective['edge_trim']['minimum_missing_duration_s'], 1.8)
         self.assertTrue(episode.scene.parameters.scene_map.poster.tag_fusion_enabled)
         self.assertFalse(episode.scene.poster_vio_base_tag_enabled)
-        self.assertEqual(episode.scene.parameters.poster_vio.maximum_observation_gap_s, 4.5)
-        self.assertEqual(episode.scene.parameters.poster_independent.maximum_position_support_gap_s, 2.5)
-        self.assertEqual(episode.scene.parameters.poster_independent.maximum_gravity_difference_deg, 4.)
-        self.assertEqual(episode.scene.recording_trim, dict(enabled=True, minimum_missing_duration_s=1.8))
-        self.assertTrue(episode.scene.scene_map_edge_trim)
+        self.assertEqual(episode.scene.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.8))
+        self.assertFalse(uses_edge_trim(episode.scene, 'scene_map'))
 
         expert_path = self.helper.batch_root / 'expert.yaml'
-        write_yaml(expert_path, dict(poster_vio=dict(maximum_observation_gap_s=7.)))
+        write_yaml(expert_path, dict(
+            poster_vio=dict(maximum_observation_gap_s=7.),
+            poster_independent=dict(maximum_position_support_gap_s=2.5, maximum_gravity_difference_deg=4.),
+        ))
         expert = SceneOverrides.load(expert_path)
         episode = read_episode(self.helper.episode_path, verify=False, overrides=expert)
         self.assertEqual(episode.scene.parameters.poster_vio.maximum_observation_gap_s, 7.)
+        self.assertEqual(episode.scene.parameters.poster_independent.maximum_position_support_gap_s, 2.5)
         self.assertEqual(episode.scene.parameters.poster_independent.maximum_gravity_difference_deg, 4.)
 
     def test_show_config_reports_the_effective_retry_target_and_its_origin(self):
         document = self.configure(poster=True)
-        document['backend'] = dict(mode='poster_independent',
-                                   poster_independent=dict(maximum_position_support_gap_s=3.))
-        task_backend = dict(poster_independent=dict(maximum_position_support_gap_s=4.))
-        document['tasks']['take_001']['backend'] = task_backend
+        document['processing']['backend'] = dict(mode='poster_independent')
         write_yaml(self.collection, document)
-        expert_path = self.helper.batch_root / 'expert.yaml'
-        write_yaml(expert_path, dict(poster=dict(acceptance=dict(maximum_position_support_gap_s=5.))))
+        shared_expert = self.helper.batch_root / 'shared_expert.yaml'
+        write_yaml(shared_expert, dict(poster=dict(acceptance=dict(maximum_position_support_gap_s=5.))))
+        backend_expert = self.helper.batch_root / 'backend_expert.yaml'
+        write_yaml(backend_expert, dict(poster_independent=dict(maximum_position_support_gap_s=3.)))
 
         project_source = 'common.yaml:poster.acceptance.maximum_position_support_gap_s'
-        batch_source = ':backend.poster_independent.maximum_position_support_gap_s'
-        task_source = ':tasks.take_001.backend.poster_independent.maximum_position_support_gap_s'
-        for use_task, use_batch, expert, expected, source in (
-                (False, False, None, 2., project_source), (False, True, None, 3., batch_source),
-                (True, True, None, 4., task_source),
-                (True, True, SceneOverrides.load(expert_path), 5., 'expert.yaml:poster.acceptance.maximum_position_support_gap_s')):
+        for expert, expected, source in (
+                (None, 2., project_source),
+                (SceneOverrides.load(shared_expert), 5., 'shared_expert.yaml:poster.acceptance.maximum_position_support_gap_s'),
+                (SceneOverrides.load(backend_expert), 3., 'backend_expert.yaml:poster_independent.maximum_position_support_gap_s')):
             with self.subTest(source=source):
-                batch_options = dict(poster_independent=dict(maximum_position_support_gap_s=3.)) if use_batch else {}
-                document['backend'] = dict(mode='poster_independent', **batch_options)
-                document['tasks']['take_001'] = {'backend': task_backend} if use_task else {}
-                write_yaml(self.collection, document)
                 effective = effective_report([self.helper.task_root], overrides=expert)[0]['effective']
                 support = effective['position_support']['backends']['poster_independent']
                 self.assertEqual((support['retry_target_s'], support['acceptance_maximum_s']), (expected, expected))
@@ -874,7 +915,7 @@ class TaskConfigurationTests(unittest.TestCase):
 
     def test_auto_map_constraint_is_independent_of_poster_fallback(self):
         document = self.configure(poster=True)
-        document['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
+        document['processing']['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
         write_yaml(self.collection, document)
         episode = read_episode(self.helper.episode_path, verify=False)
         inputs = EpisodeInputs(episode, {}, {}, self.helper.task_root, None, None, None)
@@ -920,7 +961,11 @@ class EffectiveConfigurationTests(unittest.TestCase):
     def test_yaml_auto_order_inherits_and_each_declared_layer_replaces_it(self):
         from umi.scene.collection.config_report import effective_report
         collection = self.root / 'batch/collection.yaml'
-        doc = dict(kit='kit_001', arms=['left'], tasks={'take_001': {'backend': {'auto_order': ['poster_vio']}}})
+        doc = dict(
+            schema_version=2,
+            processing=dict(tasks={'take_001': {'backend': {'auto_order': ['poster_vio']}}}),
+            capture=dict(kit='kit_001', arms=['left']),
+        )
         take = collection.parent / 'take_001'
         take.mkdir(parents=True)
         defaults = defaults_document()
@@ -930,7 +975,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
             batch = effective_report([collection])[0]['effective']
             self.assertEqual(batch['backend']['auto_order'], ['poster_independent', 'scene_map'])
             self.assertIn('backend.auto_order', batch['project_defaults_used'])
-            doc['backend'] = {'auto_order': ['scene_map', 'poster_vio']}
+            doc['processing']['backend'] = {'auto_order': ['scene_map', 'poster_vio']}
             write_yaml(collection, doc)
             batch = effective_report([collection])[0]['effective']
             task = effective_report([take])[0]['effective']
@@ -952,8 +997,10 @@ class EffectiveConfigurationTests(unittest.TestCase):
         from umi.scene.collection.config_report import effective_report
 
         for bad_doc, pattern in (
-            (dict(kit='kit_001', arms=['left'], measurements=dict(gripper_tags=dict(verified_gap_recovery=False))), '未知字段'),
-            (dict(kit='kit_001', arms=['left'], backend=dict(mode='poster_vio', poster_vio=dict(robust_inertial_seed=False))), '未知字段'),
+            (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']),
+                  processing=dict(measurements=dict(gripper_tags=dict(verified_gap_recovery=False)))), '未知字段'),
+            (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']),
+                  processing=dict(backend=dict(mode='poster_vio', poster_vio=dict(robust_inertial_seed=False)))), '未知字段'),
         ):
             with self.subTest(bad_doc=bad_doc), self.assertRaisesRegex(ValueError, pattern):
                 normalize_collection(bad_doc)
@@ -962,10 +1009,12 @@ class EffectiveConfigurationTests(unittest.TestCase):
         write_yaml(
             collection,
             dict(
-                kit='kit_001',
-                arms=['left'],
-                backend=dict(mode='auto', auto_order=['scene_map']),
-                tasks=dict(take_001=dict(backend=dict(mode='scene_map'))),
+                schema_version=2,
+                processing=dict(
+                    backend=dict(mode='auto', auto_order=['scene_map']),
+                    tasks=dict(take_001=dict(backend=dict(mode='scene_map'))),
+                ),
+                capture=dict(kit='kit_001', arms=['left']),
             ),
         )
         expert_path = self.root / 'expert.yaml'
@@ -998,10 +1047,11 @@ class EffectiveConfigurationTests(unittest.TestCase):
 
     def test_scene_precedence_and_immutable_loaded_overlay(self):
         scene_path = self.root/'batch/collection.yaml'
-        write_yaml(scene_path, dict(description='test', kit='rig',
-                                    arms=['left', 'right'],
-                                    map=dict(layout='shared', reference_arm='left'),
-                                    backend=dict(mode='scene_map')))
+        write_yaml(scene_path, dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='rig', arms=['left', 'right']),
+        ))
         override_path = self.root/'override.yaml'
         write_yaml(override_path, dict(video=dict(frame_step=4, crf=15),
                                       gripper_tags=dict(maximum_missing_frames=20)))
@@ -1059,7 +1109,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         from umi.scene.collection.config_report import effective_report
 
         collection = self.root / 'batch/collection.yaml'
-        write_yaml(collection, dict(kit='kit_001', arms=['left']))
+        write_yaml(collection, dict(schema_version=2, capture=dict(kit='kit_001', arms=['left'])))
         expert = self.root / 'expert.yaml'
         threshold = dict(maximum_position_support_gap_s=1.5)
         write_yaml(expert, dict(poster_independent=threshold))
@@ -1070,10 +1120,11 @@ class EffectiveConfigurationTests(unittest.TestCase):
 
     def test_scene_show_config_never_processes_inputs(self):
         collection = self.root/'batch/collection.yaml'
-        write_yaml(collection, dict(description='test', kit='kit_001',
-                                    arms=['left', 'right'],
-                                    map=dict(layout='shared', reference_arm='left'),
-                                    backend=dict(mode='scene_map')))
+        write_yaml(collection, dict(
+            schema_version=2,
+            processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
+            capture=dict(description='test', kit='kit_001', arms=['left', 'right']),
+        ))
         before = {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
         open_path = Path.open
         collection_reads = []
@@ -1100,10 +1151,16 @@ class EffectiveConfigurationTests(unittest.TestCase):
         defaults['backend']['poster_vio']['base_tag'] = True
         self.enterContext(patched_defaults(self.root, defaults))
         collection = self.root/'batch/collection.yaml'
-        write_yaml(collection, dict(kit='kit_001', arms=['left', 'right'], sync=dict(algorithm='kiwi'),
-                                    backend=dict(mode='scene_map'), tasks=dict(take_002=dict(backend=dict(mode='poster_vio'))),
-                                    poster=dict(layout=str(PROJECT_ROOT /
-                                        'hardware/environment_poster/environment_poster.json'))))
+        write_yaml(collection, dict(
+            schema_version=2,
+            processing=dict(
+                sync=dict(algorithm='kiwi'),
+                backend=dict(mode='scene_map'),
+                tasks=dict(take_002=dict(backend=dict(mode='poster_vio'))),
+                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json')),
+            ),
+            capture=dict(kit='kit_001', arms=['left', 'right']),
+        ))
         expert = self.root/'expert.yaml'
         write_yaml(expert, dict(solver=dict(node_stride=3),
                                 scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
@@ -1130,7 +1187,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
             scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
         self.assertEqual(set(effective['project_defaults_used']),
                          {'map.layout', 'map.reference_arm', 'sync.mode', 'backend.poster_vio.base_tag',
-                          'backend.edge_trim.enabled'})
+                          'edge_trim.enabled'})
 
     def test_task_show_config_preserves_overrides_and_never_reads_recordings(self):
         from umi.scene.collection import config_report as effective_config
@@ -1138,11 +1195,16 @@ class EffectiveConfigurationTests(unittest.TestCase):
         batch = self.root / 'batch'
         task = batch / 'take_001'
         task.mkdir(parents=True)
-        write_yaml(batch / 'collection.yaml', dict(kit='rig', arms=['left', 'right'],
-            description='', map=dict(layout='per_arm'), backend=dict(mode='scene_map'),
-            poster=dict(layout=str(PROJECT_ROOT /
-                'hardware/environment_poster/environment_poster.json')),
-            tasks=dict(take_001=dict(arms=['right'], backend=dict(mode='poster_vio')))))
+        write_yaml(batch / 'collection.yaml', dict(
+            schema_version=2,
+            processing=dict(
+                map=dict(layout='per_arm'),
+                backend=dict(mode='scene_map'),
+                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json')),
+                tasks=dict(take_001=dict(arms=['right'], backend=dict(mode='poster_vio'))),
+            ),
+            capture=dict(kit='rig', arms=['left', 'right'], description=''),
+        ))
         episode = batch / '.pipeline/tasks/take_001/episode.yaml'
         write_yaml(episode, dict(schema_version=5, recordings={}))
         before = {p: p.read_bytes() for p in batch.rglob('*') if p.is_file()}
@@ -1245,11 +1307,11 @@ class CurrentConfigurationTests(unittest.TestCase):
     def test_organizer_batch_with_optional_scene_and_instruction_can_run(self):
         path = self.batch / 'collection.yaml'
         document = read_yaml(path)
-        document.pop('description', None)
-        document.pop('instruction', None)
+        document['capture'].pop('description', None)
+        document['capture'].pop('instruction', None)
         write_yaml(path, document)
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
-        document['instruction'] = 'Pick up the cup'
+        document['capture']['instruction'] = 'Pick up the cup'
         write_yaml(path, document)
         self.assertEqual(processing.run([self.batch])[0]['status'], 'ok')
 

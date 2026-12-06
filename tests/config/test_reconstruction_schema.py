@@ -13,7 +13,15 @@ from tests.fakes.collection_defaults import defaults_document, patched_defaults
 from umi.config import collection_schema
 from umi.config import loader as config
 from umi.config import reconstruction as reconstruction_config
-from umi.config.collection_schema import normalize_collection, validate_collection_defaults
+from umi.config.collection_schema import (
+    BackendPolicy,
+    EdgeTrimPatch,
+    EdgeTrimPolicy,
+    MapPolicy,
+    SyncPolicy,
+    normalize_collection,
+    validate_collection_defaults,
+)
 from umi.infra.files import read_yaml, write_yaml
 from umi.config.parameter_models import reconstruction_leaf_paths
 
@@ -27,23 +35,25 @@ class CollectionDefaultsTests(unittest.TestCase):
     def test_project_file_uses_the_collection_layout(self):
         config = collection_schema.load_defaults()
         self.assertEqual(config.path, collection_schema.DEFAULT_COLLECTION_PATH.resolve())
-        self.assertEqual(set(config.values), {'audio_sync', 'map', 'backend'})
-        self.assertEqual(config.report(), dict(path=str(config.path), values=dict(config.values)))
+        self.assertEqual(set(config.report()['values']), {'sync', 'map', 'edge_trim', 'backend'})
 
     def test_normalizes_declared_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'collection_defaults.yaml'
-            write_yaml(path, dict(sync=dict(mode='assumed_simultaneous', algorithm='kiwi'),
-                                  map=dict(layout='shared', reference_arm='right'),
-                                  backend=dict(mode='poster_vio', auto_order=['poster_vio', 'scene_map'],
-                                               poster_vio=dict(base_tag=False),
-                                               edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5))))
+            write_yaml(path, dict(
+                sync=dict(mode='assumed_simultaneous', algorithm='kiwi'),
+                map=dict(layout='shared', reference_arm='right'),
+                edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5),
+                backend=dict(mode='poster_vio', auto_order=['poster_vio', 'scene_map'],
+                             poster_vio=dict(base_tag=False)),
+            ))
             config = collection_schema.load_defaults(path)
-        self.assertEqual(config.values, dict(audio_sync=dict(enabled=False, algorithm='kiwi'),
-                                             map=dict(layout='shared', reference_arm='right'),
-                                             backend=dict(mode='poster_vio', auto_order=('poster_vio', 'scene_map'),
-                                                          base_tag_enabled=False,
-                                                          edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5))))
+        self.assertEqual(config.sync, SyncPolicy(mode='assumed_simultaneous', algorithm='kiwi'))
+        self.assertEqual(config.map, MapPolicy(layout='shared', reference_arm='right'))
+        self.assertEqual(config.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.5))
+        self.assertEqual(config.backend, BackendPolicy(
+            mode='poster_vio', auto_order=('poster_vio', 'scene_map'), poster_vio_base_tag=False,
+        ))
 
     def test_invalid_missing_and_out_of_scope_fields_are_rejected(self):
         default = read_yaml(collection_schema.DEFAULT_COLLECTION_PATH)
@@ -55,6 +65,8 @@ class CollectionDefaultsTests(unittest.TestCase):
                 (('map', 'reference_arm'), 'both'),
                 (('map', 'version'), 'map-v1'),
                 (('map', 'poster_scale'), 'correct'),
+                (('edge_trim', 'enabled'), 'yes'),
+                (('edge_trim', 'minimum_missing_duration_s'), 0),
                 (('backend', 'mode'), 'bogus'),
                 (('backend', 'auto_order'), []),
                 (('backend', 'auto_order'), ['poster_vio', 'poster_vio']),
@@ -62,8 +74,7 @@ class CollectionDefaultsTests(unittest.TestCase):
                 (('backend', 'poster_vio', 'base_tag'), 1),
                 (('backend', 'poster_vio', 'base_tag'), {'enabled': True}),
                 (('backend', 'poster_vio', 'robust_inertial_seed'), True),
-                (('backend', 'edge_trim', 'enabled'), 'yes'),
-                (('backend', 'edge_trim', 'minimum_missing_duration_s'), 0),
+                (('backend', 'edge_trim'), dict(enabled=False)),
                 (('backend', 'scene_map'), {}),
                 (('kit',), 'kit_001'),
                 (('tasks',), {}),
@@ -75,10 +86,9 @@ class CollectionDefaultsTests(unittest.TestCase):
             section[path[-1]] = value
             with self.subTest(path=path), self.assertRaises(ValueError):
                 validate_collection_defaults(document)
-        for path in (('sync',), ('sync', 'mode'), ('sync', 'algorithm'), ('map', 'layout'), ('backend', 'mode'),
-                     ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag'),
-                     ('backend', 'edge_trim'), ('backend', 'edge_trim', 'enabled'),
-                     ('backend', 'edge_trim', 'minimum_missing_duration_s')):
+        for path in (('sync',), ('sync', 'mode'), ('sync', 'algorithm'), ('map', 'layout'),
+                     ('edge_trim',), ('edge_trim', 'enabled'), ('edge_trim', 'minimum_missing_duration_s'),
+                     ('backend', 'mode'), ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag')):
             document = deepcopy(default)
             section = document
             for key in path[:-1]:
@@ -91,11 +101,13 @@ class CollectionDefaultsTests(unittest.TestCase):
 class CollectionSchemaTests(unittest.TestCase):
     def base(self):
         return dict(
-            kit='kit_001',
-            arms=['left', 'right'],
-            description='shelf',
-            poster=dict(layout='poster.json', detection=True),
-            backend=dict(mode='auto', scene_map=dict(poster_constraint='staged')))
+            schema_version=2,
+            capture=dict(kit='kit_001', arms=['left', 'right'], description='shelf'),
+            processing=dict(
+                poster=dict(layout='poster.json', detection=True),
+                backend=dict(mode='auto', scene_map=dict(poster_constraint='staged')),
+            ),
+        )
 
     def test_reads_project_defaults_and_honors_explicit_overrides(self):
         with TemporaryDirectory() as directory:
@@ -103,121 +115,143 @@ class CollectionSchemaTests(unittest.TestCase):
             options['backend']['mode'] = 'poster_vio'
             options['map'] = dict(layout='per_arm', reference_arm='right')
             with patched_defaults(directory, options):
-                document = dict(kit='kit', arms=['left'], mapping={})
-                inherited = normalize_collection(document)
-                overridden = normalize_collection({**document, 'backend': {'mode': 'auto'},
-                                                   'map': {'layout': 'shared'}})
-        self.assertEqual(inherited['reconstruction']['backend'], 'poster_vio')
-        self.assertEqual(inherited['scene']['layout'], 'per_arm')
-        self.assertEqual(inherited['scene']['map_reference_arm'], 'right')
-        self.assertEqual(overridden['reconstruction']['backend'], 'auto')
-        self.assertEqual(overridden['scene']['layout'], 'shared')
-        self.assertEqual(overridden['scene']['map_reference_arm'], 'right')
+                minimal = dict(schema_version=2, capture=dict(kit='kit', arms=['left'], mapping={}))
+                inherited = normalize_collection(minimal)
+                empty_processing = normalize_collection({**minimal, 'processing': {}})
+                overridden = normalize_collection({
+                    **minimal,
+                    'processing': {'backend': {'mode': 'auto'}, 'map': {'layout': 'shared', 'reference_arm': 'right'}},
+                })
+        self.assertEqual(inherited, empty_processing)
+        self.assertEqual(inherited.backend.mode, 'poster_vio')
+        self.assertEqual(inherited.map.layout, 'per_arm')
+        self.assertEqual(inherited.map.reference_arm, 'right')
+        self.assertEqual(overridden.backend.mode, 'auto')
+        self.assertEqual(overridden.map.layout, 'shared')
+        self.assertEqual(overridden.map.reference_arm, 'right')
 
-    def test_edge_trim_inherits_defaults_and_honors_batch_and_task_overrides(self):
+    def test_edge_trim_inherits_field_by_field_across_default_batch_and_task(self):
+        from umi.config.collection_schema import apply_backend_options
+        from umi.config.reconstruction import load_reconstruction
+        from umi.scene.models import Scene
+
         with TemporaryDirectory() as directory:
             options = defaults_document()
-            options['backend']['edge_trim'] = dict(enabled=True, minimum_missing_duration_s=1.5)
+            options['edge_trim'] = dict(enabled=False, minimum_missing_duration_s=1.0)
             with patched_defaults(directory, options):
-                document = dict(kit='kit', arms=['left'], mapping={})
-                inherited = normalize_collection(document)
-                disabled = normalize_collection({**document, 'backend': {'edge_trim': {'enabled': False}}})
-                task_override = normalize_collection({
-                    **document,
-                    'tasks': {'take_001': {'backend': {'edge_trim': {'enabled': False}}}},
+                minimal = dict(schema_version=2, capture=dict(kit='kit', arms=['left']))
+                # 1. Batch partial override: only enabled=true -> inherits minimum_missing_duration_s=1.0
+                batch_enabled = normalize_collection({**minimal, 'processing': {'edge_trim': {'enabled': True}}})
+                self.assertEqual(batch_enabled.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
+
+                # 2. Batch full override + task partial override: task only sets minimum_missing_duration_s=0.5 -> keeps enabled=True
+                spec = normalize_collection({
+                    **minimal,
+                    'processing': {
+                        'edge_trim': {'enabled': True, 'minimum_missing_duration_s': 2.0},
+                        'tasks': {
+                            'take_001': {'edge_trim': {'minimum_missing_duration_s': 0.5}},
+                            'take_002': {'edge_trim': {'enabled': False}},
+                        },
+                    },
                 })
-                self.assertEqual(inherited['reconstruction']['poster_edge_trim'],
-                                 dict(enabled=True, minimum_missing_duration_s=1.5))
-                self.assertEqual(disabled['reconstruction']['poster_edge_trim'], dict(enabled=False))
-                self.assertEqual(task_override['tasks']['take_001']['reconstruction']['poster_edge_trim'],
-                                 dict(enabled=False))
+                scene = Scene(
+                    Path(directory) / 'collection.yaml', 'batch', 'auto', 'left',
+                    {}, {}, load_reconstruction(), edge_trim=spec.edge_trim,
+                )
+                task1 = apply_backend_options(scene, spec.tasks['take_001'].backend, edge_trim=spec.tasks['take_001'].edge_trim)
+                task2 = apply_backend_options(scene, spec.tasks['take_002'].backend, edge_trim=spec.tasks['take_002'].edge_trim)
+                self.assertEqual(task1.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=0.5))
+                self.assertEqual(task2.edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=2.0))
+                self.assertEqual(task2.edge_trim.to_reuse_dict(), {})
 
-                options['backend']['edge_trim'] = dict(enabled=False, minimum_missing_duration_s=2.2)
+            options['edge_trim'] = dict(enabled=True, minimum_missing_duration_s=1.5)
             with patched_defaults(directory, options):
-                from umi.config.collection_schema import apply_backend_options
-                from umi.scene.models import Scene
-                from umi.config.reconstruction import load_reconstruction
-
-                enabled_batch = normalize_collection({**document, 'backend': {'edge_trim': {'enabled': True}}})
-                scene = Scene(Path(directory) / 'collection.yaml', 'batch', 'auto', 'left',
-                              {}, {}, load_reconstruction())
-                applied = apply_backend_options(scene, enabled_batch['reconstruction'])
-                self.assertEqual(applied.recording_trim, dict(enabled=True, minimum_missing_duration_s=2.2))
+                inherited = normalize_collection(minimal)
+                disabled = normalize_collection({**minimal, 'processing': {'edge_trim': {'enabled': False}}})
+                self.assertEqual(inherited.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.5))
+                self.assertEqual(disabled.edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=1.5))
+                self.assertEqual(disabled.edge_trim.to_reuse_dict(), {})
 
     def test_normalizes_map_poster_reconstruction_and_task_override(self):
         document = self.base()
-        document['backend']['poster_vio'] = dict(base_tag=False)
-        document.update(map=dict(layout='per_arm', reference_arm='right', version='map-v1'),
-                        tasks=dict(take_001=dict(
-                            arms=['right'], sync='assumed_simultaneous',
-                            map=dict(epoch='epoch_001'),
-                            backend=dict(mode='poster_vio', poster_vio=dict(base_tag=True)))))
+        document['processing']['backend']['poster_vio'] = dict(base_tag=False)
+        document['processing'].update(
+            map=dict(layout='per_arm', reference_arm='right', version='map-v1'),
+            tasks=dict(take_001=dict(
+                arms=['right'], sync='assumed_simultaneous',
+                map=dict(epoch='epoch_001'),
+                backend=dict(mode='poster_vio', poster_vio=dict(base_tag=True)),
+            )),
+        )
         normalized = normalize_collection(document)
-        self.assertNotIn('schema_version', normalized)
-        self.assertEqual(normalized['scene']['layout'], 'per_arm')
-        self.assertEqual(normalized['scene']['map_reference_arm'], 'right')
-        self.assertEqual(normalized['scene']['description'], 'shelf')
-        self.assertEqual(normalized['map_version'], 'map-v1')
-        self.assertEqual(normalized['tasks']['take_001']['expected_arms'], ['right'])
-        self.assertEqual(normalized['tasks']['take_001']['map_epoch'], 'epoch_001')
-        self.assertEqual(normalized['tasks']['take_001']['synchronization'], 'assumed_simultaneous')
-        self.assertEqual(normalized['tasks']['take_001']['reconstruction']['backend'], 'poster_vio')
-        self.assertFalse(normalized['reconstruction']['base_tag']['enabled'])
-        self.assertTrue(normalized['tasks']['take_001']['reconstruction']['base_tag']['enabled'])
+        self.assertEqual(normalized.map.layout, 'per_arm')
+        self.assertEqual(normalized.map.reference_arm, 'right')
+        self.assertEqual(normalized.description, 'shelf')
+        self.assertEqual(normalized.map.version, 'map-v1')
+        self.assertEqual(normalized.tasks['take_001'].arms, ('right',))
+        self.assertEqual(normalized.tasks['take_001'].map_epoch, 'epoch_001')
+        self.assertEqual(normalized.tasks['take_001'].synchronization, 'assumed_simultaneous')
+        self.assertEqual(normalized.tasks['take_001'].backend.mode, 'poster_vio')
+        self.assertFalse(normalized.backend.poster_vio_base_tag)
+        self.assertTrue(normalized.tasks['take_001'].backend.poster_vio_base_tag)
 
     def test_omitted_poster_depends_on_backends_instead_of_organizer_layout(self):
-        document = dict(kit='kit_001', arms=['left'])
+        document = dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']))
         inherited = normalize_collection(document)
-        explicit = {**document, 'backend': {'mode': 'auto'}}
-        self.assertEqual(normalize_collection(explicit), inherited)
-        self.assertEqual(normalize_collection({**explicit, 'mapping': {}}), inherited)
-        self.assertNotIn('tags', normalize_collection({**explicit, 'poster': None})['scene'])
-        map_only = {**explicit, 'backend': {'mode': 'auto', 'auto_order': ['scene_map']}}
-        self.assertNotIn('tags', normalize_collection(map_only)['scene'])
-        map_only['tasks'] = {'take_001': {'backend': {'mode': 'poster_vio'}}}
-        self.assertIn('tags', normalize_collection(map_only)['scene'])
+        explicit = {**document, 'processing': {'backend': {'mode': 'auto'}}}
+        self.assertEqual(normalize_collection(explicit).backend, inherited.backend)
+        self.assertIsNone(normalize_collection({**document, 'processing': {'poster': None}}).poster.layout)
+        map_only = {**document, 'processing': {'backend': {'mode': 'auto', 'auto_order': ['scene_map']}}}
+        self.assertIsNone(normalize_collection(map_only).poster.layout)
+        map_only['processing']['tasks'] = {'take_001': {'backend': {'mode': 'poster_vio'}}}
+        self.assertIsNotNone(normalize_collection(map_only).poster.layout)
 
     def test_task_keys_mirror_the_batch_keys(self):
         document = self.base()
-        document.update(instruction='batch instruction', tasks=dict(
-            take_001={}, take_002=dict(instruction='own instruction', sync=dict(
-                mode='manual', offsets_s=dict(left=0., right=.1), confirmed=True, note='checked'))))
-        tasks = normalize_collection(document)['tasks']
-        self.assertEqual(tasks['take_001']['instruction'], 'batch instruction')
-        self.assertEqual(tasks['take_002']['instruction'], 'own instruction')
-        self.assertEqual(tasks['take_002']['synchronization']['offsets_s'], dict(left=0., right=.1))
+        document['capture']['instruction'] = 'batch instruction'
+        document['processing']['tasks'] = dict(
+            take_001={},
+            take_002=dict(instruction='own instruction', sync=dict(
+                mode='manual', offsets_s=dict(left=0., right=.1), confirmed=True, note='checked',
+            )),
+        )
+        tasks = normalize_collection(document).tasks
+        self.assertEqual(tasks['take_001'].instruction, 'batch instruction')
+        self.assertEqual(tasks['take_002'].instruction, 'own instruction')
+        self.assertEqual(tasks['take_002'].synchronization['offsets_s'], dict(left=0., right=.1))
 
     def test_task_base_tag_switch_can_inherit_batch_setting(self):
         document = self.base()
-        document['backend']['poster_vio'] = dict(base_tag=False)
-        document['tasks'] = dict(take_001=dict(backend=dict(mode='poster_vio')))
+        document['processing']['backend']['poster_vio'] = dict(base_tag=False)
+        document['processing']['tasks'] = dict(take_001=dict(backend=dict(mode='poster_vio')))
         normalized = normalize_collection(document)
-        self.assertNotIn('base_tag', normalized['tasks']['take_001']['reconstruction'])
+        self.assertIsNone(normalized.tasks['take_001'].backend.poster_vio_base_tag)
 
     def test_arms_are_required_and_tasks_cannot_expand_them(self):
         document = self.base()
-        document.pop('arms')
+        document['capture'].pop('arms')
         with self.assertRaisesRegex(ValueError, '需要 arms'):
             normalize_collection(document)
-        document['arms'] = ['right']
-        document['tasks'] = dict(take_001=dict(arms=['left']))
-        with self.assertRaisesRegex(ValueError, 'tasks.take_001.arms'):
+        document['capture']['arms'] = ['right']
+        document['processing']['tasks'] = dict(take_001=dict(arms=['left']))
+        with self.assertRaisesRegex(ValueError, r'tasks\.take_001\.arms'):
             normalize_collection(document)
         for value in (None, [], ['right', 'right'], [['right']]):
-            document['tasks']['take_001']['arms'] = value
+            document['processing']['tasks']['take_001']['arms'] = value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_collection(document)
 
     def test_batch_sync_mode_selects_the_default_for_two_arm_tasks(self):
         document = self.base()
-        self.assertNotIn('audio_sync_enabled', normalize_collection(document))
+        self.assertIsNone(normalize_collection(document).sync.audio_enabled)
         for mode, enabled in (('audio_auto', True), ('assumed_simultaneous', False)):
-            document['sync'] = dict(mode=mode)
-            self.assertIs(normalize_collection(document)['audio_sync_enabled'], enabled)
-        document['sync'] = dict(algorithm='kiwi')
-        self.assertEqual(normalize_collection(document)['audio_sync_algorithm'], 'kiwi')
+            document['processing']['sync'] = dict(mode=mode)
+            self.assertIs(normalize_collection(document).sync.audio_enabled, enabled)
+        document['processing']['sync'] = dict(algorithm='kiwi')
+        self.assertEqual(normalize_collection(document).sync.algorithm, 'kiwi')
         for record in (dict(mode='manual'), dict(mode=True), dict(enabled=True), dict(algorithm='other')):
-            document['sync'] = record
+            document['processing']['sync'] = record
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, r'sync'):
                 normalize_collection(document)
 
@@ -225,93 +259,105 @@ class CollectionSchemaTests(unittest.TestCase):
         document = self.base()
         expected = dict(off=(False, False), diagnose=(True, False), correct=(True, True))
         for scale, (mapping, correction) in expected.items():
-            document['map'] = dict(poster_scale=scale)
-            tags = normalize_collection(document)['scene']['tags']
+            document['processing']['map'] = dict(layout='auto', reference_arm='left', poster_scale=scale)
+            spec = normalize_collection(document)
+            tags = spec.poster.to_scene_tags(spec.map.poster_scale)
             with self.subTest(scale=scale):
                 self.assertEqual((tags['mapping']['enabled'], tags['mapping']['scale']['enabled']),
                                  (mapping, correction))
-        document['map'] = dict(poster_scale='on')
+        document['processing']['map'] = dict(layout='auto', reference_arm='left', poster_scale='on')
         with self.assertRaisesRegex(ValueError, 'map.poster_scale'):
             normalize_collection(document)
-        document['map'] = dict(poster_scale='diagnose')
-        document['poster']['detection'] = False
+        document['processing']['map'] = dict(layout='auto', reference_arm='left', poster_scale='diagnose')
+        document['processing']['poster']['detection'] = False
         with self.assertRaisesRegex(ValueError, '冲突'):
             normalize_collection(document)
-        document.pop('poster')
-        document['backend'] = dict(mode='scene_map')
+        document['processing'].pop('poster')
+        document['processing']['backend'] = dict(mode='scene_map')
         with self.assertRaisesRegex(ValueError, 'poster.layout'):
             normalize_collection(document)
 
     def test_poster_constraint_is_one_choice(self):
         document = self.base()
-        for value, policy in (('staged', dict(enabled=True, method='staged')),
-                              ('joint', dict(enabled=True, method='joint')), ('off', dict(enabled=False))):
-            document['backend']['scene_map'] = dict(poster_constraint=value)
+        for value, enabled in (('staged', True), ('joint', True), ('off', False)):
+            document['processing']['backend']['scene_map'] = dict(poster_constraint=value)
             with self.subTest(value=value):
-                self.assertEqual(normalize_collection(document)['reconstruction']['scene_map_poster_constraint'],
-                                 policy)
+                backend = normalize_collection(document).backend
+                self.assertEqual((backend.scene_map_poster_constraint, backend.scene_map_poster_constraint_enabled),
+                                 (value, enabled))
 
-    def test_rejects_schema_version_and_conflicting_task_map_selectors(self):
+    def test_rejects_flat_unversioned_non_v2_and_conflicting_task_map_selectors(self):
+        with self.assertRaisesRegex(ValueError, 'schema_version: 2'):
+            normalize_collection(dict(kit='kit_001', arms=['left']))
         with self.assertRaisesRegex(ValueError, '不支持 schema_version'):
-            normalize_collection(dict(schema_version=1))
+            normalize_collection(dict(schema_version=1, capture=dict(kit='kit_001', arms=['left'])))
+        with self.assertRaisesRegex(ValueError, 'processing 必须是配置表'):
+            normalize_collection(dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=None))
         document = self.base()
-        document['tasks'] = dict(take_001=dict(map=dict(epoch='e', version='v')))
+        document['processing']['tasks'] = dict(take_001=dict(map=dict(epoch='e', version='v')))
         with self.assertRaisesRegex(ValueError, '不能同时'):
             normalize_collection(document)
 
     def test_unsupported_collection_fields_use_the_same_validation(self):
         for document, field in (
-                (dict(kit='kit_001', recording=dict(arms=['left'])), 'recording'),
-                (dict(kit='kit_001', arms=['left'], scene=dict(description='x')), 'scene'),
-                (dict(kit='kit_001', arms=['left'], environment_poster=dict(layout_path='p.json')),
+                (dict(schema_version=2, capture=dict(kit='kit_001', recording=dict(arms=['left']))), 'recording'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(scene=dict(description='x'))), 'scene'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(environment_poster=dict(layout_path='p.json'))),
                  'environment_poster'),
-                (dict(kit='kit_001', arms=['left'], map=dict(selection=dict(version='v'))), 'map.selection'),
-                (dict(kit='kit_001', arms=['left'], backend=dict(mode='auto', poster_edge_trim={})),
-                 'backend.poster_edge_trim'),
-                (dict(kit='kit_001', arms=['left'], backend=dict(
-                    mode='auto', poster_vio=dict(initialization=dict(max_observation_gap_s=3.)))),
-                 'backend.poster_vio.initialization'),
-                (dict(kit='kit_001', arms=['left'], tasks=dict(take_001=dict(synchronization='audio_auto'))),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(map=dict(selection=dict(version='v')))), 'map.selection'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', edge_trim={}))),
+                 'backend.edge_trim'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', poster_independent={}))),
+                 'backend.poster_independent'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(
+                    mode='auto', poster_vio=dict(maximum_observation_gap_s=3.)))),
+                 'backend.poster_vio.maximum_observation_gap_s'),
+                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(tasks=dict(take_001=dict(synchronization='audio_auto')))),
                  'tasks.take_001.synchronization')):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, rf'未知字段.*{field.rsplit(".", 1)[-1]}'):
                 normalize_collection(document)
 
     def test_rejects_unknown_backend_poster_and_task_fields(self):
         document = self.base()
-        document['reconstruction'] = dict(backend='auto')
+        document['processing']['reconstruction'] = dict(backend='auto')
         with self.assertRaisesRegex(ValueError, '未知字段.*reconstruction'):
             normalize_collection(document)
-        document.pop('reconstruction')
+        document['processing'].pop('reconstruction')
         for field, value in (('task_constraint', True), ('layout_path', 'p.json')):
-            document['poster'][field] = value
+            document['processing']['poster'][field] = value
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'poster 含未知字段'):
                 normalize_collection(document)
-            document['poster'].pop(field)
-        document['tasks'] = dict(take_001=dict(reconstruction={}))
+            document['processing']['poster'].pop(field)
+        document['processing']['tasks'] = dict(take_001=dict(reconstruction={}))
         with self.assertRaisesRegex(ValueError, r'tasks\.take_001 含未知字段'):
             normalize_collection(document)
 
-    def test_backend_reports_invalid_options_at_the_public_paths(self):
-        document = dict(kit='kit_001', arms=['right'])
+    def test_backend_and_edge_trim_report_invalid_options_at_public_paths(self):
         for section, options, field in (
             ('scene_map', dict(poster_constraint='other'), 'poster_constraint'),
             ('poster_vio', dict(base_tag=None), 'base_tag'),
-            ('poster_vio', dict(maximum_observation_gap_s=float('inf')), 'maximum_observation_gap_s'),
-            ('poster_independent', dict(maximum_position_support_gap_s=False), 'maximum_position_support_gap_s'),
-            ('poster_independent', dict(maximum_gravity_difference_deg=181), 'maximum_gravity_difference_deg'),
-            ('edge_trim', dict(minimum_missing_duration_s=0), 'minimum_missing_duration_s'),
         ):
-            document['backend'] = {'mode': 'auto', section: options}
+            document = dict(
+                schema_version=2,
+                capture=dict(kit='kit_001', arms=['right']),
+                processing=dict(backend={'mode': 'auto', section: options}),
+            )
             with self.subTest(section=section, field=field), self.assertRaisesRegex(ValueError, field):
                 normalize_collection(document)
+        with self.assertRaisesRegex(ValueError, 'minimum_missing_duration_s'):
+            normalize_collection(dict(
+                schema_version=2,
+                capture=dict(kit='kit_001', arms=['right']),
+                processing=dict(edge_trim=dict(minimum_missing_duration_s=0)),
+            ))
 
     def test_rejects_invalid_backend_declarations(self):
         for record in (dict(mode=True), dict(mode='auto', extra=True), 'auto'):
-            document = dict(kit='kit_001', arms=['right'], backend=record)
+            document = dict(schema_version=2, capture=dict(kit='kit_001', arms=['right']), processing=dict(backend=record))
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'backend'):
                 normalize_collection(document)
         with self.assertRaisesRegex(ValueError, 'reconstruction'):
-            normalize_collection(dict(kit='kit_001', arms=['right'], reconstruction=dict(mode='auto')))
+            normalize_collection(dict(schema_version=2, capture=dict(kit='kit_001', arms=['right']), processing=dict(reconstruction=dict(mode='auto'))))
 
 
 def _leaf_paths(values: dict, prefix=()):

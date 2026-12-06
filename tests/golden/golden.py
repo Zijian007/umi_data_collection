@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -38,10 +39,10 @@ def variant(backend: str) -> Path:
 
 def _collection_for(backend: str) -> str:
     text = (SOURCE / 'collection.yaml').read_text(encoding='utf-8')
-    marker = '  mode: poster_vio'
+    marker = '    mode: poster_vio'
     if marker not in text:
         raise SystemExit(f'{SOURCE}/collection.yaml 中找不到 "{marker}"，无法生成后端变体')
-    return text.replace(marker, f'  mode: {backend}', 1)
+    return text.replace(marker, f'    mode: {backend}', 1)
 
 
 def prepare(backends: list[str]) -> None:
@@ -60,12 +61,27 @@ def prepare(backends: list[str]) -> None:
         print(f'prepared {target.relative_to(PROJECT)}')
 
 
-def run(backends: list[str], extra: list[str]) -> int:
+def run(backends: list[str], extra: list[str], *, cpu_only: bool = False) -> int:
     failures = 0
-    for backend in backends:
-        command = [str(PROJECT / 'umi-scene.sh'), 'run', str(variant(backend)), '--force', *extra]
-        print('$', ' '.join(command), flush=True)
-        failures += subprocess.call(command, cwd=PROJECT) != 0
+    env = dict(os.environ)
+    temp_dir = None
+    extra_args = list(extra)
+    if extra_args and extra_args[0] == '--':
+        extra_args = extra_args[1:]
+    if cpu_only:
+        env['UMI_VIDEO_HWACCEL'] = 'cpu'
+        temp_dir = tempfile.TemporaryDirectory(prefix='umi-golden-cpu-')
+        cfg_path = Path(temp_dir.name) / 'cpu_flow.yaml'
+        cfg_path.write_text('poster_vio:\n  frontend:\n    flow_backend: lk_cpu\n', encoding='utf-8')
+        extra_args = ['--expert-config', str(cfg_path), *extra_args]
+    try:
+        for backend in backends:
+            command = [str(PROJECT / 'umi-scene.sh'), 'run', str(variant(backend)), '--force', *extra_args]
+            print('$', ' '.join(command), flush=True)
+            failures += subprocess.call(command, cwd=PROJECT, env=env) != 0
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
     return failures
 
 
@@ -221,6 +237,7 @@ def main() -> int:
             command.add_argument('out', type=Path)
             command.add_argument('--source', type=Path, help='直接对某个批次目录做快照（单后端）')
         if name == 'run':
+            command.add_argument('--cpu', action='store_true', help='强制使用纯 CPU 编解码与 lk_cpu 光流进行确定性回归')
             command.add_argument('extra', nargs=argparse.REMAINDER)
     command = sub.add_parser('compare')
     command.add_argument('base', type=Path)
@@ -233,7 +250,7 @@ def main() -> int:
     if args.command == 'prepare':
         prepare(backends)
     elif args.command == 'run':
-        return run(backends, args.extra)
+        return run(backends, args.extra, cpu_only=args.cpu)
     elif args.command == 'snapshot':
         snapshot(args.out.expanduser(), backends, args.source)
     else:

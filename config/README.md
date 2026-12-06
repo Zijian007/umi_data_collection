@@ -14,7 +14,7 @@
 | 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
 | 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
 
-- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
+- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: false`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
 - **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
 - 已发布结果（`episode.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
 
@@ -42,11 +42,11 @@
 
 | 文件 | 核心参数与当前初始值 | 对缓存的影响 |
 |---|---|---|
-| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定 1 线程；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
+| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定 1 线程；`video_hwaccel: auto`（可用时自动启用 NVIDIA `h264_cuvid`/`h264_nvenc` 硬编解码，支持 `UMI_VIDEO_HWACCEL` 覆盖）；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
 | [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 1；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
 | [export.yaml](operations/export.yaml) | `python: ""`（默认优先 `UMI_EXPORT_PYTHON`，回退 `PATH` `python3`）；`output_root: exports`（默认导到 `exports/<场景>_<批次>`）；`repo_id_namespace: local`；`fps: 30`；`lerobot_version: v2.1`；`pose_target: g2_flange`；`image_size_px: 384` | 不影响重建结果哈希 |
 
-解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、原生标定半幅 `1920×1920`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
+解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_VIDEO_HWACCEL`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、原生标定半幅 `1920×1920`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
 
 ---
 
@@ -59,7 +59,7 @@
 | [calibration.yaml](algorithms/calibration.yaml) | `umi-calib.sh run / verify / recheck`（支持 `--expert-config`） | AprilGrid 采样、PnP、factory MEI→KB4 检查、D 静止窗口与 A/B/C/D 验收阈值；`trajectory_validation.config` 可指向 C 段重建覆盖 |
 | [common.yaml](algorithms/reconstruction/common.yaml) | 顶层扁平参数组（`video` / `orb` / `imu` / `alignment` / `visual` / `solver` / `zupt` / `poster` / `base_tag` / `poster_independent` / `segment_engine` / `gripper_tags` / `recording_pairing` / `recording_preflight`，`umi-scene`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`poster` 几何门限、`base_tag` 跨手先验、`poster_independent` 门限、夹爪标签检测与测距参数、配对容差与预检参数（`schema_version: 5`） |
 | [scene_map.yaml](algorithms/reconstruction/scene_map.yaml) | `scene_map.*` | 建图与尺度校验（`mapping_alignment` / `mapping_placement` / `mapping_poster_scale`）、正向定位与双向补全（`localization` / `reverse_fill`）、固定地图融合权重与局部回退门槛 |
-| [poster_vio.yaml](algorithms/reconstruction/poster_vio.yaml) | `poster_vio.*` | 多标签鲁棒初始化、关键帧选帧、自然特征跟踪（`frontend`）/重关联（`revisit`）、有限轮剔除、留出集验收与工作镜头局部桥接 |
+| [poster_vio.yaml](algorithms/reconstruction/poster_vio.yaml) | `poster_vio.*` | 多标签鲁棒初始化、关键帧选帧、自然特征跟踪（`frontend`，`flow_backend: auto` 默认首轮稀疏 `lk_cpu`、有显卡时遇盲区按需升级 `dis_cuda`）/重关联（`revisit`）、有限轮剔除、留出集验收与工作镜头局部桥接 |
 | [kiwi.yaml](algorithms/audio_sync/kiwi.yaml) / [specialist.yaml](algorithms/audio_sync/specialist.yaml) | `collection.yaml.processing.sync.algorithm` 选择；全团队统一修改 YAML | 音频指纹投票/GCC-PHAT（`* _hz` / `_samples` / `_frames` / `_bins` 显式单位字段）与音量包络互相关参数，参数快照参与 `sync.json` 复用 |
 
 ### `--expert-config` 示例
@@ -87,7 +87,7 @@ scene_map:
 
 ## 视频处理参数
 
-[`common.yaml`](algorithms/reconstruction/common.yaml) 的 `video` 统一控制从 **3840×1920 原始 INSV** 抽取镜头视频的规格（默认从 1920×1920 标定半幅中心裁取 1440×1440、每 2 帧取 1 帧、输出 720×720 `libx264` `yuv420p` MP4）：
+[`common.yaml`](algorithms/reconstruction/common.yaml) 的 `video` 统一控制从 **3840×1920 原始 INSV** 抽取镜头视频的规格（默认从 1920×1920 标定半幅中心裁取 1440×1440、每 2 帧取 1 帧、输出 720×720 H.264 `yuv420p` MP4；当 `codec: libx264` 且 `runtime.video_hwaccel` 允许硬件加速时自动使用 `h264_cuvid` → `h264_nvenc`，否则回退 `libx264`）：
 
 ```yaml
 video:

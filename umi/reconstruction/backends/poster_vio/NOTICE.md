@@ -13,6 +13,9 @@ Reference paths under `src/specialist/vi_ba/`:
   static-anchor consensus and staged camera preparation.
 - `features.py`, `tracks.py`, `init.py`: calibrated essential filtering, bounded
   revisit candidates and descriptors, track caps and batched triangulation.
+- `gpu_dis/torch_dis_batched.py`, `gpu_dis/torch_dis_prop_fast.py`: batched PyTorch
+  and Triton wavefront DIS optical flow (adapted in `gpu_dis.py` and `gpu_tracker.py`
+  for `dis_cuda` mode).
 - `reference_solve.py`, `landmark_cull.py`: short initial optimization, residual
   rejection and warm continuation.
 - `compose.py`: a per-camera rigid base-tag Pose3 variable with a soft seed
@@ -31,4 +34,5 @@ physical state times and cumulative rejection budgets. High-rate recovery uses
 fixed-endpoint conditional inertial optimization, rather than the reference's
 distributed endpoint-error correction. Label/natural-pixel holdouts and frozen
 input/publication contracts are UMI additions. No dependency on the specialist
-package, its GPU kernels or recording format is introduced.
+package or its recording format is introduced; PyTorch/Triton CUDA modules are
+loaded lazily only when `dis_cuda` flow is active.

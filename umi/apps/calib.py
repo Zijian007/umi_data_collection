@@ -30,11 +30,15 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False, pa
         if args.cmd == 'run' and run_targets is not None and len(run_targets) > 1 and args.out is not None:
             raise ValueError('--out 仅支持单个 front/rear 目录，批跑多镜头或多相机目录请省略 --out')
         run_request = inputs.parse_run_args(args, folder=run_targets[0]) if (args.cmd == 'run' and run_targets is not None and len(run_targets) == 1) else None
-        if args.cmd in ('run', 'verify'):
+        if args.cmd in ('run', 'verify', 'base-tag'):
             if args.tag_size_mm is not None and (not math.isfinite(args.tag_size_mm) or args.tag_size_mm <= 0):
                 raise ValueError('--tag-size-mm 必须是标定板标签的正的有限毫米边长')
+        if args.cmd in ('run', 'verify'):
             settings.current('runtime')
             startup_summary = settings.summary(calibration=True)
+        if args.cmd in ('joint', 'base-tag'):
+            if args.workers is not None and args.workers < 1:
+                raise ValueError('--workers 必须为正整数')
         if args.cmd in ('run', 'joint', 'precheck'):
             rear_size = getattr(args, 'rear_tag_size_mm', None)
             if rear_size is not None and (not math.isfinite(rear_size) or rear_size <= 0):
@@ -215,12 +219,16 @@ def _run_paired_lens_sessions(
         if parallel:
             ctx = multiprocessing.get_context('spawn')
             with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
-                f_code = pool.submit(_run_lens_worker, front_req, True).result()
-                r_code = pool.submit(_run_lens_worker, rear_req, True).result()
+                f_job = pool.submit(_run_lens_worker, front_req, True)
+                r_job = pool.submit(_run_lens_worker, rear_req, True)
+                f_code = f_job.result()
+                r_code = r_job.result()
         else:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix='calib-pair') as pool:
-                f_code = pool.submit(workflow.run, front_req, defer_install=True).result()
-                r_code = pool.submit(workflow.run, rear_req, defer_install=True).result()
+                f_job = pool.submit(workflow.run, front_req, defer_install=True)
+                r_job = pool.submit(workflow.run, rear_req, defer_install=True)
+                f_code = f_job.result()
+                r_code = r_job.result()
         outcomes.extend(((str(front_target), f_code), (str(rear_target), r_code)))
         if f_code != 0 or r_code != 0:
             failed_sessions.add(session)
@@ -486,6 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     base_tag_parser.add_argument('--tag-id', type=int, help='目标夹爪 base_tag 的 DICT_4X4_100 标签 ID（0–99）；省略时按 hardware/grippers/gripper.yaml 候选 ID 从观测视频自动识别')
     base_tag_parser.add_argument('--base-tag-size-mm', type=float, help='目标 base_tag 黑色外框实测边长（mm）；省略时从 hardware/grippers/gripper.yaml 自动读取')
+    base_tag_parser.add_argument('--tag-size-mm', type=float, help='单次覆盖 AprilGrid 标签黑框实测边长（mm，不含白边）；默认读取 config/algorithms/calibration.yaml')
+    base_tag_parser.add_argument('--workers', type=int, help='板检测与标签检测的工作线程数')
     base_tag_parser.add_argument('--out', type=Path, help='输出 base_tag 外参 JSON 文件路径；省略时写到目标录像旁的 base_tag_extrinsic.json')
     base_tag_parser.add_argument('--install', action='store_true', help='标定通过后自动登记到设备档案')
     run_parser = commands.add_parser('run', description=(

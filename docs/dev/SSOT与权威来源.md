@@ -10,7 +10,7 @@
 | 相机、套件、TCP 和夹爪资产 | `hardware/kits/<kit>/kit.yaml` 选择资产，`hardware/.registry/` 保存测量资产 | 运行目录中的 `devices/` 是本次运行冻结的副本 |
 | 原始录像内容 | 批次目录中的 `.insv` 文件 | `episode.yaml`、`manifest.yaml` 只保存路径、设备身份和内容哈希 |
 | Organizer 原片交接 | 批次 `collection.yaml` 中的 `mapping` 和 `tasks` | UMI 校验原片路径和 SHA-256，生成内部地图计划 `.pipeline/map_epochs.yaml`（包括已构建的地图版本） |
-| 批次省略字段的默认处理策略 | `config/collection_defaults.yaml`（与 `collection.yaml` 同结构，全团队共用） | 运行报告保存本次实际解析值 |
+| 批次省略字段的默认处理策略 | `config/collection_defaults.yaml`（与 `collection.yaml.processing` 同结构，全团队共用） | 运行报告保存本次实际解析值 |
 | 默认重建参数 | `config/algorithms/reconstruction/` | 单次 `--expert-config` 按顶层扁平路径（如 `video` / `poster_vio` / `scene_map`）覆盖参数，优先于项目默认及批次、任务覆盖 |
 | 多地图采集顺序与 epoch 规划 | `.pipeline/map_epochs.yaml` | 结果 `episode.json` 记录最终选择及选择理由 |
 | 当前批次绑定的默认地图 | `.pipeline/manifest.yaml.map` | 地图目录中的 `manifest.json` 是该不可变版本的完整身份和资产清单 |

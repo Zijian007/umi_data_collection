@@ -2,16 +2,36 @@
 
 from __future__ import annotations
 
-from tests.fakes.scene_workspace import SceneWorkflowWorkspace
+from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.scene_workspace import (
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose,
+    poster_recording, scene_motion,
+)
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
+import contextlib
+import copy
 import csv
+import importlib.util
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation as Rot
+from tests.fakes.registry import SAMPLE_CAMERA_JSON
 from umi.config.reconstruction import load_reconstruction
 from umi.core.geometry import poster_plane_frame_transform
 from umi.core.timing import (
@@ -20,21 +40,96 @@ from umi.core.timing import (
     video_to_canonical_seconds,
     video_to_imu_seconds,
 )
+from umi.devices import calibration_assets
+from umi.perception.poster.geometry import camera_model, transform_points
+from umi.perception.poster.quality import cull_decision, position_support_metrics
+from umi.reconstruction.backends.scene_map.diagnostics import visual_gaps
+from umi.reconstruction import orb_mapping as mapping
+from umi.reconstruction.estimation.constraint_quality import (
+    maximum_support_gap,
+    position_support,
+    scale_consistency,
+    scale_failure,
+)
 from umi.reconstruction.estimation.fixed_map import fusion, geometry
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
+from umi.reconstruction.estimation.fusion import alignment, graph as fusion_graph
+from umi.reconstruction.estimation.fusion.alignment import (
+    AlignmentResult,
+    AlignmentError,
+    align_lenses,
+    estimate_lens_alignment,
+    sampling_stability,
+)
+from umi.reconstruction.estimation.fusion.models import MapAnchor, MapPlacements
+from umi.reconstruction.estimation.inertial import camera_gyro_rotations
 from umi.scene.episode import publish as trajectory_writers
 from umi.scene.episode.publish import ArmTrajectory
 from umi.store.coordinates import task_poster_frame
+import math
+from contextlib import redirect_stdout
 from dataclasses import replace
+from threading import Barrier, Event
+from tests.fakes.registry import read_task_configuration, write_batch, write_kit, write_task_configuration
+from umi.apps import scene as cli
 from umi.viewer.recordings import RecordingCatalog
+from umi.viewer.recordings import capture_status
+from umi.devices import registry
+from umi.infra import provenance as artifact_identity
 from umi.infra.cache import mark_used
-from umi.store import retention as cleanup
+from umi.infra.files import read_yaml, write_json, write_yaml
+from umi.perception.audio.specialist import AudioSyncEstimate
+from umi.reconstruction.backends.scene_map import task as episode_execution
+from umi.reconstruction.backends.scene_map import task as scene_reconstruction
+from umi.reconstruction.estimation.fixed_map import poster
+from umi.reconstruction.backend_result import BackendResult
+from umi.reconstruction.backend_result import FusedTrajectory
+from umi.scene.episode.inputs import detections as measurements
+from umi.scene.maps import epochs as map_epoch_selection
+from umi.scene.episode import backend_inputs, routing
+from umi.store import retention as cleanup, runs as episodes
+from umi.scene import schedule as processing
 from umi.scene import schedule as workflow
+from umi.scene.collection import batch as batch_inputs
+from umi.scene.collection import batch as batches
+from umi.scene.collection import task as episode_inputs
+from umi.scene.collection import batch as processing_batch
+from umi.scene.collection import ingest
+from umi.scene.collection import kit as kit_inputs
+from umi.scene.collection.resolve import read_synchronization
+from umi.scene.episode.inputs import preflight
+from umi.scene.episode.inputs import prepare as recordings
+from umi.scene.episode.inputs import sync as synchronization
+from umi.scene.maps import binding as map_lifecycle_binding
+from umi.scene.maps import epochs as processing_epochs
+from umi.scene.collection.batch import episode_paths as discover_episode_paths
+from umi.scene.collection.task import read_episode as read_task_episode
+from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
+from umi.store import layout as processing_layout
+from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.store.task_results import pose_rows
 from umi.store.task_results import result_paths
 import shutil
+import subprocess
+import sys
+import threading
+from tests.fakes.registry import write_batch, write_kit, write_task
+from umi.viewer import ViewerDataError
 from umi.viewer import cache
-from umi.infra.files import publish_link, write_json
+from umi.viewer import video as media
+from umi.viewer.recordings import read_manifest
+from umi.viewer.server import ViewerRequestHandler, byte_range
+from umi.viewer.trajectory import derive_body_tracks
+from umi.viewer.trajectory import read_tcp_trajectory
+from umi.viewer.video import decode_frame
+from umi.config.collection_schema import normalize_collection
+from umi.core.geometry import relative_pose_series
+from umi.infra import provenance
+from umi.evaluation import evaluate_rigid_pair
+from umi.infra.files import publish_link, write_json, write_yaml
+from umi.scene.collection import batch as batch_inputs_task_manifest
+from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader as metadata
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import scene_reference

@@ -187,6 +187,28 @@ class PrecheckCliTests(unittest.TestCase):
             self.assertEqual(set(calls), {('CAM1', 'front'), ('CAM1', 'rear')})
             pair_mock.assert_not_called()
 
+            # Paired front+rear MUST genuinely overlap in flight (never submit().result() sequentially).
+            import threading
+            from concurrent.futures import ThreadPoolExecutor
+
+            barrier = threading.Barrier(2, timeout=3.0)
+
+            def concurrent_run(request, *args, **kwargs):
+                barrier.wait()
+                return 0
+
+            with patch.object(calibration_workflow, 'run', side_effect=concurrent_run), \
+                    patch.object(calibration_workflow, 'evaluate_pair', return_value=0), \
+                    patch.object(calib_cli, '_needs_deferred_base_tag', return_value=None):
+                self.assertEqual(calib_cli.main(['run', str(cam1)], parallel=False), 0)
+
+            barrier.reset()
+            with patch.object(calib_cli, 'ProcessPoolExecutor', side_effect=lambda max_workers, mp_context=None: ThreadPoolExecutor(max_workers=max_workers)), \
+                    patch.object(calib_cli, '_run_lens_worker', side_effect=concurrent_run), \
+                    patch.object(calibration_workflow, 'evaluate_pair', return_value=0), \
+                    patch.object(calib_cli, '_needs_deferred_base_tag', return_value=None):
+                self.assertEqual(calib_cli.main(['run', str(cam1)], parallel=True), 0)
+
     def test_evaluate_pair_updates_both_reports_and_blocks_severe_time_offset_mismatch(self):
         from scipy.spatial.transform import Rotation
         from umi.calibration import result_io, workflow as calibration_workflow

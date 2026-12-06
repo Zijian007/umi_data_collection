@@ -23,6 +23,7 @@ from umi.core.timing import video_to_imu_seconds
 from umi.infra.execution import cancellation_scope, daemon_map
 from umi.infra.files import write_json
 from umi.perception.poster.geometry import camera_model
+from umi.perception.video.hwaccel import can_upgrade_flow_backend, resolve_flow_backend
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
 from umi.reconstruction.backends.poster_vio.initialize import ArmSeed
@@ -92,6 +93,8 @@ class PosterVioRequest:
     clock_offsets_s: dict[str, float] = field(default_factory=dict)
     front_natural_selection: dict | None = None
     base_tag_polygons: dict[str, dict] = field(default_factory=dict)
+    feature_streams: dict[str, tuple[np.ndarray, tuple[FeatureCameraInput, ...]]] = field(default_factory=dict)
+    flow_upgraded_arms: frozenset[str] = field(default_factory=frozenset)
 
     def problem(self) -> PosterVioProblem:
         return PosterVioProblem(self.arms, self.observations, self.base_tag_specs, self.clock_offsets_s)
@@ -137,9 +140,20 @@ def prepare_task_inputs(inputs: VioTaskInput, *, jobs=None):
         tracked = _track_features(inputs, prepared_arms, tracking)
         _recover_partner_coverage(inputs, prepared_arms, tracked, observations, board, parameters, tracking,
                                   owners_by_tag_id, base_tag_specs)
-        front_natural_selection = _bridge_pre_solve_front_gaps(inputs, prepared_arms, tracked, tracking)
+        pre_upgraded = _upgrade_pre_solve_flow_gaps(inputs, prepared_arms, tracked, tracking)
+        front_natural_selection = _bridge_pre_solve_front_gaps(
+            inputs, prepared_arms, tracked, tracking, upgraded_arms=pre_upgraded
+        )
         request, solve_inputs, diagnostics, shared_gravity = _assemble_solver_inputs(
             inputs, arms, prepared_arms, tracked, parameters, board, base_tag_specs)
+        request = replace(
+            request,
+            feature_streams={
+                arm_input.arm: (arm_input.initial.node_times, arm_input.streams)
+                for arm_input in prepared_arms
+            },
+            flow_upgraded_arms=frozenset(pre_upgraded),
+        )
         if front_natural_selection is not None:
             request = replace(request, front_natural_selection=front_natural_selection)
         jobs.wait_for_front_videos()
@@ -497,6 +511,19 @@ def _support_events(arm_input: _PreparedArm, tracks_by_camera: dict, *, prepared
     return np.unique(np.concatenate(events))
 
 
+def _effective_max_features(frontend) -> tuple[str, int]:
+    backend = resolve_flow_backend(frontend.flow_backend)
+    return backend, (int(frontend.cuda_maximum_features) if backend == 'dis_cuda' else int(frontend.maximum_features))
+
+
+def _arm_gpu_slot(arm: str, index: int = 0) -> int:
+    if arm == 'left':
+        return 0
+    if arm == 'right':
+        return 1
+    return index
+
+
 def _windowed_front_track_budget(maximum_tracks: int, windows: list[tuple[float, float]],
                                  t_min: float, t_max: float) -> int:
     total_span = max(float(t_max - t_min), 1e-6)
@@ -505,8 +532,201 @@ def _windowed_front_track_budget(maximum_tracks: int, windows: list[tuple[float,
     return max(32, min(int(maximum_tracks), int(round(maximum_tracks * max(0.25, fraction)))))
 
 
+def _upgrade_pre_solve_flow_gaps(
+    inputs: VioTaskInput,
+    prepared_arms: list[_PreparedArm],
+    tracked: list,
+    tracking: PosterVioOptions,
+) -> set[str]:
+    """Tier 1.5：auto 模式下若首轮稀疏 lk_cpu 已暴露超限位置盲区且机器有可用 GPU，按需升级该手至 dis_cuda。"""
+    frontend = tracking.frontend
+    maximum_gap = float(inputs.options.maximum_position_support_gap_s)
+    clock_offsets = assets.clock_offsets(inputs, tuple(inputs.arms)) if len(prepared_arms) > 1 else {}
+    gap_arms: list[tuple[int, _PreparedArm, float]] = []
+    for index, (arm_input, (tracks_by_camera, _)) in enumerate(zip(prepared_arms, tracked)):
+        events = _support_events(arm_input, tracks_by_camera, prepared_arms=prepared_arms, clock_offsets=clock_offsets)
+        if len(events) < 2:
+            continue
+        max_gap = float(np.diff(events).max())
+        if max_gap > maximum_gap:
+            gap_arms.append((index, arm_input, max_gap))
+
+    if not gap_arms or not can_upgrade_flow_backend(frontend.flow_backend):
+        return set()
+
+    gpu_tracking = replace(tracking, frontend=replace(frontend, flow_backend='dis_cuda'))
+    upgraded: set[str] = set()
+    for index, arm_input, max_gap in gap_arms:
+        inputs.console.write(
+            f'{arm_label(arm_input.arm)} 稀疏光流存在 {max_gap:.2f}s 盲区，按需升级 GPU 稠密光流（dis_cuda）重提特征',
+            recording=inputs.name,
+            step=(2, 3),
+        )
+        frontend_diagnostics: dict[str, Any] = {}
+        masks = (
+            {'front': arm_input.recording.camera.files['mask']}
+            if any(stream.camera == 'front' for stream in arm_input.streams)
+            else None
+        )
+        raw_tracks = assets.track_cameras(
+            inputs.videos[arm_input.arm],
+            arm_input.streams,
+            masks=masks,
+            max_features=int(frontend.cuda_maximum_features),
+            maximum_tracks=frontend.maximum_tracks,
+            minimum_track_length=frontend.minimum_track_length,
+            maximum_track_length=frontend.maximum_track_length,
+            maximum_observations_per_track=frontend.maximum_observations_per_track,
+            parameters=gpu_tracking,
+            diagnostics=frontend_diagnostics,
+            device_index=_arm_gpu_slot(arm_input.arm, index),
+        )
+        tracks_by_camera = {'front': (), 'rear': (), **raw_tracks}
+        tracked[index] = (tracks_by_camera, frontend_diagnostics)
+        upgraded.add(arm_input.arm)
+    return upgraded
+
+
+def upgrade_flow_backend_on_rejection(
+    inputs: VioTaskInput,
+    request: PosterVioRequest,
+    arms: tuple[ArmSolveInput, ...],
+    *,
+    initial_error: str,
+    rejection_quality: dict[str, Any] | None = None,
+) -> tuple[PosterVioRequest, tuple[ArmSolveInput, ...]] | None:
+    """求解后兜底：当 auto 模式首轮 lk_cpu 未通过质量/支撑缺口验收且机器有显卡时，按需升级 dis_cuda 重算。"""
+    frontend = inputs.options.frontend
+    if not request.feature_streams or not can_upgrade_flow_backend(frontend.flow_backend):
+        return None
+
+    candidate_indices: list[int] = []
+    min_gap_s = float(frontend.front_bridge_minimum_gap_s)
+    margin_s = float(frontend.front_bridge_margin_s)
+    for index, arm_input in enumerate(arms):
+        arm = arm_input.arm
+        if arm in request.flow_upgraded_arms or arm not in request.feature_streams:
+            continue
+        if len(arms) == 1 or initial_error.startswith(f'{arm} ') or arm_label(arm) in initial_error:
+            candidate_indices.append(index)
+            continue
+        if rejection_quality is not None:
+            arm_q = (rejection_quality.get('arms') or {}).get(arm)
+            recording = inputs.recordings[arm]
+            front_offset = float(recording.camera.measurements['front']['cam_time_offset_ns']) * 1e-9
+            if _arm_bridge_windows(arm_input, front_offset, arm_q, None, min_gap_s=min_gap_s, margin_s=margin_s):
+                candidate_indices.append(index)
+                continue
+            for key in ('holdout', 'natural_holdout'):
+                if ((arm_q or {}).get(key) or {}).get('status') == 'rejected':
+                    candidate_indices.append(index)
+                    break
+
+    if not candidate_indices:
+        candidate_indices = [
+            i for i, a in enumerate(arms) if a.arm not in request.flow_upgraded_arms and a.arm in request.feature_streams
+        ]
+    if not candidate_indices:
+        return None
+
+    gpu_tracking = replace(inputs.options, frontend=replace(frontend, flow_backend='dis_cuda'))
+    updated_arms = list(arms)
+    new_diag_by_arm: dict[str, dict[str, Any]] = {}
+    newly_upgraded: set[str] = set()
+
+    for index in candidate_indices:
+        arm_input = arms[index]
+        arm = arm_input.arm
+        orig_node_times, streams = request.feature_streams[arm]
+        source_times = np.round(orig_node_times, 9)
+        recording = inputs.recordings[arm]
+        masks = (
+            {'front': recording.camera.files['mask']}
+            if any(stream.camera == 'front' for stream in streams) and 'mask' in recording.camera.files
+            else None
+        )
+        inputs.console.write(
+            f'{arm_label(arm)} 稀疏光流未通过验收，按需升级 GPU 稠密光流（dis_cuda）重提特征',
+            recording=inputs.name,
+            step=(2, 3),
+        )
+        started = time.monotonic()
+        diag: dict[str, Any] = {}
+        raw_tracks = assets.track_cameras(
+            inputs.videos[arm],
+            streams,
+            masks=masks,
+            max_features=int(frontend.cuda_maximum_features),
+            maximum_tracks=frontend.maximum_tracks,
+            minimum_track_length=frontend.minimum_track_length,
+            maximum_track_length=frontend.maximum_track_length,
+            maximum_observations_per_track=frontend.maximum_observations_per_track,
+            parameters=gpu_tracking,
+            diagnostics=diag,
+            device_index=_arm_gpu_slot(arm, index),
+        )
+        tracks_by_camera = {'front': (), 'rear': (), **raw_tracks}
+        needs_node_remap = not np.array_equal(arm_input.times_s, source_times)
+        if needs_node_remap:
+            tracks_by_camera = {
+                lens: tuple(
+                    dict(track, node_indices=np.searchsorted(arm_input.times_s, source_times[track['node_indices']]))
+                    for track in lens_tracks
+                )
+                for lens, lens_tracks in tracks_by_camera.items()
+            }
+        existing_front = tuple(t for t in arm_input.natural_tracks if t.get('camera', 'rear') == 'front')
+        merged_front = tracks_by_camera['front'] or existing_front
+        natural_tracks = tuple(merged_front) + tuple(tracks_by_camera['rear'])
+        inputs.console.write(
+            f'{arm_label(arm)} GPU 稠密光流保留特征轨迹 {len(natural_tracks)} 条 · {time.monotonic() - started:.1f}s',
+            recording=inputs.name,
+            step=(2, 3),
+        )
+        updated_arms[index] = replace(
+            arm_input, observation=replace(arm_input.observation, natural_tracks=natural_tracks)
+        )
+        new_diag_by_arm[arm] = diag
+        newly_upgraded.add(arm)
+
+    directory = inputs.directory / 'poster_vio'
+    quality_path = directory / 'quality.json'
+    if quality_path.is_file():
+        quality_path.replace(directory / 'lk_cpu_attempt.json')
+
+    updated_arms_tuple = tuple(updated_arms)
+    updated_request = replace(
+        request,
+        observations=tuple(arm_input.observation for arm_input in updated_arms_tuple),
+        flow_upgraded_arms=request.flow_upgraded_arms | frozenset(newly_upgraded),
+    )
+    new_hashes = assets.write_numerical_inputs(inputs, updated_arms_tuple)
+    inputs_json_path = directory / 'inputs.json'
+    if inputs_json_path.is_file():
+        saved_inputs = json.loads(inputs_json_path.read_text(encoding='utf-8'))
+        saved_inputs['assets'] = new_hashes
+        saved_inputs['flow_backend_upgrade'] = dict(
+            stage='post_solve_fallback',
+            initial_rejection=initial_error,
+            upgraded_arms=sorted(newly_upgraded),
+        )
+        for arm_input in updated_arms_tuple:
+            arm_d = (saved_inputs.get('diagnostics') or {}).get(arm_input.arm)
+            if isinstance(arm_d, dict):
+                if arm_input.arm in new_diag_by_arm:
+                    arm_d['frontend'] = {**(arm_d.get('frontend') or {}), **new_diag_by_arm[arm_input.arm]}
+                arm_d['feature_tracks'] = len(arm_input.natural_tracks)
+                arm_d['feature_tracks_by_camera'] = {
+                    lens: sum(1 for t in arm_input.natural_tracks if t.get('camera', 'rear') == lens)
+                    for lens in ('front', 'rear')
+                }
+        write_json(inputs_json_path, saved_inputs)
+    return updated_request, updated_arms_tuple
+
+
 def _bridge_pre_solve_front_gaps(inputs: VioTaskInput, prepared_arms: list[_PreparedArm],
-                                 tracked: list, tracking: PosterVioOptions) -> dict | None:
+                                 tracked: list, tracking: PosterVioOptions, *,
+                                 upgraded_arms: set[str] | frozenset[str] = frozenset()) -> dict | None:
     """Tier 2A：若求解前已确认 rear 存在超出上限的位置盲区，仅在盲区外扩窗口提取净化版 front 特征。"""
     frontend = tracking.frontend
     if frontend.use_front_natural or not frontend.front_natural_fallback:
@@ -543,15 +763,22 @@ def _bridge_pre_solve_front_gaps(inputs: VioTaskInput, prepared_arms: list[_Prep
             f'{arm_label(arm_input.arm)} 环境镜头存在 {float(diffs[bad_idx].max()):.2f}s 盲区，启用工作镜头局部桥接（{len(windows)} 段）',
             recording=inputs.name, step=(2, 3))
         front_diag = {}
+        arm_tracking = (
+            replace(tracking, frontend=replace(frontend, flow_backend='dis_cuda'))
+            if arm_input.arm in upgraded_arms
+            else tracking
+        )
+        _, eff_max_features = _effective_max_features(arm_tracking.frontend)
         budget = _windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
         raw_front = assets.track_cameras(
             inputs.videos[arm_input.arm], (front_stream,), masks={'front': camera_files['mask']},
-            max_features=frontend.maximum_features,
+            max_features=eff_max_features,
             maximum_tracks=budget,
             minimum_track_length=frontend.minimum_track_length,
             maximum_track_length=frontend.maximum_track_length,
             maximum_observations_per_track=frontend.maximum_observations_per_track,
-            parameters=tracking, diagnostics=front_diag).get('front', ())
+            parameters=arm_tracking, diagnostics=front_diag,
+            device_index=_arm_gpu_slot(arm_input.arm, index)).get('front', ())
         if not raw_front:
             continue
         merged_tracks = dict(tracks_by_camera, front=raw_front)
@@ -697,14 +924,21 @@ def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
         inputs.console.write(
             f'{arm_label(arm_input.arm)} 纯环境镜头未通过验收，启用工作镜头局部桥接重算（{len(windows)} 段）',
             recording=inputs.name, step=(2, 3))
+        arm_options = (
+            replace(inputs.options, frontend=replace(frontend, flow_backend='dis_cuda'))
+            if arm_input.arm in request.flow_upgraded_arms
+            else inputs.options
+        )
+        _, eff_max_features = _effective_max_features(arm_options.frontend)
         budget = _windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
         raw_front = assets.track_cameras(
             inputs.videos[arm_input.arm], (front_stream,), masks={'front': camera_files['mask']},
-            max_features=frontend.maximum_features, maximum_tracks=budget,
+            max_features=eff_max_features, maximum_tracks=budget,
             minimum_track_length=frontend.minimum_track_length,
             maximum_track_length=frontend.maximum_track_length,
             maximum_observations_per_track=frontend.maximum_observations_per_track,
-            parameters=inputs.options, diagnostics={}).get('front', ())
+            parameters=arm_options, diagnostics={},
+            device_index=_arm_gpu_slot(arm_input.arm, index)).get('front', ())
         existing_rear = tuple(t for t in arm_input.natural_tracks if t.get('camera', 'rear') == 'rear')
         existing_front = tuple(t for t in arm_input.natural_tracks if t.get('camera', 'rear') == 'front')
         if not raw_front or len(raw_front) <= len(existing_front):
@@ -729,27 +963,31 @@ def augment_front_bridge(inputs: VioTaskInput, request: PosterVioRequest,
 def _track_features(inputs: VioTaskInput, prepared_arms: list[_PreparedArm], tracking) -> list:
     """各手自然特征跟踪（双手并行）；返回每手 (按镜头的轨迹, 前端诊断)。"""
     frontend = inputs.options.frontend
+    eff_backend, eff_max_features = _effective_max_features(frontend)
 
-    def track_arm(arm_input: _PreparedArm):
+    def track_arm(pair):
+        index, arm_input = pair
         frontend_diagnostics = {}
         masks = ({'front': arm_input.recording.camera.files['mask']}
                  if any(stream.camera == 'front' for stream in arm_input.streams) else None)
         raw_tracks = assets.track_cameras(
             inputs.videos[arm_input.arm], arm_input.streams, masks=masks,
-            max_features=frontend.maximum_features,
+            max_features=eff_max_features,
             maximum_tracks=frontend.maximum_tracks,
             minimum_track_length=frontend.minimum_track_length,
             maximum_track_length=frontend.maximum_track_length,
             maximum_observations_per_track=frontend.maximum_observations_per_track,
-            parameters=tracking, diagnostics=frontend_diagnostics)
+            parameters=tracking, diagnostics=frontend_diagnostics,
+            device_index=_arm_gpu_slot(arm_input.arm, index))
         tracks_by_camera = {'front': (), 'rear': (), **raw_tracks}
         return tracks_by_camera, frontend_diagnostics
 
     tracking_started = time.monotonic()
-    label = '自然特征跟踪' + ('（双手并行）' if len(prepared_arms) > 1 else '')
+    label = f'自然特征跟踪 · {eff_backend}' + ('（双手并行）' if len(prepared_arms) > 1 else '')
     inputs.console.write(label, recording=inputs.name, step=(2, 3))
-    tracked = (daemon_map(track_arm, prepared_arms) if len(prepared_arms) > 1
-               else [track_arm(prepared_arms[0])])
+    indexed_arms = list(enumerate(prepared_arms))
+    tracked = (daemon_map(track_arm, indexed_arms) if len(prepared_arms) > 1
+               else [track_arm(indexed_arms[0])])
     track_count = sum(sum(len(value) for value in result[0].values()) for result in tracked)
     inputs.console.write(
         f'保留特征轨迹 {track_count} 条 · {time.monotonic() - tracking_started:.1f}s',

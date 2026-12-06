@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from umi.config.collection_schema import apply_scene_map_poster_policy
 from umi.config.collection_schema import normalize_collection
+from umi.config.collection_schema import uses_edge_trim
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml
 from umi.scene.collection.resolve import SceneOverrides, configuration_identity, scene_definition
@@ -89,15 +90,20 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
         policies['poster_independent_clock_policy'] = 'cross_checked_frame_shift_v1'
         if episode.scene.parameters.zupt.enabled:
             policies['poster_independent_zupt_policy'] = 'front_orb_confirmation_v1'
+    task_policy = collection.tasks.get(episode.root.name)
+    if task_policy is not None:
+        task_fingerprint = task_policy.to_fingerprint_dict()
+    else:
+        task_fingerprint = {'instruction': collection.instruction} if collection.instruction else {}
     return dict(configuration=current_configuration,
         **map_input_fields(episode, map_manifest),
         reconstruction_mode=episode.scene.reconstruction_mode,
         poster_vio_base_tag_enabled=episode.scene.poster_vio_base_tag_enabled,
         episode_manifest_sha256=artifact_identity.file_hash(episode.path),
-        task_configuration_sha256=artifact_identity.canonical_hash(collection['tasks'].get(episode.root.name, {})),
+        task_configuration_sha256=artifact_identity.canonical_hash(task_fingerprint),
         # Scene.path 总是 collection.yaml（read_scene 已强制）。
         scene_manifest_sha256=artifact_identity.canonical_hash(scene_definition(
-            {'description': collection['scene']['description']}, episode.scene.name)),
+            {'description': collection.description}, episode.scene.name)),
         recordings={arm: recording_identity(video) for arm, video in episode.recordings.items()},
         cameras={arm: camera.trajectory_identity() for arm, camera in cameras.items()},
         synchronization_sha256=artifact_identity.canonical_hash(episode.synchronization),
@@ -117,8 +123,15 @@ def _backend_inputs(backend, scene, identity):
     video_dict = asdict(options.video)
     fusion_dict = asdict(options.fusion)
     if backend == 'poster_vio':
+        from umi.perception.video.hwaccel import flow_backend_identity
+
         vio_options = options.poster_vio
         vio_dict = asdict(vio_options)
+        effective_flow = flow_backend_identity(vio_options.frontend.flow_backend)
+        vio_dict['frontend']['flow_backend'] = effective_flow
+        if effective_flow == 'lk_cpu':
+            for cuda_only_key in ('cuda_maximum_features', 'cuda_flow_scale', 'cuda_fb_threshold_px'):
+                vio_dict['frontend'].pop(cuda_only_key, None)
         poster_dict = asdict(options.poster)
         poster_dict.pop('rear_rotation_refinement', None)
         parameters = dict(
@@ -171,7 +184,7 @@ def _backend_inputs(backend, scene, identity):
             poster=poster_shared,
         )
     return dict(parameters=parameters, trajectory=scoped, poster_constraint=scene.scene_map_poster_constraint_enabled,
-                tag_detection=scene.scene_map_tag_detection_enabled, edge_trim=scene.scene_map_edge_trim,
+                tag_detection=scene.scene_map_tag_detection_enabled, edge_trim=uses_edge_trim(scene, 'scene_map'),
                 base_tag=scene_base_tag)
 
 
@@ -183,7 +196,7 @@ def result_reuse_identity(episode, identity, backends) -> dict:
     common.update(cameras=identity.get('base_cameras', identity['cameras']), instruction=episode.instruction,
                   kit=dict(id=episode.session.kit['id'], arms={arm: episode.session.kit['arms'][arm]
                                                                for arm in episode.expected_arms}),
-                  trim=scene.recording_trim,
+                  trim=scene.edge_trim.to_reuse_dict(),
                   gripper_tags=asdict(scene.parameters.gripper_tags))
     if identity['tag_distance']:
         from umi.perception.gripper.distance import RECOVERY_RECIPE

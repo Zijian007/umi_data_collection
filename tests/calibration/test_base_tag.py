@@ -852,4 +852,39 @@ class BaseTagCalibrationTests(unittest.TestCase):
                 legacy_cal.write_text('{}', encoding='utf-8')
                 self.assertFalse(inventory.device_inventory()[0]['ok'])
 
+    def test_base_tag_cli_accepts_tag_size_mm_and_workers_and_rejects_invalid(self):
+        from umi.calibration import base_tag as bt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_video = root / 'target.insv'
+            observer_video = root / 'observer.insv'
+            target_video.write_bytes(b't')
+            observer_video.write_bytes(b'o')
+
+            captured: dict = {}
+
+            def fake_calibrate(**kwargs):
+                captured.update(kwargs)
+                return {'camera_serial': 'CAM_T'}, {'status': 'PASS'}
+
+            with patch.object(bt, 'identify_static_target_role', return_value=(target_video, observer_video, False, (0.1, 1.5))), \
+                    patch.object(bt, 'calibrate_from_paths', side_effect=fake_calibrate):
+                rc = calib_cli.main([
+                    'base-tag', str(target_video), str(observer_video),
+                    '--tag-id', '7', '--base-tag-size-mm', '14.5',
+                    '--tag-size-mm', '36.0', '--workers', '2',
+                ])
+            self.assertEqual(rc, 0)
+            self.assertAlmostEqual(captured['grid_tag_size_mm'], 36.0)
+            self.assertEqual(captured['workers'], 2)
+
+            for bad_args in (
+                ['base-tag', str(target_video), str(observer_video), '--tag-size-mm', '0'],
+                ['base-tag', str(target_video), str(observer_video), '--tag-size-mm', 'nan'],
+                ['base-tag', str(target_video), str(observer_video), '--workers', '0'],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    self.assertEqual(calib_cli.main(bad_args), 2)
+
 

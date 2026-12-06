@@ -15,7 +15,7 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import LEROBOT_VERSIONS, POSE_TARGETS, default_export_output, default_repo_id
+from umi.export import GRIPPER_MODES, LEROBOT_VERSIONS, POSE_TARGETS, default_export_output, default_repo_id
 from umi.infra.terminal import display_path, use_color
 from umi.scene import schedule as scene_run
 from umi.scene import status as scene_status
@@ -33,7 +33,7 @@ _RETIRED_SCENE_COMMANDS = frozenset({
 _VALUE_OPTIONS = frozenset({
     '--jobs', '--cores', '--backend', '--expert-config',
     '--export-output', '--export-repo-id', '--export-fps',
-    '--export-lerobot-version', '--export-pose-target',
+    '--export-lerobot-version', '--export-pose-target', '--export-gripper-mode',
 })
 
 
@@ -93,6 +93,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help='自动导出的 LeRobot 格式版本（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
     parser.add_argument('--export-pose-target', choices=POSE_TARGETS, default=None,
                         help='自动导出的位姿参考系：g2_flange（对齐 G2 左右法兰）或 tcp（默认读 config/operations/export.yaml）')
+    parser.add_argument('--export-gripper-mode', choices=GRIPPER_MODES, default=None,
+                        help='自动导出的夹爪模式：continuous（连续 [0, 1]）或 binary（默认读 config/operations/export.yaml）')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--status', action='store_true', help='查看已记录的地图和任务状态')
     mode.add_argument('--show-config', action='store_true', help='查看生效配置及其来源')
@@ -107,6 +109,7 @@ class _AutoExportConfig:
     fps: int
     lerobot_version: str
     pose_target: str
+    gripper_mode: str
     python_bin: str
 
 
@@ -147,11 +150,17 @@ def _preflight_export_environment(lerobot_version: str, *, python_bin: str | Non
 
 
 def _resolve_export_request(args) -> _AutoExportConfig | None:
-    secondary = (args.export_repo_id, args.export_fps, args.export_lerobot_version, args.export_pose_target)
+    secondary = (
+        args.export_repo_id,
+        args.export_fps,
+        args.export_lerobot_version,
+        args.export_pose_target,
+        args.export_gripper_mode,
+    )
     triggered = args.export or args.export_output is not None
     if not triggered:
         if any(value is not None for value in secondary):
-            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version / --export-pose-target 时必须同时指定 --export 或 --export-output')
+            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version / --export-pose-target / --export-gripper-mode 时必须同时指定 --export 或 --export-output')
         return None
     if args.status or args.show_config:
         raise ValueError('--export / --export-output 不能与 --status 或 --show-config 同时使用')
@@ -165,6 +174,8 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         explicit['lerobot_version'] = args.export_lerobot_version
     if args.export_pose_target is not None:
         explicit['pose_target'] = args.export_pose_target
+    if args.export_gripper_mode is not None:
+        explicit['gripper_mode'] = args.export_gripper_mode
     export_settings = settings.load('export', overrides=explicit)
 
     if args.export_output is not None:
@@ -186,6 +197,7 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
     fps = export_settings.values['fps']
     lerobot_version = export_settings.values['lerobot_version']
     pose_target = export_settings.values['pose_target']
+    gripper_mode = export_settings.values['gripper_mode']
     python_bin = settings.resolve_export_python(
         export_settings.values['python'],
         fallback_python=os.environ.get('_UMI_CALLER_PYTHON3'),
@@ -200,6 +212,7 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         fps=fps,
         lerobot_version=lerobot_version,
         pose_target=pose_target,
+        gripper_mode=gripper_mode,
         python_bin=python_bin,
     )
 
@@ -272,6 +285,7 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         '--fps', str(export_config.fps),
         '--lerobot-version', export_config.lerobot_version,
         '--pose-target', export_config.pose_target,
+        '--gripper-mode', export_config.gripper_mode,
     ]
     scene_run.console.write(
         f'开始自动导出 {len(export_inputs)} 个已发布任务 → {display_path(export_config.output)}',
@@ -347,11 +361,11 @@ def _target_lines(target: dict) -> list[str]:
     lines.append(f'  音频同步  {audio}')
     lines.append(f"  基座标签  {_switch(effective['poster_vio_base_tag_enabled'])}"
                  f"{mark('backend.poster_vio.base_tag')}")
-    edge_trim = effective['backend']['edge_trim']
-    trim_line = f"  首尾裁剪  {_switch(edge_trim['enabled'])}{mark('backend.edge_trim.enabled')}"
+    edge_trim = effective['edge_trim']
+    trim_line = f"  首尾裁剪  {_switch(edge_trim['enabled'])}{mark('edge_trim.enabled')}"
     if edge_trim['enabled']:
         trim_line += (f" · 阈值 {edge_trim['minimum_missing_duration_s']}s"
-                      f"{mark('backend.edge_trim.minimum_missing_duration_s')}")
+                      f"{mark('edge_trim.minimum_missing_duration_s')}")
     lines.append(trim_line)
     if effective.get('tag_layout'):
         lines.append(f"  海报布局  {display_path(effective['tag_layout'])}")

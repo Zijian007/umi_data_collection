@@ -124,13 +124,13 @@ def crop_recording(recording, begin, end, *, directory=None):
 
 def prepare(inputs):
     """Find one synchronized interval for task backends using poster edge trim."""
-    policy = inputs.episode.scene.recording_trim
-    if not policy.get('enabled', False):
+    policy = inputs.episode.scene.edge_trim
+    if not policy.enabled:
         return inputs, None
     episode = inputs.episode
     scene = episode.scene
     report_path = inputs.directory / 'tag_trim.json'
-    report = dict(status='planning', policy=policy, stable_frames=STABLE_FRAMES,
+    report = dict(status='planning', policy=policy.to_dict(), stable_frames=STABLE_FRAMES,
                   minimum_tags=2, stable_gap_s=STABLE_GAP_S, arms={})
     write_json(report_path, report)
 
@@ -156,7 +156,7 @@ def prepare(inputs):
         except ValueError as error:
             raise reject(f'{arm} {error}') from error
         original = (float(recording.video_times_s[0]), float(recording.video_times_s[-1]))
-        start, end = retained_interval(original, tags, policy['minimum_missing_duration_s'])
+        start, end = retained_interval(original, tags, policy.minimum_missing_duration_s)
         report['arms'][arm].update(original_video_interval_s=list(original),
             stable_tag_video_interval_s=list(tags), requested_video_interval_s=[start, end])
         starts.append(start + inputs.offsets_s[arm])

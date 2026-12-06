@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from tests.fakes.registry import FIXTURES_DIR
-from tests.fakes.poster_vio import observation
+from umi.infra.paths import PROJECT_ROOT
+from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
+from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    SceneWorkflowWorkspace,
-    make_poster_inputs,
-    poster_fusion_fixture,
-    poster_layout_fixture,
-    poster_pose as pose,
-    poster_recording,
+    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
+    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    bright_markers, independent_poster_fixture, make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose, poster_pose as pose,
+    poster_recording, scene_motion,
 )
+from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import copy
 import json
 import shutil
@@ -36,15 +37,38 @@ from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as poster_layout
 from umi.perception.poster.layout import DEFAULT_LAYOUT, load
 from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
+from umi.reconstruction.backends import PosterVioQualityError
+from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
+from umi.reconstruction.backends.poster_independent import task as poster_independent
+from umi.reconstruction.backends.poster_vio import task as poster_vio
+from umi.reconstruction.backends.poster_vio.initialize import PosterInitializationQualityError
+from umi.reconstruction.backends.scene_map import task as scene_reconstruction
 from umi.reconstruction.estimation import poster_factors
 from umi.reconstruction.estimation.fixed_map import fusion, poster
+from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
+from umi.reconstruction.estimation.fusion import poster as fusion_poster
+from umi.reconstruction.estimation.fusion import solver as fusion_solver
+from umi.reconstruction.estimation.fusion.models import FusionInputs
+from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
+from umi.scene.episode.inputs import detections as measurements
+from umi.scene.episode import backend_inputs, routing
 from umi.scene import schedule as workflow
+from umi.scene.collection import batch as batches
+from umi.scene.collection import task as episode_inputs
 from umi.config.reconstruction import load_reconstruction
 from umi.scene.collection.resolve import SceneOverrides
+from umi.scene.errors import MapCompatibilityError, MapUnavailableError
+from umi.scene.maps import binding as map_lifecycle_binding
+from umi.scene.maps import binding as map_repository_binding
+from umi.scene.maps import versions as map_repository
+from umi.scene.maps.binding import MapSelection
+from umi.store.coordinates import OutputCoordinates
+from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import read_arm_summary
 from umi.store.task_results import result_paths
+from umi.store.task_results import scene_reference
 
 
 class TagBoardTests(unittest.TestCase):
@@ -875,17 +899,26 @@ class PosterWorkflowTests(unittest.TestCase):
         from umi.scene.collection import resolve as scene_inputs
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
-            write_yaml(path, dict(kit='rig', arms=['left', 'right'],
-                                  description='', poster=dict(detection=True),
-                                  map=dict(layout='shared', reference_arm='left'),
-                                  backend=dict(mode='scene_map')))
+            write_yaml(path, dict(
+                schema_version=2,
+                processing=dict(
+                    poster=dict(detection=True),
+                    map=dict(layout='shared', reference_arm='left'),
+                    backend=dict(mode='scene_map'),
+                ),
+                capture=dict(kit='rig', arms=['left', 'right'], description=''),
+            ))
             with self.assertRaisesRegex(ValueError, 'poster.layout 是必需字段'):
                 scene_inputs.read_scene(path)
-            write_yaml(path, dict(kit='rig', arms=['left', 'right'],
-                                  description='',
-                                  map=dict(layout='shared', reference_arm='left'),
-                                  poster=dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True),
-                                  backend=dict(mode='scene_map', scene_map=dict(poster_constraint='staged'))))
+            write_yaml(path, dict(
+                schema_version=2,
+                processing=dict(
+                    map=dict(layout='shared', reference_arm='left'),
+                    poster=dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True),
+                    backend=dict(mode='scene_map', scene_map=dict(poster_constraint='staged')),
+                ),
+                capture=dict(kit='rig', arms=['left', 'right'], description=''),
+            ))
             expert = Path(temporary)/'expert.yaml'
             write_yaml(expert, dict(standalone=dict(poster_fusion=True)))
             with self.assertRaisesRegex(ValueError, '未知字段'):
@@ -913,8 +946,8 @@ class PosterWorkflowTests(unittest.TestCase):
         shutil.copyfile(poster_layout.DEFAULT_LAYOUT, original)
         declaration_path = helper.batch_root / 'collection.yaml'
         declaration = read_yaml(declaration_path)
-        declaration['poster'] = dict(layout=str(original), detection=True)
-        declaration['backend']['scene_map'] = dict(poster_constraint='off')
+        declaration['processing']['poster'] = dict(layout=str(original), detection=True)
+        declaration['processing']['backend']['scene_map'] = dict(poster_constraint='off')
         write_yaml(declaration_path, declaration)
         identities = []
 

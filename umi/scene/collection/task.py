@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from umi.config.collection_schema import normalize_collection
+from umi.config.collection_schema import CollectionSpec, normalize_collection
 from umi.core.arms import ARMS
 from umi.devices import registry
 from umi.infra.files import read_yaml, write_yaml
@@ -93,7 +93,7 @@ def episode_from_recordings(
     verify: bool = True,
     map_epoch_override: str | None = None,
     allow_pending_map: bool = False,
-    collection: dict | None = None,
+    collection: CollectionSpec | None = None,
     epoch_plan=None,
 ) -> Episode:
     root = layout.owner(path)

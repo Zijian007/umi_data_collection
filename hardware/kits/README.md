@@ -21,7 +21,7 @@ arms:
 | 字段 | 要求 |
 |---|---|
 | `gripper.tcp` | 必填（默认继承 `hardware/grippers/tcp_camera.json`）；相机与 TCP 的安装变换 JSON，平移单位为米 |
-| `gripper.tag_distance` | 可选（默认继承 `hardware/grippers/gripper.yaml`）；ID 0/1 黑色外框边长与 `close_threshold_mm`，支持内联配置或 `.json` 路径 |
+| `gripper.tag_distance` | 可选（默认继承 `hardware/grippers/gripper.yaml`）；ID 0/1 黑色外框边长、`close_threshold_mm` 与可选成对 `closed_mm` / `open_mm`，支持内联配置或 `.json` 路径 |
 | `gripper.mask` | 可选（默认继承 `hardware/grippers/masks/front_hand_mask.png`）；自定义遮手 PNG，路径相对 `kit.yaml` |
 | `gripper.base_tag` | 可选（默认继承 `hardware/grippers/gripper.yaml` 的 `size_mm` 与 `ids[arm]`）；poster_vio 用于跨相机约束的固定夹爪基座标签，ID 必须在两手间唯一，尺寸单位为 mm |
 | `intrinsics.front` | 工作镜头来源：`measured`（默认）或 `factory`；选择该设备此来源的当前完整参数 |
@@ -39,7 +39,7 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 
 左右安装几何相同时，默认共享 `hardware/grippers/tcp_camera.json`；不同时在对应手下用 `gripper.tcp` 单独指定。TCP 格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
-需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 6.0, "1": 6.0}` 与 `close_threshold_mm: 20.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`close_threshold_mm` 是导出 LeRobot 时将 `tag_distance_mm` 判定为闭合（`<= 阈值` → `1.0`，`> 阈值` → `0.0`）的毫米阈值（必须显式填写正数）。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
+需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 6.0, "1": 6.0}`、`close_threshold_mm: 20.0` 以及连续导出端点 `closed_mm: 16.0` / `open_mm: 34.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`closed_mm` / `open_mm` 是 `continuous` 模式导出 LeRobot 时将 `tag_distance_mm` 线性归一化为连续 `[0.0, 1.0]` `state.pose` 夹爪值（`0.0` 全开、`1.0` 全闭，须满足 `0 < closed_mm < open_mm`；`action.pose` 夹爪列由连续曲线反推为对齐 G2 动力学的二值 `0/1` 指令）的毫米端点；`close_threshold_mm` 用于 `binary` 兼容模式判定闭合（`<= 阈值` → `1.0`，`> 阈值` → `0.0`）。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 
 运行使用该相机已选定的工作镜头 KB4 内参，输出 `tag_distance_mm`。配置随运行快照冻结为 `evidence/devices/<序列号>/tag_distance.json` 并校验哈希，修改尺寸后重跑会重算三维值、复用原始角点缓存。标签中心间距与夹爪内侧开口区分输出。
 

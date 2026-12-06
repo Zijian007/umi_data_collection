@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -42,12 +43,19 @@ except ModuleNotFoundError:
 
 from umi.infra.paths import CONFIG_ROOT, PROJECT_ROOT
 
+read_yaml_file = _read_yaml
 DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
 DEFAULT_LEROBOT_VERSION = 'v2.1'
 EXPORT_LEROBOT_VERSIONS = (DEFAULT_LEROBOT_VERSION, 'v3.0')
 DEFAULT_EXPORT_POSE_TARGET = 'g2_flange'
 EXPORT_POSE_TARGETS = (DEFAULT_EXPORT_POSE_TARGET, 'tcp')
+DEFAULT_EXPORT_GRIPPER_MODE = 'continuous'
+EXPORT_GRIPPER_MODES = (DEFAULT_EXPORT_GRIPPER_MODE, 'binary')
+DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD = 0.6
+DEFAULT_GRIPPER_ACTION_OPEN_THRESHOLD = 0.4
+DEFAULT_GRIPPER_ACTION_LEAD_S = 0.1
+RUNTIME_VIDEO_HWACCELS = ('auto', 'cuda', 'cpu')
 # Schema only: numeric defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
     'runtime': {
@@ -55,6 +63,7 @@ SCHEMA = {
             'calibration_bag_threads', 'arm_min_cpus', 'slam_timeout_base_s',
             'slam_timeout_per_30_frames_s', 'map_export_timeout_s')},
         'calibration_reserved_cpus': (int, 0, None),
+        'video_hwaccel': (str, None, None),
     },
     'viewer': {
         **{k: (int, 1, None) for k in ('decode_concurrency', 'preview_workers', 'preview_pending',
@@ -73,6 +82,10 @@ SCHEMA = {
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'pose_target': (str, None, None),
+        'gripper_mode': (str, None, None),
+        'gripper_action_close_threshold': (float, 0.0, 1.0),
+        'gripper_action_open_threshold': (float, 0.0, 1.0),
+        'gripper_action_lead_s': (float, 0.0, 1.0),
         'image_size_px': (int, 2, None),
     },
 }
@@ -93,11 +106,14 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             continue
         allow_empty = kind == 'export' and key == 'python'
         blank_str = expected is str and ((value != '' and not value.strip()) if allow_empty else not value.strip())
-        if (type(value) is not expected or blank_str
+        valid_type = (type(value) in (int, float) and math.isfinite(value)) if expected is float else (type(value) is expected)
+        if (not valid_type or blank_str
                 or lower is not None and value < lower or upper is not None and value > upper):
             raise ValueError(f'{kind}.{key} 无效：{value!r}；类型 {expected.__name__}，范围 {lower}..{upper}')
     if complete and kind == 'viewer' and values['preview_pending'] < values['preview_workers']:
         raise ValueError('viewer.preview_pending 必须 ≥ preview_workers（包含正在运行的任务）')
+    if kind == 'runtime' and 'video_hwaccel' in values and values['video_hwaccel'] not in RUNTIME_VIDEO_HWACCELS:
+        raise ValueError(f'runtime.video_hwaccel 无效：{values["video_hwaccel"]!r}；可选 {RUNTIME_VIDEO_HWACCELS}')
     if kind == 'viewer' and 'preview_width_px' in values and values['preview_width_px'] % 2:
         raise ValueError('viewer.preview_width_px 必须是偶数（YUV420 编码要求）')
     if kind == 'export':
@@ -105,6 +121,18 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {EXPORT_LEROBOT_VERSIONS}')
         if 'pose_target' in values and values['pose_target'] not in EXPORT_POSE_TARGETS:
             raise ValueError(f'export.pose_target 无效：{values["pose_target"]!r}；可选 {EXPORT_POSE_TARGETS}')
+        if 'gripper_mode' in values and values['gripper_mode'] not in EXPORT_GRIPPER_MODES:
+            raise ValueError(f'export.gripper_mode 无效：{values["gripper_mode"]!r}；可选 {EXPORT_GRIPPER_MODES}')
+        if 'gripper_action_close_threshold' in values and not (0.0 < values['gripper_action_close_threshold'] < 1.0):
+            raise ValueError('export.gripper_action_close_threshold 必须在 (0, 1) 内')
+        if 'gripper_action_open_threshold' in values and not (0.0 < values['gripper_action_open_threshold'] < 1.0):
+            raise ValueError('export.gripper_action_open_threshold 必须在 (0, 1) 内')
+        if (
+            'gripper_action_open_threshold' in values
+            and 'gripper_action_close_threshold' in values
+            and values['gripper_action_open_threshold'] >= values['gripper_action_close_threshold']
+        ):
+            raise ValueError('export.gripper_action_open_threshold 必须小于 gripper_action_close_threshold')
         if 'repo_id_namespace' in values:
             namespace = values['repo_id_namespace']
             if '/' in namespace or any(ch.isspace() for ch in namespace):
@@ -151,6 +179,9 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
             except ValueError as error:
                 raise ValueError('UMI_OPENCV_THREADS 必须是正整数') from error
             origins['opencv_threads'] = 'environment:UMI_OPENCV_THREADS'
+        if kind == 'runtime' and environment.get('UMI_VIDEO_HWACCEL'):
+            values['video_hwaccel'] = environment['UMI_VIDEO_HWACCEL'].strip()
+            origins['video_hwaccel'] = 'environment:UMI_VIDEO_HWACCEL'
         if kind == 'export' and environment.get('UMI_EXPORT_PYTHON'):
             values['python'] = environment['UMI_EXPORT_PYTHON']
             origins['python'] = 'environment:UMI_EXPORT_PYTHON'
@@ -160,6 +191,9 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
         origins.update({key: override_origins.get(key, f'command_line:--{key.replace("_", "-")}')
                         for key in overrides})
     _validate(kind, values, complete=True)
+    for key, (expected, _, _) in SCHEMA[kind].items():
+        if expected is float and key in values and type(values[key]) is int:
+            values[key] = float(values[key])
     return Settings(MappingProxyType(values), MappingProxyType(origins), tuple(sources))
 
 
@@ -244,6 +278,7 @@ def execution_report(*, cores: str = '', workers=None, jobs: int = 1, calibratio
         resources=dict(available_cpus=cpus, cpu_count=len(cpus), jobs=jobs,
             calibration_workers=calibration_workers(workers, cores),
             decode_threads=config['decode_threads'],
+            video_hwaccel=config['video_hwaccel'],
             opencv_threads=config['calibration_opencv_threads' if calibration else 'opencv_threads'],
             calibration_bag_threads=min(config['calibration_bag_threads'], calibration_workers(workers, cores)),
             dual_arm_eligible=jobs == 1 and len(cpus) >= 2 * config['arm_min_cpus']))
