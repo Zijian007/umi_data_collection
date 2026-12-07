@@ -474,17 +474,19 @@ class FrameDetector:
                  full_search_interval: int | None = None,
                  inner_black_border: bool = False):
         self.roi = validate_roi(roi)
-        left, top, right, bottom = self.roi
-        local_roi = (0, 0, right - left, bottom - top)
-        self.detector = MarkerDetector(local_roi, fast=mode == 'fast', contrast=contrast,
+        # 传给 MarkerDetector 的画面已经按 self.roi 裁切，保持 roi=None 以在局部 ROI 内自动收敛搜索框。
+        self.detector = MarkerDetector(None, fast=mode == 'fast', contrast=contrast,
                                        candidate_limit=candidate_limit,
                                        full_search_interval=full_search_interval,
                                        inner_black_border=inner_black_border)
         self.converter = av.video.reformatter.VideoReformatter()
 
+    def detect_gray(self, gray: np.ndarray) -> FrameDetection:
+        return self.detector.detect(gray).translated(self.roi[:2])
+
     def detect(self, frame: av.VideoFrame) -> FrameDetection:
         gray = crop_gray(frame, self.roi, self.converter)
-        return self.detector.detect(gray).translated(self.roi[:2])
+        return self.detect_gray(gray)
 
 
 def identity(*, full_search_interval: int | None = None, candidate_limit: int | None = None,

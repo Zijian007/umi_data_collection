@@ -286,10 +286,7 @@ def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models
         Path(out).unlink(missing_ok=True)
         effective_encoder = video.codec
         _execute_command(_build_ffmpeg_command(False, False))
-    probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-                            '-show_entries', 'stream=nb_read_frames', '-of', 'json', out],
-                           check=True, capture_output=True, text=True)
-    got = int(json.loads(probe.stdout)['streams'][0]['nb_read_frames'])
+    got = _probe_video_frame_count(out)
     if got != n:
         raise RuntimeError(f'{out}: wrote {got} frames, expected {n}')
     with Path(out).open('rb') as source:
@@ -305,3 +302,38 @@ def render(insv: str, mav0: str, out: str, half: str, *, video: parameter_models
             handle.write(summary + '\n')
     else:
         print(summary)
+
+
+def _parse_probe_frame_count(stdout: str) -> int | None:
+    streams = json.loads(stdout).get('streams') or []
+    if not streams:
+        return None
+    stream = streams[0]
+    for key in ('nb_frames', 'nb_read_packets', 'nb_read_frames'):
+        raw = stream.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _probe_video_frame_count(out: str) -> int:
+    # 优先读 MP4 容器头 nb_frames（不解码像素）；缺失时回退按包计数，避免 -count_frames 全量软解。
+    probe = subprocess.run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=nb_frames', '-of', 'json', out],
+        check=True, capture_output=True, text=True,
+    )
+    count = _parse_probe_frame_count(probe.stdout)
+    if count is not None:
+        return count
+    probe = subprocess.run(
+        ['ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0',
+         '-show_entries', 'stream=nb_read_packets', '-of', 'json', out],
+        check=True, capture_output=True, text=True,
+    )
+    count = _parse_probe_frame_count(probe.stdout)
+    if count is None:
+        raise RuntimeError(f'{out}: 无法读取输出视频帧数')
+    return count

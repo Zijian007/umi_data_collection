@@ -64,7 +64,7 @@ gripper_tags:
   maximum_reprojection_error_px: 2.0 # 单标签角点重投影误差上限（px）
   maximum_center_ambiguity_mm: 2.0   # 平面双解中心距歧义上限（mm）；超限则弃用该帧
   minimum_valid_fraction: 0.5       # [验收红线] 有效测距帧最低比例 (0, 1]
-  maximum_missing_frames: 15        # [验收红线] 允许连续缺失的最大帧数（0=不允许缺失）
+  maximum_missing_frames: 30        # [验收红线] 允许连续缺失的最大帧数（60fps 下 30 帧约 0.5s；0=不允许缺失）
 
 
 # ── 3. 输出视频规格（front.mp4 裁切、帧率与编码） ─────────────────────────────
@@ -72,7 +72,7 @@ video:
   crop_size_px: 1440       # 半幅内方形裁切边长（px，偶数 2–1920）；1440 居中视野，1920 为完整半幅
   crop_offset_x_px: 0      # 相对居中水平偏移（px，正向右）
   crop_offset_y_px: 0      # 相对居中垂直偏移（px，正向下）
-  frame_step: 2            # 每 N 原始帧取 1 帧（60fps 原片下 2 → 约 30fps）
+  frame_step: 1            # 每 N 原始帧取 1 帧（60fps 原片下 1 → 约 60fps，2 → 约 30fps）
   size_px: 720             # 输出正方形边长（px，偶数且 <= crop_size_px）
   resize_filter: area      # 缩放算法：area / bilinear / bicubic / lanczos / neighbor
   codec: libx264           # 视频编码：libx264（H.264）或 libx265（HEVC）

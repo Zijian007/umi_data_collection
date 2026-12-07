@@ -458,6 +458,8 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['gripper_action_close_threshold'], 0.15)
         self.assertEqual(export_defaults.values['image_size_px'], 384)
+        self.assertEqual(export_defaults.values['max_linear_speed_m_s'], 0.20)
+        self.assertEqual(export_defaults.values['max_angular_speed_deg_s'], 60.0)
         self.overlay('export', gripper_action_close_threshold=0.2)
         custom_th = settings.load('export', environment={})
         self.assertEqual(custom_th.values['gripper_action_close_threshold'], 0.2)
@@ -488,7 +490,10 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('export', {'gripper_action_close_threshold': True}),
                  ('export', {'output_root': ''}),
                  ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '}),
-                 ('export', {'image_size_px': 0}), ('export', {'image_size_px': 225}), ('export', {'image_size_px': True})]
+                 ('export', {'image_size_px': 0}), ('export', {'image_size_px': 225}), ('export', {'image_size_px': True}),
+                 ('export', {'max_linear_speed_m_s': 0.0}), ('export', {'max_linear_speed_m_s': -0.1}),
+                 ('export', {'max_linear_speed_m_s': True}), ('export', {'max_angular_speed_deg_s': 0.0}),
+                 ('export', {'max_angular_speed_deg_s': -5.0})]
         for kind, overlay in cases:
             with self.subTest(kind=kind, overlay=overlay):
                 self.overlay(kind, **overlay)

@@ -1199,7 +1199,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
             return dict(gripper_tags=payload)
 
         self.assertEqual(load_reconstruction().gripper_tags.minimum_valid_fraction, .5)
-        self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 15)
+        self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 30)
         self.assertEqual(load_reconstruction().gripper_tags.roi_px, [0, 920, 1920, 1360])
         for value in (0., -1., 1.01, float('nan'), True):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -1435,6 +1435,43 @@ class SingleTagSymmetryTests(unittest.TestCase):
                 writer.writerow([0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 1, '', '0', 'single_tag_0', ''])
             with self.assertRaises(ViewerDataError):
                 read_flange_trajectory(path)
+
+    def test_frame_detector_enables_local_auto_shrinking_and_parallel_quick_detection_matches_serial(self):
+        roi = (0, 920, 1920, 1360)
+        detector = FrameDetector(roi, mode='fast', inner_black_border=True)
+        self.assertIsNone(detector.detector._fixed_roi)
+
+        # 用 12 帧合成灰度图验证并行 QuickDetection 与串行结果完全一致、进度严格单调。
+        synthetic = bright_markers(((0, 480, 180), (1, 1100, 180)), shape=(440, 1920))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            times = np.arange(12) / 30.0
+            progress_counts: list[int] = []
+            cache_par = sampling.SampledDetectionCache(
+                root / 'raw.insv', root / 'par', 'sha', times, None, roi_px=roi,
+                on_progress=lambda scan: progress_counts.append(scan.frames),
+            )
+            cache_ser = sampling.SampledDetectionCache(
+                root / 'raw.insv', root / 'ser', 'sha', times, None, roi_px=roi,
+            )
+            q_par = sampling.QuickDetection(cache_par)
+            q_ser = sampling.QuickDetection(cache_ser)
+            q_ser._workers = 1
+            fake_frame = SimpleNamespace()
+            with patch.object(sampling, 'crop_gray', return_value=synthetic), \
+                    patch.object(detection, 'crop_gray', return_value=synthetic):
+                try:
+                    for idx, ts in enumerate(times):
+                        q_par.accept(idx, float(ts), fake_frame)
+                        q_ser.accept(idx, float(ts), fake_frame)
+                    q_par.flush()
+                    q_ser.flush()
+                finally:
+                    q_par.close()
+                    q_ser.close()
+            self.assertEqual(progress_counts, list(range(1, 13)))
+            np.testing.assert_allclose(cache_par.quick_corners, cache_ser.quick_corners, equal_nan=True)
+            np.testing.assert_array_equal(cache_par.blocked, cache_ser.blocked)
 
 
 

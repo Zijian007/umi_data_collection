@@ -77,6 +77,8 @@ SCHEMA = {
         'lerobot_version': (str, None, None),
         'gripper_action_close_threshold': (float, 0.0, 1.0),
         'image_size_px': (int, 2, None),
+        'max_linear_speed_m_s': (float, 0.0, None),
+        'max_angular_speed_deg_s': (float, 0.0, None),
     },
 }
 
@@ -92,7 +94,7 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
         raise ValueError(f'{kind} 缺少配置项：{sorted(schema.keys() - values.keys())}')
     for key, value in values.items():
         expected, lower, upper = schema[key]
-        if kind == 'export' and key == 'image_size_px' and value is None:
+        if kind == 'export' and key in ('image_size_px', 'max_linear_speed_m_s', 'max_angular_speed_deg_s') and value is None:
             continue
         allow_empty = kind == 'export' and key == 'python'
         blank_str = expected is str and ((value != '' and not value.strip()) if allow_empty else not value.strip())
@@ -117,6 +119,10 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
                 raise ValueError(f'export.repo_id_namespace 不能包含斜杠或空白字符：{namespace!r}')
         if 'image_size_px' in values and values['image_size_px'] is not None and values['image_size_px'] % 2:
             raise ValueError('export.image_size_px 必须是偶数（YUV420 编码要求）')
+        if 'max_linear_speed_m_s' in values and values['max_linear_speed_m_s'] is not None and values['max_linear_speed_m_s'] <= 0.0:
+            raise ValueError('export.max_linear_speed_m_s 必须大于 0 或为 null')
+        if 'max_angular_speed_deg_s' in values and values['max_angular_speed_deg_s'] is not None and values['max_angular_speed_deg_s'] <= 0.0:
+            raise ValueError('export.max_angular_speed_deg_s 必须大于 0 或为 null')
 
 
 @dataclass(frozen=True)

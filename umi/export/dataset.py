@@ -20,7 +20,13 @@ from umi.export import (
     DEFAULT_LEROBOT_VERSION,
     LEROBOT_VERSIONS,
 )
-from umi.export.episode import ARMS, discover_results, load_episode, validate_gripper_action_close_threshold
+from umi.export.episode import (
+    ARMS,
+    discover_results,
+    load_episode,
+    validate_gripper_action_close_threshold,
+    validate_speed_limit,
+)
 from umi.export.frames import POSE_FRAME
 from umi.export.video import prepare_v21_episode
 from umi.infra.execution import available_cpu_count
@@ -109,12 +115,16 @@ def _validate_export_options(
     gripper_action_close_threshold: float,
     image_size: int | None,
     workers: int | None,
+    max_linear_speed_m_s: float | None,
+    max_angular_speed_deg_s: float | None,
 ) -> tuple[Path, list[tuple[Path, object]], list[Path]]:
     if type(fps) is not int or fps <= 0:
         raise ValueError('帧率必须是正整数')
     if lerobot_version not in LEROBOT_VERSIONS:
         raise ValueError(f'不支持的 LeRobot 数据集版本：{lerobot_version}')
     validate_gripper_action_close_threshold(gripper_action_close_threshold)
+    validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
+    validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
     if image_size is not None and (type(image_size) is not int or image_size <= 0 or image_size % 2 != 0):
         raise ValueError('导出图像尺寸必须是大于 0 的偶数')
     if workers is not None and (type(workers) is not int or workers <= 0):
@@ -189,6 +199,9 @@ def _preflight_v21_sources(
     fps: int,
     gripper_action_close_threshold: float,
     ffmpeg_error: type[Exception],
+    *,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
@@ -200,6 +213,8 @@ def _preflight_v21_sources(
                 paths,
                 fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
@@ -223,6 +238,8 @@ def _prepare_v21_episodes(
     image_size: int | None,
     workers: int | None,
     output: Path,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]]:
     cpus = available_cpu_count(default=4)
     worker_count = min(len(sources), workers if workers is not None else max(1, min(16, cpus // 2)))
@@ -239,6 +256,7 @@ def _prepare_v21_episodes(
                 index, publication, paths, fps,
                 video_targets_list[index], camera_keys, encoder_threads, image_size,
                 gripper_action_close_threshold,
+                max_linear_speed_m_s, max_angular_speed_deg_s,
             )
             prepared[index] = item
             print(
@@ -254,6 +272,7 @@ def _prepare_v21_episodes(
                     prepare_v21_episode, index, publication, paths, fps,
                     video_targets_list[index], camera_keys, encoder_threads, image_size,
                     gripper_action_close_threshold,
+                    max_linear_speed_m_s, max_angular_speed_deg_s,
                 ): (index, publication, time.monotonic())
                 for index, (publication, paths) in enumerate(sources)
             }
@@ -290,6 +309,8 @@ def _export_v21_episodes(
     dataset_arms: tuple[str, ...],
     output_shapes: dict[str, tuple[int, int, int]],
     ffmpeg_error: type[Exception],
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> tuple[list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int]:
     dataset = dataset_class.create(
         repo_id=repo_id,
@@ -308,6 +329,8 @@ def _export_v21_episodes(
         fps=fps,
         gripper_action_close_threshold=gripper_action_close_threshold,
         image_size=image_size, workers=workers, output=output,
+        max_linear_speed_m_s=max_linear_speed_m_s,
+        max_angular_speed_deg_s=max_angular_speed_deg_s,
     )
     episode_records: list[dict] = []
     endpoints: list[tuple[int, str, np.ndarray, np.ndarray]] = []
@@ -332,6 +355,8 @@ def _export_v30_episodes(
     gripper_action_close_threshold: float,
     image_size: int | None,
     ffmpeg_error: type[Exception],
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
@@ -350,6 +375,8 @@ def _export_v30_episodes(
                 paths,
                 fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
@@ -491,11 +518,15 @@ def export_dataset(
     gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
     image_size: int | None = None,
     workers: int | None = None,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> ExportResult:
     output, sources, skipped = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
         gripper_action_close_threshold=gripper_action_close_threshold,
         image_size=image_size, workers=workers,
+        max_linear_speed_m_s=max_linear_speed_m_s,
+        max_angular_speed_deg_s=max_angular_speed_deg_s,
     )
     os.environ.setdefault('SVT_LOG', '1')
     from av.error import FFmpegError
@@ -506,6 +537,8 @@ def export_dataset(
         # Fail fast across all episodes before allocating worker processes or encoding videos.
         dataset_arms, camera_shapes = _preflight_v21_sources(
             sources, fps, gripper_action_close_threshold, FFmpegError,
+            max_linear_speed_m_s=max_linear_speed_m_s,
+            max_angular_speed_deg_s=max_angular_speed_deg_s,
         )
         output_shapes = _target_shapes(camera_shapes, image_size)
 
@@ -519,6 +552,8 @@ def export_dataset(
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size, workers=workers,
                 dataset_arms=dataset_arms, output_shapes=output_shapes, ffmpeg_error=FFmpegError,
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
         else:
             dataset_arms, output_shapes, episode_records, endpoints, frame_count = _export_v30_episodes(
@@ -526,6 +561,8 @@ def export_dataset(
                 repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size, ffmpeg_error=FFmpegError,
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
 
         writer.close()
@@ -548,6 +585,12 @@ def export_dataset(
             episodes=episode_records,
             skipped=list(map(str, skipped)),
         )
+        if max_linear_speed_m_s is not None or max_angular_speed_deg_s is not None:
+            export_meta['retiming'] = dict(
+                mode='speed_capped',
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
+            )
         _warn_saturated_grippers(episode_records)
         if not uses_v3:
             export_meta['video_codec'] = 'h264'

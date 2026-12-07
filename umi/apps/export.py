@@ -50,6 +50,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar='整数',
         help='可选导出视频正方形边长，大于 0 的偶数（默认读 config/operations/export.yaml）',
     )
+    parser.add_argument(
+        '--max-linear-speed',
+        default=None,
+        type=float,
+        metavar='小数',
+        help='导出自适应限速线速度上限，单位 m/s（> 0 仅拉慢超速段，0 关闭；默认读 config/operations/export.yaml）',
+    )
+    parser.add_argument(
+        '--max-angular-speed',
+        default=None,
+        type=float,
+        metavar='小数',
+        help='导出自适应限速角速度上限，单位 deg/s（> 0 仅拉慢超速段，0 关闭；默认读 config/operations/export.yaml）',
+    )
     parser.add_argument('--show-config', action='store_true',
                         help='只输出生效导出配置 JSON，不读取轨迹或启动 LeRobot')
     return parser
@@ -109,6 +123,8 @@ def _run_export_with_cache(
     lerobot_version: str,
     gripper_action_close_threshold: float,
     image_size: int | None,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ):
     with TemporaryDirectory(prefix='umi-export-cache.') as cache:
         # LeRobot 读回本地 Parquet 时会构建 Arrow 缓存。
@@ -125,6 +141,8 @@ def _run_export_with_cache(
                 lerobot_version=lerobot_version,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 image_size=image_size,
+                max_linear_speed_m_s=max_linear_speed_m_s,
+                max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
         finally:
             if previous_cache is None:
@@ -142,6 +160,10 @@ def main(argv=None) -> int:
         parser.error('--image-size 必须是大于 0 的偶数')
     if args.gripper_action_close_threshold is not None and not (0.0 < args.gripper_action_close_threshold < 1.0):
         parser.error('--gripper-action-close-threshold 必须在 (0, 1) 内')
+    if args.max_linear_speed is not None and args.max_linear_speed < 0.0:
+        parser.error('--max-linear-speed 必须大于等于 0（0 表示关闭限速）')
+    if args.max_angular_speed is not None and args.max_angular_speed < 0.0:
+        parser.error('--max-angular-speed 必须大于等于 0（0 表示关闭限速）')
 
     lerobot_version = DEFAULT_LEROBOT_VERSION
     try:
@@ -151,11 +173,19 @@ def main(argv=None) -> int:
             for key in ('fps', 'lerobot_version', 'gripper_action_close_threshold', 'image_size')
             if getattr(args, key) is not None
         }
+        if args.max_linear_speed is not None:
+            explicit['max_linear_speed_m_s'] = None if args.max_linear_speed == 0.0 else args.max_linear_speed
+        if args.max_angular_speed is not None:
+            explicit['max_angular_speed_deg_s'] = None if args.max_angular_speed == 0.0 else args.max_angular_speed
         configured = settings.load(
             'export',
             environment={settings.SNAPSHOT_ENV: json.dumps({'export': defaults.report()})},
             overrides=explicit,
-            origins={'image_size_px': 'command_line:--image-size'},
+            origins={
+                'image_size_px': 'command_line:--image-size',
+                'max_linear_speed_m_s': 'command_line:--max-linear-speed',
+                'max_angular_speed_deg_s': 'command_line:--max-angular-speed',
+            },
         )
         lerobot_version = configured.values['lerobot_version']
         output_root = settings.resolve_export_output_root(configured.values['output_root'])
@@ -183,6 +213,8 @@ def main(argv=None) -> int:
             lerobot_version=lerobot_version,
             gripper_action_close_threshold=configured.values['gripper_action_close_threshold'],
             image_size=configured.values['image_size_px'],
+            max_linear_speed_m_s=configured.values['max_linear_speed_m_s'],
+            max_angular_speed_deg_s=configured.values['max_angular_speed_deg_s'],
         )
     except KeyboardInterrupt:
         print('umi-export：导出中断', file=sys.stderr)

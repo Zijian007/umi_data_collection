@@ -163,14 +163,128 @@ def validate_gripper_action_close_threshold(value: float) -> float:
     return float(value)
 
 
+def validate_speed_limit(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not np.isfinite(value) or value <= 0.0:
+        raise ValueError(f'{name} 必须是大于 0 的有限数值或 None')
+    return float(value)
+
+
+def _gaussian_smooth_1d(values: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0 or len(values) < 3:
+        return values.copy()
+    x = np.arange(-radius, radius + 1, dtype=float)
+    sigma = max(radius * 0.5, 0.5)
+    kernel = np.exp(-0.5 * (x / sigma) ** 2)
+    kernel /= kernel.sum()
+    padded = np.pad(values, radius, mode='edge')
+    return np.convolve(padded, kernel, mode='valid')
+
+
+def _rotation_step_angles_rad(rotations: np.ndarray) -> np.ndarray:
+    delta = np.matmul(np.swapaxes(rotations[:-1], -1, -2), rotations[1:])
+    trace = delta[:, 0, 0] + delta[:, 1, 1] + delta[:, 2, 2]
+    return np.arccos(np.clip((trace - 1.0) * 0.5, -1.0, 1.0))
+
+
+def build_speed_capped_times(
+    arms: dict[str, ArmRecording],
+    start: float,
+    end: float,
+    fps: int,
+    *,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
+) -> tuple[np.ndarray, dict | None]:
+    """生成导出源时间采样序列；启用限速时仅对超速段做平滑时间拉伸，双手共享同一进度轴。"""
+    v_max = validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
+    w_max_deg = validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
+    uniform_times = start + np.arange(int(np.floor((end - start + TIME_TOLERANCE_S) * fps)) + 1) / fps
+    if v_max is None and w_max_deg is None:
+        return uniform_times, None
+
+    duration = float(end - start)
+    if duration <= TIME_TOLERANCE_S:
+        return np.array([float(start)], dtype=float), dict(
+            mode='speed_capped',
+            max_linear_speed_m_s=v_max,
+            max_angular_speed_deg_s=w_max_deg,
+            source_duration_s=round(duration, 4),
+            output_duration_s=0.0,
+            duration_scale=1.0,
+            max_stretch_factor=1.0,
+        )
+
+    dt_candidates = [1.0 / fps]
+    for recording in arms.values():
+        if len(recording.times) > 1:
+            dt_candidates.append(float(np.median(np.diff(recording.times))))
+    dt_eval = max(min(dt_candidates), 1e-4)
+    n_eval = max(2, int(round(duration / dt_eval)) + 1)
+    t_src = np.linspace(start, end, n_eval, dtype=float)
+    dt_src = np.diff(t_src)
+
+    stretch = np.ones(len(dt_src), dtype=float)
+    w_max_rad = None if w_max_deg is None else float(np.radians(w_max_deg))
+    for recording in arms.values():
+        transforms = np.broadcast_to(np.eye(4), (len(recording.times), 4, 4)).copy()
+        transforms[:, :3, :3] = Rotation.from_quat(recording.quaternions).as_matrix()
+        transforms[:, :3, 3] = recording.positions
+        sample_times = np.clip(t_src, recording.times[0], recording.times[-1])
+        poses = resample_pose_series(recording.times, transforms, sample_times)
+        if v_max is not None:
+            lin_speed = np.linalg.norm(np.diff(poses[:, :3, 3], axis=0), axis=1) / dt_src
+            stretch = np.maximum(stretch, lin_speed / v_max)
+        if w_max_rad is not None:
+            ang_speed = _rotation_step_angles_rad(poses[:, :3, :3]) / dt_src
+            stretch = np.maximum(stretch, ang_speed / w_max_rad)
+
+    if np.all(stretch <= 1.0 + 1e-9):
+        return uniform_times, dict(
+            mode='speed_capped',
+            max_linear_speed_m_s=v_max,
+            max_angular_speed_deg_s=w_max_deg,
+            source_duration_s=round(duration, 4),
+            output_duration_s=round(float(uniform_times[-1] - uniform_times[0]), 4),
+            duration_scale=1.0,
+            max_stretch_factor=1.0,
+        )
+
+    # 对拉伸倍率取高斯上包络：圆滑进出限速区的速度拐角，同时严格保证每段输出速度不超过上限。
+    dt_actual = float(dt_src[0])
+    radius = max(1, int(round(0.133 / dt_actual)))
+    stretch_smooth = np.maximum(stretch, _gaussian_smooth_1d(stretch, radius))
+
+    tau = np.concatenate(([0.0], np.cumsum(stretch_smooth * dt_src)))
+    total_virtual_s = float(tau[-1])
+    n_out = int(np.floor((total_virtual_s + TIME_TOLERANCE_S) * fps)) + 1
+    tau_grid = np.arange(n_out, dtype=float) / fps
+    times = np.interp(tau_grid, tau, t_src)
+    output_duration = float(tau_grid[-1]) if n_out > 1 else 0.0
+    return times, dict(
+        mode='speed_capped',
+        max_linear_speed_m_s=v_max,
+        max_angular_speed_deg_s=w_max_deg,
+        source_duration_s=round(duration, 4),
+        output_duration_s=round(output_duration, 4),
+        duration_scale=round(output_duration / duration, 4),
+        max_stretch_factor=round(float(stretch_smooth.max()), 3),
+    )
+
+
 def load_episode(
     publication: Path,
     paths: ResultPaths,
     fps: int,
     *,
     gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
+    max_linear_speed_m_s: float | None = None,
+    max_angular_speed_deg_s: float | None = None,
 ) -> ExportEpisode:
     close_th = validate_gripper_action_close_threshold(gripper_action_close_threshold)
+    v_max = validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
+    w_max_deg = validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
     manifest = read_result(paths)
     coordinates = validate_result(paths, manifest)
     directories = published_episode_arms(paths, manifest)
@@ -194,7 +308,11 @@ def load_episode(
     )
     if end < start:
         raise ValueError('轨迹与有效夹爪测距没有共同时间区间')
-    times = start + np.arange(int(np.floor((end - start + TIME_TOLERANCE_S) * fps)) + 1) / fps
+    times, retiming_meta = build_speed_capped_times(
+        arms, start, end, fps,
+        max_linear_speed_m_s=v_max,
+        max_angular_speed_deg_s=w_max_deg,
+    )
 
     states = []
     rows = {}
@@ -250,6 +368,8 @@ def load_episode(
         sampled_interval_s=[float(times[0]), float(times[-1])],
         video_rows={arm: selected.tolist() for arm, selected in rows.items()},
     )
+    if retiming_meta is not None:
+        provenance['retiming'] = retiming_meta
     if len(active_arms) < len(ARMS):
         provenance['inactive_arm_fill'] = 'identity_pose'
     return ExportEpisode(task, state, action, arms, rows, provenance)

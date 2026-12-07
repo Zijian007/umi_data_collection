@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+import threading
 
 import av
 import numpy as np
 
+from umi.config import operational_settings as settings
 from umi.core.frame import FPS_SRC, SRC_H, SRC_W, validate_roi
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import mark_used, read_npz_cache, write_npz_cache
@@ -110,30 +114,58 @@ def sampled_frames(video: Path, query_times_s: np.ndarray,
         yield from selection.finish()
 
 
+_ORIGINAL_FRAME_DETECT = FrameDetector.detect
+
+
+def _quick_detection_workers(total_frames: int) -> int:
+    if total_frames < 8:
+        return 1
+    try:
+        threads = int(settings.values('runtime')['opencv_threads'])
+    except (KeyError, ValueError, OSError):
+        threads = 4
+    return min(4, max(1, threads))
+
+
 class QuickDetection:
     """中心距快速检测消费者；每个查询时刻独立检测所选原帧。"""
 
     def __init__(self, cache: SampledDetectionCache):
         self.cache = cache
-        self.detector = FrameDetector(
-            cache.roi_px, mode='fast',
+        self._detector_kwargs = dict(
+            mode='fast',
             candidate_limit=cache.candidate_limit,
             full_search_interval=cache.full_search_interval,
             inner_black_border=True,
         )
+        self.detector = FrameDetector(cache.roi_px, **self._detector_kwargs)
         self.selection = NearestFrames(cache.query_times_s, np.arange(len(cache.query_times_s)))
         self.progress = DetectionProgress('快速检测', len(cache.query_times_s), cache.progress)
         self.completed = 0
+        self._workers = _quick_detection_workers(len(cache.query_times_s))
+        self._converter = av.video.reformatter.VideoReformatter()
+        self._worker_local = threading.local()
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending: deque[tuple[int, float, Future | None]] = deque()
+        self._max_in_flight = self._workers * 2
 
-    def validate(self, streams) -> None:
-        stream = streams[0]
-        if (stream.codec_context.width, stream.codec_context.height) != (SRC_W, SRC_H):
-            raise ValueError('夹爪标签检测需要 X3 原始 3840×1920 工作镜头画面')
+    def _use_parallel(self) -> bool:
+        return (
+            self._workers > 1
+            and FrameDetector.detect is _ORIGINAL_FRAME_DETECT
+            and getattr(self.detector.detect, '__func__', None) is _ORIGINAL_FRAME_DETECT
+        )
 
-    def accept(self, index: int, native_time: float, frame) -> None:
+    def _detect_gray_in_worker(self, gray: np.ndarray):
+        detector = getattr(self._worker_local, 'detector', None)
+        if detector is None:
+            detector = FrameDetector(self.cache.roi_px, **self._detector_kwargs)
+            self._worker_local.detector = detector
+        return detector.detect_gray(gray)
+
+    def _record_result(self, index: int, native_time: float, detected) -> None:
         self.cache.native_times_s[index] = native_time
-        if frame is not None:
-            detected = self.detector.detect(frame)
+        if detected is not None:
             self.cache.quick_corners[index] = detected.target_corners()
             self.cache.blocked[index] = detected.has_duplicate_targets
         self.completed += 1
@@ -141,14 +173,55 @@ class QuickDetection:
             self.cache.on_progress(ScanProgress(self.completed, len(self.cache.query_times_s)))
         self.progress.update(self.completed)
 
+    def _drain_one(self) -> None:
+        index, native_time, future = self._pending.popleft()
+        detected = future.result() if future is not None else None
+        self._record_result(index, native_time, detected)
+
+    def validate(self, streams) -> None:
+        stream = streams[0]
+        if (stream.codec_context.width, stream.codec_context.height) != (SRC_W, SRC_H):
+            raise ValueError('夹爪标签检测需要 X3 原始 3840×1920 工作镜头画面')
+
+    def accept(self, index: int, native_time: float, frame) -> None:
+        if not self._use_parallel():
+            detected = self.detector.detect(frame) if frame is not None else None
+            self._record_result(index, native_time, detected)
+            return
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix='gripper-det')
+        if frame is not None:
+            gray = crop_gray(frame, self.cache.roi_px, self._converter)
+            future: Future | None = self._executor.submit(self._detect_gray_in_worker, gray)
+        else:
+            future = None
+        self._pending.append((index, native_time, future))
+        if len(self._pending) >= self._max_in_flight:
+            self._drain_one()
+
     def consume(self, index: int, frame) -> None:
         for selected in self.selection.feed(frame):
             self.accept(*selected)
 
+    def flush(self) -> None:
+        try:
+            while self._pending:
+                self._drain_one()
+        finally:
+            self.close()
+        self.progress.update(len(self.cache.query_times_s), force=True)
+
     def finish(self) -> None:
         for selected in self.selection.finish():
             self.accept(*selected)
-        self.progress.update(len(self.cache.query_times_s), force=True)
+        self.flush()
+
+    def close(self) -> None:
+        executor = self._executor
+        self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+            self._pending.clear()
 
 
 class SampledDetectionCache:
@@ -257,10 +330,13 @@ class SampledDetectionCache:
             if decoder is not None:
                 decoder.add(consumer, self._save_quick)
             else:
-                for selected in sampled_frames(self.video, self.query_times_s, np.arange(len(self.query_times_s))):
-                    consumer.accept(*selected)
-                # sampled_frames 已处理末尾缺失；这里只完成进度报告。
-                consumer.progress.update(len(self.query_times_s), force=True)
+                try:
+                    for selected in sampled_frames(self.video, self.query_times_s, np.arange(len(self.query_times_s))):
+                        consumer.accept(*selected)
+                    # sampled_frames 已处理末尾缺失；这里排空并发检测并完成进度报告。
+                    consumer.flush()
+                finally:
+                    consumer.close()
                 self._save_quick()
         if cached_scan is not None:
             frames = len(self.query_times_s)

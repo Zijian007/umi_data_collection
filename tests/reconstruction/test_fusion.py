@@ -184,7 +184,7 @@ class VisualZuptTests(unittest.TestCase):
         from gtsam.symbol_shorthand import V, X
 
         aligned, placements, _, velocity, phases = zupt_motion_fixture()
-        parameters = load_reconstruction().with_overrides({'solver.node_stride': 3})
+        parameters = load_reconstruction(overrides={'video': {'frame_step': 2}}).with_overrides({'solver.node_stride': 3})
         quiet = lambda *args, **kwargs: None
         off = fusion_graph.optimize_fused_trajectory(aligned, placements,
             parameters.with_overrides({'zupt.enabled': False}), log=quiet)
@@ -377,7 +377,7 @@ class FusionRegressionTests(unittest.TestCase):
         return tum, json.loads((output/'fuse_info.json').read_text())
 
     def test_explicit_refinement_reaches_graph_and_published_evidence(self):
-        trajectory, info = self.solve(load_reconstruction(), refine=True)
+        trajectory, info = self.solve(load_reconstruction(overrides={'video': {'frame_step': 2}}), refine=True)
         self.assertTrue(np.isfinite(trajectory).all())
         self.assertEqual(trajectory.shape, (241, 8))
         self.assertIn('front', info['initialization_refinement'])
@@ -388,7 +388,7 @@ class FusionRegressionTests(unittest.TestCase):
         self.assertTrue(all(v['rms_after_m'] < v['rms_before_m'] for v in report['validation']))
 
     def test_defaults_match_original_fixed_observation_result(self):
-        trajectory, info = self.solve(load_reconstruction())
+        trajectory, info = self.solve(load_reconstruction(overrides={'video': {'frame_step': 2}}))
         self.assertEqual(trajectory.shape, (241,8))
         np.testing.assert_allclose(trajectory[[0,60,120,180,240]], GOLDEN, rtol=1e-7, atol=2e-7)
         self.assertEqual(info['chains']['front'], [[[0,240], 'full']])
@@ -424,7 +424,7 @@ class FusionRegressionTests(unittest.TestCase):
         self.assertEqual(info['effective_parameters']['video']['frame_step'], 4)
 
     def test_changed_config_and_explicit_camera_reach_the_real_solver(self):
-        parameters = load_reconstruction().with_overrides({
+        parameters = load_reconstruction(overrides={'video': {'frame_step': 2}}).with_overrides({
             'solver.node_stride': 3,
             'imu.noise.gyro_bias_rw': .00003,
             'zupt.enabled': False,
@@ -447,7 +447,7 @@ class FusionRegressionTests(unittest.TestCase):
         inputs = load_inputs(front_frames=self.frames, rear_frames=self.frames, imu_csv=self.imu,
             camera_json=SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=[.500794,.498606,-.501155,.499441], rear_lever=[.0147,-.0093,-.0163], use_rear=False)
-        parameters = load_reconstruction()
+        parameters = load_reconstruction(overrides={'video': {'frame_step': 2}})
         before = {p.name: p.read_bytes() for p in self.root.iterdir()}
         quiet = lambda *args, **kwargs: None
         first = solve(inputs, parameters, log=quiet)
@@ -477,7 +477,7 @@ class FusionRegressionTests(unittest.TestCase):
         inputs = load_inputs(front_frames=self.frames, rear_frames=rear, imu_csv=self.imu,
             camera_json=SAMPLE_CAMERA_JSON, offset_ns=self.camera['cam_time_offset_ns'],
             rear_quaternion=rear_quaternion, rear_lever=rear_lever, use_rear=True)
-        parameters = load_reconstruction()
+        parameters = load_reconstruction(overrides={'video': {'frame_step': 2}})
         solved = solve(inputs, parameters, use_rear=True, log=lambda *args, **kwargs: None)
         self.assertEqual(solved.evidence['obs'], dict(rear=49, front=49))
         self.assertIsNotNone(solved.evidence['rear_lever_final'])
@@ -486,7 +486,7 @@ class FusionRegressionTests(unittest.TestCase):
     def test_negative_vectors_are_accepted_by_fusion_runner(self):
         from umi.reconstruction.local_orb import fusion_runner
         path = self.root/'parameters.json'
-        path.write_text(json.dumps(load_reconstruction().record()))
+        path.write_text(json.dumps(load_reconstruction(overrides={'video': {'frame_step': 2}}).record()))
         output = self.root/'signed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (-.500794, -.498606, .501155, -.499441), (-.0147, .0093, .0163), output,
@@ -505,7 +505,7 @@ class FusionRegressionTests(unittest.TestCase):
             for row in rows:
                 writer.writerow(dict(row, tx=0, ty=0, tz=0))
         parameters = self.root/'parameters.json'
-        parameters.write_text(json.dumps(load_reconstruction().record()))
+        parameters.write_text(json.dumps(load_reconstruction(overrides={'video': {'frame_step': 2}}).record()))
         output = self.root/'failed'
         request = fusion_runner.FusionRequest(self.frames, self.frames, self.imu, self.camera['cam_time_offset_ns'],
             (0, 0, 0, 1), (0, 0, 0), output, Path(SAMPLE_CAMERA_JSON), parameters)

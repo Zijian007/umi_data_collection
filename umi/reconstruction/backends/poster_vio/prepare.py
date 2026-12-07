@@ -228,7 +228,7 @@ class _PreparationJobs:
     def __init__(self, inputs: VioTaskInput, arms: tuple[str, ...], stack: ExitStack):
         self.inputs, self.arms, self.stack = inputs, arms, stack
         self.cancel_event = threading.Event()
-        self.can_background = bool(inputs.parallel_arms) or (len(arms) == 1 and (os.cpu_count() or 1) >= 8)
+        self.can_background = bool(inputs.parallel_arms) or (os.cpu_count() or 1) >= 8
         self.front_video_futures = {}
 
     def start_deferred_front_videos(self):

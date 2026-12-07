@@ -12,7 +12,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from umi.core.geometry import poster_plane_frame_transform
 from umi.export.dataset import ACTION_KEY, CAMERAS, POSE_NAMES, STATE_KEY, export_dataset
-from umi.export.episode import discover_results, load_episode
+from umi.export.episode import ArmRecording, build_speed_capped_times, discover_results, load_episode
 from umi.export.frames import IDENTITY_ARM_POSE
 from umi.infra.provenance import artifact_hashes
 from umi.store.task_results import POSE_COLUMNS, SCENE_RESULT_VERSION
@@ -693,5 +693,74 @@ class ExportTests(unittest.TestCase):
         legacy_manifest_path.write_text(json.dumps(legacy_manifest))
         with self.assertRaisesRegex(ValueError, r'\+X 朝海报外'):
             load_episode(*discover_results([stale_failed / 'results'])[0][0], fps=20)
+
+    def test_speed_capped_retiming_slows_only_fast_segments_and_cli_overrides(self):
+        import io
+        from contextlib import redirect_stdout
+        from umi.apps import export as export_cli
+
+        # 构造 3 秒双臂轨迹：0..1s 慢（0.05 m/s），1..2s 右手快（0.60 m/s），2..3s 慢（0.05 m/s）。
+        times = np.linspace(0.0, 3.0, 91)
+        x_right = np.where(
+            times <= 1.0,
+            0.05 * times,
+            np.where(times <= 2.0, 0.05 + 0.60 * (times - 1.0), 0.65 + 0.05 * (times - 2.0)),
+        )
+        x_left = 0.05 * times
+        ident_q = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (len(times), 1))
+        grip = np.linspace(0.0, 1.0, len(times))
+        valid = np.ones(len(times), dtype=bool)
+        arms = {
+            'left': ArmRecording(Path('/tmp/l.mp4'), (16, 16, 3), times, np.column_stack((x_left, np.zeros_like(times), np.zeros_like(times))), ident_q, grip, valid),
+            'right': ArmRecording(Path('/tmp/r.mp4'), (16, 16, 3), times, np.column_stack((x_right, np.zeros_like(times), np.zeros_like(times))), ident_q, grip, valid),
+        }
+
+        sampled, meta = build_speed_capped_times(arms, 0.0, 3.0, fps=30, max_linear_speed_m_s=0.20, max_angular_speed_deg_s=60.0)
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta['mode'], 'speed_capped')
+        self.assertGreater(meta['duration_scale'], 1.5)
+        self.assertLess(meta['duration_scale'], 2.2)
+        self.assertTrue(np.all(np.diff(sampled) > 0))
+        # 验证重采样后右手线速度被压到上限附近（允许平滑核轻微余量）。
+        x_out = np.interp(sampled, times, x_right)
+        v_out = np.abs(np.diff(x_out)) * 30.0
+        self.assertLessEqual(float(v_out.max()), 0.22)
+        # 慢速段首尾基本保持原速（约 0.05 m/s）。
+        self.assertAlmostEqual(float(v_out[0]), 0.05, delta=0.01)
+        self.assertAlmostEqual(float(v_out[-1]), 0.05, delta=0.01)
+
+        # 全程低于上限时不拉伸。
+        slow_only = {'left': arms['left']}
+        sampled_slow, meta_slow = build_speed_capped_times(slow_only, 0.0, 3.0, fps=30, max_linear_speed_m_s=0.20)
+        self.assertEqual(len(sampled_slow), 91)
+        self.assertEqual(meta_slow['duration_scale'], 1.0)
+
+        # load_episode 端到端透传及参数校验。
+        take = write_take(self.batch, 'take_retime')
+        results, _ = discover_results([take / 'results'])
+        ep_raw = load_episode(*results[0], fps=30)
+        ep_capped = load_episode(*results[0], fps=30, max_linear_speed_m_s=0.20, max_angular_speed_deg_s=60.0)
+        self.assertNotIn('retiming', ep_raw.provenance)
+        self.assertIn('retiming', ep_capped.provenance)
+        self.assertGreater(len(ep_capped.state), len(ep_raw.state))
+        with self.assertRaisesRegex(ValueError, 'max_linear_speed_m_s'):
+            load_episode(*results[0], fps=30, max_linear_speed_m_s=0.0)
+        with self.assertRaisesRegex(ValueError, 'max_angular_speed_deg_s'):
+            load_episode(*results[0], fps=30, max_angular_speed_deg_s=-10.0)
+
+        # CLI --max-linear-speed / --max-angular-speed=0 关闭语义。
+        stdout_buf = io.StringIO()
+        with redirect_stdout(stdout_buf):
+            self.assertEqual(
+                export_cli.main([
+                    '--show-config', '--max-linear-speed', '0.25', '--max-angular-speed', '0',
+                ]),
+                0,
+            )
+        report = json.loads(stdout_buf.getvalue())
+        self.assertEqual(report['effective']['max_linear_speed_m_s'], 0.25)
+        self.assertIsNone(report['effective']['max_angular_speed_deg_s'])
+        self.assertEqual(report['configuration']['origins']['max_linear_speed_m_s'], 'command_line:--max-linear-speed')
+        self.assertEqual(report['configuration']['origins']['max_angular_speed_deg_s'], 'command_line:--max-angular-speed')
 
 
