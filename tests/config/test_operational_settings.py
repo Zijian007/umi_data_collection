@@ -60,8 +60,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((p.fusion.step, p.fusion.node_stride, p.fusion.refine_chain_pairs), (30, 5, 8))
         self.assertEqual((p.fusion.group_scale_ratio, p.fusion.split_rotation_deg), (1.25, 15))
         self.assertEqual((p.fusion.acc_noise, p.fusion.gyro_noise, p.fusion.gyro_bias_rw), (.002, .0002, .00002))
-        self.assertEqual((p.poster_vio.board_tilt_minimum_gap_s, p.poster_vio.frontend.rear_sigma_px), (.001, .75))
-        self.assertEqual((p.poster_vio.imu.acc_noise_scale, p.poster_vio.imu.gyro_noise_scale), (2.5, 5.0))
+        self.assertEqual((p.poster_vio.board_tilt_minimum_gap_s, p.poster_vio.frontend.rear_sigma_px), (.001, 1.5))
+        self.assertEqual((p.poster_vio.imu.acc_noise_scale, p.poster_vio.imu.gyro_noise_scale), (1.0, 1.0))
         c = config.load('calibration').values
         self.assertEqual((c.board.intrinsics_step_frames, c.board.validation_step_frames), (5, 1))
         self.assertEqual((c.checks.ate_fail_mm, c.checks.scale_warn, c.checks.scale_fail), (30, .03, .1))

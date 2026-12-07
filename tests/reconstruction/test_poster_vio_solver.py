@@ -441,11 +441,11 @@ class PosterVioRefinementTests(unittest.TestCase):
             self.assertFalse(evidence['board_tilt']['applied'])
             self.assertAlmostEqual(evidence['board_tilt']['correction_deg'], 0.)
         from umi.reconstruction.backends.poster_vio.constraints.graph import vio_inertial_parameters
-        scaled = vio_inertial_parameters(arms[0])
-        self.assertAlmostEqual(scaled.acc_noise, arms[0].fusion_parameters.acc_noise * arms[0].parameters.poster_vio.imu.acc_noise_scale)
-        self.assertAlmostEqual(scaled.gyro_noise, arms[0].fusion_parameters.gyro_noise * arms[0].parameters.poster_vio.imu.gyro_noise_scale)
-        unscaled = vio_inertial_parameters(replace(arms[0], parameters=arms[0].parameters.with_overrides(
-            {'poster_vio.imu.acc_noise_scale': 1.0, 'poster_vio.imu.gyro_noise_scale': 1.0})))
+        scaled = vio_inertial_parameters(replace(arms[0], parameters=arms[0].parameters.with_overrides(
+            {'poster_vio.imu.acc_noise_scale': 2.5, 'poster_vio.imu.gyro_noise_scale': 5.0})))
+        self.assertAlmostEqual(scaled.acc_noise, arms[0].fusion_parameters.acc_noise * 2.5)
+        self.assertAlmostEqual(scaled.gyro_noise, arms[0].fusion_parameters.gyro_noise * 5.0)
+        unscaled = vio_inertial_parameters(arms[0])
         self.assertEqual(unscaled, arms[0].fusion_parameters)
 
     def corrupted_tags(self, request, arms, indices):

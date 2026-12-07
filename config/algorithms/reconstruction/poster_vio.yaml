@@ -37,7 +37,7 @@ frontend:
   front_bridge_margin_s: 1.5      # 桥接窗口向盲区两端外扩的尺度锚定边距（s）
   front_minimum_track_length: 3   # 前视特征轨迹所需的最少训练观测帧数
   front_sigma_px: 2.0             # 前视特征像素噪声标准差（px）；调大降低对前视特征的信任
-  rear_sigma_px: 0.75             # 后视自然特征像素噪声标准差（px）；结合径向畸变增长因子共同定权
+  rear_sigma_px: 1.5              # 后视自然特征像素噪声标准差（px）；双板物理真值验证 1.5 优于收紧至 0.75
   front_cauchy_scale: 4.0         # 前视特征 Cauchy 鲁棒核尺度（抑制动态手/物体干扰）；0 退回 Huber
   front_base_tag_mask_scale: 3.5  # 前视画面中对侧基座标签多边形膨胀遮罩倍数（>= 1.0）
 
@@ -78,11 +78,11 @@ holdout:
 
 
 # ── 6. 视觉-惯性权重缩放、初始化门槛与板倾角优化 ───────────────────────────────
-# 手持采集动态振动与时间抖动大于静态台架标定白噪声，按倍率单独放宽 poster_vio 预积分噪声
-# （不改动与 Basalt 标定共享的 common.yaml imu.noise）。
+# 如需在 poster_vio 中单独微调 IMU 预积分权重，可覆盖下列倍率（默认 1.0 沿用 common.yaml imu.noise；
+# 双板物理光心真值验证 1.0/1.0 具有最佳米制尺度与毫米精度，不改动与 Basalt 标定共享的 imu.noise）。
 imu:
-  acc_noise_scale: 2.5                   # 加速度噪声倍率（> 0）；2.5 × 0.002 = 0.005 (m/s²)/√Hz
-  gyro_noise_scale: 5.0                  # 陀螺噪声倍率（> 0）；5.0 × 0.0002 = 0.001 (rad/s)/√Hz
+  acc_noise_scale: 1.0                   # 加速度噪声倍率（> 0）；默认 1.0 严格保真米制尺度
+  gyro_noise_scale: 1.0                  # 陀螺噪声倍率（> 0）；默认 1.0
 board_tilt_minimum_gap_s: 0.001          # 每手海报内部间隔均达此值时联合优化共享倾角（s）；0.001 常规启用，0 关闭
 minimum_training_observation_times: 8  # 每手留出后仍须保留的最少训练标签时刻数（>= 3）
 maximum_observation_gap_s: 4.5         # 初始化阶段标签时刻间的最大间隔（s）
