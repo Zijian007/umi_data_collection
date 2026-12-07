@@ -29,7 +29,7 @@ from umi.export.episode import (
     validate_speed_limit,
 )
 from umi.export.frames import POSE_FRAME
-from umi.export.video import prepare_v21_episode
+from umi.export.video import nvenc_worker_pool_kwargs, prepare_v21_episode
 from umi.infra.execution import available_cpu_count
 
 CAMERAS = dict(left='observation.images.hand_left_color', right='observation.images.hand_right_color')
@@ -269,32 +269,34 @@ def _prepare_v21_episodes(
             )
     else:
         print(f'并行导出 {total} 条 episode（{worker_count} 进程 · H.264）→ {output}', file=sys.stderr)
-        executor = ProcessPoolExecutor(max_workers=worker_count, mp_context=multiprocessing.get_context('spawn'))
-        try:
-            futures = {
-                executor.submit(
-                    prepare_v21_episode, index, publication, paths, fps,
-                    video_targets_list[index], camera_keys, encoder_threads, image_size,
-                    gripper_action_close_threshold,
-                    max_linear_speed_m_s, max_angular_speed_deg_s,
-                ): (index, publication, time.monotonic())
-                for index, (publication, paths) in enumerate(sources)
-            }
-            completed_count = 0
-            for future in as_completed(futures):
-                index, publication, started = futures[future]
-                item = future.result()
-                prepared[index] = item
-                completed_count += 1
-                print(
-                    f'[{completed_count}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
-                    file=sys.stderr,
-                )
-        except BaseException:
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            executor.shutdown(wait=True)
+        mp_context = multiprocessing.get_context('spawn')
+        with nvenc_worker_pool_kwargs(worker_count, mp_context) as pool_kwargs:
+            executor = ProcessPoolExecutor(max_workers=worker_count, mp_context=mp_context, **pool_kwargs)
+            try:
+                futures = {
+                    executor.submit(
+                        prepare_v21_episode, index, publication, paths, fps,
+                        video_targets_list[index], camera_keys, encoder_threads, image_size,
+                        gripper_action_close_threshold,
+                        max_linear_speed_m_s, max_angular_speed_deg_s,
+                    ): (index, publication, time.monotonic())
+                    for index, (publication, paths) in enumerate(sources)
+                }
+                completed_count = 0
+                for future in as_completed(futures):
+                    index, publication, started = futures[future]
+                    item = future.result()
+                    prepared[index] = item
+                    completed_count += 1
+                    print(
+                        f'[{completed_count}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
+                        file=sys.stderr,
+                    )
+            except BaseException:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                executor.shutdown(wait=True)
 
     return [item for item in prepared if item is not None]
 

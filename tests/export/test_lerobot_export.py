@@ -833,4 +833,31 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(second.frames, 6)
             self.assertFalse(marker.exists())
 
+    def test_nvenc_worker_pool_shards_gpus_round_robin(self):
+        import multiprocessing
+        from unittest.mock import patch
+        from umi.export import video as export_video
+        from umi.perception.video import hwaccel
+
+        mp_ctx = multiprocessing.get_context('spawn')
+        with patch.object(hwaccel, 'use_pyav_nvenc', return_value=True), patch.object(
+            hwaccel, 'nvidia_gpu_count', return_value=4
+        ):
+            with export_video.nvenc_worker_pool_kwargs(16, mp_ctx) as kwargs:
+                self.assertIn('initializer', kwargs)
+                gpu_queue = kwargs['initargs'][0]
+                assigned = []
+                for _ in range(16):
+                    export_video.init_nvenc_worker(gpu_queue)
+                    assigned.append(export_video._WORKER_GPU_INDEX)
+                self.assertEqual(assigned, [0, 1, 2, 3] * 4)
+        export_video._WORKER_GPU_INDEX = None
+
+        with patch.object(hwaccel, 'use_pyav_nvenc', return_value=True), patch.object(
+            hwaccel, 'nvidia_gpu_count', return_value=1
+        ):
+            with export_video.nvenc_worker_pool_kwargs(16, mp_ctx) as kwargs:
+                self.assertEqual(kwargs, {})
+
+
 

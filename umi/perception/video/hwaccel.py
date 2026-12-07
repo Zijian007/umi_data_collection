@@ -49,6 +49,43 @@ def _nvidia_driver_ready() -> bool:
 
 
 @lru_cache(maxsize=1)
+def nvidia_gpu_count() -> int:
+    """返回当前进程可见的 NVIDIA GPU 数量（遵守 CUDA_VISIBLE_DEVICES，无卡时为 0）。"""
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES')
+    if visible is not None:
+        tokens = [token.strip() for token in visible.split(',') if token.strip()]
+        if not tokens or all(token.lower() in ('-1', 'none', 'nodevfiles') for token in tokens):
+            return 0
+        return len(tokens) if _nvidia_driver_ready() else 0
+    if not _nvidia_driver_ready():
+        return 0
+    proc_gpus = Path('/proc/driver/nvidia/gpus')
+    if proc_gpus.is_dir():
+        try:
+            count = sum(1 for _ in proc_gpus.iterdir())
+            if count > 0:
+                return count
+        except OSError:
+            pass
+    if shutil.which('nvidia-smi') is not None:
+        try:
+            proc = subprocess.run(
+                ['nvidia-smi', '-L'],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if getattr(proc, 'returncode', None) == 0:
+                count = sum(1 for line in getattr(proc, 'stdout', '').splitlines() if line.startswith('GPU '))
+                if count > 0:
+                    return count
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return 1
+
+
+@lru_cache(maxsize=1)
 def torch_cuda_available() -> bool:
     """检测当前 Python 环境是否已安装 PyTorch 且 CUDA 设备可用。"""
     if not _nvidia_driver_ready():
@@ -121,6 +158,7 @@ def clear_caches() -> None:
     """清理硬件可用性探测缓存（供单元测试模拟无卡/有卡环境使用）。"""
     for fn in (
         _nvidia_driver_ready,
+        nvidia_gpu_count,
         torch_cuda_available,
         pyav_cuvid_available,
         pyav_nvenc_available,

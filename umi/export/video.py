@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
+import queue
+from typing import Iterator
 
 import numpy as np
 
@@ -16,6 +19,38 @@ VIDEO_PIX_FMT = 'yuv420p'
 VIDEO_GOP = 2
 VIDEO_CRF = 23
 VIDEO_PRESET = 'veryfast'
+
+_WORKER_GPU_INDEX: int | None = None
+
+
+def init_nvenc_worker(gpu_queue) -> None:
+    """为多进程导出 worker 绑定固定的 NVENC GPU 编号，避免所有进程挤占 GPU 0 触发会话数上限。"""
+    global _WORKER_GPU_INDEX
+    try:
+        _WORKER_GPU_INDEX = int(gpu_queue.get(timeout=5.0))
+    except (queue.Empty, ValueError, TypeError):
+        _WORKER_GPU_INDEX = None
+
+
+@contextmanager
+def nvenc_worker_pool_kwargs(worker_count: int, mp_context) -> Iterator[dict]:
+    """多卡 NVENC 就绪时生成 ProcessPoolExecutor 的轮询绑定参数，退出时清理队列资源。"""
+    try:
+        use_nvenc = hwaccel.use_pyav_nvenc()
+    except Exception:
+        use_nvenc = False
+    gpu_count = hwaccel.nvidia_gpu_count() if use_nvenc else 0
+    if not use_nvenc or gpu_count <= 1 or worker_count <= 1:
+        yield {}
+        return
+    gpu_queue = mp_context.Queue()
+    for slot in range(worker_count):
+        gpu_queue.put(slot % gpu_count)
+    try:
+        yield {'initializer': init_nvenc_worker, 'initargs': (gpu_queue,)}
+    finally:
+        gpu_queue.cancel_join_thread()
+        gpu_queue.close()
 
 
 def _sample_indices(data_len: int) -> list[int]:
@@ -40,6 +75,7 @@ def encode_arm_video_and_stats(
     fps: int,
     threads: int = 2,
     image_size: int | None = None,
+    gpu_index: int | None = None,
 ) -> dict[str, np.ndarray]:
     """从原视频按帧映射流式直编 H.264 MP4，并按 LeRobot 规则抽取帧计算通道统计量。"""
     import av
@@ -55,22 +91,26 @@ def encode_arm_video_and_stats(
 
     hw_mode = hwaccel.configured_hwaccel()
     want_nvenc = (width >= 160 and height >= 160) and hwaccel.use_pyav_nvenc(hw_mode)
+    selected_gpu = _WORKER_GPU_INDEX if gpu_index is None else gpu_index
 
     def _run_encode(use_nvenc: bool) -> None:
         nonlocal sampled_array
         sampled_array = None
         with av.open(str(recording.video)) as src, av.open(str(output_path), 'w') as dst:
             if use_nvenc:
+                nvenc_options = {
+                    'g': str(VIDEO_GOP),
+                    'bf': '0',
+                    'rc': 'constqp',
+                    'qp': str(VIDEO_CRF),
+                    'preset': 'p4',
+                }
+                if selected_gpu is not None:
+                    nvenc_options['gpu'] = str(selected_gpu)
                 stream = dst.add_stream(
                     'h264_nvenc',
                     rate=fps,
-                    options={
-                        'g': str(VIDEO_GOP),
-                        'bf': '0',
-                        'rc': 'constqp',
-                        'qp': str(VIDEO_CRF),
-                        'preset': 'p4',
-                    },
+                    options=nvenc_options,
                 )
             else:
                 stream = dst.add_stream(
@@ -105,7 +145,8 @@ def encode_arm_video_and_stats(
             for packet in stream.encode():
                 dst.mux(packet)
 
-    av.logging.set_level(av.logging.ERROR)
+    # auto 模式下若单卡并发触发 NVENC 会话上限将自动回退 libx264，抑制底层 C 库的刷屏报错。
+    av.logging.set_level(av.logging.PANIC if (want_nvenc and hw_mode == 'auto') else av.logging.ERROR)
     try:
         try:
             _run_encode(want_nvenc)
@@ -113,6 +154,7 @@ def encode_arm_video_and_stats(
             if not want_nvenc or hw_mode != 'auto':
                 raise
             Path(output_path).unlink(missing_ok=True)
+            av.logging.set_level(av.logging.ERROR)
             _run_encode(False)
     finally:
         av.logging.restore_default_callback()

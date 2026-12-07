@@ -805,9 +805,20 @@ class TagTrimmingTests(unittest.TestCase):
             hwaccel.clear_caches()
             self.assertFalse(hwaccel.use_pyav_cuvid('auto'))
             self.assertEqual(hwaccel.use_ffmpeg_nvenc('auto'), (False, False))
+            self.assertEqual(hwaccel.nvidia_gpu_count(), 0)
             with self.assertRaisesRegex(RuntimeError, 'h264_cuvid'):
                 hwaccel.use_pyav_cuvid('cuda')
             self.assertEqual(hwaccel.resolve_flow_backend('auto'), 'lk_cpu')
+        with patch.object(hwaccel, '_nvidia_driver_ready', return_value=True):
+            with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '1,3'}, clear=False):
+                hwaccel.clear_caches()
+                self.assertEqual(hwaccel.nvidia_gpu_count(), 2)
+            with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ''}, clear=False):
+                hwaccel.clear_caches()
+                self.assertEqual(hwaccel.nvidia_gpu_count(), 0)
+            with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '-1'}, clear=False):
+                hwaccel.clear_caches()
+                self.assertEqual(hwaccel.nvidia_gpu_count(), 0)
         hwaccel.clear_caches()
 
         with tempfile.TemporaryDirectory() as tmp:
