@@ -19,6 +19,7 @@ from umi.export import (
     DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
     DEFAULT_LEROBOT_VERSION,
     LEROBOT_VERSIONS,
+    validate_export_target,
 )
 from umi.export.episode import (
     ARMS,
@@ -117,6 +118,7 @@ def _validate_export_options(
     workers: int | None,
     max_linear_speed_m_s: float | None,
     max_angular_speed_deg_s: float | None,
+    force: bool = False,
 ) -> tuple[Path, list[tuple[Path, object]], list[Path]]:
     if type(fps) is not int or fps <= 0:
         raise ValueError('帧率必须是正整数')
@@ -131,11 +133,13 @@ def _validate_export_options(
         raise ValueError('并行进程数必须是正整数')
     resolved_output = output.expanduser().absolute()
     resolved_output = resolved_output.parent.resolve() / resolved_output.name
-    if resolved_output.exists() or resolved_output.is_symlink():
-        raise ValueError(f'目标目录已存在：{resolved_output}')
+    validate_export_target(resolved_output, force=force)
     sources, skipped = discover_results(inputs)
-    if any(resolved_output.is_relative_to(paths.run) for _, paths in sources):
-        raise ValueError(f'目标目录不能位于已发布轨迹的运行目录内：{resolved_output}')
+    if any(
+        resolved_output.is_relative_to(paths.run) or paths.run.is_relative_to(resolved_output)
+        for _, paths in sources
+    ):
+        raise ValueError(f'目标目录不能位于已发布轨迹的运行目录内或包含源目录：{resolved_output}')
     return resolved_output, sources, skipped
 
 
@@ -520,6 +524,7 @@ def export_dataset(
     workers: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    force: bool = False,
 ) -> ExportResult:
     output, sources, skipped = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
@@ -527,6 +532,7 @@ def export_dataset(
         image_size=image_size, workers=workers,
         max_linear_speed_m_s=max_linear_speed_m_s,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
+        force=force,
     )
     os.environ.setdefault('SVT_LOG', '1')
     from av.error import FFmpegError
@@ -609,8 +615,17 @@ def export_dataset(
             episode_records=episode_records, endpoints=endpoints, frame_count=frame_count,
         )
         if output.exists() or output.is_symlink():
-            raise ValueError(f'目标目录已存在：{output}')
-        staged.rename(output)
+            validate_export_target(output, force=force)
+            backup = Path(scratch) / 'previous'
+            output.rename(backup)
+            try:
+                staged.rename(output)
+            except BaseException:
+                if not output.exists() and backup.exists():
+                    backup.rename(output)
+                raise
+        else:
+            staged.rename(output)
 
     return ExportResult(output, len(episode_records), frame_count, skipped)
 

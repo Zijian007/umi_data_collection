@@ -763,4 +763,74 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(report['configuration']['origins']['max_linear_speed_m_s'], 'command_line:--max-linear-speed')
         self.assertEqual(report['configuration']['origins']['max_angular_speed_deg_s'], 'command_line:--max-angular-speed')
 
+    def test_force_overwrite_target_validation_and_cli_forwarding(self):
+        from unittest.mock import patch
+        from umi.apps import export as export_cli
+        from umi.export import validate_export_target
+        from umi.export.dataset import ExportResult
+
+        # 1. 不存在路径允许通过；已存在目录在 force=False 时报错。
+        missing = self.root / 'not_yet'
+        validate_export_target(missing, force=False)
+
+        existing_ds = self.root / 'existing_dataset'
+        (existing_ds / 'meta').mkdir(parents=True)
+        (existing_ds / 'meta/info.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, '目标目录已存在'):
+            validate_export_target(existing_ds, force=False)
+        validate_export_target(existing_ds, force=True)
+
+        # 2. 空目录在 force=True 时允许覆盖。
+        empty_dir = self.root / 'empty_dir'
+        empty_dir.mkdir()
+        validate_export_target(empty_dir, force=True)
+
+        # 3. 非空无关目录与符号链接即使 force=True 也拒绝覆盖。
+        unrelated = self.root / 'unrelated_dir'
+        unrelated.mkdir()
+        (unrelated / 'notes.txt').write_text('keep me')
+        with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
+            validate_export_target(unrelated, force=True)
+
+        link = self.root / 'link_ds'
+        link.symlink_to(existing_ds)
+        with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
+            validate_export_target(link, force=True)
+
+        # 4. umi-export CLI 透传 --force。
+        take = write_take(self.batch, 'take_force_cli')
+        fake_result = ExportResult(existing_ds, 1, 10, ())
+        with patch.object(export_cli, '_run_export_with_cache', return_value=fake_result) as run_mock:
+            self.assertEqual(export_cli.main([str(take / 'results'), '--output', str(existing_ds), '--force']), 0)
+        self.assertTrue(run_mock.call_args.kwargs['force'])
+
+    @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
+    def test_force_overwrite_replaces_dataset_and_preserves_old_on_failure(self):
+        import os
+        from unittest.mock import patch
+
+        take = write_take(self.root, 'take_force')
+        output = self.root / 'exported_force'
+        with patch.dict(os.environ, {'HF_DATASETS_CACHE': str(self.root / 'hf_cache')}):
+            first = export_dataset([take], output, repo_id='local/force_test', fps=10, workers=1)
+            self.assertEqual(first.frames, 3)
+            marker = output / 'meta/old_marker.txt'
+            marker.write_text('old')
+
+            # 默认禁止覆盖。
+            with self.assertRaisesRegex(ValueError, '目标目录已存在'):
+                export_dataset([take], output, repo_id='local/force_test', fps=10, workers=1)
+            self.assertTrue(marker.is_file())
+
+            # 中途校验失败时，保留原目录完好无损。
+            with patch('umi.export.dataset._verify_exported_dataset', side_effect=RuntimeError('boom')):
+                with self.assertRaisesRegex(RuntimeError, 'boom'):
+                    export_dataset([take], output, repo_id='local/force_test', fps=20, workers=1, force=True)
+            self.assertTrue(marker.is_file())
+
+            # 成功时原子替换为新数据集。
+            second = export_dataset([take], output, repo_id='local/force_test', fps=20, workers=1, force=True)
+            self.assertEqual(second.frames, 6)
+            self.assertFalse(marker.exists())
+
 

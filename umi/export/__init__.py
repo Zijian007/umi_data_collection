@@ -5,7 +5,7 @@ from umi.config.operational_settings import (
     DEFAULT_LEROBOT_VERSION,
     EXPORT_LEROBOT_VERSIONS as LEROBOT_VERSIONS,
 )
-from umi.export.defaults import default_export_output, default_repo_id
+from umi.export.defaults import default_export_output, default_repo_id, validate_export_target
 
 __all__ = [
     'DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD',
@@ -13,4 +13,5 @@ __all__ = [
     'LEROBOT_VERSIONS',
     'default_export_output',
     'default_repo_id',
+    'validate_export_target',
 ]

@@ -1050,6 +1050,24 @@ class AutoExportCliTests(unittest.TestCase):
                     ],
                 )
 
+                # --force 允许覆盖已存在的导出数据集目录，并向 umi-export.sh 透传 --force。
+                (out1 / 'meta').mkdir(parents=True)
+                (out1 / 'meta/info.json').write_text('{}')
+                preflight_mock.reset_mock()
+                sub_mock.reset_mock()
+                self.assertEqual(cli.main([target, '--force', '--export-output', str(out1)]), 0)
+                self.assertEqual(
+                    sub_mock.call_args.args[0],
+                    [
+                        str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
+                        '--output', str(out1.resolve()),
+                        '--repo-id', 'local/shelf_v21',
+                        '--fps', '30',
+                        '--lerobot-version', 'v2.1',
+                        '--force',
+                    ],
+                )
+
     def test_strategy_b_partial_failure_exports_only_successful_non_local_takes_and_returns_nonzero(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

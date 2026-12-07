@@ -64,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar='小数',
         help='导出自适应限速角速度上限，单位 deg/s（> 0 仅拉慢超速段，0 关闭；默认读 config/operations/export.yaml）',
     )
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='目标导出目录已存在时，导出并校验通过后安全覆盖旧数据集（拒绝非空无关目录）',
+    )
     parser.add_argument('--show-config', action='store_true',
                         help='只输出生效导出配置 JSON，不读取轨迹或启动 LeRobot')
     return parser
@@ -125,6 +130,7 @@ def _run_export_with_cache(
     image_size: int | None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    force: bool = False,
 ):
     with TemporaryDirectory(prefix='umi-export-cache.') as cache:
         # LeRobot 读回本地 Parquet 时会构建 Arrow 缓存。
@@ -143,6 +149,7 @@ def _run_export_with_cache(
                 image_size=image_size,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
+                force=force,
             )
         finally:
             if previous_cache is None:
@@ -215,6 +222,7 @@ def main(argv=None) -> int:
             image_size=configured.values['image_size_px'],
             max_linear_speed_m_s=configured.values['max_linear_speed_m_s'],
             max_angular_speed_deg_s=configured.values['max_angular_speed_deg_s'],
+            force=bool(args.force),
         )
     except KeyboardInterrupt:
         print('umi-export：导出中断', file=sys.stderr)

@@ -99,3 +99,22 @@ def default_repo_id(output: Path, namespace: str) -> str:
     if not output.name:
         raise ValueError('无法从导出目录名推导默认 repo_id，请显式传入 --repo-id')
     return f'{namespace}/{output.name}'
+
+
+def validate_export_target(output: Path, *, force: bool = False) -> None:
+    """校验导出目标目录：默认拒绝已存在路径；force=True 时仅允许安全覆盖空目录或已有导出数据集。"""
+    if not output.exists() and not output.is_symlink():
+        return
+    if not force:
+        raise ValueError(f'目标目录已存在：{output}（如需覆盖旧数据集，请加 --force）')
+    if output.is_symlink() or not output.is_dir():
+        raise ValueError(f'拒绝覆盖非目录或符号链接路径：{output}')
+    resolved = output.resolve()
+    if resolved == resolved.parent or resolved == Path.home().resolve():
+        raise ValueError(f'拒绝覆盖根目录或用户主目录：{output}')
+    has_entries = any(output.iterdir())
+    is_dataset = (output / 'meta' / 'info.json').is_file() or (output / 'meta' / 'umi_export.json').is_file()
+    if has_entries and not is_dataset:
+        raise ValueError(
+            f'目标目录非空且不含导出元数据（meta/info.json 或 meta/umi_export.json），--force 拒绝覆盖：{output}'
+        )

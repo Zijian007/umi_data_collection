@@ -15,7 +15,7 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import LEROBOT_VERSIONS, default_export_output, default_repo_id
+from umi.export import LEROBOT_VERSIONS, default_export_output, default_repo_id, validate_export_target
 from umi.infra.terminal import display_path, use_color
 from umi.scene import schedule as scene_run
 from umi.scene import status as scene_status
@@ -106,6 +106,7 @@ class _AutoExportConfig:
     fps: int
     lerobot_version: str
     python_bin: str
+    force: bool = False
 
 
 def _default_export_python() -> str:
@@ -173,8 +174,7 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
     else:
         output_root = settings.resolve_export_output_root(export_settings.values['output_root'])
         output = default_export_output(args.paths, output_root)
-    if output.exists() or output.is_symlink():
-        raise ValueError(f'导出目标目录已存在：{output}')
+    validate_export_target(output, force=bool(args.force))
 
     if args.export_repo_id is not None:
         repo_id = args.export_repo_id.strip()
@@ -199,6 +199,7 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         fps=fps,
         lerobot_version=lerobot_version,
         python_bin=python_bin,
+        force=bool(args.force),
     )
 
 
@@ -269,6 +270,7 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         '--repo-id', export_config.repo_id,
         '--fps', str(export_config.fps),
         '--lerobot-version', export_config.lerobot_version,
+        *(['--force'] if export_config.force else []),
     ]
     scene_run.console.write(
         f'开始自动导出 {len(export_inputs)} 个已发布任务 → {display_path(export_config.output)}',
