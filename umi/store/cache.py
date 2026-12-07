@@ -15,6 +15,7 @@ from typing import Iterator
 
 from umi.infra import provenance as artifact_identity
 from umi.infra.cache import is_current, mark_used
+from umi.infra.execution import OperationCancelled
 from umi.infra.files import write_json
 from umi.infra.terminal import Console
 
@@ -70,16 +71,22 @@ class StageCache:
         target.write(label, state='开始', visible=False)
         try:
             yield record
+        except OperationCancelled:
+            record['status'] = 'cancelled'
+            raise
         except BaseException:
             record['status'] = 'failed'
             raise
         finally:
             record['elapsed_s'] = time.monotonic() - started
             self.timings.append(record)
-            visible = record['status'] != 'cached' or record['elapsed_s'] >= 0.5
+            visible = (
+                record['status'] != 'cancelled'
+                and (record['status'] != 'cached' or record['elapsed_s'] >= 0.5)
+            )
             target.write(
                 f'{label} · {record["elapsed_s"]:.1f}s',
-                state={'cached': '复用', 'computed': '完成', 'failed': '失败'}[record['status']],
+                state={'cached': '复用', 'computed': '完成', 'failed': '失败', 'cancelled': '取消'}[record['status']],
                 visible=visible,
             )
 
@@ -134,6 +141,11 @@ class StageCache:
                 finally:
                     if staging.exists():
                         shutil.rmtree(staging)
+            except OperationCancelled as error:
+                if self.audit is not None:
+                    self.audit.record(stage=stage, key=key, path=str(cache_dir), status='skipped',
+                                      reason=f'阶段已取消：{error}')
+                raise
             except BaseException as error:
                 if self.audit is not None:
                     self.audit.record(stage=stage, key=key, path=str(cache_dir), status='failed',

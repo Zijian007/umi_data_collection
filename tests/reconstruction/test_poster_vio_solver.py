@@ -942,6 +942,68 @@ class SpecialistTaskTests(unittest.TestCase):
         self.assertEqual(solved.arm_evidence['left']['holdout']['consensus_outliers_removed'], 1)
         np.testing.assert_allclose(baseline.trajectories['left'], solved.trajectories['left'], atol=1e-8)
 
+        # 2-tag holdout frame with 1 valid + 1 false positive (450+ px off): single-frame PnP has no consensus pose,
+        # so both conflicting tags on that interior frame are vetted out within the cull budget instead of poisoning RMS.
+        from umi.reconstruction.backends.poster_vio.observations.quality import evaluate_tag_holdout
+
+        all_nodes = np.unique(left.tag_indices)
+        two_tag_node = int(all_nodes[len(all_nodes) // 2])
+        frame_rows = np.flatnonzero(left.tag_indices == two_tag_node)
+        keep = np.ones(len(left.pixels), dtype=bool)
+        keep[frame_rows[2:]] = False
+        pixels_two = left.pixels.copy()
+        pixels_two[frame_rows[1]] = pixels_two[frame_rows[1]] + np.array([450.0, 0.0])
+        obs_two = replace(
+            left.observation,
+            times_s=left.observation.times_s[keep],
+            tag_ids=left.observation.tag_ids[keep],
+            tag_corners_px=pixels_two[keep],
+        )
+        left_two = replace(
+            left,
+            observation=obs_two,
+            board_points_m=left.board_points_m[keep],
+            tag_indices=left.tag_indices[keep],
+            tag_holdout_mask=np.ones(int(np.count_nonzero(keep)), dtype=bool),
+        )
+        holdout_two, failed_two, rms_two = evaluate_tag_holdout(left_two, baseline)
+        self.assertFalse(failed_two)
+        self.assertEqual(holdout_two['status'], 'passed')
+        self.assertEqual(holdout_two['consensus_outliers_removed'], 2)
+        self.assertLess(rms_two, 5.0)
+        # Budget / coverage guard still blocks culling if the holdout pool is too small (e.g. only 2 frames).
+        small_mask = np.isin(left_two.tag_indices, [int(all_nodes[0]), two_tag_node])
+        holdout_small, failed_small, _ = evaluate_tag_holdout(replace(left_two, tag_holdout_mask=small_mask), baseline)
+        self.assertTrue(failed_small)
+        self.assertEqual(holdout_small['consensus_outliers_removed'], 0)
+
+        # OperationCancelled in StageCache records cancelled/skipped instead of printing a false [失败] line.
+        import contextlib
+        import io
+        import tempfile
+        from umi.infra.execution import OperationCancelled
+        from umi.infra.terminal import Console
+        from umi.store.cache import CacheAudit, StageCache
+
+        lines: list[str] = []
+        stderr_buf = io.StringIO()
+        audit = CacheAudit()
+        with tempfile.TemporaryDirectory() as tmpdir, contextlib.redirect_stderr(stderr_buf):
+            tmp = Path(tmpdir)
+            stage_cache = StageCache(
+                tmp / 'cancel_cache',
+                audit=audit,
+                console=Console('场景', line_sink=lines.append, quiet=False),
+            )
+            with self.assertRaises(OperationCancelled):
+                with stage_cache.stage('lens_video', 'front 镜头视频', {'k': 1}, tmp / 'cancel_work', roots=('front.mp4',)):
+                    raise OperationCancelled('准备镜头视频（front） 已取消')
+        self.assertEqual(stage_cache.timings[-1]['status'], 'cancelled')
+        self.assertEqual(stderr_buf.getvalue(), '')
+        self.assertTrue(any('[取消]' in line for line in lines))
+        self.assertFalse(any('[失败]' in line for line in lines))
+        self.assertEqual(audit.snapshot()[-1]['status'], 'skipped')
+
         # Forward-FOV filter in select_tag_observations drops >=85 deg corner detections when model is provided.
         detections = self.helper.detections['left']
         raw_corners = detections.corners_half_px.copy()

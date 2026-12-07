@@ -235,6 +235,9 @@ def _vet_holdout_observations(arm_input, held: np.ndarray) -> tuple[np.ndarray, 
                     pose = None
             if pose is not None:
                 outlier[local[~inliers]] = True
+            else:
+                # 视野内 >=2 颗标签在平面海报几何下无任何自洽位姿（如 1 真 + 1 误检），整帧标记待预算裁决。
+                outlier[local] = True
     if not np.any(outlier):
         return held, 0
     decision = cull_decision(outlier, nodes, arm_input.times_s[nodes], arm_input.parameters.poster, 2)
