@@ -90,6 +90,19 @@ class JointGraph:
                    dict(request.clock_offsets_s))
 
 
+def vio_inertial_parameters(arm_input: ArmSolveInput):
+    """Apply poster_vio's handheld dynamic IMU noise scales without mutating shared calibration defaults."""
+    imu_cfg = arm_input.parameters.poster_vio.imu
+    base = arm_input.fusion_parameters
+    if imu_cfg.acc_noise_scale == 1.0 and imu_cfg.gyro_noise_scale == 1.0:
+        return base
+    return replace(
+        base,
+        acc_noise=float(base.acc_noise) * float(imu_cfg.acc_noise_scale),
+        gyro_noise=float(base.gyro_noise) * float(imu_cfg.gyro_noise_scale),
+    )
+
+
 def build_arm_inertial(arm_input: ArmSolveInput, keys: InertialGraphKeys) -> tuple[gtsam.NonlinearFactorGraph, gtsam.Values]:
     """为冻结图节点网格构造单手惯性因子图与初始 Values，供跨剔除轮复用。"""
     positions = arm_input.seed_poses[:, :3, 3]
@@ -97,7 +110,7 @@ def build_arm_inertial(arm_input: ArmSolveInput, keys: InertialGraphKeys) -> tup
                   if arm_input.seed_velocities is None else arm_input.seed_velocities)
     return build_inertial_graph(
         arm_input.times_s, arm_input.imu, Rotation.from_matrix(arm_input.seed_poses[:, :3, :3]), positions,
-        velocities, arm_input.fusion_parameters, pose_key_fn=keys.pose,
+        velocities, vio_inertial_parameters(arm_input), pose_key_fn=keys.pose,
         velocity_key_fn=keys.velocity, bias_key_fn=keys.bias,
         gravity_m_s2=arm_input.gravity_m_s2, initial_acc_bias=arm_input.initial_acc_bias,
         initial_gyro_bias=arm_input.initial_gyro_bias)
@@ -153,6 +166,7 @@ def _add_arm(graph, values, arm_input, arm_index: int, keys: InertialGraphKeys, 
                 point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
                     _point_key(arm_index, camera_name, track_id),
                 T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
+                sigma_px=float(frontend_cfg.rear_sigma_px),
                 sigma_per_radius_px=poster.corners.sigma_per_radius_px)
 
 

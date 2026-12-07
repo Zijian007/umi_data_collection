@@ -502,6 +502,12 @@ POSTER_VIO_FLOW_BACKENDS = ('auto', 'lk_cpu', 'dis_cuda')
 
 
 @dataclass(frozen=True)
+class PosterVioImuOptions:
+    acc_noise_scale: float
+    gyro_noise_scale: float
+
+
+@dataclass(frozen=True)
 class PosterVioFrontendOptions:
     flow_backend: str
     maximum_features: int
@@ -520,6 +526,7 @@ class PosterVioFrontendOptions:
     front_minimum_track_length: int
     front_cauchy_scale: float
     front_sigma_px: float
+    rear_sigma_px: float
     front_base_tag_mask_scale: float
     feature_max_half_angle_deg: float
     minimum_parallax_deg: float
@@ -751,6 +758,7 @@ class PosterVioOptions:
     maximum_gravity_difference_deg: float
     maximum_position_support_gap_s: float
     initialization: PosterVioInitializationOptions
+    imu: PosterVioImuOptions
     keyframes: PosterVioKeyframeOptions
     frontend: PosterVioFrontendOptions
     revisit: PosterVioRevisitOptions

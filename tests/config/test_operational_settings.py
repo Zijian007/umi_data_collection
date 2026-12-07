@@ -60,6 +60,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((p.fusion.step, p.fusion.node_stride, p.fusion.refine_chain_pairs), (30, 5, 8))
         self.assertEqual((p.fusion.group_scale_ratio, p.fusion.split_rotation_deg), (1.25, 15))
         self.assertEqual((p.fusion.acc_noise, p.fusion.gyro_noise, p.fusion.gyro_bias_rw), (.002, .0002, .00002))
+        self.assertEqual((p.poster_vio.board_tilt_minimum_gap_s, p.poster_vio.frontend.rear_sigma_px), (.001, .75))
+        self.assertEqual((p.poster_vio.imu.acc_noise_scale, p.poster_vio.imu.gyro_noise_scale), (2.5, 5.0))
         c = config.load('calibration').values
         self.assertEqual((c.board.intrinsics_step_frames, c.board.validation_step_frames), (5, 1))
         self.assertEqual((c.checks.ate_fail_mm, c.checks.scale_warn, c.checks.scale_fail), (30, .03, .1))
@@ -105,6 +107,11 @@ class ConfigTests(unittest.TestCase):
         for text in bad:
             with self.subTest(text=text), self.assertRaises(ValueError):
                 reconstruction_config.load_reconstruction(self.overlay(text), trajectory_only=True)
+        for text in ["poster_vio:\n  frontend:\n    rear_sigma_px: 0",
+                     "poster_vio:\n  imu:\n    acc_noise_scale: 0",
+                     "poster_vio:\n  imu:\n    gyro_noise_scale: -1"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                reconstruction_config.load_reconstruction(self.overlay(text))
         for text in ["checks:\n  scale_warn: 0.2", "checks:\n  ate_warn_mm: 31",
                      "checks:\n  cross_lens_axial_baseline_min_mm: 35.0",
                      "checks:\n  cross_lens_optical_tilt_max_deg: 3.0",
