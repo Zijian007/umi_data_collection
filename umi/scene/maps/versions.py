@@ -59,14 +59,14 @@ def definition(scene: Scene) -> dict:
 
 
 def _comparable_definition(defn: dict) -> dict:
-    """Strip task-only mount fields (gripper/base_tag_calibration) that do not affect scene map building."""
+    """Strip task-only mount fields (gripper/base_tag_calibration/flange_camera_calibration) that do not affect scene map building."""
     out = dict(defn)
     if isinstance(out.get('devices'), dict):
         out['devices'] = {
             serial: {
                 k: ({gk: gv for gk, gv in v.items() if gk == 'mask'} if k == 'gripper' and isinstance(v, dict) else v)
                 for k, v in binding.items()
-                if k != 'base_tag_calibration'
+                if k not in ('base_tag_calibration', 'flange_camera_calibration')
             }
             for serial, binding in out['devices'].items()
         }
@@ -253,7 +253,8 @@ def map_reuse_key(input_identity: dict) -> str:
     definition = {name: value for name, value in input_identity['definition'].items()
                   if name not in ('mapping', 'devices')}
     definition['devices'] = {
-        serial: {name: value for name, value in binding.items() if name not in ('gripper', 'base_tag_calibration')}
+        serial: {name: value for name, value in binding.items()
+                 if name not in ('gripper', 'base_tag_calibration', 'flange_camera_calibration')}
         for serial, binding in input_identity['definition']['devices'].items()}
     return artifact_identity.canonical_hash(dict(
         schema_version=1, definition=definition,

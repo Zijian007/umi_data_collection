@@ -17,6 +17,7 @@ from umi.devices import calibration_assets as assets
 from umi.infra.files import atomic_file
 
 SOLVER_MARKER = '=== UMI_SOLVER_START '
+_DEADLOCK_MIN_STALLED_ITERATIONS = 8
 
 
 def _latest_solver_section(text: str) -> str:
@@ -59,6 +60,80 @@ def _solver_progress(log: Path, role: str, started_at: float | None = None) -> N
         runtime.console.write(f'{role} 参数求解进行中{elapsed}：{detail}', state='进度')
     except (OSError, ValueError):
         return
+
+
+def detect_lm_deadlock(text: str, *, min_stalled_iterations: int = _DEADLOCK_MIN_STALLED_ITERATIONS) -> dict | None:
+    """Detect Basalt --no-gui LM infinite loop (consecutive zero-accept outer iterations at capped lambda)."""
+    section = _latest_solver_section(text)
+    if '[LINEARIZE]' not in section:
+        return None
+    completed = [blk for blk in section.split('[LINEARIZE]')[1:] if 'Current error:' in blk]
+    if len(completed) < min_stalled_iterations:
+        return None
+
+    stalled_lambdas: list[float] = []
+    latest_max_inc: float | None = None
+    for blk in reversed(completed):
+        if 'Optimization Converged' in blk or '[CONVERGED]' in blk or '[ACCEPTED]' in blk:
+            break
+        rej_lambdas = re.findall(r'\[REJECTED\]\s+lambda:\s*([0-9.eE+-]+)', blk)
+        if not rej_lambdas:
+            break
+        try:
+            stalled_lambdas.append(float(rej_lambdas[-1]))
+        except ValueError:
+            break
+        if latest_max_inc is None:
+            incs = re.findall(r'max_inc:\s*([0-9.eE+-]+)', blk)
+            if incs:
+                try:
+                    latest_max_inc = float(incs[-1])
+                except ValueError:
+                    latest_max_inc = None
+
+    if len(stalled_lambdas) < min_stalled_iterations:
+        return None
+    # Confirm lambda has hit its ceiling rather than still climbing across outer iterations.
+    latest_lambda, prev_lambda = stalled_lambdas[0], stalled_lambdas[1]
+    if latest_lambda > prev_lambda * 1.001:
+        return None
+
+    reproj_vals = re.findall(r'mean reprojection ([0-9.eE+-]+)', section)
+    return dict(
+        stalled_iterations=len(stalled_lambdas),
+        total_iterations=section.count('Current error:'),
+        rejected_total=section.count('[REJECTED]'),
+        last_lambda=latest_lambda,
+        last_max_inc=latest_max_inc,
+        mean_reprojection_px=float(reproj_vals[-1]) if reproj_vals else None,
+    )
+
+
+def _solver_watchdog(log: Path, role: str) -> None:
+    """Abort Basalt promptly if its LM loop gets stuck at capped lambda with zero accepted steps."""
+    try:
+        text = log.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return
+    deadlock = detect_lm_deadlock(text)
+    if deadlock is None:
+        return
+    inc_text = f"，步长 max_inc={deadlock['last_max_inc']:.4g}" if deadlock['last_max_inc'] is not None else ''
+    reproj_text = (
+        f"，重投影均值 {deadlock['mean_reprojection_px']:.3f} px"
+        if deadlock['mean_reprojection_px'] is not None
+        else ''
+    )
+    hint = (
+        '建议缩短 B 段至 35–45 s 并增强平移激励后重录'
+        if role == 'B'
+        else '请检查 A 段图像质量与角点覆盖后重录'
+    )
+    raise RuntimeError(
+        f"{role} 段 Basalt 求解器进入 LM 阻尼死循环"
+        f"（连续 {deadlock['stalled_iterations']} 轮零接受，lambda 锁死在 {deadlock['last_lambda']:g}"
+        f"{inc_text}{reproj_text}，已自动中止）；{hint}，详见 {log}"
+    )
 
 
 def write_board(path: Path, grid: dict) -> Path:
@@ -178,11 +253,18 @@ def _run_solver(tool, dataset, grid, execution, *, name, cache_name, log_name,
     _mark_solver_start(log, name)
     solve_started = time.monotonic()
     with runtime.timed(execution.timings, name + '.solve', label=f'{role} 参数求解'):
-        code = runtime.run_calibration_command(command, log, append=True,
-                                  progress=lambda: _solver_progress(log, role, solve_started))
-        if code != 0 or not (output / 'calibration.json').is_file():
-            raise RuntimeError(f'Basalt 求解失败（退出码 {code}），见 {log}')
-    bag.unlink(missing_ok=True)
+        try:
+            code = runtime.run_calibration_command(
+                command,
+                log,
+                append=True,
+                progress=lambda: _solver_progress(log, role, solve_started),
+                watchdog=lambda: _solver_watchdog(log, role),
+            )
+            if code != 0 or not (output / 'calibration.json').is_file():
+                raise RuntimeError(f'Basalt 求解失败（退出码 {code}），见 {log}')
+        finally:
+            bag.unlink(missing_ok=True)
     for cache in output.glob('*.cereal'):
         cache.unlink()
     return output / 'calibration.json', last_reprojection(log)

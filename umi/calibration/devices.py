@@ -18,7 +18,7 @@ from umi.calibration.pipeline import runtime
 from umi.devices import calibration_assets, gripper_assets, registry
 from umi.infra import provenance as artifact_identity
 
-_VERSION_ID_RE = re.compile(r'^(?:front|rear|base_tag)_[A-Za-z0-9_-]+$')
+_VERSION_ID_RE = re.compile(r'^(?:front|rear|base_tag|flange_camera)_[A-Za-z0-9_-]+$')
 
 
 def activation_status(doc):
@@ -254,6 +254,25 @@ def _install_base_tag_asset(asset: Path, *, camera_serial: str | None = None) ->
     return 0
 
 
+def _install_flange_camera_asset(asset: Path, *, camera_serial: str | None = None) -> int:
+    asset = Path(asset).expanduser().resolve()
+    try:
+        result = registry.register_flange_camera(
+            asset,
+            camera_serial=camera_serial,
+            note=f'umi-calib install from {asset}',
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, registry.RegistryError) as error:
+        runtime.console.write(f'不能安装 flange_camera 外参：{error}', state='失败')
+        return 2
+    arm_text = f" ({result['arm']})" if result.get('arm') else ''
+    runtime.console.write(
+        f"已更新当前标定：相机 {result['serial']}；flange_camera{arm_text} → {result['version']}",
+        state='完成',
+    )
+    return 0
+
+
 def _install_rear_asset(measurement: Path, *, camera_serial: str | None = None) -> int:
     measurement = Path(measurement).expanduser().resolve()
     output = measurement.parent
@@ -301,6 +320,9 @@ def _activate_archived_version(version_id: str) -> int:
         return 2
     if result['lens'] == 'base_tag':
         detail = f"base_tag (id {result.get('tag_id')})"
+    elif result['lens'] == 'flange_camera':
+        arm_text = f" ({result['arm']})" if result.get('arm') else ''
+        detail = f'flange_camera{arm_text}'
     else:
         detail = f"{result['lens']} / {result.get('intrinsics_source', 'measured')}"
     runtime.console.write(
@@ -340,6 +362,8 @@ def install(asset: Path | str, *, camera_serial: str | None = None) -> int:
             payload = None
         if isinstance(payload, dict) and payload.get('kind') == 'umi_base_tag_camera_extrinsic':
             return _install_base_tag_asset(resolved, camera_serial=camera_serial)
+        if isinstance(payload, dict) and 'T_camera_flange' in payload:
+            return _install_flange_camera_asset(resolved, camera_serial=camera_serial)
         return _install_rear_asset(resolved, camera_serial=camera_serial)
 
     if resolved.is_dir() and not (resolved / 'run' / 'record.json').is_file() and not (resolved / 'rear_calibration.json').is_file():
@@ -454,6 +478,8 @@ class LensVersionStatus(TypedDict):
     note: NotRequired[str]
     tag_id: NotRequired[int | None]
     tag_size_mm: NotRequired[float | None]
+    arm: NotRequired[str | None]
+    flange_link: NotRequired[str | None]
 
 
 class DeviceStatus(TypedDict):
@@ -461,6 +487,7 @@ class DeviceStatus(TypedDict):
     status: str | None
     front_default: str | None
     base_tag_default: NotRequired[str | None]
+    flange_camera_default: NotRequired[str | None]
     calibration_owner: str
     calibration_sources: dict[str, str]
     versions: list[LensVersionStatus]
@@ -475,6 +502,7 @@ class ArmCalibrationStatus(TypedDict):
     front: LensVersionStatus
     rear: LensVersionStatus
     base_tag: NotRequired[LensVersionStatus]
+    flange_camera: NotRequired[LensVersionStatus]
     front_calibration_available: bool
     dual_calibrations_available: bool
     ok: bool
@@ -561,6 +589,32 @@ def base_tag_version(serial: str, version: str) -> LensVersionStatus:
     return status
 
 
+def flange_camera_version(serial: str, version: str) -> LensVersionStatus:
+    status: LensVersionStatus = dict(version=version, lens='flange_camera', ok=False)
+    try:
+        path = registry.flange_camera_path(serial, version)
+        document = gripper_assets.read_flange_camera_geometry(path)
+        status['arm'] = document.get('arm')
+        status['flange_link'] = document.get('flange_link')
+        installed_at, summary = _manifest_metadata(path.parent)
+        if installed_at:
+            status['installed_at'] = installed_at
+        if summary is None:
+            metrics = document.get('calibration_summary')
+            if isinstance(metrics, dict):
+                summary = {
+                    key: metrics[key]
+                    for key in ('reproj_rmse_px', 'loop_board_trans_rms_mm', 'loop_board_rot_rms_deg', 'used_poses')
+                    if key in metrics
+                } or None
+        if summary:
+            status['summary'] = summary
+        status['ok'] = True
+    except READ_ERRORS as error:
+        status['error'] = str(error)
+    return status
+
+
 def lens_version(
     serial: str,
     version: str,
@@ -619,6 +673,7 @@ def device_inventory() -> list[DeviceStatus]:
             status=device_record.get('status'),
             front_default=registry.default_front_version(device_record),
             base_tag_default=device_record.get('base_tag_calibration'),
+            flange_camera_default=device_record.get('flange_camera_calibration'),
             calibration_owner=device_record.get('calibration_owner', serial),
             calibration_sources=device_record.get('calibration_sources', {}),
             versions=[],
@@ -665,19 +720,23 @@ def device_inventory() -> list[DeviceStatus]:
                 version['current'] = True
                 version['default'] = lens == 'front' and identity == device_status['front_default']
                 device_status['versions'].append(version)
-        current_base_tag = device_record.get('base_tag_calibration')
-        for directory in registry.iter_base_tag_version_directories(serial):
-            identity = directory.name
-            version = base_tag_version(serial, identity)
-            version['current'] = identity == current_base_tag
-            version['default'] = identity == current_base_tag
-            device_status['versions'].append(version)
-        seen_base_tag = {row['version'] for row in device_status['versions'] if row['lens'] == 'base_tag'}
-        if current_base_tag is not None and current_base_tag not in seen_base_tag:
-            version = base_tag_version(serial, current_base_tag)
-            version['current'] = True
-            version['default'] = True
-            device_status['versions'].append(version)
+        for category, index_key, iter_fn, reader_fn in (
+            ('base_tag', 'base_tag_calibration', registry.iter_base_tag_version_directories, base_tag_version),
+            ('flange_camera', 'flange_camera_calibration', registry.iter_flange_camera_version_directories, flange_camera_version),
+        ):
+            current_id = device_record.get(index_key)
+            for directory in iter_fn(serial):
+                identity = directory.name
+                version = reader_fn(serial, identity)
+                version['current'] = identity == current_id
+                version['default'] = identity == current_id
+                device_status['versions'].append(version)
+            seen_ids = {row['version'] for row in device_status['versions'] if row['lens'] == category}
+            if current_id is not None and current_id not in seen_ids:
+                version = reader_fn(serial, current_id)
+                version['current'] = True
+                version['default'] = True
+                device_status['versions'].append(version)
         device_status['ok'] = not device_status['errors'] and all(version['ok'] for version in device_status['versions'])
         device_statuses.append(device_status)
     return device_statuses
@@ -726,12 +785,32 @@ def kit_status(name: str, *, intrinsics_source: str | None = None) -> KitStatus:
                 tag_size_mm=gripper_bt.get('size_mm'),
                 note='kit.yaml 显式外参',
             )
+        flange_ok = True
+        flange_cal = arm_binding.get('flange_camera_calibration')
+        gripper_fc = (arm_binding.get('gripper') or {}).get('flange_camera')
+        if flange_cal:
+            arm_status['flange_camera'] = flange_camera_version(serial, flange_cal)
+            flange_ok = arm_status['flange_camera']['ok']
+        elif gripper_fc:
+            fc_status: LensVersionStatus = dict(version=None, lens='flange_camera', ok=True, note='配置路径')
+            fc_path = Path(gripper_fc)
+            if fc_path.is_file():
+                try:
+                    fc_doc = gripper_assets.read_flange_camera_geometry(fc_path)
+                    fc_status['arm'] = fc_doc.get('arm')
+                    fc_status['flange_link'] = fc_doc.get('flange_link')
+                except READ_ERRORS as error:
+                    fc_status['ok'] = False
+                    fc_status['error'] = str(error)
+            arm_status['flange_camera'] = fc_status
+            flange_ok = fc_status['ok']
         arm_status['front_calibration_available'] = not arm_status['errors'] and arm_status['front']['ok']
         arm_status['dual_calibrations_available'] = arm_status['front_calibration_available'] and arm_status['rear']['ok']
         arm_status['ok'] = (
             arm_status['front_calibration_available']
             and (arm_status['rear']['ok'] if rear else True)
             and base_tag_ok
+            and flange_ok
         )
         kit_report['arms'][arm] = arm_status
     kit_report['ok'] = all(arm_status['ok'] for arm_status in kit_report['arms'].values())

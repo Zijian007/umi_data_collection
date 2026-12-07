@@ -51,11 +51,13 @@ def read_tag_sizes(path: Path) -> dict:
 
 def read_flange_camera_geometry(path: Path) -> dict:
     """在资产入口读取并验证相机–法兰实测外参，计算阶段直接使用已解析的几何。"""
-    geometry = json.loads(path.read_text(encoding='utf-8'))
+    geometry = json.loads(Path(path).read_text(encoding='utf-8'))
     if not isinstance(geometry, dict) or geometry.get('units') != 'metres':
         raise ValueError('相机–法兰外参变换的 units 必须为 metres')
     if 'T_camera_flange' not in geometry:
         raise ValueError('相机–法兰外参文件缺少 T_camera_flange')
+    if 'arm' in geometry and geometry['arm'] not in ('left', 'right'):
+        raise ValueError('相机–法兰外参文件的 arm 必须为 left 或 right')
     validate_transform(camera_from_flange(geometry))
     return geometry
 

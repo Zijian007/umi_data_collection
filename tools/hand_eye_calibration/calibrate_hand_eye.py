@@ -2,7 +2,7 @@
 """独立手眼标定工具（Eye-in-Hand: AX=XB + 全角点 KB4 重投影精修）。
 
 完全独立于 umi.* 主代码，仅依赖标准库与 numpy / scipy / opencv / pyav。
-仅标定并输出“相机光心 ↔ 机械臂末端法兰”刚体变换（不依赖 tcp_camera.json）。
+仅标定并输出“相机光心 ↔ 机械臂末端法兰”刚体变换。
 输入：
   1. Insta360 X3 360 4K60 原始 .insv 视频（工作镜头 front 位于右半幅）
   2. 机械臂停顿实测末端法兰位姿 CSV（pose_id,timestamp_s,x_m,y_m,z_m,qx,qy,qz,qw）
@@ -1158,6 +1158,7 @@ def build_flange_camera_payload(
     T_camera_flange: np.ndarray,
     *,
     serial: str | None,
+    arm: str | None = None,
     verdict: str = 'PASS',
     notes: list[str] | None = None,
     suggested_drop_poses: list[int] | None = None,
@@ -1173,15 +1174,17 @@ def build_flange_camera_payload(
         'units': 'metres',
         'camera_serial': serial,
         'camera_lens': 'front',
-        'T_flange_camera': _format_transform_block(
-            T_flange_camera,
-            description='Pose of camera optical center in flange frame: p_flange = R @ p_camera + t',
-        ),
-        'T_camera_flange': _format_transform_block(
-            T_camera_flange,
-            description='Pose of flange in camera optical center frame: p_camera = R @ p_flange + t',
-        ),
     }
+    if arm in ('left', 'right'):
+        payload['arm'] = arm
+    payload['T_flange_camera'] = _format_transform_block(
+        T_flange_camera,
+        description='Pose of camera optical center in flange frame: p_flange = R @ p_camera + t',
+    )
+    payload['T_camera_flange'] = _format_transform_block(
+        T_camera_flange,
+        description='Pose of flange in camera optical center frame: p_camera = R @ p_flange + t',
+    )
     if notes is not None:
         payload['notes'] = notes
     if suggested_drop_poses is not None:
@@ -1471,7 +1474,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--drop-poses', default='', help='可选：剔除离群姿态 pose_id，逗号分隔，如 3,15')
     parser.add_argument('--tag-size-mm', type=float, default=24.0, help='可选：标定板单格黑框边长 mm（默认 24.0）')
     parser.add_argument('--calib', type=Path, default=None, help='可选：显式指定相机 KB4 calibration.json（默认按序列号查注册表）')
+    parser.add_argument('--arm', choices=('left', 'right'), default=None, help='可选：标注左右手（left/right），写入 flange_camera.json 供多 kit 防串手校验')
+    parser.add_argument('--install', action='store_true', help='验收通过（PASS/WARN）后自动调用 umi-calib.sh install 登记到设备档案')
     return parser
+
+
+def _install_to_registry(flange_json: Path, *, serial: str | None) -> int:
+    """调用仓库根目录 umi-calib.sh install 登记手眼外参（保持本工具与 umi.* 解耦）。"""
+    import subprocess
+
+    calib_script = REPO_ROOT / 'umi-calib.sh'
+    if not calib_script.is_file():
+        print(f'[安装失败] 找不到 {calib_script}', file=sys.stderr)
+        return 2
+    cmd = ['bash', str(calib_script), 'install', str(flange_json)]
+    if serial:
+        cmd.extend(['--serial', serial])
+    proc = subprocess.run(cmd, check=False)
+    return int(proc.returncode)
 
 
 def _parse_drop_poses(raw: str) -> set[int]:
@@ -1580,6 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
         solved['T_flange_camera'],
         solved['T_camera_flange'],
         serial=serial,
+        arm=args.arm,
         verdict=verdict,
         notes=notes,
         suggested_drop_poses=suggested_drop_poses,
@@ -1634,6 +1655,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f'[5/5] 已写入报告与外参文件：{out_dir}')
     print()
     print(report_text)
+    if args.install:
+        if verdict == 'FAIL':
+            print('[跳过安装] 本次手眼标定结论为 FAIL，未自动登记到设备档案。', file=sys.stderr)
+            return 2
+        return _install_to_registry(out_dir / 'flange_camera.json', serial=serial)
     return 0 if verdict != 'FAIL' else 2
 
 

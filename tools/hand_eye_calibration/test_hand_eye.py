@@ -373,6 +373,16 @@ class HandEyeCalibrationTests(unittest.TestCase):
         })
         self.assertEqual(v, 'FAIL')
 
+    def test_arm_and_install_cli_options(self):
+        parser = he.build_parser()
+        parsed = parser.parse_args(['/tmp/data', '--arm', 'left', '--install'])
+        self.assertEqual(parsed.arm, 'left')
+        self.assertTrue(parsed.install)
+        payload = he.build_flange_camera_payload(
+            np.eye(4), np.eye(4), serial='TEST_SERIAL', arm='left', verdict='PASS',
+        )
+        self.assertEqual(payload['arm'], 'left')
+
 
 if __name__ == '__main__':
     unittest.main()

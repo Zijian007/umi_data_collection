@@ -278,7 +278,7 @@ def assess_cross_lens(
     axial_severe = paired_batch and (axial < 20.0 or axial > 40.0)
     record_check(checks, '双镜头交叉：front–rear 轴向基线 |t_z| (mm)', axial,
          p.cross_lens_axial_baseline_min_mm <= axial <= p.cross_lens_axial_baseline_max_mm,
-         f'{p.cross_lens_axial_baseline_min_mm:g}–{p.cross_lens_axial_baseline_max_mm:g}（X3 工厂约 26.5 mm，190° 鱼眼 KB4 近轴/广角有效入瞳约 22.5–32 mm；同批超出 20–40 判失败）',
+         f'{p.cross_lens_axial_baseline_min_mm:g}–{p.cross_lens_axial_baseline_max_mm:g}（X3 工厂约 26.5 mm，190° 鱼眼 KB4 近轴/广角有效入瞳约 20–32 mm；同批超出 20–40 判失败）',
          failure=('FAIL' if axial_severe else 'WARN'), code='cross_lens.axial_baseline')
     lateral = metrics['lateral_offset_mm']
     lateral_severe = paired_batch and lateral > 12.0

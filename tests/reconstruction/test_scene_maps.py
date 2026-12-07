@@ -1183,13 +1183,14 @@ class PosterScaleIdentityTests(unittest.TestCase):
             board_path.write_text(json.dumps(doc))
             self.assertNotEqual(map_repository.definition(scene), enabled)
 
-            # Installing or updating base_tag_calibration must NOT alter map_reuse_key or comparable definition.
+            # Installing or updating base_tag_calibration / flange_camera_calibration must NOT alter map_reuse_key or comparable definition.
             dev_before = {'SN1': {'calibration': 'front_v1', 'gripper': {'flange_camera': '/tmp/flange.json', 'mask': '/tmp/mask.png'}}}
             dev_with_bt = {
                 'SN1': {
                     'calibration': 'front_v1',
                     'base_tag_calibration': 'base_tag_id3_abcdef0123456789',
-                    'gripper': {'flange_camera': '/tmp/flange2.json', 'mask': '/tmp/mask.png', 'base_tag': {'id': 3, 'size_mm': 22.0}},
+                    'flange_camera_calibration': 'flange_camera_right_abcdef0123456789',
+                    'gripper': {'mask': '/tmp/mask.png', 'base_tag': {'id': 3, 'size_mm': 22.0}},
                 }
             }
             scene_base = replace(scene, devices=dev_before)

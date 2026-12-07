@@ -120,7 +120,16 @@ class CameraFrameTests(unittest.TestCase):
 
 class CameraGeometryTests(unittest.TestCase):
     def test_flange_frame_definition_and_description(self):
-        geometry = json.loads((PROJECT_ROOT / 'hardware/grippers/flange_camera_right.json').read_text(encoding='utf-8'))
+        geometry = {
+            'status': 'MEASURED_HAND_EYE',
+            'units': 'metres',
+            'arm': 'right',
+            'flange_link': 'arm_r_end_link',
+            'T_camera_flange': {
+                'R_rows': Rotation.from_euler('xyz', [0.35, 0.0, np.pi]).as_matrix().tolist(),
+                't_m': [0.0004, 0.0758, -0.0477],
+            },
+        }
         frame = flange_frame_definition(geometry)
         self.assertEqual(frame['flange_link'], 'arm_r_end_link')
         self.assertEqual(frame['arm'], 'right')

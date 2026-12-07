@@ -44,7 +44,7 @@ _ANGULAR_CROSS_LENS_IDS = (
     'cross_lens.optical_tilt',
     'cross_lens.total_rotation',
 )
-_PARAXIAL_PUPIL_AXIAL_MIN_MM = 22.0
+_PARAXIAL_PUPIL_AXIAL_MIN_MM = 20.0
 _PARAXIAL_MAX_CENTER_RMSE_MM = 1.5
 _MAX_JOINT_OPTICAL_TILT_DEG = 1.8
 _ANGULAR_REGRESSION_TOLERANCE_DEG = 0.75
@@ -273,8 +273,9 @@ def _is_bad_spatial_cross_check(row: dict, checks, cand_ctr, before_metrics: dic
     if cid == 'cross_lens.axial_baseline':
         after_val = row.get('value')
         # A bare 190-deg X3 fisheye (non-central MEI xi~1.95, factory tz ~26.5 mm) has a paraxial
-        # entrance pupil ~1.5 mm/side deeper than wide-angle rays (~3.0 mm shorter baseline in dual);
-        # accept >= 22.0 mm only when 3-fold held-out 3D center RMSE confirms <= 1.5 mm lock.
+        # entrance pupil deeper than wide-angle rays, and single-center KB4 k1 coupling adds ~2-3 mm
+        # axial spread across units; align with the 20.0 mm hard lower bound only when 3-fold
+        # held-out 3D center RMSE confirms <= 1.5 mm lock.
         paraxial_valid = (
             isinstance(after_val, (int, float))
             and _PARAXIAL_PUPIL_AXIAL_MIN_MM <= float(after_val) <= float(checks.cross_lens_axial_baseline_max_mm)

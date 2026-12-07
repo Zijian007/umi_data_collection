@@ -1,10 +1,7 @@
 # hardware/grippers/gripper.yaml
-# 所有套件默认共享的夹爪与手眼安装配置；单个套件或单只手可在 kit.yaml 中局部覆盖任意字段。
-
-# 相机光心 ↔ 机械臂末端法兰实测外参（米制 JSON，按左右手独立手眼标定；可由 tools/hand_eye_calibration 生成）
-flange_camera:
-  right: flange_camera_right.json  # 右手实测外参（T_camera_flange，arm_r_end_link）
-  left: flange_camera_left.json    # 左手实测外参（T_camera_flange，arm_l_end_link）
+# 所有套件默认共享的夹爪通用配置；单个套件或单只手可在 kit.yaml 中局部覆盖任意字段。
+# 注：相机光心 ↔ 机械臂末端法兰实测外参（flange_camera）按相机序列号托管在 hardware/.registry/
+# （由手眼标定 --install 或 ./umi-calib.sh install <flange_camera.json> 登记），不在此放全局默认值以防多 kit 串用。
 
 mask: masks/front_hand_mask.png  # 工作镜头通用遮手图（1920×1920 灰度 PNG，非零像素为遮挡）
 

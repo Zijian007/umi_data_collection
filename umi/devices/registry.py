@@ -152,17 +152,48 @@ def iter_version_directories(serial: str, lens: str):
                 yield source, directory
 
 
-def _base_tag_version_directory(serial: str, version: str) -> Path:
-    return CAMERAS / validate_id(serial) / 'calibrations' / 'base_tag' / validate_id(version)
+def _named_asset_version_directory(serial: str, category: str, version: str) -> Path:
+    return CAMERAS / validate_id(serial) / 'calibrations' / category / validate_id(version)
 
 
-def iter_base_tag_version_directories(serial: str):
-    root = CAMERAS / validate_id(serial) / 'calibrations' / 'base_tag'
+def _iter_named_asset_directories(serial: str, category: str):
+    root = CAMERAS / validate_id(serial) / 'calibrations' / category
     if not root.is_dir():
         return
     for directory in sorted(root.iterdir()):
-        if directory.is_dir():
+        if directory.is_dir() and not directory.name.startswith('.'):
             yield directory
+
+
+def _named_asset_path(
+    serial: str,
+    category: str,
+    version: str,
+    *,
+    kind: str,
+    filename: str,
+    label: str,
+) -> Path:
+    directory = _named_asset_version_directory(serial, category, version)
+    if not directory.is_dir():
+        raise RegistryError(f'{label} 标定不可变版本不存在：{serial}/{category}/{version}')
+    try:
+        metadata = version_assets(directory)
+    except OSError as error:
+        raise RegistryError(f'{label} 标定不存在或已损坏：{directory}') from error
+    if metadata.get('kind') != kind or metadata.get('serial') != serial:
+        raise RegistryError(f'{label} 标定版本身份不匹配')
+    if filename not in metadata['assets']:
+        raise RegistryError(f'{label} 外参文件未纳入资产哈希清单')
+    return directory / filename
+
+
+def iter_base_tag_version_directories(serial: str):
+    return _iter_named_asset_directories(serial, 'base_tag')
+
+
+def iter_flange_camera_version_directories(serial: str):
+    return _iter_named_asset_directories(serial, 'flange_camera')
 
 
 def find_version(serial: str, lens: str, identity: str) -> Path:
@@ -383,8 +414,7 @@ def register_base_tag(
     tag_part = f'id{tag_id}' if tag_id is not None else 'tag'
     version = f'base_tag_{tag_part}_{digest[:16]}'
     if summary is None:
-        raw_doc = json.loads(source.read_text(encoding='utf-8'))
-        metrics = raw_doc.get('provenance') or raw_doc.get('validation') or {}
+        metrics = document.get('provenance') or document.get('validation') or {}
         if isinstance(metrics, dict):
             summary = {
                 key: metrics[key]
@@ -393,7 +423,7 @@ def register_base_tag(
             } or None
     with locked(ROOT, '.registry.lock'):
         store_version(
-            _base_tag_version_directory(serial, version).parent,
+            _named_asset_version_directory(serial, 'base_tag', version).parent,
             version,
             files,
             kind='umi_base_tag_camera_extrinsic',
@@ -411,18 +441,10 @@ def register_base_tag(
 
 
 def base_tag_path(serial: str, version: str) -> Path:
-    directory = _base_tag_version_directory(serial, version)
-    if not directory.is_dir():
-        raise RegistryError(f'base_tag 标定不可变版本不存在：{serial}/base_tag/{version}')
-    try:
-        metadata = version_assets(directory)
-    except OSError as error:
-        raise RegistryError(f'base_tag 标定不存在或已损坏：{directory}') from error
-    if metadata.get('kind') != 'umi_base_tag_camera_extrinsic' or metadata.get('serial') != serial:
-        raise RegistryError('base_tag 标定版本身份不匹配')
-    if 'base_tag_extrinsic.json' not in metadata['assets']:
-        raise RegistryError('base_tag 外参文件未纳入资产哈希清单')
-    return directory / 'base_tag_extrinsic.json'
+    return _named_asset_path(
+        serial, 'base_tag', version,
+        kind='umi_base_tag_camera_extrinsic', filename='base_tag_extrinsic.json', label='base_tag',
+    )
 
 
 def current_base_tag_version(serial: str) -> str | None:
@@ -432,6 +454,93 @@ def current_base_tag_version(serial: str) -> str | None:
     version = record.get('base_tag_calibration')
     if version is not None:
         gripper_assets.read_base_tag_extrinsic(base_tag_path(serial, version))
+    return version
+
+
+def register_flange_camera(
+    source: Path,
+    *,
+    camera_serial: str | None = None,
+    arm: str | None = None,
+    note: str | None = None,
+    summary: dict | None = None,
+) -> dict:
+    """将手眼标定产出的相机光心 ↔ 机械臂末端法兰外参登记到设备档案（不可变版本）。"""
+    source = Path(source).expanduser().resolve()
+    try:
+        document = gripper_assets.read_flange_camera_geometry(source)
+    except (OSError, ValueError) as error:
+        raise RegistryError(f'无法读取 flange_camera 外参文件：{error}') from error
+    if document.get('verdict') == 'FAIL':
+        raise RegistryError('flange_camera 手眼标定结论为 FAIL，未通过验收，不能安装')
+    file_serial = document.get('camera_serial')
+    serial = validate_id((camera_serial or file_serial or '').strip())
+    if file_serial and file_serial != serial:
+        raise RegistryError(f'flange_camera 外参相机序列号 {file_serial} 与目标 {serial} 不一致')
+    get(serial)
+    file_arm = document.get('arm')
+    resolved_arm = (arm or file_arm or '').strip() or None
+    if resolved_arm is not None and resolved_arm not in ('left', 'right'):
+        raise RegistryError(f'flange_camera 外参手别无效：{resolved_arm!r}（仅支持 left / right）')
+    if file_arm and resolved_arm and file_arm != resolved_arm:
+        raise RegistryError(f'flange_camera 外参手别 {file_arm} 与目标 {resolved_arm} 不一致')
+    flange_link = document.get('flange_link')
+    files = {'flange_camera.json': source}
+    digest = artifact_identity.canonical_hash(dict(
+        serial=serial,
+        kind='umi_flange_camera_extrinsic',
+        assets={'flange_camera.json': artifact_identity.file_hash(source)},
+    ))
+    arm_part = resolved_arm or 'arm'
+    version = f'flange_camera_{arm_part}_{digest[:16]}'
+    if summary is None:
+        metrics = document.get('calibration_summary') or document.get('metrics')
+        if isinstance(metrics, dict):
+            summary = {
+                key: metrics[key]
+                for key in (
+                    'used_poses',
+                    'reproj_rmse_px',
+                    'loop_board_trans_rms_mm',
+                    'loop_board_rot_rms_deg',
+                    'cv_param_shift_mm',
+                    'cv_param_shift_deg',
+                )
+                if key in metrics
+            } or None
+    with locked(ROOT, '.registry.lock'):
+        store_version(
+            _named_asset_version_directory(serial, 'flange_camera', version).parent,
+            version,
+            files,
+            kind='umi_flange_camera_extrinsic',
+            serial=serial,
+            arm=resolved_arm,
+            flange_link=flange_link,
+            note=note,
+            summary=summary,
+        )
+        index = load_index()
+        record = index['devices'][serial]
+        record['flange_camera_calibration'] = version
+        save_index(index)
+    return dict(serial=serial, version=version, arm=resolved_arm, flange_link=flange_link)
+
+
+def flange_camera_path(serial: str, version: str) -> Path:
+    return _named_asset_path(
+        serial, 'flange_camera', version,
+        kind='umi_flange_camera_extrinsic', filename='flange_camera.json', label='flange_camera',
+    )
+
+
+def current_flange_camera_version(serial: str) -> str | None:
+    record = load_index()['devices'].get(validate_id(serial))
+    if record is None:
+        raise UnknownCameraError(f'相机 {serial} 尚未登记')
+    version = record.get('flange_camera_calibration')
+    if version is not None:
+        gripper_assets.read_flange_camera_geometry(flange_camera_path(serial, version))
     return version
 
 
@@ -505,6 +614,9 @@ def activate_version(version_id: str) -> dict:
             for directory in iter_base_tag_version_directories(serial):
                 if directory.name == version_id:
                     matches.append((serial, 'base_tag', None))
+            for directory in iter_flange_camera_version_directories(serial):
+                if directory.name == version_id:
+                    matches.append((serial, 'flange_camera', None))
         if not matches:
             raise RegistryError(f'设备档案中找不到标定版本：{version_id}')
         if len(matches) > 1:
@@ -528,16 +640,28 @@ def activate_version(version_id: str) -> dict:
             record['rear_calibration_sources'] = rear_sources
             save_index(index)
             return dict(serial=serial, lens='rear', version=version_id, intrinsics_source=resolved_source)
-        path = base_tag_path(serial, version_id)
-        document = gripper_assets.read_base_tag_extrinsic(path)
-        record['base_tag_calibration'] = version_id
+        if lens == 'base_tag':
+            path = base_tag_path(serial, version_id)
+            document = gripper_assets.read_base_tag_extrinsic(path)
+            record['base_tag_calibration'] = version_id
+            save_index(index)
+            return dict(
+                serial=serial,
+                lens='base_tag',
+                version=version_id,
+                tag_id=document.get('tag_id'),
+                tag_size_mm=document.get('tag_size_mm'),
+            )
+        path = flange_camera_path(serial, version_id)
+        document = gripper_assets.read_flange_camera_geometry(path)
+        record['flange_camera_calibration'] = version_id
         save_index(index)
         return dict(
             serial=serial,
-            lens='base_tag',
+            lens='flange_camera',
             version=version_id,
-            tag_id=document.get('tag_id'),
-            tag_size_mm=document.get('tag_size_mm'),
+            arm=document.get('arm'),
+            flange_link=document.get('flange_link'),
         )
 
 

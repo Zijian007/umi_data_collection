@@ -153,7 +153,12 @@ def select_calibrated_camera(recording_path: Path, devices: dict[str, dict], *,
     if device_record['status'] != 'active' or device_record.get('calibration_owner', serial) != serial:
         raise ValueError('共享场景需要本设备已登记的完整相机标定，不能使用 sample')
     gripper = device_binding.get('gripper', {})
-    flange_path = Path(gripper['flange_camera']) if 'flange_camera' in gripper else None
+    if 'flange_camera' in gripper:
+        flange_path = Path(gripper['flange_camera'])
+    elif device_binding.get('flange_camera_calibration'):
+        flange_path = registry.flange_camera_path(serial, device_binding['flange_camera_calibration'])
+    else:
+        flange_path = None
     assets = CalibrationAssets(Path(device_record['json']), flange_path,
                                         Path(gripper['mask']) if 'mask' in gripper else DEFAULT_FRONT_MASK)
     calibration_selection = _from_registry(device_record, assets, calibration_id=device_binding['calibration'],

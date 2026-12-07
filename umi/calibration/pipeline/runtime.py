@@ -69,38 +69,51 @@ def timed(timings: dict, name: str, *, label: str | None = None):
 
 def run_calibration_command(command: list, log: Path, environment: dict | None = None, cwd: Path | None = None, *,
                append: bool = False, cancelled=None, progress=None,
-               progress_interval_s: float = 30.0) -> int:
+               progress_interval_s: float = 30.0, watchdog=None,
+               watchdog_interval_s: float = 5.0) -> int:
     """Run a child while retaining its complete log.
 
     Long-running solvers write their progress to the log, not the terminal.
-    An optional callback lets the parent report a heartbeat without making
-    diagnostics part of the child process or changing the recorded output.
+    An optional ``progress`` callback reports heartbeats without interrupting
+    the child, while an optional ``watchdog`` callback may raise to terminate a
+    deadlocked solver process group cleanly.
     """
     environment = settings.child_environment(environment)
     log.parent.mkdir(parents=True, exist_ok=True)
     command = list(map(str, command))
     interval_s = max(0.1, float(progress_interval_s)) if progress is not None else None
+    guard_interval_s = max(0.1, float(watchdog_interval_s)) if watchdog is not None else None
     next_progress = None
+    next_watchdog = None
 
     def monitor():
-        nonlocal next_progress
+        nonlocal next_progress, next_watchdog
         if cancelled is not None and cancelled.is_set():
             raise CancelledError('后台命令已取消')
+        now = time.monotonic()
+        if guard_interval_s is not None:
+            if next_watchdog is None:
+                next_watchdog = now + guard_interval_s
+            elif now >= next_watchdog:
+                next_watchdog = now + guard_interval_s
+                watchdog()
         if interval_s is None:
             return
         if next_progress is None:
-            next_progress = time.monotonic() + interval_s
-        elif time.monotonic() >= next_progress:
+            next_progress = now + interval_s
+        elif now >= next_progress:
             try:
                 progress()
             except Exception:
                 # A diagnostic callback must never change the solver result.
                 pass
-            next_progress = time.monotonic() + interval_s
+            next_progress = now + interval_s
 
+    has_monitor = cancelled is not None or progress is not None or watchdog is not None
     return run_to_log(command, log, environment=environment, cwd=cwd, append=append,
                       header='$ ' + ' '.join(command) + '\n',
-                      monitor=monitor if cancelled is not None or progress is not None else None)
+                      monitor=monitor if has_monitor else None,
+                      process_group=watchdog is not None)
 
 
 def pin_cores(cores: str | None) -> bool:

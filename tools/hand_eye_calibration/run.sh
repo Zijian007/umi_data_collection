@@ -4,7 +4,7 @@
 #   bash tools/hand_eye_calibration/run.sh /path/to/hand_eye_data
 set -euo pipefail
 
-INPUT_DIR=""     # 放有 1 个 .insv 和 1 个 .csv 的数据目录
+INPUT_DIR="/home/zijianwang/umi_data_collection/tools/hand_eye_calibration/recording_left"     # 放有 1 个 .insv 和 1 个 .csv 的数据目录
 OUTPUT_DIR=""    # 留空默认输出到 <INPUT_DIR>/hand_eye_out_<录像名>
 DROP_POSES=""    # 可选：按 report.txt 建议剔除离群姿态，如 "3,15"
 TAG_SIZE_MM=""   # 留空默认 24.0（与 X3 标定板一致）

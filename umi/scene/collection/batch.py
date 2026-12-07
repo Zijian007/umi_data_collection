@@ -84,7 +84,9 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
         read_arms(list(source))
         refs, devices = {}, {}
         for arm, item in source.items():
-            require_keys(item, {'serial', 'path', 'sha256', 'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
+            require_keys(item, {'serial', 'path', 'sha256', 'calibration', 'gripper', 'rear_calibration',
+                                'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration',
+                                'flange_camera_calibration'},
                          {'serial', 'path', 'sha256'}, '批次建图录像')
             refs[arm] = {key: item[key] for key in ('serial', 'path', 'sha256')}
             binding = {key: value for key, value in item.items() if key not in ('serial', 'path', 'sha256')}
@@ -298,7 +300,7 @@ def _kit_map_identity(kit_record: dict | None) -> dict | None:
             arm: {
                 k: ({gk: gv for gk, gv in v.items() if gk == 'mask'} if k == 'gripper' and isinstance(v, dict) else v)
                 for k, v in binding.items()
-                if k != 'base_tag_calibration'
+                if k not in ('base_tag_calibration', 'flange_camera_calibration')
             }
             for arm, binding in arms.items()
             if isinstance(binding, dict)

@@ -10,7 +10,8 @@
       "rear_calibration_sources": {
         "measured": "rear_measured_2e53e7c0bc6cfc1e"
       },
-      "base_tag_calibration": "base_tag_id2_ad8f121fbdd5cd62"
+      "base_tag_calibration": "base_tag_id2_ad8f121fbdd5cd62",
+      "flange_camera_calibration": "flange_camera_right_a1baa82a7d4f9b63"
     },
     "IAQEB2609JPAR3": {
       "status": "active",
@@ -20,7 +21,26 @@
       "rear_calibration_sources": {
         "measured": "rear_measured_ef36a710895160da"
       },
-      "base_tag_calibration": "base_tag_id3_64b0f40a3880bb6e"
+      "base_tag_calibration": "base_tag_id3_64b0f40a3880bb6e",
+      "flange_camera_calibration": "flange_camera_left_15531bc3ce7bec91"
+    },
+    "IAQEB26093844T": {
+      "status": "active",
+      "calibration_sources": {
+        "measured": "front_measured_5c82bdcce2d0da95"
+      },
+      "rear_calibration_sources": {
+        "measured": "rear_measured_978f2305d24783a3"
+      }
+    },
+    "IAQEB2607YM6T5": {
+      "status": "active",
+      "calibration_sources": {
+        "measured": "front_measured_83e16da95479a36b"
+      },
+      "rear_calibration_sources": {
+        "measured": "rear_measured_51d8b9db6eee717d"
+      }
     }
   }
 }

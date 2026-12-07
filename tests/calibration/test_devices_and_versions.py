@@ -829,4 +829,96 @@ class RegistryVersionTests(unittest.TestCase):
         with self.assertRaisesRegex(registry.RegistryError, '验收'):
             registry.register_rear(source)
 
+    def test_flange_camera_registry_install_priority_arm_guard_and_rollback(self):
+        from umi.devices import camera_selection, gripper_assets
+
+        def write_flange(path: Path, *, serial: str, arm: str, tz: float) -> Path:
+            write_json(path, dict(
+                status='MEASURED_HAND_EYE',
+                units='metres',
+                arm=arm,
+                flange_link=f'arm_{arm[0]}_end_link',
+                camera_serial=serial,
+                camera_lens='front',
+                T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, 0.05, tz]),
+                calibration_summary=dict(used_poses=20, reproj_rmse_px=1.8, loop_board_trans_rms_mm=1.2),
+            ))
+            return path
+
+        fc_v1 = write_flange(self.root / 'fc_v1.json', serial='CAMERA_A', arm='right', tz=-0.045)
+        fc_v2 = write_flange(self.root / 'fc_v2.json', serial='CAMERA_A', arm='right', tz=-0.052)
+        self.assertEqual(inventory.install(fc_v1), 0)
+        ver1 = registry.current_flange_camera_version('CAMERA_A')
+        self.assertIsNotNone(ver1)
+        self.assertTrue(ver1.startswith('flange_camera_right_'))
+
+        # Kit without explicit gripper.flange_camera automatically binds the registered per-camera version.
+        kit_dir = self.root / 'kits' / 'kit_fc'
+        kit_dir.mkdir(parents=True)
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(right=dict(serial='CAMERA_A', intrinsics=dict(front='measured', rear='factory'))),
+        ))
+        loaded = kit_inputs.read_kit('kit_fc')
+        self.assertEqual(loaded['arms']['right']['flange_camera_calibration'], ver1)
+        self.assertNotIn('flange_camera', loaded['arms']['right']['gripper'])
+        kit_rep = inventory.kit_status('kit_fc')
+        self.assertTrue(kit_rep['ok'])
+        self.assertEqual(kit_rep['arms']['right']['flange_camera']['version'], ver1)
+
+        # select_calibrated_camera resolves geometry cleanly from flange_camera_calibration.
+        with patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'):
+            cam = camera_selection.select_calibrated_camera(
+                self.root / 'dummy.insv',
+                {'CAMERA_A': loaded['arms']['right']},
+                check_forward_kb4=lambda: None,
+            )
+        self.assertEqual(cam.selected.assets.flange_camera, registry.flange_camera_path('CAMERA_A', ver1))
+        self.assertAlmostEqual(cam.selected.geometry['T_camera_flange']['t_m'][2], -0.045)
+
+        # Installing a second version updates current; installing the old version ID rolls back atomically.
+        self.assertEqual(inventory.install(fc_v2), 0)
+        ver2 = registry.current_flange_camera_version('CAMERA_A')
+        self.assertNotEqual(ver1, ver2)
+        self.assertEqual(inventory.install(ver1), 0)
+        self.assertEqual(registry.current_flange_camera_version('CAMERA_A'), ver1)
+
+        # Arm mismatch guard: right-arm registered flange_camera on left arm is rejected.
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(left=dict(serial='CAMERA_A', intrinsics=dict(front='measured', rear='factory'))),
+        ))
+        with self.assertRaisesRegex(ValueError, 'arm=right'):
+            kit_inputs.read_kit('kit_fc')
+
+        # Explicit kit.yaml gripper.flange_camera overrides the registered version.
+        manual_fc = write_flange(kit_dir / 'manual_left.json', serial='CAMERA_A', arm='left', tz=-0.061)
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(left=dict(
+                serial='CAMERA_A',
+                intrinsics=dict(front='measured', rear='factory'),
+                gripper=dict(flange_camera='manual_left.json'),
+            )),
+        ))
+        loaded_manual = kit_inputs.read_kit('kit_fc')
+        self.assertNotIn('flange_camera_calibration', loaded_manual['arms']['left'])
+        self.assertEqual(loaded_manual['arms']['left']['gripper']['flange_camera'], str(manual_fc.resolve()))
+        self.assertTrue(inventory.kit_status('kit_fc')['ok'])
+        self.assertAlmostEqual(
+            gripper_assets.read_flange_camera_geometry(Path(loaded_manual['arms']['left']['gripper']['flange_camera']))['T_camera_flange']['t_m'][2],
+            -0.061,
+        )
+
+        # Failed hand-eye calibration (verdict == 'FAIL') is refused at install time.
+        failed_fc = self.root / 'fc_fail.json'
+        write_json(failed_fc, dict(
+            status='MEASURED_HAND_EYE',
+            verdict='FAIL',
+            units='metres',
+            arm='right',
+            camera_serial='CAMERA_A',
+            T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, 0.05, -0.045]),
+        ))
+        self.assertEqual(inventory.install(failed_fc), 2)
+
+
+
 

@@ -335,7 +335,7 @@ def _cross_lens_spatial_hint(
     )
     if is_joint_refined:
         return (
-            f'双板精修后近轴入瞳基线（{summary}）：190° 非中心鱼眼在近轴视场下的有效光学中心比广角平均入瞳内移约 3 mm（X3 正常范围约 22.5–31 mm）'
+            f'双板精修后近轴入瞳基线（{summary}）：190° 非中心鱼眼在近轴视场下的有效光学中心内移及单中心 KB4 畸变耦合会使等效基线偏短（X3 正常范围约 20–32 mm）'
         )
     if flaw_parts:
         return (
@@ -458,7 +458,18 @@ def actionable_suggestions(
                 )
 
     if flagged_ids & {'trajectory.ate', 'trajectory.ate_warn', 'trajectory.scale', 'trajectory.board_frames', 'trajectory.extent', 'trajectory.available'}:
-        suggestions.append(_trajectory_suggestion(measurements.get(str(Step.TRAJECTORY)) or {}, flagged_ids, lens_prefix=lens_prefix))
+        exec_error = (doc.get('execution') or {}).get('error')
+        upstream_failed = (
+            isinstance(exec_error, dict)
+            and exec_error.get('step') not in (None, str(Step.TRAJECTORY))
+            and str(Step.TRAJECTORY) not in measurements
+        )
+        if upstream_failed:
+            suggestions.append(
+                f"先解决上游失败步骤（{exec_error.get('step')}）后再继续 C 段轨迹验证（当前 C 段尚未执行，无需重录 C）"
+            )
+        else:
+            suggestions.append(_trajectory_suggestion(measurements.get(str(Step.TRAJECTORY)) or {}, flagged_ids, lens_prefix=lens_prefix))
 
     if flagged_ids & {'gravity.residual', 'gravity.directions', 'gravity.execution'}:
         suggestions.append(f'重录 {d_tag}：6 个朝向各放稳离手静置 3–4 秒（总长 30–40 s）')
@@ -617,6 +628,14 @@ def _format_version_summary(version: dict) -> str:
         if isinstance(inliers, int):
             parts.append(f'{inliers}帧')
         return ' '.join(parts)
+    if version['lens'] == 'flange_camera':
+        rms = summary.get('reproj_rmse_px')
+        loop_mm = summary.get('loop_board_trans_rms_mm')
+        if isinstance(rms, (int, float)):
+            parts.append(f'RMS {rms:.2f}px')
+        if isinstance(loop_mm, (int, float)):
+            parts.append(f'闭环 {loop_mm:.2f}mm')
+        return ' '.join(parts)
     if isinstance(summary.get('a_reproj_px'), (int, float)):
         parts.append(f"A={summary['a_reproj_px']:.2f}px")
     if isinstance(summary.get('b_reproj_px'), (int, float)):
@@ -637,6 +656,11 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
             size_mm = version.get('tag_size_mm')
             note = f"（{version['note']}）" if version.get('note') else ''
             detail = f'tag {tag_id} / {size_mm} mm{note}'
+        elif version['lens'] == 'flange_camera':
+            arm_text = version.get('arm') or '?'
+            link_text = f" / {version['flange_link']}" if version.get('flange_link') else ''
+            note = f"（{version['note']}）" if version.get('note') else ''
+            detail = f'{arm_text}{link_text}{note}'
         else:
             detail = version.get('intrinsics_source', '?')
             ext_src = version.get('extrinsics_source') or (version.get('summary') or {}).get('extrinsics_source')
@@ -653,7 +677,7 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
         date_text = (version.get('installed_at') or '')[:10]
         date_part = f'  {date_text}' if date_text else ''
         prefix = ('* [当前] ' if version.get('current') else '  [归档] ') if mark_state else ''
-        return f"  {prefix}{version['lens']:<8} {status_text:<4} {version_id}{date_part}  {_version_detail(version)}"
+        return f"  {prefix}{version['lens']:<13} {status_text:<4} {version_id}{date_part}  {_version_detail(version)}"
 
     for device in inventory_report.get('devices', []):
         print(f"{device['serial']} [{device['status']}] 当前镜头参数")
@@ -661,7 +685,7 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
             print(f"  借用来源：{device['calibration_owner']}")
         all_versions = list(device['versions'])
         if show_all:
-            lens_order = {'front': 0, 'rear': 1, 'base_tag': 2}
+            lens_order = {'front': 0, 'rear': 1, 'base_tag': 2, 'flange_camera': 3}
             ordered = sorted(
                 all_versions,
                 key=lambda row: (
@@ -673,7 +697,7 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
             )
             # Within each lens keep current first, then newest archived first.
             grouped: list[dict] = []
-            for lens_name in ('front', 'rear', 'base_tag'):
+            for lens_name in ('front', 'rear', 'base_tag', 'flange_camera'):
                 lens_rows = [row for row in ordered if row['lens'] == lens_name]
                 current_rows = [row for row in lens_rows if row.get('current')]
                 archived_rows = sorted(
@@ -708,6 +732,9 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
             if 'base_tag' in row:
                 version = row['base_tag']
                 print(f"    base_tag：{'OK' if version['ok'] else '不可用'} / {_version_detail(version)}")
+            if 'flange_camera' in row:
+                version = row['flange_camera']
+                print(f"    flange_camera：{'OK' if version['ok'] else '不可用'} / {_version_detail(version)}")
             for error in row['errors']:
                 print(f'    FAIL：{error}')
         for error in kit['errors']:

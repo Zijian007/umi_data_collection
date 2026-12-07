@@ -71,6 +71,8 @@ def main(argv: list[str] | None = None, *, prepare_environment: bool = False, pa
     if args.cmd == "recheck":
         return workflow.recheck(args.out, args.config)
     if args.cmd == "install":
+        if args.serial is not None:
+            return devices.install(Path(args.asset), camera_serial=args.serial)
         return devices.install(Path(args.asset))
     if args.cmd == "devices":
         return devices.list_devices(kit=args.kit, json_output=args.json_output, show_all=args.show_all)
@@ -522,7 +524,8 @@ def build_parser() -> argparse.ArgumentParser:
     recheck_parser.add_argument("out", type=Path, help="已有完整标定结果目录")
     recheck_parser.add_argument("--expert-config", dest='config', type=Path, help="用于重新评估的标定专家 YAML 覆盖配置")
     install_parser = commands.add_parser("install", description="安装已通过验收的标定结果（日期目录存在有效双板精修时自动优先安装；也支持单镜头目录、具体结果目录/JSON 或历史版本 ID 回滚）")
-    install_parser.add_argument("asset", help="日期目录、front/rear 目录、calibration_result 目录、rear/base_tag JSON，或 devices --all 中的历史版本 ID")
+    install_parser.add_argument("asset", help="日期目录、front/rear 目录、calibration_result 目录、rear/base_tag/flange_camera JSON，或 devices --all 中的历史版本 ID")
+    install_parser.add_argument("--serial", help="可选：当安装 JSON 中未内置 camera_serial 时显式指定目标相机序列号")
     inventory = commands.add_parser('devices', description='只读检查各镜头的当前参数与套件来源选择')
     inventory.add_argument('--kit', help='检查指定套件的前后镜头来源与当前参数，例如 kit_002')
     inventory.add_argument('--all', dest='show_all', action='store_true', help='展开显示全部历史归档版本（含版本号、日期与关键指标）')

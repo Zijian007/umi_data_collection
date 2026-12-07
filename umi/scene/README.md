@@ -46,7 +46,7 @@ umi/scene/
 
 各批次独立持有 `.pipeline/maps/` 及当前地图指针，任务内部数据集中在同一批次 `.pipeline/tasks/<任务>/`。目录层次为 `hardware/kits/<套件>/kit.yaml` 与 `scenes/<场景>/<批次>/.pipeline/manifest.yaml`，任务位于批次目录下。输入读取校验目录与清单身份一致；查看器从批次清单读取套件身份。
 
-每个套件只有一个 `hardware/kits/<套件>/kit.yaml`；`collection.kit.read_kit()` 读取当前配置，`validate_kit()` 校验当前配置与批次快照的共同结构。处理批次时核对实际测量并把配置保存到 `.pipeline/manifest.yaml`（schema 5），run 每次读取当前配置，记录不反向覆盖 kit.yaml。套件没有独立版本目录或指针文件，相机按前后镜头来源选择当前参数，内部历史身份与地图版本保留用于追溯。夹爪配置包含必填的 gripper.tcp、可选的 gripper.tag_distance、gripper.mask 和 gripper.base_tag，路径相对 kit.yaml；输入入口统一解析测量，计算前复制到运行目录 evidence/devices/<序列号>/，后续直接使用解析值与副本。
+每个套件只有一个 `hardware/kits/<套件>/kit.yaml`；`collection.kit.read_kit()` 读取当前配置，`validate_kit()` 校验当前配置与批次快照的共同结构。处理批次时核对实际测量并把配置保存到 `.pipeline/manifest.yaml`（schema 5），run 每次读取当前配置，记录不反向覆盖 kit.yaml。套件没有独立版本目录或指针文件，相机按前后镜头来源选择当前参数，内部历史身份与地图版本保留用于追溯。夹爪配置包含必填的 `gripper.flange_camera`（优先按相机序列号从 `hardware/.registry` 自动解析，未登记时回退到 `hardware/grippers/gripper.yaml`）、可选的 `gripper.tag_distance`、`gripper.mask` 和 `gripper.base_tag`，路径相对 kit.yaml；输入入口统一解析测量，计算前复制到运行目录 evidence/devices/<序列号>/，后续直接使用解析值与副本。
 
 场景名称和当前套件 ID 从目录推导，上级场景和批次清单由固定层级确定。生成清单省略空描述、默认模式、空覆盖和未绑定地图；当前套件省略 ID，批次快照仍保存 ID 和标定资产版本。批次快照不复制套件描述。
 

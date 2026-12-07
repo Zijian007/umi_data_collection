@@ -136,7 +136,7 @@ def _load_gripper_profile(profile_path: Path, arm: str) -> dict:
     require_keys(
         document,
         {'flange_camera', 'mask', 'tag_distance', 'base_tag'},
-        {'flange_camera'},
+        set(),
         f'夹爪配置 {profile_path.name}',
     )
     profile_dir = profile_path.parent
@@ -266,7 +266,8 @@ def read_devices(bindings: dict) -> dict[str, dict]:
         registry.validate_id(serial)
         require_keys(
             binding,
-            {'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
+            {'calibration', 'gripper', 'rear_calibration', 'intrinsics_source', 'rear_intrinsics_source',
+             'base_tag_calibration', 'flange_camera_calibration'},
             {'calibration'},
             '设备配置',
         )
@@ -309,13 +310,34 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
         else:
             # Frozen snapshots retain fixed identities and never select current assets.
             require_keys(binding, {'serial', 'calibration', 'gripper', 'rear_calibration',
-                'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration'},
+                'intrinsics_source', 'rear_intrinsics_source', 'base_tag_calibration', 'flange_camera_calibration'},
                 {'serial', 'calibration', 'gripper'}, '套件资产快照')
             camera = {field: registry.validate_id(value) for field, value in binding.items() if field != 'gripper'}
             for field in ('intrinsics_source', 'rear_intrinsics_source'):
                 if field in camera:
                     calibration_assets.validate_intrinsics_source(camera[field])
         camera['gripper'] = resolve_arm_gripper(declaration, arm, KITS / name if name is not None else None)
+        explicit_arm_flange = (
+            name is not None
+            and isinstance(binding.get('gripper'), dict)
+            and binding['gripper'].get('flange_camera') is not None
+        )
+        if name is not None and not explicit_arm_flange:
+            fc_version = registry.current_flange_camera_version(camera['serial'])
+            if fc_version is not None:
+                fc_doc = gripper_assets.read_flange_camera_geometry(
+                    registry.flange_camera_path(camera['serial'], fc_version)
+                )
+                fc_arm = fc_doc.get('arm')
+                if fc_arm is not None and fc_arm != arm:
+                    raise ValueError(
+                        f"相机 {camera['serial']} 已登记 flange_camera 外参的 arm={fc_arm} "
+                        f"与套件 {arm} 手不一致；若对调了左右手相机，请重新标定并执行 umi-calib.sh install "
+                        f"或在 kit.yaml 显式覆盖 gripper.flange_camera"
+                    )
+                camera['flange_camera_calibration'] = fc_version
+                # 优先采用按序列号登记的不可变法兰外参，避免静默沿用全局 gripper.yaml 默认路径。
+                camera['gripper'].pop('flange_camera', None)
         if name is not None and 'base_tag' in camera['gripper'] and not camera['gripper']['base_tag'].get('extrinsic'):
             bt_version = registry.current_base_tag_version(camera['serial'])
             if bt_version is not None:
@@ -372,9 +394,11 @@ def select_kit(declaration: dict, *, intrinsics_source: str | None = None) -> Ki
     kit = read_kit(declaration['kit'], intrinsics_source=intrinsics_source)
     expected_arms = read_arms(declaration['arms'], kit['arms'])
     for arm in expected_arms:
-        if 'flange_camera' not in (kit['arms'][arm].get('gripper') or {}):
+        arm_binding = kit['arms'][arm]
+        if not arm_binding.get('flange_camera_calibration') and 'flange_camera' not in (arm_binding.get('gripper') or {}):
             raise ValueError(
-                f"套件 {kit['id']} 的 {arm} 手未配置实测法兰外参 gripper.flange_camera"
-                f"（请先完成手眼标定并在 hardware/grippers/gripper.yaml 或 kit.yaml 中配置）"
+                f"套件 {kit['id']} 的 {arm} 手未配置实测法兰外参（flange_camera）"
+                f"（请执行 ./umi-calib.sh install <flange_camera.json> 登记到设备档案，"
+                f"或在 kit.yaml / hardware/grippers/gripper.yaml 中配置）"
             )
     return KitSelection(kit, expected_arms, intrinsics_source)

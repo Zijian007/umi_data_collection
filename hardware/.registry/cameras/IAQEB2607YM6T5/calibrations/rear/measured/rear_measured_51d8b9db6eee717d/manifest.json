@@ -1,0 +1,19 @@
+{
+  "version": "rear_measured_51d8b9db6eee717d",
+  "assets": {
+    "rear_calibration.json": "0e976149eb7c9172c2e6b3fd25022a974ec78ea072f8367a6eb9253fe621816b"
+  },
+  "kind": "umi_rear_calibration",
+  "serial": "IAQEB2607YM6T5",
+  "lens": "rear",
+  "intrinsics_source": "measured",
+  "note": "umi-calib install from /mnt/sda/zijianwang/umi_data_collection_archive/calibration/IAQEB2607YM6T5/20261207/dual/calibration_result/rear",
+  "summary": {
+    "a_reproj_px": 0.957,
+    "b_reproj_px": 0.865,
+    "toff_ms": 7.401,
+    "c_ate_mm": 2.39,
+    "extrinsics_source": "dual_aprilgrid_joint"
+  },
+  "installed_at": "2026-12-07T22:41:24+08:00"
+}

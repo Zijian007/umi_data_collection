@@ -20,7 +20,7 @@ arms:
 
 | 字段 | 要求 |
 |---|---|
-| `gripper.flange_camera` | 必填（默认按手继承 `hardware/grippers/gripper.yaml` 的 `flange_camera.{left,right}`）；相机光心 ↔ 机械臂末端法兰实测外参 JSON（`T_camera_flange`），平移单位为米，可由 `tools/hand_eye_calibration` 生成 |
+| `gripper.flange_camera` | 必填（解析优先级：`kit.yaml` 单手显式覆盖 → `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/` 按相机序列号自动绑定 → `hardware/grippers/gripper.yaml` 全局回退）；相机光心 ↔ 机械臂末端法兰实测外参 JSON（`T_camera_flange`），平移单位为米，可由 `tools/hand_eye_calibration` 生成并通过 `./umi-calib.sh install <flange_camera.json>` 登记 |
 | `gripper.tag_distance` | 可选（默认继承 `hardware/grippers/gripper.yaml`）；ID 0/1 黑色外框边长与物理量程 `closed_mm` / `open_mm`，支持内联配置或 `.json` 路径 |
 | `gripper.mask` | 可选（默认继承 `hardware/grippers/masks/front_hand_mask.png`）；自定义遮手 PNG，路径相对 `kit.yaml` |
 | `gripper.base_tag` | 可选（默认继承 `hardware/grippers/gripper.yaml` 的 `size_mm` 与 `ids[arm]`）；poster_vio 用于跨相机约束的固定夹爪基座标签，ID 必须在两手间唯一，尺寸单位为 mm |
@@ -37,7 +37,7 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 安装变换会在任务图内带先验联合细化，修正量和自身/跨相机残差保存在质量证据中。
 参数与验收边界见 [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)。
 
-左右手通过独立手眼标定得到各自的 `flange_camera_left.json` / `flange_camera_right.json`，在 `hardware/grippers/gripper.yaml` 中按手配置；不同套件或单手有特例时在对应手下用 `gripper.flange_camera` 单独覆盖。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
+推荐在每台装机相机完成手眼标定后直接执行 `./umi-calib.sh install <flange_camera.json>` 将外参登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（解析套件时会自动按相机序列号绑定并核对左右手 `arm` 一致，多 kit 零重复配置且防串号）；未登记时回退到 `hardware/grippers/gripper.yaml` 中的默认 `flange_camera.{left,right}`；若某个套件或单手有特例，可在对应手下用 `gripper.flange_camera` 显式覆盖。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
 需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 13.0, "1": 13.0}` 以及物理量程端点 `closed_mm: 35.0` / `open_mm: 96.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`closed_mm` / `open_mm` 是夹爪全闭与全开时的两标签中心距（须满足 `0 < closed_mm < open_mm`），重建阶段据此将 `tag_distance_mm` 线性归一化为 `[0.0, 1.0]` 的 `gripper_closure`（`0.0` 全开、`1.0` 全闭）写入 `trajectory.csv`。导出阶段不读取硬件毫米配置，仅按 `config/operations/export.yaml` 的 `gripper_action_close_threshold` 将 `action.pose` 夹爪列二值化为 `0/1`。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 
@@ -47,7 +47,6 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 hardware/
 ├── grippers/
 │   ├── gripper.yaml
-│   ├── flange_camera_right.json
 │   └── masks/front_hand_mask.png
 └── kits/
     ├── kit_001/kit.yaml

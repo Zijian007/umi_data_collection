@@ -312,6 +312,18 @@ class JointRigTests(unittest.TestCase):
         decide(guard_report, checks)
         self.assertEqual(guard_report['status'], 'rejected')
 
+        # Paraxial baseline down to 20.0 mm passes when 3D center RMSE <= 1.5 mm, but < 20.0 mm still rejects.
+        guard_report['optical']['cross_front_center_rmse_mm'] = dict(measured=1.16, candidate=1.01)
+        guard_report['cross_lens']['after']['checks'][0]['value'] = 21.3
+        guard_report['cross_lens']['after']['metrics']['axial_baseline_mm'] = 21.3
+        decide(guard_report, checks)
+        self.assertEqual(guard_report['status'], 'passed')
+
+        guard_report['cross_lens']['after']['checks'][0]['value'] = 19.5
+        guard_report['cross_lens']['after']['metrics']['axial_baseline_mm'] = 19.5
+        decide(guard_report, checks)
+        self.assertEqual(guard_report['status'], 'rejected')
+
         # 3D center regression beyond jitter tolerance must reject even if <= 2.5 mm.
         bad_center_report = dict(
             optical=dict(

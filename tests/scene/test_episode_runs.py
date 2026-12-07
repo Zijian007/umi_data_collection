@@ -755,9 +755,19 @@ class SceneWorkflowTests(unittest.TestCase):
         self.assertEqual(summary['fusion']['actual_error'], 'not_measured')
 
     def test_flange_extrinsic_is_written_with_bimanual_results(self):
-        source = PROJECT_ROOT / 'hardware/grippers/flange_camera_right.json'
+        sample_payload = {
+            'status': 'MEASURED_HAND_EYE',
+            'units': 'metres',
+            'arm': 'right',
+            'flange_link': 'arm_r_end_link',
+            'T_camera_flange': {
+                'R_rows': np.eye(3).tolist(),
+                't_m': [0.0004, 0.0758, -0.0477],
+            },
+        }
+        raw_bytes = json.dumps(sample_payload).encode('utf-8')
         for camera in self.cameras.values():
-            camera.files['flange_camera'].write_bytes(source.read_bytes())
+            camera.files['flange_camera'].write_bytes(raw_bytes)
         self.build_scene()
         self.assertEqual(workflow.run_episode(self.episode_path)['status'], 'ok')
         output = self.task_root / 'results'
@@ -767,7 +777,7 @@ class SceneWorkflowTests(unittest.TestCase):
             self.assertEqual(flange_frame['flange_link'], 'arm_r_end_link')
             settings = read_arm_settings(output / arm)
             self.assertEqual(settings['flange_frame'], flange_frame)
-            self.assertEqual(settings['T_camera_flange'], json.loads(source.read_text())['T_camera_flange'])
+            self.assertEqual(settings['T_camera_flange'], sample_payload['T_camera_flange'])
 
     def test_multitask_bimanual_metric_world_and_reuse(self):
         built = self.build_scene()

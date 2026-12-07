@@ -338,6 +338,41 @@ def _max_gap_seconds(timestamps_ns: list[int]) -> float:
     return round(float(diffs.max()) / 1e9, 4)
 
 
+_BASALT_SPLINE_KNOT_NS = 10_000_000
+_BASALT_MIN_TAIL_KNOT_NS = 2_500_000
+_BASALT_TAIL_BACKOFF_NS = 2_000_000
+
+
+def _avoid_basalt_tail_knot_sliver(
+    imu_ts_ns: np.ndarray,
+    imu_lo: int,
+    imu_hi: int,
+    *,
+    min_hi: int,
+) -> int:
+    """Keep Basalt's 10 ms quintic B-spline from allocating a near-empty final knot interval.
+
+    When ``(last_imu - first_imu) % 10 ms`` is a tiny sliver (e.g. < 2.5 ms), the
+    trailing 5th-order B-spline control point receives near-zero basis weight
+    (``u^5``), causing Newton increments to blow up and locking LM at ``lambda = 100``.
+    Trimming 2–4.5 ms off the trailing IMU padding moves the end safely into the
+    previous knot segment while preserving ample padding past the last camera frame.
+    """
+    if len(imu_ts_ns) < 2 or imu_hi <= imu_lo:
+        return imu_hi
+    i0 = int(np.searchsorted(imu_ts_ns, imu_lo, side='left'))
+    i1 = int(np.searchsorted(imu_ts_ns, imu_hi, side='right')) - 1
+    if i0 < 0 or i1 <= i0 or i1 >= len(imu_ts_ns):
+        return imu_hi
+    span_ns = int(imu_ts_ns[i1]) - int(imu_ts_ns[i0])
+    rem_ns = span_ns % _BASALT_SPLINE_KNOT_NS
+    if rem_ns < _BASALT_MIN_TAIL_KNOT_NS:
+        trimmed = int(imu_ts_ns[i1]) - rem_ns - _BASALT_TAIL_BACKOFF_NS
+        if trimmed >= min_hi:
+            return trimmed
+    return imu_hi
+
+
 def select_camera_imu_frames(
     euroc: Path,
     kb4: Kb4Model | None,
@@ -435,10 +470,14 @@ def select_camera_imu_frames(
         prealign_toff_ns = int(coarse_toff['offset_ns'])
 
     if imu_data is not None:
-        # Ensure IMU window covers both raw and pre-aligned image timestamps plus margin.
-        imu_lo = max(int(imu_data[0, 0]), selected_ts[0] + min(0, prealign_toff_ns) - margin_ns)
-        imu_hi = min(int(imu_data[-1, 0]), selected_ts[-1] + max(0, prealign_toff_ns) + margin_ns)
+        # Ensure IMU window covers both raw and pre-aligned image timestamps plus margin,
+        # while avoiding a near-empty trailing 10 ms Basalt B-spline knot interval.
+        imu_ts_ns = imu_data[:, 0].astype(np.int64)
+        imu_lo = max(int(imu_ts_ns[0]), selected_ts[0] + min(0, prealign_toff_ns) - margin_ns)
+        imu_hi = min(int(imu_ts_ns[-1]), selected_ts[-1] + max(0, prealign_toff_ns) + margin_ns)
+        min_imu_hi = selected_ts[-1] + max(0, prealign_toff_ns) + min(margin_ns // 2, 50_000_000)
         if imu_hi >= imu_lo:
+            imu_hi = _avoid_basalt_tail_knot_sliver(imu_ts_ns, imu_lo, imu_hi, min_hi=min_imu_hi)
             imu_window = (imu_lo, imu_hi)
 
     span_frames = sum(1 for item in screened if t_first <= item.timestamp_ns <= t_last)

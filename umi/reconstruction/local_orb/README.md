@@ -78,7 +78,7 @@ ORB 金字塔各层的特征、方向和描述子并行计算，随后按原层�
 
 ## 输出
 
-标定 C 验证和开发测试使用本地 ORB 重建。默认输出相机和 IMU 轨迹。需要 TCP 时显式提供 `--tcp hardware/grippers/tcp_camera.json`。可用 `--mask <PNG>` 覆盖硬件通用遮手图 `hardware/grippers/masks/front_hand_mask.png`。单段输出目录如下。
+标定 C 验证和开发测试使用本地 ORB 重建。默认输出相机和 IMU 轨迹。可用 `--mask <PNG>` 覆盖硬件通用遮手图 `hardware/grippers/masks/front_hand_mask.png`。单段输出目录如下。
 
 ```text
 <输出目录>/<录像名>/

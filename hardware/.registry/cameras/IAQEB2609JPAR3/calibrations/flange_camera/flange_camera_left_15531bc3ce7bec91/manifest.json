@@ -1,0 +1,20 @@
+{
+  "version": "flange_camera_left_15531bc3ce7bec91",
+  "assets": {
+    "flange_camera.json": "6fea72a38c8b4d51f4efacf304cc95960ca36080cd4400bdcbfa6c4d570d74a4"
+  },
+  "kind": "umi_flange_camera_extrinsic",
+  "serial": "IAQEB2609JPAR3",
+  "arm": "left",
+  "flange_link": "arm_l_end_link",
+  "note": "umi-calib install from /home/zijianwang/umi_data_collection/hardware/grippers/flange_camera_left.json",
+  "summary": {
+    "used_poses": 25,
+    "reproj_rmse_px": 2.3936,
+    "loop_board_trans_rms_mm": 1.526,
+    "loop_board_rot_rms_deg": 0.237,
+    "cv_param_shift_mm": 1.425,
+    "cv_param_shift_deg": 0.301
+  },
+  "installed_at": "2026-12-07T17:56:08+08:00"
+}

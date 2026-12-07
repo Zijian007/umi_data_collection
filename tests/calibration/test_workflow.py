@@ -1151,6 +1151,107 @@ class FrameSelectionAndHardeningTests(unittest.TestCase):
             self.assertEqual(res.solver_metrics['selection']['final_toff_ns'], 6_430_000)
             self.assertEqual(assets.optical_hash(res.parameters), assets.optical_hash(assets.read_basalt(init_path)))
 
+    def test_detect_lm_deadlock_identifies_capped_lambda_loop_without_false_positives(self):
+        from umi.calibration.solve import basalt
+
+        def stalled_block(lam: float = 100.0) -> str:
+            return (
+                '[LINEARIZE] Error: 280771 num points 237741\n'
+                + f'\t[REJECTED] lambda:{lam:g} step_quality: -10276.5 max_inc: 0.00108724 Error: 280772\n' * 10
+                + 'Current error: 280771 num_points 237741 mean reprojection 0.683048 opt_time 1600ms.\n'
+            )
+
+        accepted_block = (
+            '[LINEARIZE] Error: 281000 num points 237741\n'
+            '\t[REJECTED] lambda:0.1 max_inc: 0.5 Error: 281001\n'
+            '\t[ACCEPTED] lambda:0.4 max_inc: 0.2 Error: 280771\n'
+            'Current error: 280771 num_points 237741 mean reprojection 0.683048 opt_time 900ms.\n'
+        )
+
+        # Normal progress or fewer than 8 stalled rounds must not trigger.
+        self.assertIsNone(basalt.detect_lm_deadlock(accepted_block * 12))
+        self.assertIsNone(basalt.detect_lm_deadlock(accepted_block + stalled_block(100.0) * 7))
+
+        # Climbing lambda across rounds must not trigger while lambda is still increasing.
+        climbing = ''.join(stalled_block(10.0 ** k) for k in range(-4, 5))
+        self.assertIsNone(basalt.detect_lm_deadlock(climbing))
+
+        # 8+ consecutive zero-accept rounds at capped lambda triggers deadlock detection.
+        deadlocked = accepted_block + stalled_block(100.0) * 8
+        info = basalt.detect_lm_deadlock(deadlocked)
+        self.assertIsNotNone(info)
+        self.assertEqual(info['stalled_iterations'], 8)
+        self.assertAlmostEqual(info['last_lambda'], 100.0)
+        self.assertAlmostEqual(info['last_max_inc'], 0.00108724)
+        self.assertAlmostEqual(info['mean_reprojection_px'], 0.683048, places=5)
+
+        # Previous deadlocked run before SOLVER_MARKER must not poison a new invocation.
+        restarted = deadlocked + f'\n{basalt.SOLVER_MARKER}camera_imu===\n' + accepted_block * 3
+        self.assertIsNone(basalt.detect_lm_deadlock(restarted))
+
+    def test_solver_watchdog_aborts_deadlocked_child_process_promptly(self):
+        from umi.calibration.solve import basalt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / 'camera_imu.log'
+            script = root / 'hang_solver.py'
+            script.write_text(
+                'import sys, time\n'
+                'block = (\n'
+                '    "[LINEARIZE] Error: 280771 num points 237741\\n"\n'
+                '    + "\\t[REJECTED] lambda:100 step_quality: -10276.5 max_inc: 0.00108724 Error: 280772\\n" * 10\n'
+                '    + "Current error: 280771 num_points 237741 mean reprojection 0.683048 opt_time 1600ms.\\n"\n'
+                ')\n'
+                'for _ in range(9):\n'
+                '    sys.stdout.write(block)\n'
+                'sys.stdout.flush()\n'
+                'time.sleep(30)\n',
+                encoding='utf-8',
+            )
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, 'LM 阻尼死循环'):
+                calibration_runtime.run_calibration_command(
+                    [sys.executable, str(script)],
+                    log,
+                    watchdog=lambda: basalt._solver_watchdog(log, 'B'),
+                    watchdog_interval_s=0.1,
+                )
+            self.assertLess(time.monotonic() - t0, 5.0)
+
+    def test_tail_knot_sliver_guard_and_upstream_failure_suggestion(self):
+        from umi.calibration import reports
+        from umi.calibration.solve import frame_selection
+
+        # 41210.068 ms span -> 0.068 ms past a 10 ms knot; must back off to ~7.9 ms remainder.
+        imu_ts = np.arange(850_455_000, 42_060_524_000, 1_000_000, dtype=np.int64)
+        imu_ts[-1] = 42_060_523_000
+        adjusted = frame_selection._avoid_basalt_tail_knot_sliver(
+            imu_ts, 850_000_000, 42_061_179_517, min_hi=41_960_000_000
+        )
+        last_kept = imu_ts[imu_ts <= adjusted][-1]
+        rem_ns = int(last_kept - imu_ts[0]) % 10_000_000
+        self.assertGreaterEqual(rem_ns, 5_000_000)
+        self.assertLess(rem_ns, 9_000_000)
+
+        # Already well-supported remainder (6.5 ms) must stay unchanged.
+        imu_ok = np.arange(850_000_000, 42_057_000_000, 1_000_000, dtype=np.int64)
+        imu_ok[-1] = 42_056_500_000
+        self.assertEqual(
+            frame_selection._avoid_basalt_tail_knot_sliver(imu_ok, 850_000_000, 42_057_000_000, min_hi=41_960_000_000),
+            42_057_000_000,
+        )
+
+        # When B fails upstream before C runs, do not falsely advise re-recording C.
+        doc = dict(
+            execution=dict(status='failed', error=dict(step='estimate_camera_imu', reason='deadlock')),
+            measurements=dict(estimate_intrinsics=dict(data={})),
+        )
+        evaluation = dict(checks=[dict(id='trajectory.available', result='UNAVAILABLE', value=None, limit='ok')])
+        tips = reports.actionable_suggestions(doc, evaluation)
+        self.assertTrue(any('无需重录 C' in t for t in tips))
+        self.assertFalse(any('重录 C 段' in t for t in tips))
+
 
 class AcceptanceUpgradeAndCrossLensTests(unittest.TestCase):
     def test_missing_a_direction_triggers_warn_instead_of_info(self):
