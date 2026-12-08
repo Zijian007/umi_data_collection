@@ -255,7 +255,7 @@ def extract_luma_gray(frame: Any, *, reformatter: Any = None, threads: int = 1) 
     if fmt in ('yuv420p', 'yuvj420p', 'yuv422p', 'yuvj422p', 'yuv444p', 'yuvj444p', 'nv12', 'nv21', 'gray'):
         plane = frame.planes[0]
         view = np.ndarray((frame.height, plane.line_size), dtype=np.uint8, buffer=plane)
-        return np.ascontiguousarray(view[:, :frame.width])
+        return np.array(view[:, :frame.width], dtype=np.uint8, copy=True)
     if reformatter is not None and hasattr(frame, 'format') and hasattr(frame, 'planes'):
         return reformatter.reformat(frame, format='gray', threads=threads).to_ndarray()
     return frame.to_ndarray(format='gray')

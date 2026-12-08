@@ -17,6 +17,7 @@ EPS = 1e-3
 
 _COMPILE_LOCK = threading.Lock()
 _POPCOUNT_LUT_CACHE: dict[Any, Any] = {}
+_SOBEL_KERNEL_CACHE: dict[Any, tuple[Any, Any]] = {}
 _FSCHED_CACHE: dict[tuple[Any, int, int], dict[str, tuple[Any, tuple[tuple[int, int], ...]]]] = {}
 _FSCHED_LOCK = threading.Lock()
 _DEVICE_GRAPH_LOCKS: dict[Any, threading.Lock] = {}
@@ -952,10 +953,81 @@ def propagate_points_gpu(
         return pred.cpu().numpy(), keep.cpu().numpy()
 
 
+def _sobel_kernels(device: Any) -> tuple[Any, Any]:
+    cached = _SOBEL_KERNEL_CACHE.get(device)
+    if cached is None:
+        import torch
+
+        kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=device).view(1, 1, 3, 3)
+        ky = kx.transpose(2, 3).contiguous()
+        cached = (kx, ky)
+        _SOBEL_KERNEL_CACHE[device] = cached
+    return cached
+
+
+def _greedy_radius_suppress_2d(
+    xs_np: np.ndarray,
+    ys_np: np.ndarray,
+    height: int,
+    width: int,
+    *,
+    max_corners: int,
+    min_distance: int,
+) -> np.ndarray:
+    """Bit-exact O(N) 2D spatial-grid equivalent of greedy Euclidean min_distance suppression."""
+    if len(xs_np) == 0 or max_corners <= 0:
+        return np.empty((0, 2), dtype=np.float32)
+    if min_distance <= 0:
+        limit = min(len(xs_np), max_corners)
+        return np.column_stack([xs_np[:limit], ys_np[:limit]]).astype(np.float32)
+
+    cell = int(min_distance)
+    min_d2 = float(min_distance * min_distance)
+    gw = (int(width) // cell) + 3
+    gh = (int(height) // cell) + 3
+    # 1-cell border padding around [0, width) x [0, height) avoids per-neighbor bounds checks.
+    grid: list[list[tuple[float, float]] | None] = [None] * (gh * gw)
+    offsets = (-gw - 1, -gw, -gw + 1, -1, 0, 1, gw - 1, gw, gw + 1)
+    kept_x: list[float] = []
+    kept_y: list[float] = []
+
+    for x_val, y_val in zip(xs_np.tolist(), ys_np.tolist()):
+        cx = int(x_val) // cell + 1
+        cy = int(y_val) // cell + 1
+        base = cy * gw + cx
+        too_close = False
+        for off in offsets:
+            bucket = grid[base + off]
+            if bucket is not None:
+                for kx_val, ky_val in bucket:
+                    dx = x_val - kx_val
+                    dy = y_val - ky_val
+                    if dx * dx + dy * dy < min_d2:
+                        too_close = True
+                        break
+                if too_close:
+                    break
+        if not too_close:
+            slot = grid[base]
+            if slot is None:
+                grid[base] = [(x_val, y_val)]
+            else:
+                slot.append((x_val, y_val))
+            kept_x.append(x_val)
+            kept_y.append(y_val)
+            if len(kept_x) >= max_corners:
+                break
+
+    if not kept_x:
+        return np.empty((0, 2), dtype=np.float32)
+    return np.column_stack([kept_x, kept_y]).astype(np.float32)
+
+
 def detect_shi_tomasi_gpu(
     gray_hw_f32,
-    mask_u8: np.ndarray,
+    mask_u8: np.ndarray | None = None,
     *,
+    mask_gpu: Any = None,
     max_corners: int,
     quality_level: float = 0.01,
     min_distance: int = 10,
@@ -967,12 +1039,13 @@ def detect_shi_tomasi_gpu(
 
     if max_corners <= 0:
         return np.empty((0, 2), dtype=np.float32)
+    if mask_gpu is None and mask_u8 is None:
+        raise ValueError('detect_shi_tomasi_gpu 需要提供 mask_u8 或 mask_gpu')
     with torch.cuda.device(gray_hw_f32.device), torch.no_grad():
         dev = gray_hw_f32.device
         h, w = gray_hw_f32.shape
         img = gray_hw_f32.view(1, 1, h, w)
-        kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=dev).view(1, 1, 3, 3)
-        ky = kx.transpose(2, 3).contiguous()
+        kx, ky = _sobel_kernels(dev)
         pad_img = F.pad(img, (1, 1, 1, 1), mode='replicate')
         gx = F.conv2d(pad_img, kx)
         gy = F.conv2d(pad_img, ky)
@@ -984,8 +1057,8 @@ def detect_shi_tomasi_gpu(
         rad = torch.sqrt(torch.clamp(0.25 * (sxx - syy) ** 2 + sxy * sxy, min=0.0))
         eig = (trace_half - rad)[0, 0]
 
-        mask_t = torch.as_tensor(mask_u8 > 0, device=dev)
-        eig = torch.where(mask_t, eig, torch.zeros_like(eig))
+        mask_t = mask_gpu if mask_gpu is not None else torch.as_tensor(mask_u8 > 0, device=dev)
+        eig.masked_fill_(~mask_t, 0.0)
         max_val = float(eig.max().item())
         if not math.isfinite(max_val) or max_val <= 1e-6:
             return np.empty((0, 2), dtype=np.float32)
@@ -1005,26 +1078,14 @@ def detect_shi_tomasi_gpu(
         xs_np = xs[order].cpu().numpy().astype(np.float32)
         ys_np = ys[order].cpu().numpy().astype(np.float32)
 
-    # Exact Euclidean min_distance greedy enforcement on sorted top peaks
-    min_d2 = float(min_distance * min_distance)
-    kept_x: list[float] = []
-    kept_y: list[float] = []
-    for x_val, y_val in zip(xs_np.tolist(), ys_np.tolist()):
-        too_close = False
-        for kx_val, ky_val in zip(kept_x, kept_y):
-            dx = x_val - kx_val
-            dy = y_val - ky_val
-            if dx * dx + dy * dy < min_d2:
-                too_close = True
-                break
-        if not too_close:
-            kept_x.append(x_val)
-            kept_y.append(y_val)
-            if len(kept_x) >= max_corners:
-                break
-    if not kept_x:
-        return np.empty((0, 2), dtype=np.float32)
-    return np.column_stack([kept_x, kept_y]).astype(np.float32)
+    return _greedy_radius_suppress_2d(
+        xs_np,
+        ys_np,
+        h,
+        w,
+        max_corners=max_corners,
+        min_distance=min_distance,
+    )
 
 
 def _popcount_lut(device: Any):
@@ -1041,7 +1102,9 @@ def _popcount_lut(device: Any):
 def hamming_knn2_gpu(query_u8: np.ndarray, target_u8: np.ndarray, device: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact Hamming top-2 search on CUDA for ``(Q, 32)`` vs ``(T, 32)`` ORB descriptors.
 
-    Returns ``(best_dist, best_train_idx, second_dist)`` of shape ``(Q,)``.
+    Uses packed 32-bit SWAR popcount when descriptor width is a multiple of 4 bytes (8x lower
+    VRAM than 64-bit LUT indexing and zero JIT cold-start latency), falling back to the 8-bit
+    LUT for arbitrary descriptor widths. Returns ``(best_dist, best_train_idx, second_dist)``.
     """
     import torch
 
@@ -1055,11 +1118,20 @@ def hamming_knn2_gpu(query_u8: np.ndarray, target_u8: np.ndarray, device: Any) -
         )
     dev = torch.device(device)
     with torch.cuda.device(dev), torch.no_grad():
-        lut = _popcount_lut(dev)
-        q = torch.as_tensor(query_u8, dtype=torch.uint8, device=dev)
-        t = torch.as_tensor(target_u8, dtype=torch.uint8, device=dev)
-        xor = (q[:, None, :] ^ t[None, :, :]).long()
-        dists = lut[xor].sum(dim=-1, dtype=torch.int32)
+        if query_u8.ndim == 2 and target_u8.ndim == 2 and query_u8.shape[1] == target_u8.shape[1] and query_u8.shape[1] % 4 == 0:
+            q_words = torch.as_tensor(np.ascontiguousarray(query_u8, dtype=np.uint8), device=dev).view(torch.int32)
+            t_words = torch.as_tensor(np.ascontiguousarray(target_u8, dtype=np.uint8), device=dev).view(torch.int32)
+            x = q_words[:, None, :] ^ t_words[None, :, :]
+            x = x - ((x >> 1) & 0x55555555)
+            x = (x & 0x33333333) + ((x >> 2) & 0x33333333)
+            x = (x + (x >> 4)) & 0x0F0F0F0F
+            dists = x.view(torch.uint8).sum(dim=-1, dtype=torch.int32)
+        else:
+            lut = _popcount_lut(dev)
+            q = torch.as_tensor(query_u8, dtype=torch.uint8, device=dev)
+            t = torch.as_tensor(target_u8, dtype=torch.uint8, device=dev)
+            xor = (q[:, None, :] ^ t[None, :, :]).long()
+            dists = lut[xor].sum(dim=-1, dtype=torch.int32)
         top2_vals, top2_idx = torch.topk(dists, k=2, dim=1, largest=False, sorted=True)
         return (
             top2_vals[:, 0].cpu().numpy(),

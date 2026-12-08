@@ -160,3 +160,73 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
             self.assertTrue(np.isfinite(tr['initial_point_m']).all())
             self.assertGreater(tr['initial_point_m'][2], 1.0)
             self.assertEqual(len(tr['holdout_mask']), len(tr['pixels']))
+
+        # 4. 验证 2D 网格贪心半径抑制与 mask_gpu 路径逐位一致
+        xs_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
+        ys_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
+        grid_pts = gpu_dis._greedy_radius_suppress_2d(
+            xs_cand, ys_cand, CROP, CROP, max_corners=400, min_distance=10
+        )
+        kept_ref = []
+        for xv, yv in zip(xs_cand.tolist(), ys_cand.tolist()):
+            if not any((xv - kx) ** 2 + (yv - ky) ** 2 < 100.0 for kx, ky in kept_ref):
+                kept_ref.append((xv, yv))
+                if len(kept_ref) >= 400:
+                    break
+        np.testing.assert_array_equal(grid_pts, np.asarray(kept_ref, dtype=np.float32))
+
+        mask_u8 = np.full((256, 256), 255, dtype=np.uint8)
+        mask_u8[:32, :] = 0
+        tex_gpu = torch.as_tensor(tex, dtype=torch.float32, device=device)
+        pts_u8 = gpu_dis.detect_shi_tomasi_gpu(tex_gpu, mask_u8, max_corners=60, min_distance=10)
+        pts_gpu_mask = gpu_dis.detect_shi_tomasi_gpu(
+            tex_gpu, mask_gpu=torch.as_tensor(mask_u8 > 0, device=device), max_corners=60, min_distance=10
+        )
+        np.testing.assert_array_equal(pts_u8, pts_gpu_mask)
+
+    def test_optimize_graph_rejects_nonfinite_initial_error_and_restores_opencv_threads(self):
+        import gtsam
+        from umi.reconstruction.backends.poster_vio.constraints.graph import optimize_graph
+        from umi.reconstruction.backends.poster_vio.models import PosterSolveQualityError
+
+        g = gtsam.NonlinearFactorGraph()
+        k = gtsam.symbol('p', 0)
+        g.add(gtsam.PriorFactorPoint3(k, np.array([0.0, 0.0, 0.0]), gtsam.noiseModel.Isotropic.Sigma(3, 1.0)))
+        vals = gtsam.Values()
+        vals.insert(k, np.array([np.nan, 0.0, 0.0]))
+        with self.assertRaisesRegex(PosterSolveQualityError, '非有限'):
+            optimize_graph(g, vals, gtsam.LevenbergMarquardtParams(), None)
+
+        prev_threads = cv2.getNumThreads()
+        try:
+            cv2.setNumThreads(32)
+            model = Kb4Model(fx=520.0, fy=520.0, cx=960.0, cy=960.0, k1=0.0, k2=0.0, k3=0.0, k4=0.0)
+            cam_input = FeatureCameraInput(
+                camera='rear',
+                source_frames=np.array([0, 1], dtype=int),
+                video_times_s=np.array([0.0, 0.1], dtype=float),
+                node_indices=np.array([0, 1], dtype=int),
+                seed_poses=np.repeat(np.eye(4)[None], 2, axis=0),
+                camera_from_imu=np.eye(4),
+                model=model,
+            )
+
+            observed_threads = []
+
+            @contextmanager
+            def fake_reader(selected):
+                def gen():
+                    observed_threads.append(cv2.getNumThreads())
+                    for idx in sorted(selected):
+                        yield idx, np.zeros((SRC_H, SRC_W), dtype=np.uint8), float(idx) * 0.1
+                yield gen()
+
+            base_vio = load_reconstruction().poster_vio
+            vio_opts = replace(base_vio, frontend=replace(base_vio.frontend, flow_backend='lk_cpu'))
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('UMI_OPENCV_THREADS', None)
+                track_frames((cam_input,), fake_reader, parameters=vio_opts)
+            self.assertEqual(observed_threads, [4])
+            self.assertEqual(cv2.getNumThreads(), 32)
+        finally:
+            cv2.setNumThreads(prev_threads)

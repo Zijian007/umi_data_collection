@@ -7,6 +7,7 @@ the joint graph. The KB4 geometry and landmark staging follow specialist da29719
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,8 @@ from umi.reconstruction.backends.poster_vio.observations.triangulation import tr
 # cv2.setRNGSeed 修改进程全局随机状态；并发跟踪双镜头时仅需保护 RANSAC 调用段。
 _ESSENTIAL_RNG_LOCK = threading.Lock()
 _VALID_FISHEYE_RADIUS_PX = MAX_FISHEYE_RADIUS_HALF_PX
+_DEFAULT_OPENCV_THREADS = 4
+_UNTHROTTLED_OPENCV_THREADS = 8
 
 
 @lru_cache(maxsize=8)
@@ -358,6 +361,14 @@ def track_frames(cameras: tuple[FeatureCameraInput, ...], read_frames: FrameRead
                     minimum_track_length=minimum_track_length, maximum_track_length=maximum_track_length,
                     maximum_observations_per_track=maximum_observations_per_track, parameters=parameters)
                     for camera_input in cameras]
+    prev_cv2_threads = cv2.getNumThreads()
+    throttled_cv2 = (
+        effective_backend != 'dis_cuda'
+        and prev_cv2_threads > _UNTHROTTLED_OPENCV_THREADS
+        and 'UMI_OPENCV_THREADS' not in os.environ
+    )
+    if throttled_cv2:
+        cv2.setNumThreads(_DEFAULT_OPENCV_THREADS)
     try:
         selected_frames = {int(index) for tracker in trackers for index in tracker.frames}
         if selected_frames:
@@ -368,6 +379,8 @@ def track_frames(cameras: tuple[FeatureCameraInput, ...], read_frames: FrameRead
         for tracker in trackers:
             if hasattr(tracker, 'close'):
                 tracker.close()
+        if throttled_cv2:
+            cv2.setNumThreads(prev_cv2_threads)
     if diagnostics is not None:
         diagnostics.update({tracker.camera_input.camera: dict(
             tracker.stats,
@@ -384,7 +397,8 @@ def _dispatch_frames(frames: GrayFrames, trackers):
     """Overlap source reads with tracking and process each lens in frame order."""
     schedules = [iter(tracker.frames) for tracker in trackers]
     next_frames = [next(schedule, None) for schedule in schedules]
-    executor = ThreadPoolExecutor(max_workers=len(trackers)) if len(trackers) > 1 else nullcontext()
+    use_pool = len(trackers) > 1 or not hasattr(trackers[0], '_worker')
+    executor = ThreadPoolExecutor(max_workers=len(trackers)) if use_pool else nullcontext()
     pending = []
     with executor as pool:
         try:

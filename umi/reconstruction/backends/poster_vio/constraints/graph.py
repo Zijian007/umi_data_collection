@@ -26,7 +26,12 @@ from umi.reconstruction.backends.poster_vio.constants import (
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.observations.selection import select_keyframes
-from umi.reconstruction.backends.poster_vio.models import ArmSolveInput, SolverProgress, natural_camera
+from umi.reconstruction.backends.poster_vio.models import (
+    ArmSolveInput,
+    PosterSolveQualityError,
+    SolverProgress,
+    natural_camera,
+)
 from umi.reconstruction.estimation import poster_factors as factors
 from umi.reconstruction.estimation.inertial import InertialGraphKeys, build_inertial_graph
 
@@ -183,6 +188,9 @@ def lm_parameters(joint: JointGraph, *, warm: gtsam.Values | None, initial_lambd
 
 
 def optimize_graph(graph: gtsam.NonlinearFactorGraph, values: gtsam.Values, solver: gtsam.LevenbergMarquardtParams, progress: SolverProgress | None):
+    initial_error = float(graph.error(values))
+    if not np.isfinite(initial_error):
+        raise PosterSolveQualityError('poster_vio 初始图残差非有限')
     if progress is not None:
         started = time.monotonic()
 

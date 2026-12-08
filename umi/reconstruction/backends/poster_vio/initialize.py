@@ -506,11 +506,14 @@ def _fit_tail_start(times, poses, velocities, imu, gravity, gyro_bias, acc_bias,
         graph.add(gtsam.PriorFactorPose3(X(i), gtsam.Pose3(anchor), noise))
     settings = gtsam.LevenbergMarquardtParams()
     settings.setMaxIterations(fusion.lm_iterations)
+    initial_error = float(graph.error(values))
+    if not np.isfinite(initial_error):
+        raise PosterInitializationQualityError('poster_vio 尾段惯性初值残差非有限')
     fitted = gtsam.LevenbergMarquardtOptimizer(graph, values, settings).optimize()
     last = len(anchors) - 1
     bias = fitted.atConstantBias(B(last))
     error = graph.error(fitted)
-    if (not np.isfinite(error) or error > graph.error(values) + 1e-5
+    if (not np.isfinite(error) or error > initial_error + 1e-5
             or np.linalg.norm(bias.accelerometer()) > fusion.maximum_acc_bias_m_s2):
         raise PosterInitializationQualityError('poster_vio 尾段惯性初值拟合失败')
     return fitted.atPose3(X(last)).matrix(), fitted.atVector(V(last)), bias.gyroscope(), bias.accelerometer()

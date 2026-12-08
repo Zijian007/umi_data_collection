@@ -214,6 +214,9 @@ class GpuFeatureTracker:
         self._has_submitted_any = False
         self._worker_prev_crop: np.ndarray | None = None
         self._pinned_u8 = torch.empty((_BATCH_PAIRS + 1, CROP, CROP), dtype=torch.uint8, pin_memory=True)
+        self._base_mask_gpu = torch.as_tensor(self.mask > 0, device=self.device)
+        self._pinned_mask_u8 = torch.empty((CROP, CROP), dtype=torch.uint8, pin_memory=True)
+        self._pinned_mask_np: np.ndarray | None = self._pinned_mask_u8.numpy()
         self._buffer: list[tuple[int, np.ndarray, int, float]] = []
         self._orb = cv2.ORB_create() if parameters.revisit.enabled else None
         self._worker = ThreadPoolExecutor(max_workers=1)
@@ -422,16 +425,21 @@ class GpuFeatureTracker:
         node: int,
         frame_time: float,
     ) -> None:
-        if self.active:
-            if mask is self.mask:
-                mask = mask.copy()
+        if mask is self.mask and not self.active:
+            active_mask = mask
+            mask_gpu = self._base_mask_gpu
+        else:
+            assert self._pinned_mask_np is not None
+            np.copyto(self._pinned_mask_np, mask)
             for track in self.active.values():
-                cv2.circle(mask, tuple(np.round(track.point).astype(int)), 12, 0, -1)
+                cv2.circle(self._pinned_mask_np, tuple(np.round(track.point).astype(int)), 12, 0, -1)
+            active_mask = self._pinned_mask_np
+            mask_gpu = self._pinned_mask_u8.to(self.device, non_blocking=True) > 0
 
         budget = self.max_features - len(self.active)
         points = gpu_dis.detect_shi_tomasi_gpu(
             full_frame_t,
-            mask,
+            mask_gpu=mask_gpu,
             max_corners=budget,
             quality_level=0.01,
             min_distance=10,
@@ -475,7 +483,7 @@ class GpuFeatureTracker:
             )
 
         for row, point in enumerate(points):
-            px_ok = bool(mask[int(round(float(point[1]))), int(round(float(point[0])))])
+            px_ok = bool(active_mask[int(round(float(point[1]))), int(round(float(point[0])))])
             if not px_ok:
                 continue
             track = _ActiveTrack(descriptor=descriptors.get(row))
@@ -566,6 +574,9 @@ class GpuFeatureTracker:
         self._worker.shutdown(wait=True)
         self._pending_batch = None
         self._pinned_u8 = None  # type: ignore[assignment]
+        self._base_mask_gpu = None  # type: ignore[assignment]
+        self._pinned_mask_np = None
+        self._pinned_mask_u8 = None  # type: ignore[assignment]
         self._dis_fwd = None  # type: ignore[assignment]
         self._dis_bwd = None  # type: ignore[assignment]
 

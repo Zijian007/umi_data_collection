@@ -164,9 +164,12 @@ def gripper_jaw_polygons(inputs: VioTaskInput, arm: str, recording, frame_step: 
 def _frame_to_gray(frame, reformatter, threads: int, *, fast_luma: bool = False) -> np.ndarray:
     import av
 
-    if fast_luma and isinstance(frame, av.VideoFrame):
-        return hwaccel.extract_luma_gray(frame, reformatter=reformatter, threads=threads)
     if isinstance(frame, av.VideoFrame):
+        if fast_luma or (
+            getattr(getattr(frame, 'format', None), 'name', None) == 'nv12'
+            and getattr(frame, 'color_range', 0) == 2
+        ):
+            return hwaccel.extract_luma_gray(frame, reformatter=reformatter, threads=threads)
         src = hwaccel.wrap_nv12_full_range_luma(frame)
         return reformatter.reformat(src, format='gray', threads=threads).to_ndarray()
     return frame.to_ndarray(format='gray')
