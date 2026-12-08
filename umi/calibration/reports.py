@@ -420,7 +420,7 @@ def actionable_suggestions(
         if 'camera_imu.board_gap' in flagged_ids:
             b_notes.append('±35°–45° 盯紧板、握底部别遮鱼眼（目标断板 ≤ 0.4 s）')
         if flagged_ids & {'camera_imu.excitation', 'camera_imu.accel_excitation'}:
-            b_notes.append('加大六轴平移（平移加速度 std ≥ 0.6 m/s²、旋转 1.3–2.0 rad/s）')
+            b_notes.append('加大六轴平移（平移加速度 std ≥ 0.3 m/s²、旋转 1.3–2.0 rad/s）')
         if flagged_ids & {'b.reprojection_mean', 'b.corners'}:
             b_mean = ((measurements.get(str(Step.CAMERA_IMU)) or {}).get('solver') or {}).get('mean_reprojection_px')
             mild_only = (
@@ -443,9 +443,18 @@ def actionable_suggestions(
                 cross, front_doc=front_doc, front_eval=front_eval, rear_doc=rear_doc, rear_eval=rear_eval,
             ))
         elif flagged_ids & {'cross_lens.optical_tilt', 'cross_lens.total_rotation'}:
-            suggestions.append(
-                f"双镜头光轴偏斜 {cross['optical_tilt_deg']:.2f}° → 可改善有断板或激励偏弱一侧的 B 段，或将双板录像放入 dual/ 执行 ./umi-calib.sh joint <日期目录> --install 联合精修"
+            is_joint_refined = bool(
+                ((front_doc or {}).get('diagnostics') or {}).get('joint_refinement')
+                or ((rear_doc or {}).get('diagnostics') or {}).get('joint_refinement')
             )
+            if is_joint_refined:
+                suggestions.append(
+                    f"双板精修后光轴偏斜 {cross['optical_tilt_deg']:.2f}°（超出常规 1.5° 装配公差）→ 建议核查双板固定是否晃动或镜头外壳有无磕碰"
+                )
+            else:
+                suggestions.append(
+                    f"双镜头光轴偏斜 {cross['optical_tilt_deg']:.2f}° → 可改善有断板或激励偏弱一侧的 B 段，或将双板录像放入 dual/ 执行 ./umi-calib.sh joint <日期目录> --install 联合精修"
+                )
         if 'cross_lens.time_offset_diff' in flagged_ids:
             if cross.get('sibling_origin') == 'batch':
                 suggestions.append(

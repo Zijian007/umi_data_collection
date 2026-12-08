@@ -164,7 +164,13 @@ def assess_intrinsics(result: IntrinsicsResult, parameters: parameter_models.Che
          f"{ab['board_pose_fraction']}；{ab['board_distance_m']}", None, "仅供参考", code='intrinsics.observations')
     return checks
 
-def assess_camera_imu(result: CameraImuResult, imu_metrics: dict, parameters: parameter_models.CheckParameters) -> list[dict]:
+def assess_camera_imu(
+    result: CameraImuResult,
+    imu_metrics: dict,
+    parameters: parameter_models.CheckParameters,
+    *,
+    joint_refined: bool = False,
+) -> list[dict]:
     p = parameters
     checks = []
     new = result.parameters
@@ -174,10 +180,27 @@ def assess_camera_imu(result: CameraImuResult, imu_metrics: dict, parameters: pa
          f">= {p.minimum_gyro_p95_rad_s:g}（太小说明动作不够）", code='camera_imu.excitation')
     acc_std = imu_metrics.get("accel_norm_std_m_s2")
     if acc_std is not None and np.isfinite(acc_std):
-        record_check(checks, "B 段：平移激励（加速度模长标准差，m/s²）", round(float(acc_std), 3),
-             float(acc_std) >= p.minimum_accel_std_m_s2,
-             f">= {p.minimum_accel_std_m_s2:g}（偏弱会影响相机–IMU 杠杆臂精度）",
-             failure="WARN", code='camera_imu.accel_excitation')
+        acc_val = round(float(acc_std), 3)
+        acc_ok = float(acc_std) >= p.minimum_accel_std_m_s2
+        if joint_refined and not acc_ok:
+            record_check(
+                checks,
+                "B 段：平移激励（加速度模长标准差，m/s²）",
+                acc_val,
+                None,
+                f"双板精修已视觉锁定杠杆臂（单目参考 >= {p.minimum_accel_std_m_s2:g}）",
+                code='camera_imu.accel_excitation',
+            )
+        else:
+            record_check(
+                checks,
+                "B 段：平移激励（加速度模长标准差，m/s²）",
+                acc_val,
+                acc_ok,
+                f">= {p.minimum_accel_std_m_s2:g}（偏弱会影响相机–IMU 杠杆臂精度）",
+                failure="WARN",
+                code='camera_imu.accel_excitation',
+            )
     selection = result.solver_metrics.get("selection") if isinstance(result.solver_metrics, dict) else None
     max_gap = selection.get("max_board_gap_s") if isinstance(selection, dict) else None
     if max_gap is not None and np.isfinite(max_gap):
@@ -263,6 +286,8 @@ def assess_cross_lens(
     current_params: dict,
     sibling: dict | None,
     parameters: parameter_models.CheckParameters,
+    *,
+    joint_refined: bool = False,
 ) -> tuple[list[dict], dict | None]:
     """Compare the newly solved lens against the installed opposite lens of the same serial."""
     if not sibling or not isinstance(sibling.get('parameters'), dict):
@@ -276,9 +301,15 @@ def assess_cross_lens(
     paired_batch = origin == 'batch'
     axial = metrics['axial_baseline_mm']
     axial_severe = paired_batch and (axial < 20.0 or axial > 40.0)
+    axial_min = min(float(p.cross_lens_axial_baseline_min_mm), 20.0) if joint_refined else float(p.cross_lens_axial_baseline_min_mm)
+    axial_limit = (
+        f'{axial_min:g}–{p.cross_lens_axial_baseline_max_mm:g}（双板精修近轴有效入瞳范围，190° 鱼眼 KB4 正常约 20–32 mm；同批超出 20–40 判失败）'
+        if joint_refined
+        else f'{p.cross_lens_axial_baseline_min_mm:g}–{p.cross_lens_axial_baseline_max_mm:g}（X3 工厂约 26.5 mm，190° 鱼眼 KB4 近轴/广角有效入瞳约 20–32 mm；同批超出 20–40 判失败）'
+    )
     record_check(checks, '双镜头交叉：front–rear 轴向基线 |t_z| (mm)', axial,
-         p.cross_lens_axial_baseline_min_mm <= axial <= p.cross_lens_axial_baseline_max_mm,
-         f'{p.cross_lens_axial_baseline_min_mm:g}–{p.cross_lens_axial_baseline_max_mm:g}（X3 工厂约 26.5 mm，190° 鱼眼 KB4 近轴/广角有效入瞳约 20–32 mm；同批超出 20–40 判失败）',
+         axial_min <= axial <= p.cross_lens_axial_baseline_max_mm,
+         axial_limit,
          failure=('FAIL' if axial_severe else 'WARN'), code='cross_lens.axial_baseline')
     lateral = metrics['lateral_offset_mm']
     lateral_severe = paired_batch and lateral > 12.0
@@ -423,11 +454,20 @@ def evaluate(doc, parameters, calibration_parameters=None, *, factory_parameters
                 ))
         if Step.CAMERA_IMU in m and calibration_parameters is not None:
             b = m[Step.CAMERA_IMU]
-            rows.extend(assess_camera_imu(CameraImuResult(None, calibration_parameters, b['solver']),
-                m[Step.PREPARE_CAMERA_IMU]['imu'], parameters))
+            joint_refined = bool((doc.get('diagnostics') or {}).get('joint_refinement'))
+            rows.extend(assess_camera_imu(
+                CameraImuResult(None, calibration_parameters, b['solver']),
+                m[Step.PREPARE_CAMERA_IMU]['imu'],
+                parameters,
+                joint_refined=joint_refined,
+            ))
             sibling = sibling_lens if sibling_lens is not None else (doc.get('diagnostics') or {}).get('sibling_lens')
             cross_rows, cross_lens_summary = assess_cross_lens(
-                doc['subject']['lens'], calibration_parameters, sibling, parameters
+                doc['subject']['lens'],
+                calibration_parameters,
+                sibling,
+                parameters,
+                joint_refined=joint_refined,
             )
             rows.extend(cross_rows)
         if Step.GRAVITY in m:

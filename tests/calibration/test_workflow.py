@@ -1313,8 +1313,8 @@ class AcceptanceUpgradeAndCrossLensTests(unittest.TestCase):
         self.assertAlmostEqual(summary['axial_baseline_mm'], 30.0, places=2)
         self.assertLess(summary['optical_tilt_deg'], 0.5)
 
-        # Drifted pair: axial 24.80 mm, 1.15 deg tilt, 1.92 ms toff diff -> WARN + joint guidance.
-        R_bad = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.6, 1.0, -1.5], degrees=True).as_matrix()
+        # Drifted pair: axial 24.80 mm, ~1.7 deg tilt, 1.92 ms toff diff -> WARN + joint guidance.
+        R_bad = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.9, 1.4, -1.5], degrees=True).as_matrix()
         rear_bad = dict(
             p=[-0.0002, -0.0002, -0.02480],
             q_xyzw=Rotation.from_matrix(R_bad).as_quat().tolist(),
@@ -1329,6 +1329,34 @@ class AcceptanceUpgradeAndCrossLensTests(unittest.TestCase):
         self.assertEqual(by_id['cross_lens.time_offset_diff']['result'], 'WARN')
         text = '\n'.join(reports.cross_lens_lines(dict(cross_lens=summary_bad, checks=rows_bad)))
         self.assertIn('./umi-calib.sh joint', text)
+
+        # Dual-refined pair with normal X3 hardware tilt (1.3 deg) and paraxial baseline (23.46 mm):
+        # axial baseline and tilt are OK, weak monocular B accel is INFO (not WARN), while toff diff still WARNs.
+        R_hw = np.diag([-1.0, 1.0, -1.0]) @ Rotation.from_euler('xyz', [0.8, 1.0, -1.0], degrees=True).as_matrix()
+        rear_hw = dict(
+            p=[0.0009, -0.0007, -0.02346],
+            q_xyzw=Rotation.from_matrix(R_hw).as_quat().tolist(),
+            cam_time_offset_ns=3_483_000,
+        )
+        rows_joint, _ = acceptance.assess_cross_lens(
+            'front',
+            front,
+            dict(lens='rear', version='batch_candidate', origin='batch', intrinsics_source='measured', parameters=rear_hw),
+            params,
+            joint_refined=True,
+        )
+        by_joint = {row['id']: row for row in rows_joint}
+        self.assertEqual(by_joint['cross_lens.axial_baseline']['result'], 'OK')
+        self.assertEqual(by_joint['cross_lens.optical_tilt']['result'], 'OK')
+        self.assertEqual(by_joint['cross_lens.time_offset_diff']['result'], 'WARN')
+        b_rows_joint = acceptance.assess_camera_imu(
+            CameraImuResult(None, front, dict(corners_per_frame=120.0, mean_reprojection_px=0.65, rms_reprojection_px=0.80)),
+            dict(gyro_norm_p95_rad_s=1.48, accel_norm_std_m_s2=0.263),
+            params,
+            joint_refined=True,
+        )
+        by_b_joint = {row['id']: row for row in b_rows_joint}
+        self.assertEqual(by_b_joint['camera_imu.accel_excitation']['result'], 'INFO')
 
         # Severe cross-frame time offset jump (> 3 ms):
         # - against historical installed registry sibling -> WARN only (no single-side recalibration deadlock)

@@ -111,7 +111,7 @@ checks:
   cross_lens_axial_baseline_min_mm: 25.5     # [验收红线] 轴向物理基线 |t_z| 下限（mm）
   cross_lens_axial_baseline_max_mm: 33.5     # [验收红线] 轴向物理基线 |t_z| 上限（mm）
   cross_lens_lateral_offset_max_mm: 4.5      # [验收红线] 横向偏移 hypot(t_x, t_y) 上限（mm）
-  cross_lens_optical_tilt_max_deg: 1.0       # [验收红线] 光轴反平行偏斜角上限（deg）
+  cross_lens_optical_tilt_max_deg: 1.5       # [验收红线] 光轴反平行偏斜角上限（deg，贴合 X3 实机装配公差；同批 > 3° 判失败）
   cross_lens_total_rotation_max_deg: 2.5     # [验收红线] 相对理想背靠背总偏角上限（deg）
   cross_lens_time_offset_diff_max_ms: 1.0    # [验收红线] 双镜头时偏之差提醒上限（ms）
   cross_lens_time_offset_diff_fail_ms: 3.0   # [验收红线] 双镜头时偏之差失败上限（ms，同批成对禁装）
