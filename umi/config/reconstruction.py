@@ -94,11 +94,7 @@ _ZERO_ALLOWED = frozenset({
     'base_tag.cross_maximum_dt_s',
     'poster_vio.holdout.natural_stride',
     'poster_vio.board_tilt_minimum_gap_s',
-    'poster_vio.frontend.minimum_parallax_deg',
-    'poster_vio.frontend.minimum_landmark_depth_m',
-    'poster_vio.frontend.maximum_landmark_depth_m',
     'poster_vio.frontend.front_bridge_margin_s',
-    'poster_vio.frontend.front_cauchy_scale',
     'base_tag.maximum_single_tag_rms_px',
     'base_tag.cross_gyro_sigma_px_per_rad_s',
     'scene_map.fusion.visual_factor_period_s',
@@ -335,32 +331,16 @@ def validate_reconstruction(parameters: ReconstructionParameters) -> Reconstruct
         raise ValueError('poster_vio.maximum_gravity_difference_deg 不能超过 180')
     if vio.frontend.flow_backend not in POSTER_VIO_FLOW_BACKENDS:
         raise ValueError(f'poster_vio.frontend.flow_backend 必须为 {" / ".join(POSTER_VIO_FLOW_BACKENDS)} 之一')
-    if not 0 < vio.frontend.cuda_flow_scale <= 1.0:
-        raise ValueError('poster_vio.frontend.cuda_flow_scale 必须在 (0, 1] 内')
     if not 2 <= vio.frontend.minimum_track_length <= vio.frontend.maximum_track_length:
         raise ValueError('poster_vio.frontend 轨迹长度必须满足 2 <= minimum <= maximum')
-    if not 2 <= vio.frontend.front_minimum_track_length <= vio.frontend.maximum_track_length:
-        raise ValueError('poster_vio.frontend 工作镜头轨迹长度必须满足 2 <= front_minimum_track_length <= maximum')
-    if vio.frontend.maximum_observations_per_track < max(
-            vio.frontend.minimum_track_length, vio.frontend.front_minimum_track_length):
+    if vio.frontend.maximum_observations_per_track < vio.frontend.minimum_track_length:
         raise ValueError('poster_vio.frontend.maximum_observations_per_track 不能少于最短轨迹长度')
-    if vio.frontend.front_base_tag_mask_scale < 1.0:
-        raise ValueError('poster_vio.frontend.front_base_tag_mask_scale 不能小于 1.0')
-    if vio.frontend.minimum_parallax_deg >= 180:
-        raise ValueError('poster_vio.frontend.minimum_parallax_deg 必须小于 180')
-    if (vio.frontend.maximum_landmark_depth_m > 0
-            and vio.frontend.minimum_landmark_depth_m >= vio.frontend.maximum_landmark_depth_m):
-        raise ValueError('poster_vio.frontend.minimum_landmark_depth_m 必须小于 maximum_landmark_depth_m')
     if not 0 <= vio.culling.maximum_natural_fraction < 1:
         raise ValueError('poster_vio.culling.maximum_natural_fraction 必须在 [0, 1) 内')
     if vio.holdout.stride == 1:
         raise ValueError('poster_vio.holdout.stride 必须为 0 或至少为 2')
     if vio.holdout.natural_stride == 1:
         raise ValueError('poster_vio.holdout.natural_stride 必须为 0 或至少为 2')
-    if not 0 < vio.revisit.match_ratio < 1:
-        raise ValueError('poster_vio.revisit.match_ratio 必须在 (0, 1) 内')
-    if vio.initialization.maximum_hypotheses < 3:
-        raise ValueError('poster_vio.initialization.maximum_hypotheses 至少为 3')
 
     scene_map = parameters.scene_map
     validate_fusion_method(scene_map.poster.tag_fusion_method, 'tag_fusion_method')

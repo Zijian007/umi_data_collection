@@ -193,10 +193,11 @@ def _cross_observations_for_owner(
 
 
 def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveInput], dict[str, dict | None]]:
-    """为跨手可见的基座标签加载离线外参，或利用双端海报支撑拟合。"""
+    """为跨手可见的基座标签加载离线外参，或利用双端海报支撑拟合；无离线外参且在线拟合不可行时温和跳过该手跨手约束。"""
     solve_inputs = list(solve_inputs)
     owners = active_owners(problem, solve_inputs)
     evidence_by_arm: dict[str, dict | None] = {}
+    skipped_owners: set[str] = set()
     for index, arm_input in enumerate(solve_inputs):
         if arm_input.arm not in owners:
             evidence_by_arm[arm_input.arm] = None
@@ -245,12 +246,30 @@ def fit_mounts(problem: PosterVioProblem, solve_inputs) -> tuple[list[ArmSolveIn
             evidence.update(anchor_owner_imu_times_s=sorted(row[6] for row in cross))
         except ValueError as error:
             evidence_by_arm[arm_input.arm] = dict(
-                status='rejected',
+                status='skipped',
                 anchored_cross_frames=len(cross),
                 prior_source='cross_observation_seed',
                 reason=str(error),
             )
-            raise BaseTagMountError(arm_input.arm, str(error), evidence_by_arm) from error
+            skipped_owners.add(arm_input.arm)
+            continue
         solve_inputs[index] = replace(arm_input, T_imu_base_tag=mount, base_tag_prior_source='cross_observation_seed')
         evidence_by_arm[arm_input.arm] = evidence
+
+    if skipped_owners:
+        for index, arm_input in enumerate(solve_inputs):
+            obs = arm_input.observation
+            if not len(obs.base_tag_times_s):
+                continue
+            keep = np.array([target not in skipped_owners for target in obs.base_tag_target_arms], dtype=bool)
+            if np.all(keep):
+                continue
+            filtered = replace(
+                obs,
+                base_tag_target_arms=tuple(t for t, flag in zip(obs.base_tag_target_arms, keep) if flag),
+                base_tag_times_s=obs.base_tag_times_s[keep],
+                base_tag_ids=obs.base_tag_ids[keep],
+                base_tag_corners_px=obs.base_tag_corners_px[keep],
+            )
+            solve_inputs[index] = replace(arm_input, observation=filtered)
     return solve_inputs, evidence_by_arm

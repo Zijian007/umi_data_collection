@@ -154,7 +154,7 @@ function selectMap() {
 }
 function updateMapLegend() {
   const sceneInfo = state.recording?.summary?.scene;
-  const axes = sceneInfo?.scope === 'task_poster' ? '任务海报坐标（中心 · +Z 垂直长边向上）'
+  const axes = sceneInfo?.scope === 'task_poster' ? '任务海报坐标（中心 · +Z 沿重力竖直向上）'
     : sceneInfo?.scope === 'local' ? '局部米制坐标 · Z 朝上'
     : '共享场景坐标 · Z 朝上';
   $('frame-description').textContent = axes;

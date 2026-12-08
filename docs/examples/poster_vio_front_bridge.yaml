@@ -7,7 +7,6 @@ poster_vio:
     front_natural_fallback: true
     front_bridge_margin_s: 1.5
     front_bridge_minimum_gap_s: 0.8
-    front_cauchy_scale: 4.0
 gripper_tags:
   minimum_valid_fraction: 0.5
   maximum_missing_frames: 15

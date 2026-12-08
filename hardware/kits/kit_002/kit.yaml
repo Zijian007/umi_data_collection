@@ -2,7 +2,12 @@
 # 默认继承 hardware/grippers/gripper.yaml；如需特例，可在顶层写 gripper: ../../grippers/... 或在单手下局部覆盖 gripper 字段。
 arms:  # 设备绑定表；只写 left / right / 两者；采集使用手由批次 collection.yaml 声明。
   right:  # 右手相机绑定
-    serial: IAQEB26097M4CP  # 完整相机序列号，须已登记。
+    serial: IAQEB2607YM6T5  # 完整相机序列号，须已登记，左右手不能相同。
+    intrinsics:  # 每镜头选择当前参数来源：measured=实测整包；factory=工厂来源。
+      front: measured  # 工作镜头参数来源（measured / factory）
+      rear: measured  # 环境镜头参数来源（measured / factory）
+  left:  # 左手相机绑定
+    serial: IAQEB26093844T  # 完整相机序列号，须已登记，左右手不能相同。
     intrinsics:  # 每镜头选择当前参数来源：measured=实测整包；factory=工厂来源。
       front: measured  # 工作镜头参数来源（measured / factory）
       rear: measured  # 环境镜头参数来源（measured / factory）

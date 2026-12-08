@@ -478,33 +478,17 @@ class BaseTagOptions:
 
 
 @dataclass(frozen=True)
-class PosterVioInitializationOptions:
-    maximum_hypotheses: int
-
-
-@dataclass(frozen=True)
 class PosterVioKeyframeOptions:
     maximum_dt_s: float
-    minimum_translation_m: float
-    minimum_rotation_deg: float
 
 
 @dataclass(frozen=True)
 class PosterVioRevisitOptions:
     enabled: bool
-    maximum_bank: int
     maximum_gap_s: float
-    match_ratio: float
-    maximum_reprojection_px: float
 
 
 POSTER_VIO_FLOW_BACKENDS = ('auto', 'lk_cpu', 'dis_cuda')
-
-
-@dataclass(frozen=True)
-class PosterVioImuOptions:
-    acc_noise_scale: float
-    gyro_noise_scale: float
 
 
 @dataclass(frozen=True)
@@ -512,26 +496,14 @@ class PosterVioFrontendOptions:
     flow_backend: str
     maximum_features: int
     cuda_maximum_features: int
-    cuda_flow_scale: float
-    cuda_fb_threshold_px: float
     maximum_tracks: int
     minimum_track_length: int
     maximum_track_length: int
     maximum_observations_per_track: int
-    geometric_threshold_px: float
     use_front_natural: bool
     front_natural_fallback: bool
     front_bridge_margin_s: float
     front_bridge_minimum_gap_s: float
-    front_minimum_track_length: int
-    front_cauchy_scale: float
-    front_sigma_px: float
-    rear_sigma_px: float
-    front_base_tag_mask_scale: float
-    feature_max_half_angle_deg: float
-    minimum_parallax_deg: float
-    minimum_landmark_depth_m: float
-    maximum_landmark_depth_m: float
 
 
 @dataclass(frozen=True)
@@ -757,8 +729,6 @@ class PosterVioOptions:
     minimum_time_span_s: float
     maximum_gravity_difference_deg: float
     maximum_position_support_gap_s: float
-    initialization: PosterVioInitializationOptions
-    imu: PosterVioImuOptions
     keyframes: PosterVioKeyframeOptions
     frontend: PosterVioFrontendOptions
     revisit: PosterVioRevisitOptions

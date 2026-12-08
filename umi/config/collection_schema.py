@@ -12,7 +12,7 @@ from umi.config.audio_sync import validate_algorithm
 from umi.config.reconstruction import DEFAULT_POSTER_FUSION_METHOD
 from umi.core.arms import ARMS, read_arms
 from umi.infra.files import read_yaml
-from umi.infra.paths import CONFIG_ROOT, ENVIRONMENT_POSTER_LAYOUT
+from umi.infra.paths import CONFIG_ROOT, ENVIRONMENT_POSTER_LAYOUT, PROJECT_ROOT
 
 DEFAULT_COLLECTION_PATH = CONFIG_ROOT / 'collection_defaults.yaml'
 COLLECTION_SCHEMA_VERSION = 2
@@ -213,6 +213,7 @@ class CollectionDefaults:
     path: Path
     sync: SyncPolicy
     map: MapPolicy
+    poster: PosterPolicy
     edge_trim: EdgeTrimPolicy
     backend: BackendPolicy
 
@@ -222,6 +223,7 @@ class CollectionDefaults:
             'values': {
                 'sync': self.sync.to_dict(),
                 'map': {'layout': self.map.layout, 'reference_arm': self.map.reference_arm},
+                'poster': {'layout': self.poster.layout},
                 'edge_trim': self.edge_trim.to_dict(),
                 'backend': self.backend.to_dict(),
             },
@@ -511,10 +513,15 @@ def _uses_default_poster(batch_backend: BackendPolicy, tasks: Mapping[str, TaskP
 def validate_collection_defaults(document) -> CollectionDefaults:
     """Validate config/collection_defaults.yaml with every default field required."""
     label = 'collection_defaults.yaml'
-    document = _fields(document, label, {'sync', 'map', 'edge_trim', 'backend'})
+    document = _fields(document, label, {'sync', 'map', 'poster', 'edge_trim', 'backend'})
     sync_mode, sync_algorithm = _parse_sync_policy(document.get('sync'), f'{label}.sync', require_all=True)
     assert sync_algorithm is not None
     map_policy = _parse_map_policy(document.get('map'), label=f'{label}.map', allow_optional=False)
+    poster_doc = _fields(document.get('poster'), f'{label}.poster', {'layout'})
+    poster_layout = poster_doc.get('layout')
+    if not isinstance(poster_layout, str) or not poster_layout.strip():
+        raise ValueError(f'{label}.poster.layout 必须为非空路径')
+    poster_policy = PosterPolicy(layout=poster_layout)
     trim_patch = _parse_edge_trim(document.get('edge_trim'), f'{label}.edge_trim', require_all=True)
     assert trim_patch.enabled is not None and trim_patch.minimum_missing_duration_s is not None
     edge_trim = EdgeTrimPolicy(enabled=trim_patch.enabled, minimum_missing_duration_s=trim_patch.minimum_missing_duration_s)
@@ -532,6 +539,7 @@ def validate_collection_defaults(document) -> CollectionDefaults:
         path=DEFAULT_COLLECTION_PATH,
         sync=SyncPolicy(mode=sync_mode, algorithm=sync_algorithm),
         map=map_policy,
+        poster=poster_policy,
         edge_trim=edge_trim,
         backend=backend_policy,
     )
@@ -570,6 +578,15 @@ def auto_order() -> tuple[str, ...]:
 
 def edge_trim_defaults() -> EdgeTrimPolicy:
     return current_defaults().edge_trim
+
+
+def default_poster_layout() -> Path:
+    """返回项目默认环境海报路径（支持 .pdf 或 .json，相对路径按项目根目录解析）。"""
+    layout = current_defaults().poster.layout
+    if not layout:
+        return ENVIRONMENT_POSTER_LAYOUT.expanduser().resolve()
+    candidate = Path(layout).expanduser()
+    return (candidate if candidate.is_absolute() else PROJECT_ROOT / candidate).resolve()
 
 
 def validate_v2_document(document) -> tuple[dict, dict]:
@@ -658,7 +675,7 @@ def normalize_collection(document: dict) -> CollectionSpec:
     if 'poster' in processing:
         poster_raw = processing['poster']
     elif _uses_default_poster(batch_backend, normalized_tasks, defaults.backend.auto_order or ()):
-        poster_raw = {'layout': str(ENVIRONMENT_POSTER_LAYOUT)}
+        poster_raw = {'layout': str(default_poster_layout())}
     else:
         poster_raw = None
     poster, disabled_switches = _parse_poster(poster_raw, map_policy.poster_scale)

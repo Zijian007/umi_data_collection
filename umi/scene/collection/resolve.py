@@ -96,6 +96,18 @@ def scene_definition(scene_document: dict, name: str, *, default_mode: str = 'sh
     return normalized
 
 
+def _resolve_poster_layout_path(base: Path, value: str) -> Path:
+    resolved = resolve_path(base, value)
+    if resolved.exists():
+        return resolved
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        project_candidate = (PROJECT_ROOT / raw).resolve()
+        if project_candidate.exists():
+            return project_candidate
+    return resolved
+
+
 def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[ReconstructionParameters, Path, bool]:
     """解析 scene.tags：布局、检测总开关、建图/尺度/融合开关和融合方法。"""
     from umi.perception.poster.layout import load
@@ -132,7 +144,7 @@ def _read_tags(tags, base: Path, parameters: ReconstructionParameters) -> tuple[
         'scene_map.poster.tag_fusion_enabled': values['fusion'],
         'scene_map.poster.tag_fusion_method': method,
     })
-    tag_layout = resolve_path(base, tags['layout'])
+    tag_layout = _resolve_poster_layout_path(base, tags['layout'])
     load(tag_layout)  # 在创建运行目录或清理旧结果之前验证几何资产。
     return parameters, tag_layout, values['enabled']
 
@@ -191,7 +203,7 @@ def read_scene(path: Path, *, overrides: SceneOverrides | None = None,
         if overrides.backend in POSTER_BACKENDS and scene.tag_layout is None:
             from umi.perception.poster.layout import load as load_poster_layout
 
-            default_layout = ENVIRONMENT_POSTER_LAYOUT.expanduser().resolve()
+            default_layout = collection_schema.default_poster_layout()
             load_poster_layout(default_layout)
             scene = replace(scene, tag_layout=default_layout, poster_detection_enabled=True)
         scene = apply_backend_options(scene, BackendPolicy(mode=overrides.backend))

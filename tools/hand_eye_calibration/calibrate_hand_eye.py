@@ -1474,7 +1474,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--drop-poses', default='', help='可选：剔除离群姿态 pose_id，逗号分隔，如 3,15')
     parser.add_argument('--tag-size-mm', type=float, default=24.0, help='可选：标定板单格黑框边长 mm（默认 24.0）')
     parser.add_argument('--calib', type=Path, default=None, help='可选：显式指定相机 KB4 calibration.json（默认按序列号查注册表）')
-    parser.add_argument('--arm', choices=('left', 'right'), default=None, help='可选：标注左右手（left/right），写入 flange_camera.json 供多 kit 防串手校验')
+    parser.add_argument('--arm', choices=('left', 'right'), default=None, help='可选备注：记录标定时的手别（left/right），仅作参考元数据；外参按相机序列号索引，与套件左右手解耦')
     parser.add_argument('--install', action='store_true', help='验收通过（PASS/WARN）后自动调用 umi-calib.sh install 登记到设备档案')
     return parser
 

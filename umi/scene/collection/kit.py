@@ -325,30 +325,36 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
         if name is not None and not explicit_arm_flange:
             fc_version = registry.current_flange_camera_version(camera['serial'])
             if fc_version is not None:
-                fc_doc = gripper_assets.read_flange_camera_geometry(
+                gripper_assets.read_flange_camera_geometry(
                     registry.flange_camera_path(camera['serial'], fc_version)
                 )
-                fc_arm = fc_doc.get('arm')
-                if fc_arm is not None and fc_arm != arm:
-                    raise ValueError(
-                        f"相机 {camera['serial']} 已登记 flange_camera 外参的 arm={fc_arm} "
-                        f"与套件 {arm} 手不一致；若对调了左右手相机，请重新标定并执行 umi-calib.sh install "
-                        f"或在 kit.yaml 显式覆盖 gripper.flange_camera"
-                    )
                 camera['flange_camera_calibration'] = fc_version
-                # 优先采用按序列号登记的不可变法兰外参，避免静默沿用全局 gripper.yaml 默认路径。
+                # 优先采用按序列号登记的不可变法兰外参（按相机–夹爪总成绑定，与逻辑左右手角色解耦）。
                 camera['gripper'].pop('flange_camera', None)
+        explicit_arm_base_tag_id = (
+            name is not None
+            and isinstance(binding.get('gripper'), dict)
+            and isinstance(binding['gripper'].get('base_tag'), dict)
+            and 'id' in binding['gripper']['base_tag']
+        )
         if name is not None and 'base_tag' in camera['gripper'] and not camera['gripper']['base_tag'].get('extrinsic'):
             bt_version = registry.current_base_tag_version(camera['serial'])
             if bt_version is not None:
                 bt_doc = gripper_assets.read_base_tag_extrinsic(registry.base_tag_path(camera['serial'], bt_version))
                 bt_spec = camera['gripper']['base_tag']
-                if bt_doc.get('tag_id') != bt_spec['id']:
-                    raise ValueError(
-                        f"相机 {camera['serial']} 已登记 base_tag 外参的 tag_id={bt_doc.get('tag_id')} "
-                        f"与套件 {arm} 手配置的 id={bt_spec['id']} 不一致；"
-                        f"若对调了左右手相机，请重新执行 umi-calib.sh base-tag --install 或卸载旧外参"
-                    )
+                registered_tag_id = bt_doc.get('tag_id')
+                if registered_tag_id != bt_spec['id']:
+                    if explicit_arm_base_tag_id or registered_tag_id is None:
+                        raise ValueError(
+                            f"相机 {camera['serial']} 已登记 base_tag 外参的 tag_id={registered_tag_id} "
+                            f"与套件 {arm} 手显式配置的 id={bt_spec['id']} 不一致；"
+                            f"请核对贴纸 ID 或重新执行 umi-calib.sh base-tag --install"
+                        )
+                    if registered_tag_id in (0, 1) and 'tag_distance' in camera['gripper']:
+                        raise ValueError('base tag ID 不能与夹爪测距标签 0/1 冲突')
+                    # kit.yaml 未显式指定 base_tag.id 时，采用该物理夹爪已登记的贴纸 ID，与逻辑左右手解耦。
+                    bt_spec = dict(bt_spec, id=registered_tag_id)
+                    camera['gripper']['base_tag'] = bt_spec
                 if (
                     'tag_size_mm' in bt_doc
                     and abs(float(bt_doc['tag_size_mm']) - float(bt_spec['size_mm'])) > 0.05

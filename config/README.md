@@ -124,7 +124,7 @@ capture:
   description: 海报采集
 processing:
   poster:
-    layout: ../../hardware/environment_poster/environment_poster.json
+    layout: ../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json
   backend:
     mode: scene_map
     scene_map:

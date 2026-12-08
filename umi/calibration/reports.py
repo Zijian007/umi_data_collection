@@ -657,10 +657,10 @@ def show_inventory(inventory_report: InventoryReport, *, show_all: bool = False)
             note = f"（{version['note']}）" if version.get('note') else ''
             detail = f'tag {tag_id} / {size_mm} mm{note}'
         elif version['lens'] == 'flange_camera':
-            arm_text = version.get('arm') or '?'
-            link_text = f" / {version['flange_link']}" if version.get('flange_link') else ''
+            parts = [part for part in (version.get('flange_link'), version.get('arm')) if part]
+            base = ' / '.join(parts) or 'measured'
             note = f"（{version['note']}）" if version.get('note') else ''
-            detail = f'{arm_text}{link_text}{note}'
+            detail = f'{base}{note}'
         else:
             detail = version.get('intrinsics_source', '?')
             ext_src = version.get('extrinsics_source') or (version.get('summary') or {}).get('extrinsics_source')

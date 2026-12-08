@@ -349,16 +349,16 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_failed_mount_reports_which_arm_was_rejected(self):
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),))
         with (patch.object(detection, 'cached', side_effect=detect),
-              patch.object(base_tags, 'estimate_cross_tag_extrinsic', side_effect=ValueError('invalid mount')),
-              self.assertRaisesRegex(poster_vio.PosterVioQualityError, 'right base tag 安装拟合失败') as error):
-            poster_vio.execute_task(vio_input(helper.inputs))
+              patch.object(base_tags, 'estimate_cross_tag_extrinsic', side_effect=ValueError('invalid mount'))):
+            result = poster_vio.execute_task(vio_input(helper.inputs))
 
-        self.assertIs(type(error.exception), poster_vio.PosterVioQualityError)
-        report = json.loads((helper.inputs.directory / 'poster_vio/inputs_failure.json').read_text())
-        self.assertEqual((report['stage'], report['arm'], report['reason']), ('base_tag_mount', 'right', 'invalid mount'))
-        self.assertEqual(report['diagnostics']['left']['base_tag_mount_status'], 'no_cross_camera_observations')
-        evidence = report['diagnostics']['right']['base_tag_mount_evidence']
-        self.assertEqual(evidence['status'], 'rejected')
+        self.assertEqual(set(result.trajectories), {'left', 'right'})
+        frozen = json.loads((helper.inputs.directory / 'poster_vio/inputs.json').read_text())
+        self.assertEqual(frozen['diagnostics']['left']['base_tag_mount_status'], 'no_cross_camera_observations')
+        self.assertEqual(frozen['diagnostics']['right']['base_tag_mount_status'], 'skipped')
+        evidence = frozen['diagnostics']['right']['base_tag_mount_evidence']
+        self.assertEqual(evidence['status'], 'skipped')
+        self.assertEqual(evidence['reason'], 'invalid mount')
         self.assertEqual(evidence['prior_source'], 'cross_observation_seed')
 
     def test_single_hand_skips_base_detection_and_fitting_with_declared_tag(self):
@@ -436,9 +436,13 @@ class BaseTagWorkflowTests(unittest.TestCase):
     def test_required_owner_needs_calibration_or_poster_anchored_cross_observations(self):
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1},
                                                     cross_frames=2)
-        with patch.object(detection, 'cached', side_effect=detect), \
-                self.assertRaisesRegex(poster_vio.PosterVioQualityError, 'right.*双端海报'):
-            poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
+        with patch.object(detection, 'cached', side_effect=detect):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
+        frozen = json.loads((helper.inputs.directory / 'poster_vio/inputs.json').read_text())
+        self.assertEqual(frozen['diagnostics']['right']['base_tag_mount_status'], 'skipped')
+        self.assertIn('双端海报', frozen['diagnostics']['right']['base_tag_mount_evidence']['reason'])
+        result = solve_joint_poster_imu(request.problem(), arms, seed)
+        self.assertEqual(result.quality.status, 'solved')
 
     def test_cross_seed_keeps_self_sightings_out_of_the_graph(self):
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1})
@@ -694,14 +698,15 @@ class BaseTagWorkflowTests(unittest.TestCase):
 
         helper, _, detect = self.production_fixture(pairs=(('left', 'right'),), self_frames={'right': 1},
                                                     cross_frames=2)
-        with patch.object(detection, 'cached', side_effect=detect), \
-                self.assertRaises(poster_vio.PosterVioQualityError):
-            poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
-        report = json.loads((helper.inputs.directory / 'poster_vio/inputs_failure.json').read_text())
-        self.assertEqual((report['stage'], report['arm']), ('base_tag_mount', 'right'))
-        evidence = report['diagnostics']['right']['base_tag_mount_evidence']
-        self.assertEqual(evidence['status'], 'rejected')
+        with patch.object(detection, 'cached', side_effect=detect):
+            request, arms, _ = poster_vio_inputs.prepare_task_inputs(vio_input(helper.inputs))
+        frozen = json.loads((helper.inputs.directory / 'poster_vio/inputs.json').read_text())
+        self.assertEqual(frozen['diagnostics']['right']['base_tag_mount_status'], 'skipped')
+        evidence = frozen['diagnostics']['right']['base_tag_mount_evidence']
+        self.assertEqual(evidence['status'], 'skipped')
         self.assertEqual(evidence['anchored_cross_frames'], 2)
+        for item in arms:
+            self.assertNotIn('right', item.observation.base_tag_target_arms)
 
         fake_solved = SimpleNamespace(arm_evidence=dict(
             left=dict(
@@ -1308,10 +1313,11 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
         from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, _FeatureTracker
 
+        from umi.reconstruction.backends.poster_vio import constants as vio_constants
         default_params = load_reconstruction()
         self.assertFalse(default_params.poster_vio.frontend.use_front_natural)
-        self.assertAlmostEqual(default_params.poster_vio.frontend.minimum_landmark_depth_m, 0.15)
-        self.assertAlmostEqual(default_params.poster_vio.frontend.minimum_parallax_deg, 0.5)
+        self.assertAlmostEqual(vio_constants.MINIMUM_LANDMARK_DEPTH_M, 0.15)
+        self.assertAlmostEqual(vio_constants.MINIMUM_PARALLAX_DEG, 0.5)
 
         # 1. Default use_front_natural=False tracks only rear and does not require front hand mask.
         fixture = self.enterContext(PosterVioWorkspace())
@@ -1389,14 +1395,35 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         self.assertEqual(ev_bad['status'], 'rejected')
         self.assertEqual(ev_bad['consensus_outliers_removed'], 0)
 
+        # 4. Single behind-camera (invalid) natural holdout point within 15% budget is vetted out,
+        # while excessive invalid projections still reject.
+        behind_cam_pt = T_w_c[0, :3, :3] @ np.array([0.0, 0.0, -0.5]) + T_w_c[0, :3, 3]
+        landmarks_one_invalid = {**landmarks, ('rear', 0): behind_cam_pt}
+        ev_inv_ok, failed_inv_ok, _ = observation_quality.evaluate_natural_holdout(
+            replace(item, observation=replace(item.observation, natural_tracks=tuple(synth_tracks))),
+            solved, lambda cam, tid: landmarks_one_invalid.get((cam, tid)), np.eye(4),
+        )
+        self.assertFalse(failed_inv_ok)
+        self.assertEqual(ev_inv_ok['status'], 'passed')
+        self.assertEqual(ev_inv_ok['invalid_depth_observations'], 0)
+        self.assertEqual(ev_inv_ok['raw_invalid_depth_observations'], 1)
+        landmarks_many_invalid = {**landmarks, **{('rear', k): behind_cam_pt for k in range(2)}}
+        ev_inv_bad, failed_inv_bad, _ = observation_quality.evaluate_natural_holdout(
+            replace(item, observation=replace(item.observation, natural_tracks=tuple(synth_tracks))),
+            solved, lambda cam, tid: landmarks_many_invalid.get((cam, tid)), np.eye(4),
+        )
+        self.assertTrue(failed_inv_bad)
+        self.assertEqual(ev_inv_bad['status'], 'rejected')
+        self.assertEqual(ev_inv_bad['invalid_depth_observations'], 2)
+
     def test_front_purification_cauchy_and_window_bridge_fallback(self):
         from umi.config.reconstruction import load_reconstruction
         from umi.devices.x3.factory_geometry import Kb4Model
         from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
-        from umi.reconstruction.backends.poster_vio.prepare import _merge_imu_windows
+        from umi.reconstruction.backends.poster_vio.recovery import merge_imu_windows
 
         # 1. Window merging expands by margin and merges overlapping blind-spot intervals.
-        merged = _merge_imu_windows([(2.5, 4.8), (5.5, 6.2)], 0.0, 9.0, 1.5)
+        merged = merge_imu_windows([(2.5, 4.8), (5.5, 6.2)], 0.0, 9.0, 1.5)
         self.assertEqual(merged, [(1.0, 7.7)])
 
         # 2. should_purify_front rejects camera-attached (carried object) and sliding-object tracks while keeping static landmarks.

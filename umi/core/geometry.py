@@ -149,23 +149,35 @@ def poster_plane_frame_transform(
     gravity_in_board: np.ndarray | None = None,
     origin_in_board: np.ndarray | None = None,
 ) -> np.ndarray:
-    """构建贴合海报平面的右手 4×4 变换（+Z 在纸面内垂直长边向上，+X 垂直海报正面朝外指向工作区，+Y = +Z × +X 沿长边指向操作者左侧，与机器人 base_link 对齐）。"""
+    """构建以海报几何中心为原点的右手 4×4 变换（+Z 严格沿重力反方向竖直向上，+X 为海报正面朝外法向的水平投影，+Y = +Z × +X 指向操作者左侧，与机器人 base_link 对齐）。"""
     if len(sheet_size_m) != 2:
         raise ValueError('海报尺寸无效，无法构建海报平面坐标系')
     width, height = float(sheet_size_m[0]), float(sheet_size_m[1])
     if not (np.isfinite(width) and np.isfinite(height) and width > 0 and height > 0):
         raise ValueError('海报尺寸无效，无法构建海报平面坐标系')
     u_short = np.array([1.0, 0.0, 0.0]) if width <= height else np.array([0.0, 1.0, 0.0])
+    front_normal = np.array([0.0, 0.0, -1.0])
     if gravity_in_board is None:
-        sign = 1.0
+        z = u_short
+        x = front_normal
     else:
         gravity = np.asarray(gravity_in_board, dtype=float)
         if gravity.ndim != 1 or gravity.shape != (3,) or not np.isfinite(gravity).all() or float(np.linalg.norm(gravity)) < 1.0:
             raise ValueError('重力向量无效，无法确定海报 +Z 朝向')
-        sign = 1.0 if float((-gravity) @ u_short) >= 0.0 else -1.0
-    z = sign * u_short
-    x = np.array([0.0, 0.0, -1.0])
+        z = -gravity / float(np.linalg.norm(gravity))
+        x_proj = front_normal - float(front_normal @ z) * z
+        x_norm = float(np.linalg.norm(x_proj))
+        if x_norm > 1e-3:
+            x = x_proj / x_norm
+        else:
+            # 退化情形：海报几乎完全水平（平放桌面/天花板），退回海报短边的水平投影作为 +X
+            fallback = u_short - float(u_short @ z) * z
+            if float(np.linalg.norm(fallback)) <= 1e-3:
+                alt = np.array([0.0, 1.0, 0.0]) if width <= height else np.array([1.0, 0.0, 0.0])
+                fallback = alt - float(alt @ z) * z
+            x = fallback / float(np.linalg.norm(fallback))
     y = np.cross(z, x)
+    y /= float(np.linalg.norm(y))
     rotation = np.vstack((x, y, z))
     if origin_in_board is None:
         origin = np.array([width * 0.5, height * 0.5, 0.0])

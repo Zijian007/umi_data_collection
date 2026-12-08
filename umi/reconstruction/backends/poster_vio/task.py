@@ -32,8 +32,10 @@ from umi.reconstruction.backends.poster_vio import assets
 from umi.reconstruction.backends.poster_vio.prepare import (
     PosterVioRequest,
     VioTaskInput,
-    augment_front_bridge,
     prepare_task_inputs,
+)
+from umi.reconstruction.backends.poster_vio.recovery import (
+    augment_front_bridge,
     upgrade_flow_backend_on_rejection,
 )
 from umi.reconstruction.estimation.constraint_quality import longest_gap, maximum_support_gap

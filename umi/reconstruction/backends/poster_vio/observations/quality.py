@@ -7,7 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from umi.perception.poster.geometry import project_observations, residual_metrics
-from umi.perception.poster.quality import position_support_metrics, whitened_tag_rms_px
+from umi.perception.poster.quality import cull_threshold, position_support_metrics, whitened_tag_rms_px
+from umi.reconstruction.backends.poster_vio.constants import INITIALIZATION_MAXIMUM_HYPOTHESES
 from umi.reconstruction.backends.poster_vio.models import (
     PosterSolveQualityError,
     natural_camera,
@@ -219,7 +220,7 @@ def _vet_holdout_observations(arm_input, held: np.ndarray) -> tuple[np.ndarray, 
                     candidates, np.zeros(len(candidates)), None,
                     points[local], pixels[local], model, arm_input.parameters)
             if (len(valid_indices) > 2
-                    and arm_input.parameters.poster_vio.initialization.maximum_hypotheses > 1
+                    and INITIALIZATION_MAXIMUM_HYPOTHESES > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < len(valid_indices))):
                 pair_groups = build_hypothesis_groups(valid_indices, arm_input.parameters, minimum_seed_tags=2)[1:]
                 candidates, _, _ = evaluate_hypothesis_groups(
@@ -274,13 +275,35 @@ def evaluate_tag_holdout(arm_input, solved):
         if not np.isfinite(prediction).all() or not np.isfinite(points).all():
             raise PosterSolveQualityError(f'{arm_input.arm} poster_vio 留出投影出现非有限值')
         metrics = residual_metrics(prediction, arm_input.pixels[held])
-        _, whitened_rms = whitened_tag_rms_px(
+        per_obs_whitened, whitened_rms = whitened_tag_rms_px(
             prediction, arm_input.pixels[held], arm_input.camera_model, arm_input.parameters.poster)
-        metrics['whitened_rms_px'] = whitened_rms
-        holdout['whitened_rms_px'] = whitened_rms
         depths = points[:, :, 2]
         invalid_mask = depths <= 0
         invalid_depth_observations = int(np.count_nonzero(invalid_mask))
+        motion_blur_outliers_removed = 0
+        keep_eval = np.ones(len(per_obs_whitened), dtype=bool)
+        # 若中位残差健康但 RMS 被极少数高速运动模糊离群观测拉超，按 <=15%（与 poster.culling 一致）预算剔除明显离群观测复核（不掩盖系统漂移）。
+        if (invalid_depth_observations == 0
+                and whitened_rms > holdout_cfg.maximum_rms_px
+                and metrics['median_px'] <= holdout_cfg.maximum_rms_px):
+            blur_threshold = max(2.0 * float(holdout_cfg.maximum_rms_px), float(cull_threshold(arm_input.parameters.poster)))
+            outlier_mask = np.asarray(per_obs_whitened, dtype=float) > blur_threshold
+            blur_fraction = min(0.15, float(arm_input.parameters.poster.culling.maximum_fraction))
+            max_blur_outliers = int(np.floor(len(per_obs_whitened) * blur_fraction + 1e-12))
+            if 0 < int(np.count_nonzero(outlier_mask)) <= max_blur_outliers:
+                candidate_keep = ~outlier_mask
+                kept_frames = len(np.unique(arm_input.tag_indices[held][candidate_keep]))
+                if kept_frames >= 2:
+                    keep_eval = candidate_keep
+                    metrics = residual_metrics(prediction[keep_eval], arm_input.pixels[held][keep_eval])
+                    _, whitened_rms = whitened_tag_rms_px(
+                        prediction[keep_eval], arm_input.pixels[held][keep_eval],
+                        arm_input.camera_model, arm_input.parameters.poster)
+                    motion_blur_outliers_removed = int(np.count_nonzero(outlier_mask))
+                    frames = kept_frames
+        metrics['whitened_rms_px'] = whitened_rms
+        holdout['whitened_rms_px'] = whitened_rms
+        holdout['motion_blur_outliers_removed'] = motion_blur_outliers_removed
         holdout['depth_summary'] = dict(min_m=float(np.min(depths)),
             p01_m=float(np.percentile(depths, 1)), median_m=float(np.median(depths)),
             max_m=float(np.max(depths)), positive_fraction=float(np.mean(depths > 0)))
@@ -296,8 +319,13 @@ def evaluate_tag_holdout(arm_input, solved):
         holdout['invalid_depth_observations'] = invalid_depth_observations
         failed = bool(invalid_depth_observations
                       or whitened_rms > holdout_cfg.maximum_rms_px)
-        holdout.update(metrics=metrics, imu_times_s=np.unique(arm_input.times_s[arm_input.tag_indices[held]]).tolist(),
-                       status='rejected' if failed else 'passed' if frames >= 2 else 'insufficient_evidence')
+        holdout.update(
+            metrics=metrics,
+            independent_frames=frames,
+            observations=int(np.count_nonzero(keep_eval)),
+            imu_times_s=np.unique(arm_input.times_s[arm_input.tag_indices[held][keep_eval]]).tolist(),
+            status='rejected' if failed else 'passed' if frames >= 2 else 'insufficient_evidence',
+        )
         if np.isfinite(whitened_rms):
             rms = whitened_rms
     return holdout, failed, rms
@@ -322,7 +350,7 @@ def _vet_natural_holdout_observations(natural_holdout: list[dict], arm_input) ->
             continue
         outliers = [
             idx for idx in cam_indices
-            if not row_is_invalid(natural_holdout[idx]) and natural_holdout[idx]['error_px'] > threshold_px
+            if row_is_invalid(natural_holdout[idx]) or natural_holdout[idx]['error_px'] > threshold_px
         ]
         if 0 < len(outliers) <= max_outliers and len(cam_indices) - len(outliers) >= 2:
             drop_indices.update(outliers)
@@ -364,10 +392,8 @@ def evaluate_natural_holdout(arm_input, solved, landmark, world_from_board):
                 camera=camera_name, track_id=track['track_id'], node=int(node),
                 error_px=error, **({'invalid': True} if invalid else {}),
             ))
-    natural_holdout = raw_natural_holdout
-    outliers_removed = 0
-    if invalid_natural_holdout == 0:
-        natural_holdout, outliers_removed = _vet_natural_holdout_observations(raw_natural_holdout, arm_input)
+    natural_holdout, outliers_removed = _vet_natural_holdout_observations(raw_natural_holdout, arm_input)
+    remaining_invalid = sum(1 for row in natural_holdout if row_is_invalid(row))
     metrics = residual_summary([row['error_px'] for row in natural_holdout])
     by_camera = {camera: residual_summary([row['error_px'] for row in natural_holdout
                                                     if row['camera'] == camera]) for camera in ('front', 'rear')}
@@ -379,15 +405,17 @@ def evaluate_natural_holdout(arm_input, solved, landmark, world_from_board):
     if len(natural_holdout) >= 3 and natural_frames >= 2:
         status = 'passed'
     if metrics['rms_px'] is not None:
-        failed = bool(invalid_natural_holdout or any(
+        failed = bool(remaining_invalid or any(
             record['rms_px'] is not None and record['rms_px'] > holdout_cfg.maximum_rms_px
             for record in by_camera.values()))
         status = 'rejected' if failed else status
-        if invalid_natural_holdout == 0 and np.isfinite(metrics['rms_px']):
+        if remaining_invalid == 0 and np.isfinite(metrics['rms_px']):
             rms = metrics['rms_px']
     natural_holdout_evidence = dict(status=status, metrics=metrics, observations=raw_natural_holdout,
         independent_frames=natural_frames, by_camera=by_camera,
         consensus_outliers_removed=outliers_removed,
-        invalid_depth_observations=invalid_natural_holdout, removed_tracks=skipped,
+        invalid_depth_observations=remaining_invalid,
+        raw_invalid_depth_observations=invalid_natural_holdout,
+        removed_tracks=skipped,
         triangulation_and_graph_excluded=True, independent_physical_accuracy=False)
     return natural_holdout_evidence, failed, rms

@@ -6,7 +6,7 @@
 
 `poster/` 按布局提取并验证角点，提供投影、PnP 和质量诊断。`gripper/` 提供夹爪标签检测与三维中心距，`audio/` 估计录像时钟偏移，`audio/media.py` 提供两种算法共用的媒体读取。场景和逐段引擎使用这些观测选择定位流程并处理 IMU 融合。
 
-环境海报角点由 `poster.detection.cached()` 提供，布局默认使用已核对 PDF 的 [77 标签布局](../../hardware/environment_poster/environment_poster.json)。
+环境海报角点由 `poster.detection.cached()` 提供，布局默认使用已核对 PDF 的 [77 标签布局](../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json)。
 
 仅接受 X3 3840×1920、约 59.94 fps 的双镜头原片，检测左半幅 `rear`。字典为 `DICT_4X4_100`，默认登记 ID 12–88、黑边 1 格；按字典检查各格灰度判别裕量，通过筛选后同帧重复 ID 全部拒绝，其他 ID 计为未知。默认每两个源帧取一个，保存真实 PTS。调用方通过 `DetectionSettings` 指定采样步长与最短投影边长，黑边格数来自布局。
 

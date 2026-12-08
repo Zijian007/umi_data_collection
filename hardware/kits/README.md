@@ -29,7 +29,7 @@ arms:
 
 base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（支持可选的 `extrinsic:` 外参路径覆盖）。
 当前只对 poster_vio 的双手任务生效；单手跳过 base tag 检测和安装估计。
-若对应相机已通过标定 E 段或 `./umi-calib.sh base-tag --install` 在 `hardware/.registry` 登记了离线 `base_tag` 外参，且 `tag_id` 与 `size_mm` 与 kit 声明一致，套件解析会自动绑定该外参并在 `poster_vio` 中作为紧先验（±1° / ±2 mm，最大允许修正 5° / 1 cm）直接生效，无需等待自身观测冷启动；若在 kit 中显式填写 `extrinsic: <json路径>`，则优先使用显式文件。
+若对应相机已通过标定 E 段或 `./umi-calib.sh base-tag --install` 在 `hardware/.registry` 登记了离线 `base_tag` 外参，且 `size_mm` 与 kit 声明一致，套件解析会自动绑定该外参并在 `poster_vio` 中作为紧先验（±1° / ±2 mm，最大允许修正 5° / 1 cm）直接生效；当 `kit.yaml` 未显式覆盖 `base_tag.id` 时，会自动采用该相机已登记的物理贴纸 `tag_id`（与逻辑左右手解耦，双手时仍要求最终两手 `tag_id` 唯一）。若在 kit 中显式填写 `extrinsic: <json路径>`，则优先使用显式文件。
 尚未登记离线外参时回退到在线自校准：双手的自身和跨相机观测均来自工作镜头 front；仅为在双方共同时间范围内被对方看到的标签估计并优化安装外参，该标签至少需要 3 个有效自身观测时刻提供安装初值。只看到自己的标签时不拟合安装；只看到对方而对方看不到自身时，无法仅凭 ID 和尺寸确定所需安装外参。没有有效跨手观测时不创建安装变量。
 
 同一套件的 base tag ID 必须唯一，且不能与场景海报 ID 冲突；默认海报为 12–88，
@@ -37,7 +37,7 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 安装变换会在任务图内带先验联合细化，修正量和自身/跨相机残差保存在质量证据中。
 参数与验收边界见 [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)。
 
-推荐在每台装机相机完成手眼标定后直接执行 `./umi-calib.sh install <flange_camera.json>` 将外参登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（解析套件时会自动按相机序列号绑定并核对左右手 `arm` 一致，多 kit 零重复配置且防串号）；未登记时回退到 `hardware/grippers/gripper.yaml` 中的默认 `flange_camera.{left,right}`；若某个套件或单手有特例，可在对应手下用 `gripper.flange_camera` 显式覆盖。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
+推荐在每台装机相机完成手眼标定后直接执行 `./umi-calib.sh install <flange_camera.json>` 将外参登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（版本按相机序列号后四位命名 `flange_camera_<后四位>_<哈希>`，按物理相机–夹爪总成绑定，与套件逻辑左右手角色解耦；任意单手或双手套件只需填写相机序列号即可直接复用）；未登记时回退到 `hardware/grippers/gripper.yaml` 中的默认 `flange_camera.{left,right}`；若某个套件或单手有特例，可在对应手下用 `gripper.flange_camera` 显式覆盖。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
 需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 13.0, "1": 13.0}` 以及物理量程端点 `closed_mm: 35.0` / `open_mm: 96.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`closed_mm` / `open_mm` 是夹爪全闭与全开时的两标签中心距（须满足 `0 < closed_mm < open_mm`），重建阶段据此将 `tag_distance_mm` 线性归一化为 `[0.0, 1.0]` 的 `gripper_closure`（`0.0` 全开、`1.0` 全闭）写入 `trajectory.csv`。导出阶段不读取硬件毫米配置，仅按 `config/operations/export.yaml` 的 `gripper_action_close_threshold` 将 `action.pose` 夹爪列二值化为 `0/1`。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 

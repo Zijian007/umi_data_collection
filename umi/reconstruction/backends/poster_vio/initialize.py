@@ -22,6 +22,7 @@ from umi.core.timing import video_to_imu_seconds
 from umi.perception.poster.pnp import FrameCandidateCache, solve_frame_candidates
 from umi.perception.poster.quality import cull_decision, cull_threshold, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
+from umi.reconstruction.backends.poster_vio.constants import INITIALIZATION_MAXIMUM_HYPOTHESES
 from umi.reconstruction.backends.poster_vio.observations.selection import (
     sample_tag_frames, select_holdout_frames, select_keyframes, select_tag_observations,
 )
@@ -171,7 +172,7 @@ def build_hypothesis_groups(valid_indices: np.ndarray, parameters, *, minimum_se
     if len(valid_indices) > minimum_seed_tags:
         groups += [np.array([valid_indices[i], valid_indices[j]]) for i in range(len(valid_indices))
                    for j in range(i + 1, len(valid_indices))]
-    maximum = parameters.poster_vio.initialization.maximum_hypotheses
+    maximum = INITIALIZATION_MAXIMUM_HYPOTHESES
     if len(groups) > maximum:
         chosen = np.unique(np.linspace(0, len(groups) - 1, maximum).astype(int))
         groups = [groups[i] for i in chosen]
@@ -279,9 +280,9 @@ def _validate_initialization_budget(keep, tag_indices, times, retained_times,
         if max_gap > vio.maximum_observation_gap_s:
             failure_reasons.append(
                 f'最大海报观测缺口{max_gap:.3f}s>{vio.maximum_observation_gap_s:.3f}s')
-    if rejection_counts.get('imu_discontinuity'):
-        failure_reasons.append(f'PnP/IMU 连续性拒绝{rejection_counts["imu_discontinuity"]}个观测时刻')
     if failure_reasons:
+        if disc := rejection_counts.get('imu_discontinuity'):
+            failure_reasons.append(f'其中 PnP/IMU 连续性剔除 {disc} 个观测时刻')
         if weak_frames := rejection_counts.get('insufficient_tags'):
             failure_reasons.append(f'{weak_frames} 个观测时刻单帧标签不足（至少需要 {minimum_seed_tags} 个有效标签）')
         raise PosterInitializationQualityError('poster_vio 鲁棒初始化失败：' + '；'.join(failure_reasons))
@@ -349,7 +350,7 @@ def robust_seed_poses(times, tag_indices, points, pixels, camera_from_imu, model
                     candidates, continuity_errors(candidates, float(time)), max_rotation_step_deg,
                     local_points, local_pixels, model, parameters)
             if (usable_count > minimum_seed_tags
-                    and parameters.poster_vio.initialization.maximum_hypotheses > 1
+                    and INITIALIZATION_MAXIMUM_HYPOTHESES > 1
                     and (pose is None or int(np.count_nonzero(inliers)) < usable_count)):
                 pair_groups = build_hypothesis_groups(valid_indices, parameters, minimum_seed_tags=minimum_seed_tags)[1:]
                 candidates, _, _ = evaluate_hypothesis_groups(

@@ -6,18 +6,18 @@
 
 把同一次采集得到的 **1 个 `.insv`** 和 **1 个 `.csv`** 放在同一个文件夹里，任选一种方式运行：
 
-- **方式 A**：直接传文件夹路径（加 `--arm left|right --install` 可在验收通过后一键登记到设备档案）
+- **方式 A**：直接传文件夹路径（加 `--install` 可在验收通过后一键登记到设备档案，版本按相机序列号后四位命名）
   ```bash
-  bash tools/hand_eye_calibration/run.sh /path/to/hand_eye_data --arm left --install
+  bash tools/hand_eye_calibration/run.sh /path/to/hand_eye_data --install
   ```
 - **方式 B**：在 `tools/hand_eye_calibration/run.sh` 顶部填好 `INPUT_DIR`，然后执行
   ```bash
-  bash tools/hand_eye_calibration/run.sh --arm left --install
+  bash tools/hand_eye_calibration/run.sh --install
   ```
 
 全部可选参数（日常均可留空）：
-- `--arm left|right`：标注左右手并写入 `flange_camera.json`，供多 kit 绑定时防串手校验
-- `--install`：验收通过（`PASS`/`WARN`）后自动登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（`FAIL` 自动拒绝安装）
+- `--install`：验收通过（`PASS`/`WARN`）后自动登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（版本名 `flange_camera_<后四位>_<哈希>`，`FAIL` 自动拒绝安装）；按相机–夹爪总成绑定，与套件左右手角色解耦
+- `--arm left|right`：可选备注，写入 `flange_camera.json` 仅作参考，不限制套件左右手绑定
 - `--output DIR`：输出目录（默认 `<数据目录>/hand_eye_out_<录像名>`）
 - `--drop-poses IDS`：剔除离群姿态 `pose_id`，如 `3,15`
 - `--tag-size-mm MM`：标定板单格黑框边长（默认 `24.0`）

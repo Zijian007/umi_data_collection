@@ -5,7 +5,7 @@ processing:
     mode: audio_auto  # audio_auto=从录音估计偏移；assumed_simultaneous=按同时开始。
     algorithm: kiwi  # specialist=音量包络互相关（项目默认）；kiwi=频谱指纹投票 + GCC-PHAT 精对齐。
   poster:  # 场景中的环境海报；各阶段是否使用由 map.poster_scale、backend 决定。
-    layout: ../../hardware/environment_poster/environment_poster.json  # 相对 scenes/<scene>/，也可绝对路径。
+    layout: ../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json  # 相对 scenes/<scene>/，也可绝对路径。
     detection: true  # 运行海报检测；false 会与海报后端冲突。
   backend:  # 批次默认后端；tasks.<take>.backend 可覆盖。
     mode: poster_vio  # scene_map / poster_independent / poster_vio / auto。

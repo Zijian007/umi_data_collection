@@ -9,6 +9,13 @@ import numpy as np
 from umi.core.frame import MAX_FISHEYE_RADIUS_HALF_PX
 from umi.core.geometry import select_pose_keyframes
 from umi.perception.poster.quality import cull_decision, cull_threshold
+from umi.reconstruction.backends.poster_vio.constants import (
+    KEYFRAME_MINIMUM_ROTATION_DEG,
+    KEYFRAME_MINIMUM_TRANSLATION_M,
+    MAXIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_PARALLAX_DEG,
+)
 from umi.reconstruction.backends.poster_vio.models import natural_training
 from umi.reconstruction.backends.poster_vio.models import track_key
 from umi.reconstruction.backends.poster_vio.models import training_tags
@@ -51,8 +58,8 @@ def select_tag_observations(detections, board, offset_ns, parameters, *, start_s
 def select_keyframes(times, poses, parameters):
     keyframes = parameters.poster_vio.keyframes
     return select_pose_keyframes(times, poses, maximum_dt_s=keyframes.maximum_dt_s,
-                                 minimum_translation_m=keyframes.minimum_translation_m,
-                                 minimum_rotation_deg=keyframes.minimum_rotation_deg)
+                                 minimum_translation_m=KEYFRAME_MINIMUM_TRANSLATION_M,
+                                 minimum_rotation_deg=KEYFRAME_MINIMUM_ROTATION_DEG)
 
 
 def select_holdout_frames(times, parameters):
@@ -155,14 +162,10 @@ def _cull_natural_tracks(arm_input, selection, evidence, triangulation_poses):
             camera = arm_input.natural_cameras.get(key[0])
             ext = arm_input.T_cam_imu if camera is None else camera.T_cam_imu
             model = arm_input.camera_model if camera is None else camera.model
-            frontend_cfg = arm_input.parameters.poster_vio.frontend
-            min_parallax = float(frontend_cfg.minimum_parallax_deg)
-            min_depth = float(frontend_cfg.minimum_landmark_depth_m)
-            max_depth = float(frontend_cfg.maximum_landmark_depth_m)
             if triangulate_track(np.asarray(track['node_indices'])[keep], np.asarray(track['pixels'])[keep],
                     triangulation_poses, ext, model,
-                    maximum_rms_px=threshold_px, minimum_parallax_deg=min_parallax,
-                    minimum_depth_m=min_depth, maximum_depth_m=max_depth) is None:
+                    maximum_rms_px=threshold_px, minimum_parallax_deg=MINIMUM_PARALLAX_DEG,
+                    minimum_depth_m=MINIMUM_LANDMARK_DEPTH_M, maximum_depth_m=MAXIMUM_LANDMARK_DEPTH_M) is None:
                 keep[:] = False
         for index, error, invalid_projection, is_bad in zip(indices, errors, invalid, bad):
             if not keep[index]:

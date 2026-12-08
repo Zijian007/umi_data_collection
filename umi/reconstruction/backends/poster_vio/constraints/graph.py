@@ -18,6 +18,11 @@ import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from umi.reconstruction.backends.poster_vio.constants import (
+    FRONT_CAUCHY_SCALE,
+    FRONT_NATURAL_SIGMA_PX,
+    REAR_NATURAL_SIGMA_PX,
+)
 from umi.reconstruction.backends.poster_vio.constraints import base_tag
 from umi.reconstruction.backends.poster_vio.constraints.schema import VioKeySpace
 from umi.reconstruction.backends.poster_vio.observations.selection import select_keyframes
@@ -90,19 +95,6 @@ class JointGraph:
                    dict(request.clock_offsets_s))
 
 
-def vio_inertial_parameters(arm_input: ArmSolveInput):
-    """Apply poster_vio's handheld dynamic IMU noise scales without mutating shared calibration defaults."""
-    imu_cfg = arm_input.parameters.poster_vio.imu
-    base = arm_input.fusion_parameters
-    if imu_cfg.acc_noise_scale == 1.0 and imu_cfg.gyro_noise_scale == 1.0:
-        return base
-    return replace(
-        base,
-        acc_noise=float(base.acc_noise) * float(imu_cfg.acc_noise_scale),
-        gyro_noise=float(base.gyro_noise) * float(imu_cfg.gyro_noise_scale),
-    )
-
-
 def build_arm_inertial(arm_input: ArmSolveInput, keys: InertialGraphKeys) -> tuple[gtsam.NonlinearFactorGraph, gtsam.Values]:
     """为冻结图节点网格构造单手惯性因子图与初始 Values，供跨剔除轮复用。"""
     positions = arm_input.seed_poses[:, :3, 3]
@@ -110,7 +102,7 @@ def build_arm_inertial(arm_input: ArmSolveInput, keys: InertialGraphKeys) -> tup
                   if arm_input.seed_velocities is None else arm_input.seed_velocities)
     return build_inertial_graph(
         arm_input.times_s, arm_input.imu, Rotation.from_matrix(arm_input.seed_poses[:, :3, :3]), positions,
-        velocities, vio_inertial_parameters(arm_input), pose_key_fn=keys.pose,
+        velocities, arm_input.fusion_parameters, pose_key_fn=keys.pose,
         velocity_key_fn=keys.velocity, bias_key_fn=keys.bias,
         gravity_m_s2=arm_input.gravity_m_s2, initial_acc_bias=arm_input.initial_acc_bias,
         initial_gyro_bias=arm_input.initial_gyro_bias)
@@ -144,21 +136,19 @@ def _add_arm(graph, values, arm_input, arm_index: int, keys: InertialGraphKeys, 
             graph, pose_key=keys.pose, board_key=board_key, base_ext=arm_input.T_cam_imu,
             points=barrier_points, tag_indices=barrier_indices, native=native)
     _add_holdout_pose_priors(graph, keys, arm_input)
-    frontend_cfg = arm_input.parameters.poster_vio.frontend
     for camera_name in ('rear', 'front'):
         tracks = tuple(track for track in arm_input.natural_tracks if track.get('camera', 'rear') == camera_name)
         if not tracks:
             continue
         camera = natural_camera(arm_input, camera_name)
         if camera_name == 'front':
-            cauchy_scale = float(frontend_cfg.front_cauchy_scale)
             factors.add_natural_track_factors(
                 graph, values, pose_key_fn=keys.pose,
                 point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
                     _point_key(arm_index, camera_name, track_id),
                 T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
-                sigma_px=float(frontend_cfg.front_sigma_px),
-                cauchy=cauchy_scale if cauchy_scale > 0.0 else None,
+                sigma_px=FRONT_NATURAL_SIGMA_PX,
+                cauchy=FRONT_CAUCHY_SCALE,
                 sigma_per_radius_px=poster.corners.sigma_per_radius_px)
         else:
             factors.add_natural_track_factors(
@@ -166,7 +156,7 @@ def _add_arm(graph, values, arm_input, arm_index: int, keys: InertialGraphKeys, 
                 point_key_fn=lambda track_id, arm_index=arm_index, camera_name=camera_name:
                     _point_key(arm_index, camera_name, track_id),
                 T_camera_imu=camera.T_cam_imu, model=camera.model, tracks=tracks,
-                sigma_px=float(frontend_cfg.rear_sigma_px),
+                sigma_px=REAR_NATURAL_SIGMA_PX,
                 sigma_per_radius_px=poster.corners.sigma_per_radius_px)
 
 

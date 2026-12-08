@@ -14,7 +14,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_ROOT = PROJECT_ROOT / 'config'
 HARDWARE_ROOT = PROJECT_ROOT / 'hardware'
-ENVIRONMENT_POSTER_LAYOUT = HARDWARE_ROOT / 'environment_poster/environment_poster.json'
+ENVIRONMENT_POSTER_LAYOUT = (
+    HARDWARE_ROOT / 'environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'
+)
 GRIPPERS_ROOT = HARDWARE_ROOT / 'grippers'
 DEFAULT_GRIPPER_CONFIG = GRIPPERS_ROOT / 'gripper.yaml'
 KITS_ROOT = HARDWARE_ROOT / 'kits'

@@ -130,8 +130,7 @@ def _backend_inputs(backend, scene, identity):
         effective_flow = flow_backend_identity(vio_options.frontend.flow_backend)
         vio_dict['frontend']['flow_backend'] = effective_flow
         if effective_flow == 'lk_cpu':
-            for cuda_only_key in ('cuda_maximum_features', 'cuda_flow_scale', 'cuda_fb_threshold_px'):
-                vio_dict['frontend'].pop(cuda_only_key, None)
+            vio_dict['frontend'].pop('cuda_maximum_features', None)
         poster_dict = asdict(options.poster)
         poster_dict.pop('rear_rotation_refinement', None)
         parameters = dict(

@@ -28,7 +28,6 @@ from umi.reconstruction.backends.poster_vio.constraints.graph import (
     graph_indices,
     lm_parameters,
     optimize_graph,
-    vio_inertial_parameters,
 )
 from umi.reconstruction.backends.poster_vio.models import (
     ArmSolveInput,
@@ -395,7 +394,7 @@ def recover_states(arm_input, indices, values, keys):
         velocities[node] = values.atVector(keys.velocity(index))
         biases[node] = values.atConstantBias(keys.bias(index))
     recovered, maximum_error, zero_residual_intervals = 0, 0., 0
-    parameters = vio_inertial_parameters(arm_input)
+    parameters = arm_input.fusion_parameters
     gravity = np.array([0., 0., -parameters.gravity_m_s2]) if arm_input.gravity_m_s2 is None else np.asarray(arm_input.gravity_m_s2, dtype=float)
     preintegration_parameters = gtsam.PreintegrationParams(gravity)
     preintegration_parameters.setAccelerometerCovariance(np.eye(3) * parameters.acc_noise ** 2)

@@ -3,6 +3,7 @@
 # ==============================================================================
 # 作用：联合优化「环境海报角点 + 自然特征光流 + IMU 预积分」。
 # 覆盖：单次实验请用 --expert-config（字段写在 poster_vio: 下），无需改本文件。
+# 说明：已物理/实验定型的内部几何与权重常量已收归 umi/reconstruction/backends/poster_vio/constants.py。
 #
 # 常用调参速查（90% 情况只看这几项）：
 #   - 想要更快 / 更密约束      → keyframes.maximum_dt_s（默认 0.1s；0 为逐帧）
@@ -17,8 +18,6 @@
 # 决定把多少帧塞进非线性图优化；非关键帧由 1000 Hz IMU 做条件惯性优化恢复。
 keyframes:
   maximum_dt_s: 0.1            # 关键帧最大间隔（s）；越小越密越慢，0=逐帧全图对照
-  minimum_translation_m: 0.03  # 位移超过此值即插入关键帧（m）
-  minimum_rotation_deg: 3.0    # 旋转超过此值即插入关键帧（deg）
 
 
 # ── 2. 自然特征跟踪与盲区桥接（海报被遮挡时的核心保底） ──────────────────────
@@ -27,46 +26,31 @@ frontend:
   flow_backend: auto           # auto（默认轻跑 lk_cpu，遇盲区且有 CUDA 自动升级 dis_cuda）/ lk_cpu / dis_cuda
   maximum_features: 200        # lk_cpu 每镜头同时跟踪的特征点上限
   cuda_maximum_features: 1200  # dis_cuda 候选跟踪池上限（越大抗遮挡越强，越吃显存）
-  cuda_flow_scale: 0.5         # dis_cuda 计算缩放 (0, 1]；0.5 对应 960×960 + 全幅亚像素精修
-  cuda_fb_threshold_px: 0.6    # dis_cuda 正反向光流一致误差上限（px，全半幅 1920 坐标）；越小越严格
 
   # · 盲区前视桥接（后视被挡时自动引入工作镜头自然特征）
   use_front_natural: false        # false=主路径仅用后视；true=全程启用前视特征（更慢，依赖静态桌面纹理）
   front_natural_fallback: true    # true=后视出现盲区缺口时，按需用净化版前视特征桥接
   front_bridge_minimum_gap_s: 0.8 # 触发前视兜底桥接的最小后视定位缺口（s）；调小更积极介入
   front_bridge_margin_s: 1.5      # 桥接窗口向盲区两端外扩的尺度锚定边距（s）
-  front_minimum_track_length: 3   # 前视特征轨迹所需的最少训练观测帧数
-  front_sigma_px: 2.0             # 前视特征像素噪声标准差（px）；调大降低对前视特征的信任
-  rear_sigma_px: 1.5              # 后视自然特征像素噪声标准差（px）；双板物理真值验证 1.5 优于收紧至 0.75
-  front_cauchy_scale: 4.0         # 前视特征 Cauchy 鲁棒核尺度（抑制动态手/物体干扰）；0 退回 Huber
-  front_base_tag_mask_scale: 3.5  # 前视画面中对侧基座标签多边形膨胀遮罩倍数（>= 1.0）
 
-  # · 轨迹预算与几何过滤（防鱼眼畸变与病态三角化把轨迹拉偏）
+  # · 轨迹预算
   maximum_tracks: 600               # 每镜头入图轨迹总预算（按时间均匀分配）
-  minimum_track_length: 3           # 三角化最少观测帧数（>= 2）
+  minimum_track_length: 3           # 三角化与桥接所需的最少观测帧数（>= 2）
   maximum_track_length: 40          # 单条轨迹最长跟踪帧数，达到后重检
   maximum_observations_per_track: 8 # 入图时每条轨迹最多抽样的观测数（保留首尾与均匀中段）
-  geometric_threshold_px: 3.0       # KB4 极几何 / 旋转检验像素门槛（px）
-  feature_max_half_angle_deg: 75.0  # 允许参与检验的最大鱼眼半视场角（deg），过滤极边缘畸变
-  minimum_parallax_deg: 0.5         # 三角化最小视线视差角（deg）；0 不限制，调大减少退化近平行点
-  minimum_landmark_depth_m: 0.15    # 三角化最小深度（m），过滤手部等超近景干扰；0 不限制
-  maximum_landmark_depth_m: 6.0     # 三角化最大深度（m），过滤病态远点；0 不限制
 
 
 # ── 3. 短时遮挡后的轨迹重关联（抑制盲区累计漂移） ────────────────────────────
 revisit:
   enabled: true                # true=重见到之前背景点时用 ORB + 米制重投影续接轨迹
-  maximum_bank: 256            # 每镜头暂存可重关联轨迹上限
   maximum_gap_s: 5.0           # 允许续接的最长间隔时间（s）
-  match_ratio: 0.75            # 描述子近邻距离比上限 (0, 1)；越小越严格
-  maximum_reprojection_px: 4.0 # 续接需通过的初值重投影误差上限（px）
 
 
 # ── 4. 异常观测剔除（吸收运动模糊帧与误检外点） ──────────────────────────────
 culling:
-  maximum_rounds: 6             # 剔除并重求解的最大轮数；0 关闭
-  precull_iterations: 3         # 首轮预求解 LM 迭代次数（用于初筛异常）
-  natural_threshold_px: 10.0    # 自然特征异常剔除门槛（px）；标签沿用 common.yaml 的 poster.culling
+  maximum_rounds: 6              # 剔除并重求解的最大轮数；0 关闭
+  precull_iterations: 3          # 首轮预求解 LM 迭代次数（用于初筛异常）
+  natural_threshold_px: 10.0     # 自然特征异常剔除门槛（px）；标签沿用 common.yaml 的 poster.culling
   maximum_natural_fraction: 0.15 # 每手每镜头累计可剔除自然点比例上限 [0, 1)；超限则拒收
 
 
@@ -77,16 +61,9 @@ holdout:
   maximum_rms_px: 5.0           # [验收红线] 留出集重投影 RMS 上限（px）
 
 
-# ── 6. 视觉-惯性权重缩放、初始化门槛与板倾角优化 ───────────────────────────────
-# 如需在 poster_vio 中单独微调 IMU 预积分权重，可覆盖下列倍率（默认 1.0 沿用 common.yaml imu.noise；
-# 双板物理光心真值验证 1.0/1.0 具有最佳米制尺度与毫米精度，不改动与 Basalt 标定共享的 imu.noise）。
-imu:
-  acc_noise_scale: 1.0                   # 加速度噪声倍率（> 0）；默认 1.0 严格保真米制尺度
-  gyro_noise_scale: 1.0                  # 陀螺噪声倍率（> 0）；默认 1.0
-board_tilt_minimum_gap_s: 0.001          # 每手海报内部间隔均达此值时联合优化共享倾角（s）；0.001 常规启用，0 关闭
+# ── 6. 初始化门槛与板倾角优化 ────────────────────────────────────────────────
+board_tilt_minimum_gap_s: 0.001        # 每手海报内部间隔均达此值时联合优化共享倾角（s）；0.001 常规启用，0 关闭
 minimum_training_observation_times: 8  # 每手留出后仍须保留的最少训练标签时刻数（>= 3）
 maximum_observation_gap_s: 4.5         # 初始化阶段标签时刻间的最大间隔（s）
 minimum_time_span_s: 1.0               # 每手标签观测的最小时间跨度（s）
 maximum_gravity_difference_deg: 5.0    # [验收红线] 双手初始化重力方向夹角上限（deg）
-initialization:
-  maximum_hypotheses: 32               # 每帧整板 / 子集 PnP 假设上限（>= 3）

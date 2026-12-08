@@ -35,7 +35,9 @@ class CollectionDefaultsTests(unittest.TestCase):
     def test_project_file_uses_the_collection_layout(self):
         config = collection_schema.load_defaults()
         self.assertEqual(config.path, collection_schema.DEFAULT_COLLECTION_PATH.resolve())
-        self.assertEqual(set(config.report()['values']), {'sync', 'map', 'edge_trim', 'backend'})
+        self.assertEqual(set(config.report()['values']), {'sync', 'map', 'poster', 'edge_trim', 'backend'})
+        self.assertTrue(collection_schema.default_poster_layout().exists())
+        self.assertTrue(config.poster.layout.endswith(('.json', '.pdf')))
 
     def test_normalizes_declared_values(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -43,6 +45,7 @@ class CollectionDefaultsTests(unittest.TestCase):
             write_yaml(path, dict(
                 sync=dict(mode='assumed_simultaneous', algorithm='kiwi'),
                 map=dict(layout='shared', reference_arm='right'),
+                poster=dict(layout='hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'),
                 edge_trim=dict(enabled=True, minimum_missing_duration_s=1.5),
                 backend=dict(mode='poster_vio', auto_order=['poster_vio', 'scene_map'],
                              poster_vio=dict(base_tag=False)),
@@ -50,6 +53,7 @@ class CollectionDefaultsTests(unittest.TestCase):
             config = collection_schema.load_defaults(path)
         self.assertEqual(config.sync, SyncPolicy(mode='assumed_simultaneous', algorithm='kiwi'))
         self.assertEqual(config.map, MapPolicy(layout='shared', reference_arm='right'))
+        self.assertEqual(config.poster.layout, 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json')
         self.assertEqual(config.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.5))
         self.assertEqual(config.backend, BackendPolicy(
             mode='poster_vio', auto_order=('poster_vio', 'scene_map'), poster_vio_base_tag=False,
@@ -65,6 +69,9 @@ class CollectionDefaultsTests(unittest.TestCase):
                 (('map', 'reference_arm'), 'both'),
                 (('map', 'version'), 'map-v1'),
                 (('map', 'poster_scale'), 'correct'),
+                (('poster', 'layout'), ''),
+                (('poster', 'layout'), 123),
+                (('poster', 'detection'), True),
                 (('edge_trim', 'enabled'), 'yes'),
                 (('edge_trim', 'minimum_missing_duration_s'), 0),
                 (('backend', 'mode'), 'bogus'),
@@ -87,6 +94,7 @@ class CollectionDefaultsTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 validate_collection_defaults(document)
         for path in (('sync',), ('sync', 'mode'), ('sync', 'algorithm'), ('map', 'layout'),
+                     ('poster',), ('poster', 'layout'),
                      ('edge_trim',), ('edge_trim', 'enabled'), ('edge_trim', 'minimum_missing_duration_s'),
                      ('backend', 'mode'), ('backend', 'auto_order'), ('backend', 'poster_vio', 'base_tag')):
             document = deepcopy(default)

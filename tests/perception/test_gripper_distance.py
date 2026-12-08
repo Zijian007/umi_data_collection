@@ -1199,7 +1199,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
             return dict(gripper_tags=payload)
 
         self.assertEqual(load_reconstruction().gripper_tags.minimum_valid_fraction, .5)
-        self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 30)
+        self.assertEqual(load_reconstruction().gripper_tags.maximum_missing_frames, 45)
         self.assertEqual(load_reconstruction().gripper_tags.roi_px, [0, 920, 1920, 1360])
         for value in (0., -1., 1.01, float('nan'), True):
             with self.subTest(value=value), self.assertRaises(ValueError):

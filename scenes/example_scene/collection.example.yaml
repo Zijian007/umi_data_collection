@@ -10,7 +10,7 @@ processing:  # 可选：仅需覆盖项目默认值或补充任务级设置时�
     # algorithm: specialist  # 省略用项目默认；specialist=音量包络互相关；kiwi=频谱指纹和 GCC-PHAT，要求相机型号和录制模式一致。
 
   poster:  # 可选：场景中的环境海报；poster_vio/poster_independent/auto 必须提供。各阶段是否使用由 map.poster_scale 和 backend 决定。
-    layout: ../../hardware/environment_poster/environment_poster.json  # 必填非空 JSON 路径；相对 scenes/<scene>/，也可绝对路径。
+    layout: ../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json  # 支持海报文件夹、.json 或 .pdf；相对 scenes/<scene>/，也可绝对路径。
     # detection: true  # 可选：省略则随用途/后端自动推导；true=检测（可仅作诊断）；false=显式关闭，与海报后端或 poster_scale 冲突。
 
   map:  # 可选：scene_map/auto 的地图布局和默认绑定；无地图后端忽略地图选择。

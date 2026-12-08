@@ -464,6 +464,45 @@ class BaseTagCalibrationTests(unittest.TestCase):
                 self.assertTrue(kit_rep['ok'])
                 self.assertEqual(kit_rep['arms']['left']['base_tag']['version'], bt_version)
 
+                # Placing the same physical camera under right arm without explicit base_tag.id adopts registered tag_id=3.
+                cross_kit_dir = kits_root / 'kit_e_as_right'
+                cross_kit_dir.mkdir(parents=True)
+                (cross_kit_dir / 'flange_camera.json').write_text((kit_dir / 'flange_camera.json').read_text())
+                grippers_root = root / 'grippers'
+                grippers_root.mkdir(parents=True)
+                (grippers_root / 'gripper.yaml').write_text(
+                    'base_tag:\n  size_mm: 13.0\n  dictionary: DICT_4X4_100\n  ids:\n    right: 2\n    left: 3\n',
+                    encoding='utf-8',
+                )
+                (cross_kit_dir / 'kit.yaml').write_text(
+                    'gripper: ../../grippers/gripper.yaml\n'
+                    'arms:\n'
+                    '  right:\n'
+                    '    serial: CAM_TARGET\n'
+                    '    intrinsics: {front: measured, rear: factory}\n'
+                    '    gripper:\n'
+                    '      flange_camera: flange_camera.json\n',
+                    encoding='utf-8',
+                )
+                with patch.object(scene_kit, 'GRIPPERS', grippers_root):
+                    loaded_as_right = scene_kit.read_kit('kit_e_as_right')
+                    self.assertEqual(loaded_as_right['arms']['right']['gripper']['base_tag']['id'], 3)
+                    self.assertEqual(loaded_as_right['arms']['right']['base_tag_calibration'], bt_version)
+                    # Explicit conflicting id in kit.yaml is still rejected.
+                    (cross_kit_dir / 'kit.yaml').write_text(
+                        'gripper: ../../grippers/gripper.yaml\n'
+                        'arms:\n'
+                        '  right:\n'
+                        '    serial: CAM_TARGET\n'
+                        '    intrinsics: {front: measured, rear: factory}\n'
+                        '    gripper:\n'
+                        '      flange_camera: flange_camera.json\n'
+                        '      base_tag: {id: 2}\n',
+                        encoding='utf-8',
+                    )
+                    with self.assertRaisesRegex(ValueError, 'tag_id=3'):
+                        scene_kit.read_kit('kit_e_as_right')
+
                 # Explicit extrinsic: in kit.yaml still takes precedence over registered base_tag.
                 manual_json = kit_dir / 'manual_base_tag.json'
                 manual_json.write_text(json.dumps({

@@ -673,14 +673,15 @@ class SharedPosterExecutionTests(unittest.TestCase):
         self.assertEqual(calls, [('left', True), ('right', True)])
         shared.assert_called_once_with([inputs['left'], inputs['right']])
         for arm in refined:
-            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [3., -2.75, -1.5])
+            # board = I with origin [1, 2, 3] is horizontal in z_up scene; +Z stays strictly vertically up.
+            np.testing.assert_allclose(written[arm].T_reference_imu[0, :3, 3], [-1.5, -2.75, -3.])
         self.assertEqual(result.tracks, {'left': 'left-track', 'right': 'right-track'})
         self.assertEqual(result.coordinates.scope, 'task_poster')
 
     def test_one_observing_hand_places_both_trajectories(self):
         result, _, written, *_ = self.run_arms(tag_fusion_enabled=True, observed=('left',))
         self.assertEqual(result.coordinates.scope, 'task_poster')
-        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [3., -2.75, -1.5])
+        np.testing.assert_allclose(written['right'].T_reference_imu[0, :3, 3], [-1.5, -2.75, -3.])
         self.assertEqual(written['right'].evidence['environment_poster']['status'], 'not_observed_shared_board')
 
     def test_missing_alignment_rejects_map_candidate(self):
@@ -855,7 +856,7 @@ class SceneSchedulingTests(unittest.TestCase):
         collection = read_yaml(path)
         processing = collection.setdefault('processing', {})
         processing['poster'] = dict(layout=str(
-            PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json'))
+            PROJECT_ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'))
         processing['edge_trim'] = dict(enabled=True)
         processing['backend'] = dict(mode='auto', scene_map=dict(poster_constraint='off'))
         processing['tasks'] = dict(

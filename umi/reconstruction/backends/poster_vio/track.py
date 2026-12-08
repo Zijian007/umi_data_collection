@@ -19,6 +19,16 @@ import numpy as np
 from umi.config.parameter_models import PosterVioOptions
 from umi.core.frame import CROP, LENS_HALF, MAX_FISHEYE_RADIUS_HALF_PX, crop_xywh
 from umi.perception.video.hwaccel import resolve_flow_backend
+from umi.reconstruction.backends.poster_vio.constants import (
+    FEATURE_MAX_HALF_ANGLE_DEG,
+    GEOMETRIC_THRESHOLD_PX,
+    MAXIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_PARALLAX_DEG,
+    REVISIT_MATCH_RATIO,
+    REVISIT_MAXIMUM_BANK,
+    REVISIT_MAXIMUM_REPROJECTION_PX,
+)
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 
 # cv2.setRNGSeed 修改进程全局随机状态；并发跟踪双镜头时仅需保护 RANSAC 调用段。
@@ -178,9 +188,9 @@ class _FeatureTracker:
         if len(candidates):
             consistent = bearing_inliers(points[candidates], predicted[candidates], self.camera_input.model,
                 self._camera_pose(self.nodes[self.selected_index - 1]), self._camera_pose(node),
-                threshold_px=self.parameters.frontend.geometric_threshold_px,
+                threshold_px=GEOMETRIC_THRESHOLD_PX,
                 seed=int(source_index) * 2 + int(self.camera_input.camera == 'front'),
-                max_half_angle_deg=self.parameters.frontend.feature_max_half_angle_deg,
+                max_half_angle_deg=FEATURE_MAX_HALF_ANGLE_DEG,
                 use_essential_ransac=not self.camera_input.should_purify_front)
             self.stats['geometric_rejections'] += int(np.count_nonzero(~consistent))
             keep[candidates] &= consistent
@@ -229,8 +239,8 @@ class _FeatureTracker:
             # Use the frozen video time at both ends to avoid rounding at an exposure.
             self.bank = {key: track for key, track in self.bank.items() if frame_time - track['last_time_s'] <= gap}
             matches = match_revisits(points, descriptors, self.bank, self._camera_pose(node), self.camera_input.model,
-                frame_time, maximum_gap_s=gap, ratio=revisit.match_ratio,
-                maximum_reprojection_px=revisit.maximum_reprojection_px,
+                frame_time, maximum_gap_s=gap, ratio=REVISIT_MATCH_RATIO,
+                maximum_reprojection_px=REVISIT_MAXIMUM_REPROJECTION_PX,
                 matcher=self._matcher)
         for row, point in enumerate(points):
             track = _ActiveTrack(descriptor=descriptors.get(row))
@@ -272,12 +282,9 @@ class _FeatureTracker:
             track['holdout_mask'] = held
             candidates.append(track)
             training.append(dict(node_indices=track['node_indices'][~held], pixels=track['pixels'][~held]))
-        min_parallax = float(self.parameters.frontend.minimum_parallax_deg)
-        min_depth = float(self.parameters.frontend.minimum_landmark_depth_m)
-        max_depth = float(self.parameters.frontend.maximum_landmark_depth_m)
         points = triangulate_batch(training, self.camera_input.seed_poses, self.camera_input.camera_from_imu, self.camera_input.model,
-                                   minimum_parallax_deg=min_parallax,
-                                   minimum_depth_m=min_depth, maximum_depth_m=max_depth,
+                                   minimum_parallax_deg=MINIMUM_PARALLAX_DEG,
+                                   minimum_depth_m=MINIMUM_LANDMARK_DEPTH_M, maximum_depth_m=MAXIMUM_LANDMARK_DEPTH_M,
                                    should_purify_front=bool(self.camera_input.should_purify_front))
         self.stats['triangulation_batches'] += 1
         for track, point in zip(candidates, points):
@@ -296,7 +303,7 @@ class _FeatureTracker:
             if track['descriptor'] is not None and self.parameters.revisit.enabled:
                 self.bank[track['track_id']] = track
         self.pending.clear()
-        while len(self.bank) > self.parameters.revisit.maximum_bank:
+        while len(self.bank) > REVISIT_MAXIMUM_BANK:
             self.bank.pop(next(iter(self.bank)))
 
     def finish(self):

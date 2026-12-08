@@ -850,7 +850,7 @@ class RegistryVersionTests(unittest.TestCase):
         self.assertEqual(inventory.install(fc_v1), 0)
         ver1 = registry.current_flange_camera_version('CAMERA_A')
         self.assertIsNotNone(ver1)
-        self.assertTrue(ver1.startswith('flange_camera_right_'))
+        self.assertTrue(ver1.startswith('flange_camera_RA_A_'))
 
         # Kit without explicit gripper.flange_camera automatically binds the registered per-camera version.
         kit_dir = self.root / 'kits' / 'kit_fc'
@@ -882,12 +882,13 @@ class RegistryVersionTests(unittest.TestCase):
         self.assertEqual(inventory.install(ver1), 0)
         self.assertEqual(registry.current_flange_camera_version('CAMERA_A'), ver1)
 
-        # Arm mismatch guard: right-arm registered flange_camera on left arm is rejected.
+        # flange_camera is bound by physical camera-gripper serial, decoupled from logical left/right arm role.
         write_yaml(kit_dir / 'kit.yaml', dict(
             arms=dict(left=dict(serial='CAMERA_A', intrinsics=dict(front='measured', rear='factory'))),
         ))
-        with self.assertRaisesRegex(ValueError, 'arm=right'):
-            kit_inputs.read_kit('kit_fc')
+        loaded_cross_arm = kit_inputs.read_kit('kit_fc')
+        self.assertEqual(loaded_cross_arm['arms']['left']['flange_camera_calibration'], ver1)
+        self.assertTrue(inventory.kit_status('kit_fc')['ok'])
 
         # Explicit kit.yaml gripper.flange_camera overrides the registered version.
         manual_fc = write_flange(kit_dir / 'manual_left.json', serial='CAMERA_A', arm='left', tz=-0.061)

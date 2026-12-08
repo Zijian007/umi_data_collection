@@ -472,4 +472,63 @@ class PosterVioPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '资产'):
             workflow.run_episode(helper.episode_path)
 
+    def test_recovery_support_gap_and_fallback_input_rewrite(self):
+        from umi.reconstruction.backends.poster_vio import recovery
+
+        node_times = np.array([0.0, 1.0, 2.5, 4.0, 5.0])
+        tags = SimpleNamespace(
+            times=np.array([0.0, 1.0, 4.0]),
+            holdout=np.array([False, False, False]),
+            initialized=np.array([True, True, True]),
+            single_tag=np.array([False, False, False]),
+        )
+        base = SimpleNamespace(times=np.array([2.5]), target_arms=('right',))
+        arm_stub = SimpleNamespace(
+            arm='left',
+            initial=SimpleNamespace(node_times=node_times, tags=tags),
+            base=base,
+        )
+        events = recovery.support_events(arm_stub, {'rear': (), 'front': ()})
+        np.testing.assert_allclose(events, [0.0, 1.0, 2.5, 4.0, 5.0])
+        self.assertAlmostEqual(
+            recovery.potential_support_gap(arm_stub, {'rear': (), 'front': ()}),
+            1.5,
+        )
+        self.assertAlmostEqual(
+            recovery.potential_support_gap(
+                SimpleNamespace(arm='left', initial=arm_stub.initial, base=None),
+                {'rear': (), 'front': ()},
+            ),
+            3.0,
+        )
+
+        # Verify shared fallback rewrite updates assets, track counts, and frontend diagnostics.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            run_dir = Path(tmp_dir) / 'rewrite_run'
+            vio_dir = run_dir / 'poster_vio'
+            vio_dir.mkdir(parents=True)
+            (vio_dir / 'inputs.json').write_text(json.dumps({
+                'assets': {'old': 'hash'},
+                'diagnostics': {'left': {'frontend': {'rear': {'flow_backend': 'lk_cpu'}}}},
+            }), encoding='utf-8')
+            fake_inputs = SimpleNamespace(directory=run_dir)
+            fake_arm = SimpleNamespace(
+                arm='left',
+                natural_tracks=({'camera': 'rear'}, {'camera': 'front'}, {'camera': 'front'}),
+            )
+            with patch.object(vio_assets, 'write_numerical_inputs', return_value={'new': 'sha'}):
+                recovery._rewrite_inputs_after_fallback(
+                    fake_inputs,
+                    (fake_arm,),
+                    extra_fields={'flow_backend_upgrade': {'upgraded_arms': ['left']}},
+                    new_frontend_diag={'left': {'rear': {'flow_backend': 'dis_cuda'}}},
+                )
+            rewritten = json.loads((vio_dir / 'inputs.json').read_text(encoding='utf-8'))
+            self.assertEqual(rewritten['assets'], {'new': 'sha'})
+            self.assertEqual(rewritten['flow_backend_upgrade'], {'upgraded_arms': ['left']})
+            self.assertEqual(rewritten['diagnostics']['left']['feature_tracks'], 3)
+            self.assertEqual(rewritten['diagnostics']['left']['feature_tracks_by_camera'], {'front': 2, 'rear': 1})
+            self.assertEqual(rewritten['diagnostics']['left']['frontend']['rear']['flow_backend'], 'dis_cuda')
+
+
 

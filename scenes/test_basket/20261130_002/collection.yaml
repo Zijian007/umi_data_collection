@@ -1,6 +1,6 @@
 schema_version: 2
 capture:
-  kit: kit_002
+  kit: kit_001
   arms:
   - right
   instruction: 把盒子放到货架上

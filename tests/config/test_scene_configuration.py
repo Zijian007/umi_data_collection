@@ -343,7 +343,7 @@ class SceneConfigurationTests(unittest.TestCase):
         self.assertEqual(batches._infer_mode(dual_batch, {}), 'dual')
 
     def test_environment_tag_policy_uses_canonical_enabled_fields(self):
-        board = scene_inputs.ROOT / 'hardware/environment_poster/environment_poster.json'
+        board = scene_inputs.ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'
         if not board.is_file():
             self.skipTest('environment poster fixture unavailable')
         collection = self.root / '20261118' / 'collection.yaml'
@@ -367,7 +367,7 @@ class SceneConfigurationTests(unittest.TestCase):
                               fusion=dict(enabled=True, method='joint')))
 
     def test_environment_tag_enabled_fields_reject_inconsistent_combinations(self):
-        board = scene_inputs.ROOT / 'hardware/environment_poster/environment_poster.json'
+        board = scene_inputs.ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'
         if not board.is_file():
             self.skipTest('environment poster fixture unavailable')
         from umi.config.collection_schema import apply_task_backend, normalize_collection
@@ -592,7 +592,7 @@ class TaskConfigurationTests(unittest.TestCase):
         processing['tasks'] = dict(take_001=task or {})
         if poster:
             processing['poster'] = dict(layout=str(
-                PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json'))
+                PROJECT_ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json'))
         write_yaml(self.collection, document)
         return document
 
@@ -1140,7 +1140,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
                 sync=dict(algorithm='kiwi'),
                 backend=dict(mode='scene_map'),
                 tasks=dict(take_002=dict(backend=dict(mode='poster_vio'))),
-                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json')),
+                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json')),
             ),
             capture=dict(kit='kit_001', arms=['left', 'right']),
         ))
@@ -1183,7 +1183,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
             processing=dict(
                 map=dict(layout='per_arm'),
                 backend=dict(mode='scene_map'),
-                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/environment_poster.json')),
+                poster=dict(layout=str(PROJECT_ROOT / 'hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json')),
                 tasks=dict(take_001=dict(arms=['right'], backend=dict(mode='poster_vio'))),
             ),
             capture=dict(kit='rig', arms=['left', 'right'], description=''),

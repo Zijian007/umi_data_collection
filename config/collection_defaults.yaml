@@ -9,6 +9,9 @@ map:
   layout: auto  # auto=按 mapping/ 目录推断，shared=共享地图，per_arm=分手建图。
   reference_arm: left  # 多路建图的参考手，可填 left 或 right。
 
+poster:
+  layout: hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json  # 默认环境海报（支持海报文件夹、.json 或 .pdf，相对项目根目录）。
+
 edge_trim:
   enabled: true  # true=按可靠双标签观测裁剪首尾长时间无海报片段，false=不裁剪。
   minimum_missing_duration_s: 1.0  # 首尾无标签超过此秒数才裁剪，单位 s。

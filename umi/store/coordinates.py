@@ -103,10 +103,19 @@ def validate_poster_placement(matrix) -> None:
 
 
 def validate_poster_plane_board_transform(matrix) -> None:
-    """核对 poster_plane 的 T_output_board 满足 +X 垂直海报正面朝外（-Z_board -> +X_output）。"""
+    """核对 poster_plane 的 T_output_board 满足重力对齐下的 +X 朝海报外约定。
+
+    允许海报任意偏斜/俯仰（+Z 严格沿重力向上、+X 为 -Z_board 的水平投影，此时 -Z_board 位于 X-Z 平面内且 matrix[0][2] < 0）；
+    当海报退化为几乎水平贴放（|matrix[2][2]| ≈ 1）时，要求原点已平移至海报平面中心（排除未初始化的单位阵）。
+    """
     validate_poster_placement(matrix)
-    if any(abs(actual - expected) > 1e-6 for actual, expected in zip(matrix[0][:3], (0.0, 0.0, -1.0))):
+    if abs(float(matrix[1][2])) > 1e-6 or float(matrix[0][2]) > 1e-6:
         raise ValueError('海报平面坐标变换与当前 +X 朝海报外约定不一致，请重新运行该任务')
+    if float(matrix[0][2]) > -1e-3:
+        is_horizontal = abs(float(matrix[2][2])) >= 1.0 - 1e-3
+        translation_norm = math.hypot(float(matrix[0][3]), float(matrix[1][3]), float(matrix[2][3]))
+        if not (is_horizontal and translation_norm > 1e-6):
+            raise ValueError('海报平面坐标变换与当前 +X 朝海报外约定不一致，请重新运行该任务')
 
 
 def task_poster_frame(recording_hashes: dict[str, str], layout_hash: str, *,

@@ -491,8 +491,8 @@ def register_flange_camera(
         kind='umi_flange_camera_extrinsic',
         assets={'flange_camera.json': artifact_identity.file_hash(source)},
     ))
-    arm_part = resolved_arm or 'arm'
-    version = f'flange_camera_{arm_part}_{digest[:16]}'
+    serial_suffix = serial[-4:]
+    version = f'flange_camera_{serial_suffix}_{digest[:16]}'
     if summary is None:
         metrics = document.get('calibration_summary') or document.get('metrics')
         if isinstance(metrics, dict):

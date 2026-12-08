@@ -373,9 +373,8 @@ class PosterVioInitializationTests(unittest.TestCase):
         self.assertEqual(snapshot['keyframes']['maximum_dt_s'], 0.)
         self.assertFalse(snapshot['revisit']['enabled'])
         self.assertEqual(snapshot['holdout']['natural_stride'], 0)
-        for settings in (dict(initialization=dict(maximum_hypotheses=2)),
-                         dict(revisit=dict(match_ratio=1.)),
-                         dict(keyframes=dict(maximum_dt_s=-1.)),
+        for settings in (dict(keyframes=dict(maximum_dt_s=-1.)),
+                         dict(revisit=dict(maximum_gap_s=0.)),
                          dict(holdout=dict(natural_stride=1)), dict(culling=dict(precull_iterations=0))):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 load_reconstruction(overrides=dict(poster_vio=settings))
@@ -440,13 +439,6 @@ class PosterVioRefinementTests(unittest.TestCase):
         for evidence in fixed.arm_evidence.values():
             self.assertFalse(evidence['board_tilt']['applied'])
             self.assertAlmostEqual(evidence['board_tilt']['correction_deg'], 0.)
-        from umi.reconstruction.backends.poster_vio.constraints.graph import vio_inertial_parameters
-        scaled = vio_inertial_parameters(replace(arms[0], parameters=arms[0].parameters.with_overrides(
-            {'poster_vio.imu.acc_noise_scale': 2.5, 'poster_vio.imu.gyro_noise_scale': 5.0})))
-        self.assertAlmostEqual(scaled.acc_noise, arms[0].fusion_parameters.acc_noise * 2.5)
-        self.assertAlmostEqual(scaled.gyro_noise, arms[0].fusion_parameters.gyro_noise * 5.0)
-        unscaled = vio_inertial_parameters(arms[0])
-        self.assertEqual(unscaled, arms[0].fusion_parameters)
 
     def corrupted_tags(self, request, arms, indices):
         pixels = arms[0].pixels.copy()
@@ -471,18 +463,21 @@ class PosterVioRefinementTests(unittest.TestCase):
     def test_possible_training_support_excludes_holdouts_and_keeps_lenses_separate(self):
         from types import SimpleNamespace
 
+        from umi.reconstruction.backends.poster_vio import recovery
+
         tags = SimpleNamespace(times=np.array([2., 4.]), holdout=np.array([True, False]),
                                initialized=np.array([True, True]), single_tag=np.array([False, False]))
         arm = SimpleNamespace(initial=SimpleNamespace(node_times=np.arange(7.), tags=tags))
         track = dict(node_indices=np.array([1, 2]), holdout_mask=np.array([True, False]))
         lenses = dict(front=[track] * 2, rear=[track])
-        self.assertEqual(poster_vio_inputs._potential_support_gap(arm, lenses), 4.)
+        self.assertEqual(recovery.potential_support_gap(arm, lenses), 4.)
         lenses['front'].append(track)
-        self.assertEqual(poster_vio_inputs._potential_support_gap(arm, lenses), 2.)
+        self.assertEqual(recovery.potential_support_gap(arm, lenses), 2.)
 
     def test_partner_retry_uses_scene_coverage_limit_and_requires_sufficient_training_coverage(self):
         from copy import deepcopy
         from types import SimpleNamespace
+        from umi.reconstruction.backends.poster_vio import recovery
 
         def arm(name):
             tags = SimpleNamespace(times=np.empty(0), holdout=np.empty(0, bool),
@@ -498,10 +493,12 @@ class PosterVioRefinementTests(unittest.TestCase):
             candidate = deepcopy(original)
             arms, tracked = [recovered, original], [({}, {}), ({}, {})]
             alternative = (dict(front=[track] * count), {})
-            with patch.object(poster_vio_inputs, '_prepare_arm', return_value=candidate), \
-                    patch.object(poster_vio_inputs, '_track_features', return_value=[alternative]):
-                poster_vio_inputs._recover_partner_coverage(
-                    vio_input(self.inputs, prepare_detections=False), arms, tracked, [(None, None)] * 2, None, None, None, {})
+            recovery.recover_partner_coverage(
+                vio_input(self.inputs, prepare_detections=False),
+                arms,
+                tracked,
+                retry_arm=lambda _index, _gap, c=candidate, alt=alternative: (c, alt),
+            )
             self.assertIs(arms[1], candidate if count == 3 else original)
             self.assertEqual(arms[1].initial.inertial['partner_coverage_recovery']['accepted'], count == 3)
 
@@ -549,6 +546,52 @@ class PosterVioRefinementTests(unittest.TestCase):
             poster_vio.replay_task(vio_input(self.inputs), request=bad_request, arms=bad_arms, board_seed=bad_seed)
         written.assert_not_called()
         self.assertNotIn('rejected；', str(failure.exception))
+
+    def test_isolated_imu_discontinuity_and_tag_holdout_blur_vetting(self):
+        from umi.reconstruction.backends.poster_vio.initialize import _validate_initialization_budget
+        from umi.reconstruction.backends.poster_vio.observations import quality as obs_quality
+
+        params = load_reconstruction()
+        # 1. Single isolated imu_discontinuity frame within 15% cumulative budget passes initialization.
+        times = np.arange(20, dtype=float) * 0.1
+        tag_indices = np.arange(20, dtype=int)
+        keep = np.ones(20, dtype=bool)
+        keep[10] = False
+        decision = _validate_initialization_budget(
+            keep, tag_indices, times, times[keep], {'imu_discontinuity': 1}, 2, params,
+        )
+        self.assertTrue(decision['allowed'])
+
+        # 2. Isolated whole-frame motion-blur holdout outlier (<= 15% of held obs) with healthy median is vetted out.
+        self.inputs.episode.scene.parameters = self.inputs.episode.scene.parameters.with_overrides(
+            {'poster_vio.holdout.stride': 2}
+        )
+        request, arms, seed = self.prepared()
+        solved = solve_joint_poster_imu(request.problem(), arms, seed)
+        left = arms[0]
+        held_rows = np.flatnonzero(left.tag_holdout_mask)
+        total_held_frames = len(np.unique(left.tag_indices[held_rows]))
+        first_node = left.tag_indices[held_rows[0]]
+        first_frame_rows = held_rows[left.tag_indices[held_rows] == first_node]
+        self.assertLessEqual(len(first_frame_rows), int(len(held_rows) * 0.15))
+        blur_pixels = left.pixels.copy()
+        blur_pixels[first_frame_rows] += [35., -25.]
+        blurred = replace(left, observation=replace(left.observation, tag_corners_px=blur_pixels))
+        ho_ok, failed_ok, _ = obs_quality.evaluate_tag_holdout(blurred, solved)
+        self.assertFalse(failed_ok)
+        self.assertEqual(ho_ok['status'], 'passed')
+        self.assertEqual(ho_ok['motion_blur_outliers_removed'], len(first_frame_rows))
+        self.assertEqual(ho_ok['observations'], len(held_rows) - len(first_frame_rows))
+        self.assertEqual(ho_ok['independent_frames'], total_held_frames - 1)
+        self.assertEqual(len(ho_ok['imu_times_s']), total_held_frames - 1)
+        # Systematic drift across all held-out observations is still rejected.
+        drift_pixels = left.pixels.copy()
+        drift_pixels[held_rows] += [8., -6.]
+        drifted = replace(left, observation=replace(left.observation, tag_corners_px=drift_pixels))
+        ho_bad, failed_bad, _ = obs_quality.evaluate_tag_holdout(drifted, solved)
+        self.assertTrue(failed_bad)
+        self.assertEqual(ho_bad['status'], 'rejected')
+        self.assertEqual(ho_bad['motion_blur_outliers_removed'], 0)
 
     def test_natural_outlier_removal_preserves_other_camera_and_original_indices(self):
         request, arms, seed = self.prepared(features=True)

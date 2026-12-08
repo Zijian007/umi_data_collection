@@ -237,6 +237,23 @@ class CoordinateContractTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.det(T_wide[:3, :3])), 1.0, places=12)
         np.testing.assert_allclose((T_wide @ [0.75, 0.5, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
 
+        # Crooked mounting (rolled in-plane, pitched forward/backward, or mounted portrait):
+        # +Z must always align strictly with -gravity and +X must be the horizontal projection of poster front normal.
+        from umi.store.coordinates import validate_poster_plane_board_transform
+        for crooked_g in (
+            np.array([-7.5, -5.0, -3.8]),   # rolled + tilted backward
+            np.array([0.0, 9.81, 0.0]),     # portrait mounting (long edge vertical)
+            np.array([-9.0, 2.0, 3.3]),     # rolled + tilted forward
+        ):
+            T_crooked = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=crooked_g)
+            R = T_crooked[:3, :3]
+            self.assertAlmostEqual(float(np.linalg.det(R)), 1.0, places=12)
+            np.testing.assert_allclose(R @ R.T, np.eye(3), atol=1e-12)
+            np.testing.assert_allclose(R @ crooked_g, [0.0, 0.0, -np.linalg.norm(crooked_g)], atol=1e-10)
+            self.assertGreater(float(R[0] @ np.array([0.0, 0.0, -1.0])), 0.0)
+            np.testing.assert_allclose((T_crooked @ [0.5, 0.75, 0.0, 1.0])[:3], np.zeros(3), atol=1e-12)
+            validate_poster_plane_board_transform(T_crooked.tolist())
+
         for bad_size in ((0.0, 1.5), (1.0, float('nan')), (1.0,)):
             with self.assertRaisesRegex(ValueError, '海报尺寸无效'):
                 poster_plane_frame_transform(bad_size)

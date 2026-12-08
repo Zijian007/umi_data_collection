@@ -102,6 +102,29 @@ class TagBoardTests(unittest.TestCase):
         for tag_id, detected in zip(ids.ravel().tolist(), corners):
             np.testing.assert_allclose(detected.reshape(4,2), board.corners_m[tag_id][:,:2]*scale, atol=2., rtol=0)
 
+    def test_load_and_freeze_directly_from_poster_pdf(self):
+        from umi.perception.poster.layout import freeze
+
+        if shutil.which('pdftoppm') is None or shutil.which('pdfinfo') is None:
+            self.skipTest('poppler-utils not installed')
+        reference = load()
+        self.assertEqual(load(DEFAULT_LAYOUT.parent).asset_hash, reference.asset_hash)
+        pdf_path = DEFAULT_LAYOUT.parent / reference.source_pdf['path']
+        from_pdf = load(pdf_path)
+        self.assertEqual(from_pdf.ids, reference.ids)
+        self.assertEqual((from_pdf.dictionary, from_pdf.border_bits), ('DICT_4X4_100', 1))
+        self.assertEqual(from_pdf.source_pdf['sha256'], reference.source_pdf['sha256'])
+        np.testing.assert_allclose(from_pdf.sheet_size_m, reference.sheet_size_m, atol=1e-4)
+        for tag_id in reference.ids:
+            np.testing.assert_allclose(from_pdf.corners_m[tag_id], reference.corners_m[tag_id], atol=3e-4)
+        with tempfile.TemporaryDirectory() as temporary:
+            frozen_path = Path(temporary) / 'devices/environment_poster.json'
+            frozen = freeze(pdf_path, frozen_path)
+            self.assertTrue(frozen_path.is_file())
+            self.assertEqual(frozen.asset_hash, from_pdf.asset_hash)
+            self.assertEqual(frozen.geometry_hash, from_pdf.geometry_hash)
+            self.assertEqual(load(frozen_path).asset_hash, from_pdf.asset_hash)
+
     def test_invalid_layouts_are_rejected(self):
         original = json.loads(DEFAULT_LAYOUT.read_text())
         cases = []

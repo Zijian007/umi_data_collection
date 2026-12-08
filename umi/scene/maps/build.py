@@ -61,9 +61,7 @@ def _freeze_environment_tag_observations(scene: Scene, cameras: dict, map_dir: P
     from umi.perception.poster import layout as poster_layout
 
     frozen_layout = map_dir / 'devices/environment_poster.json'
-    frozen_layout.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(scene.tag_layout, frozen_layout)
-    board = poster_layout.load(frozen_layout)
+    board = poster_layout.freeze(scene.tag_layout, frozen_layout)
     expected_hash = input_identity['definition']['environment_poster']['layout']['asset_hash']
     if board.asset_hash != expected_hash:
         raise ValueError('海报布局在建图预检后发生变化，请重新运行')

@@ -14,6 +14,18 @@ import numpy as np
 
 from umi.core.frame import CROP, LENS_HALF, crop_xywh
 from umi.reconstruction.backends.poster_vio import gpu_dis
+from umi.reconstruction.backends.poster_vio.constants import (
+    CUDA_FB_THRESHOLD_PX,
+    CUDA_FLOW_SCALE,
+    FEATURE_MAX_HALF_ANGLE_DEG,
+    GEOMETRIC_THRESHOLD_PX,
+    MAXIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_LANDMARK_DEPTH_M,
+    MINIMUM_PARALLAX_DEG,
+    REVISIT_MATCH_RATIO,
+    REVISIT_MAXIMUM_BANK,
+    REVISIT_MAXIMUM_REPROJECTION_PX,
+)
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 from umi.reconstruction.backends.poster_vio.track import (
     _ActiveTrack,
@@ -169,8 +181,8 @@ class GpuFeatureTracker:
         self.maximum_track_length = maximum_track_length
         self.maximum_observations_per_track = maximum_observations_per_track
 
-        self.flow_scale = float(parameters.frontend.cuda_flow_scale)
-        self.fb_threshold_px = float(parameters.frontend.cuda_fb_threshold_px)
+        self.flow_scale = CUDA_FLOW_SCALE
+        self.fb_threshold_px = CUDA_FB_THRESHOLD_PX
         self.device = _select_cuda_device(device_index)
         self._dis_fwd = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=5)
         self._dis_bwd = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=2)
@@ -383,9 +395,9 @@ class GpuFeatureTracker:
                 self.camera_input.model,
                 self._camera_pose(prev_node),
                 self._camera_pose(node),
-                threshold_px=self.parameters.frontend.geometric_threshold_px,
+                threshold_px=GEOMETRIC_THRESHOLD_PX,
                 seed=int(source_index) * 2 + int(self.camera_input.camera == 'front'),
-                max_half_angle_deg=self.parameters.frontend.feature_max_half_angle_deg,
+                max_half_angle_deg=FEATURE_MAX_HALF_ANGLE_DEG,
                 use_essential_ransac=not self.camera_input.should_purify_front,
             )
             self.stats['geometric_rejections'] += int(np.count_nonzero(~consistent))
@@ -458,8 +470,8 @@ class GpuFeatureTracker:
                 frame_time,
                 self.device,
                 maximum_gap_s=gap,
-                ratio=revisit.match_ratio,
-                maximum_reprojection_px=revisit.maximum_reprojection_px,
+                ratio=REVISIT_MATCH_RATIO,
+                maximum_reprojection_px=REVISIT_MAXIMUM_REPROJECTION_PX,
             )
 
         for row, point in enumerate(points):
@@ -518,17 +530,14 @@ class GpuFeatureTracker:
             candidates.append(track)
             training.append(dict(node_indices=track['node_indices'][~held], pixels=track['pixels'][~held]))
 
-        min_parallax = float(self.parameters.frontend.minimum_parallax_deg)
-        min_depth = float(self.parameters.frontend.minimum_landmark_depth_m)
-        max_depth = float(self.parameters.frontend.maximum_landmark_depth_m)
         points = triangulate_batch(
             training,
             self.camera_input.seed_poses,
             self.camera_input.camera_from_imu,
             self.camera_input.model,
-            minimum_parallax_deg=min_parallax,
-            minimum_depth_m=min_depth,
-            maximum_depth_m=max_depth,
+            minimum_parallax_deg=MINIMUM_PARALLAX_DEG,
+            minimum_depth_m=MINIMUM_LANDMARK_DEPTH_M,
+            maximum_depth_m=MAXIMUM_LANDMARK_DEPTH_M,
             should_purify_front=bool(self.camera_input.should_purify_front),
         )
         self.stats['triangulation_batches'] += 1
@@ -548,7 +557,7 @@ class GpuFeatureTracker:
             if track['descriptor'] is not None and self.parameters.revisit.enabled:
                 self.bank[track['track_id']] = track
         self.pending.clear()
-        while len(self.bank) > self.parameters.revisit.maximum_bank:
+        while len(self.bank) > REVISIT_MAXIMUM_BANK:
             self.bank.pop(next(iter(self.bank)))
 
     def close(self) -> None:

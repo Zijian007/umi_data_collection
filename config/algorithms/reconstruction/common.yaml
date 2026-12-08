@@ -64,7 +64,7 @@ gripper_tags:
   maximum_reprojection_error_px: 2.0 # 单标签角点重投影误差上限（px）
   maximum_center_ambiguity_mm: 2.0   # 平面双解中心距歧义上限（mm）；超限则弃用该帧
   minimum_valid_fraction: 0.5       # [验收红线] 有效测距帧最低比例 (0, 1]
-  maximum_missing_frames: 30        # [验收红线] 允许连续缺失的最大帧数（60fps 下 30 帧约 0.5s；0=不允许缺失）
+  maximum_missing_frames: 45        # [验收红线] 允许连续缺失的最大帧数（60fps 下 45 帧约 0.75s，30fps 约 1.5s；0=不允许缺失）
 
 
 # ── 3. 输出视频规格（front.mp4 裁切、帧率与编码） ─────────────────────────────

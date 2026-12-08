@@ -539,14 +539,13 @@ def _create_cache_audit(episode: Episode, cameras: dict, sync_status: str, sync_
 
 
 def _freeze_tag_layout(episode: Episode, run_dir: Path, input_identity: dict) -> Episode:
-    """把海报布局复制进运行目录并核对身份；之后的计算只引用这份副本。"""
+    """把海报布局冻结进运行目录并核对身份；之后的计算只引用这份 JSON 副本。"""
     if episode.scene.tag_layout is None:
         return episode
-    from umi.perception.poster.layout import load as load_poster_layout
+    from umi.perception.poster.layout import freeze as freeze_poster_layout
     frozen_layout = run_dir / 'devices/environment_poster.json'
-    frozen_layout.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(episode.scene.tag_layout, frozen_layout)
-    if load_poster_layout(frozen_layout).asset_hash != input_identity['environment_tags']['asset_hash']:
+    board = freeze_poster_layout(episode.scene.tag_layout, frozen_layout)
+    if board.asset_hash != input_identity['environment_tags']['asset_hash']:
         raise ValueError('海报布局在预检后发生变化，请重新运行')
     return replace(episode, session=replace(episode.session,
                    scene=replace(episode.scene, tag_layout=frozen_layout)))
