@@ -155,6 +155,7 @@ Node 只用于查看器前端测试，运行查看器不需要 Node。Python 测
 - 独立测量相机到 TCP 的几何，验证目前使用的 CAD 名义值。
 - 为需要输出夹爪开口的套件补做像素到毫米的宽度标定。
 - 对 `poster_vio` 做实拍精度和资源基准验证，再评估动态物体筛除、滑窗边缘化和 GPU 加速。
+- 原生多板环境海报支持（配合 [`poster_600x900mm_6x7_tag70mm_left/`](../../hardware/environment_poster/poster_600x900mm_6x7_tag70mm_left/) 与 [`poster_600x900mm_6x7_tag70mm_right/`](../../hardware/environment_poster/poster_600x900mm_6x7_tag70mm_right/)）：在 `poster_vio` 因子图中为每张环境板引入独立 6DoF 位姿节点 `T_world_board_k`（以主板为世界系原点），通过跨板共视帧、IMU 预积分桥接与跨臂 `base_tag` 联合求解板间相对位姿（支持同批次多 take 共享 `T_world_board_k`），并在 `collection.yaml` 支持多布局声明与 ID 互斥校验。
 - 明确仓库许可证及对外分发说明。
 
 实时预览、任务卡和上传属于后续范围。软件回归结果和现场精度证据分别记录。

@@ -9,6 +9,8 @@
 | 海报文件夹 | 文件（打印 / 布局） | 适用场景 | 纸张（宽 × 高） | 网格 | 标签边长 / 间距 | 边距（左右 / 上下） | 标签数（ID） |
 |---|---|---|---|---|---|---|---|
 | `poster_600x900mm_6x9_tag70mm/` | [PDF](poster_600x900mm_6x9_tag70mm/poster_600x900mm_6x9_tag70mm.pdf) · [JSON](poster_600x900mm_6x9_tag70mm/poster_600x900mm_6x9_tag70mm.json) | 紧凑桌面 / 小工位 | 600 × 900 mm | 6 × 9 | 70 / 90 mm | 40 / 55 mm | 54（12–65） |
+| `poster_600x900mm_6x7_tag70mm_left/` | [PDF](poster_600x900mm_6x7_tag70mm_left/poster_600x900mm_6x7_tag70mm_left.pdf) · [JSON](poster_600x900mm_6x7_tag70mm_left/poster_600x900mm_6x7_tag70mm_left.json) | 双板分体 · 左板（配对右板） | 600 × 900 mm | 6 × 7 | 70 / 90 mm | 40 / 145 mm | 42（12–53） |
+| `poster_600x900mm_6x7_tag70mm_right/` | [PDF](poster_600x900mm_6x7_tag70mm_right/poster_600x900mm_6x7_tag70mm_right.pdf) · [JSON](poster_600x900mm_6x7_tag70mm_right/poster_600x900mm_6x7_tag70mm_right.json) | 双板分体 · 右板（配对左板） | 600 × 900 mm | 6 × 7 | 70 / 90 mm | 40 / 145 mm | 42（56–97） |
 | `poster_800x1200mm_6x9_tag100mm/` | [PDF](poster_800x1200mm_6x9_tag100mm/poster_800x1200mm_6x9_tag100mm.pdf) · [JSON](poster_800x1200mm_6x9_tag100mm/poster_800x1200mm_6x9_tag100mm.json) | 中型台面 / 展架 | 800 × 1200 mm | 6 × 9 | 100 / 125 mm | 37.5 / 50 mm | 54（12–65） |
 | `poster_1000x1500mm_7x11_tag100mm/`（默认） | [PDF](poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.pdf) · [JSON](poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json) | 标准工位 | 1000 × 1500 mm | 7 × 11 | 100 / 130 mm | 60 / 50 mm | 77（12–88） |
 | `poster_1500x1000mm_11x7_tag100mm/` | [PDF](poster_1500x1000mm_11x7_tag100mm/poster_1500x1000mm_11x7_tag100mm.pdf) · [JSON](poster_1500x1000mm_11x7_tag100mm/poster_1500x1000mm_11x7_tag100mm.json) | 宽幅墙面 / 横屏工位 | 1500 × 1000 mm | 11 × 7 | 100 / 130 mm | 50 / 60 mm | 77（12–88） |

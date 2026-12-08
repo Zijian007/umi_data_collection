@@ -81,6 +81,7 @@ class PosterSpec:
     tag_mm: float
     pitch_mm: float
     start_id: int = DEFAULT_START_ID
+    suffix: str = ''
     description: str = ''
 
     @property
@@ -110,7 +111,8 @@ class PosterSpec:
         w = int(round(self.width_mm))
         h = int(round(self.height_mm))
         t = int(round(self.tag_mm))
-        return f'poster_{w}x{h}mm_{self.cols}x{self.rows}_tag{t}mm'
+        base = f'poster_{w}x{h}mm_{self.cols}x{self.rows}_tag{t}mm'
+        return f'{base}_{self.suffix}' if self.suffix else base
 
     @property
     def filename(self) -> str:
@@ -260,7 +262,11 @@ def _layout_metrics(spec: PosterSpec) -> dict:
         y_footer_top=y_footer_top, y_footer_bot=y_footer_bot,
         y_h_ruler=y_h_ruler, y_h_ruler_label=y_h_ruler_label,
         x_v_ruler=x_v_ruler, y_v_ruler_bot=y_v_ruler_bot, y_v_ruler_top=y_v_ruler_top,
-        title=f'UMI SHARED REFERENCE - ARUCO {DICT_NAME}',
+        title=(
+            f'UMI SHARED REFERENCE ({spec.suffix.upper()}) - ARUCO {DICT_NAME}'
+            if spec.suffix
+            else f'UMI SHARED REFERENCE - ARUCO {DICT_NAME}'
+        ),
         subtitle=(
             f'{spec.width_mm:g} x {spec.height_mm:g} mm sheet | {spec.tag_mm:g} mm tags | '
             f'{spec.cols} x {spec.rows} / {spec.count} unique IDs: {spec.start_id}-{spec.end_id} | '
@@ -580,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--tag-mm', type=float, help='单标签黑框边长（mm）')
     parser.add_argument('--pitch-mm', type=float, help='相邻标签中心距（mm）')
     parser.add_argument('--start-id', type=int, default=DEFAULT_START_ID, help='起始标签 ID（默认 12）')
+    parser.add_argument('--suffix', type=str, default='', help='可选规格后缀（如 left / right，写入文件名、board_id 与标题）')
     parser.add_argument('--poster-dir', type=Path, help='自定义规格输出海报文件夹（默认 <out-dir>/<规格名>）')
     args = parser.parse_args(argv)
 
@@ -605,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         tag_mm=args.tag_mm,
         pitch_mm=args.pitch_mm,
         start_id=args.start_id,
+        suffix=args.suffix.strip(),
     )
     target_dir = args.poster_dir or (args.out_dir / spec.stem)
     report = generate_and_verify(spec, target_dir)
