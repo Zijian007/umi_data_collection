@@ -383,6 +383,27 @@ class HandEyeCalibrationTests(unittest.TestCase):
         )
         self.assertEqual(payload['arm'], 'left')
 
+    def test_install_to_registry_invokes_umi_calib(self):
+        from unittest import mock
+
+        recorded = {}
+
+        def fake_run(cmd, check=False):
+            recorded['cmd'] = cmd
+            recorded['check'] = check
+            return mock.Mock(returncode=0)
+
+        flange_json = Path('/tmp/out/flange_camera.json')
+        with mock.patch('subprocess.run', side_effect=fake_run):
+            rc = he._install_to_registry(flange_json, serial='IAQEB2607YM6T5')
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(recorded['check'])
+        self.assertEqual(
+            recorded['cmd'],
+            ['bash', str(he.PROJECT_ROOT / 'umi-calib.sh'), 'install', str(flange_json), '--serial', 'IAQEB2607YM6T5'],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

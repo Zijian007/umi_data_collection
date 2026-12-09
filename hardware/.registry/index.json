@@ -31,7 +31,8 @@
       },
       "rear_calibration_sources": {
         "measured": "rear_measured_978f2305d24783a3"
-      }
+      },
+      "flange_camera_calibration": "flange_camera_844T_360eb3e9be53b12a"
     },
     "IAQEB2607YM6T5": {
       "status": "active",
@@ -40,7 +41,8 @@
       },
       "rear_calibration_sources": {
         "measured": "rear_measured_51d8b9db6eee717d"
-      }
+      },
+      "flange_camera_calibration": "flange_camera_M6T5_50241952317358ba"
     }
   }
 }

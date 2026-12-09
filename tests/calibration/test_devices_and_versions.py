@@ -920,6 +920,106 @@ class RegistryVersionTests(unittest.TestCase):
         ))
         self.assertEqual(inventory.install(failed_fc), 2)
 
+    def test_derived_rz180_flange_camera_stale_guard_and_auto_refresh(self):
+        from unittest import mock
+
+        from umi.devices import gripper_assets
+        from umi.scene.collection import kit as kit_inputs
+
+        kit_dir = self.root / 'kits' / 'single_right_cam_a'
+        kit_dir.mkdir(parents=True, exist_ok=True)
+        grippers_dir = self.root / 'grippers'
+        derived_dir = grippers_dir / 'flange_camera'
+        derived_dir.mkdir(parents=True, exist_ok=True)
+        for target_mod, attr, val in (
+            (gripper_assets, 'DERIVED_FLANGE_CAMERA_DIR', derived_dir),
+            (kit_inputs, 'GRIPPERS', grippers_dir),
+        ):
+            patcher = mock.patch.object(target_mod, attr, val)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def write_left_flange(path: Path, *, tz: float) -> Path:
+            write_json(path, dict(
+                status='MEASURED_HAND_EYE',
+                verdict='PASS',
+                units='metres',
+                arm='left',
+                camera_serial='CAMERA_A',
+                T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, 0.075, tz]),
+            ))
+            return path
+
+        fc_v1 = write_left_flange(self.root / 'left_v1.json', tz=-0.043)
+        self.assertEqual(inventory.install(fc_v1), 0)
+        ver1 = registry.current_flange_camera_version('CAMERA_A')
+
+        # Generate initial cross-arm derived file from ver1.
+        derived_path = derived_dir / 'CAMERA_A_right_from_left_rz180.json'
+        derived_doc = gripper_assets.derive_rz180_flange_camera(
+            gripper_assets.read_flange_camera_geometry(registry.flange_camera_path('CAMERA_A', ver1)),
+            serial='CAMERA_A',
+            source_version=ver1,
+            source_arm='left',
+            target_arm='right',
+        )
+        write_json(derived_path, derived_doc)
+
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(right=dict(
+                serial='CAMERA_A',
+                intrinsics=dict(front='measured', rear='factory'),
+                gripper=dict(flange_camera='../../grippers/flange_camera/CAMERA_A_right_from_left_rz180.json'),
+            )),
+        ))
+        loaded = kit_inputs.read_kit('single_right_cam_a')
+        self.assertEqual(loaded['arms']['right']['gripper']['flange_camera'], str(derived_path.resolve()))
+
+        # Mismatched camera_serial in explicit override is rejected.
+        wrong_serial = kit_dir / 'wrong_serial.json'
+        write_json(wrong_serial, dict(derived_doc, camera_serial='OTHER_CAM'))
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(right=dict(
+                serial='CAMERA_A',
+                intrinsics=dict(front='measured', rear='factory'),
+                gripper=dict(flange_camera='wrong_serial.json'),
+            )),
+        ))
+        with self.assertRaisesRegex(ValueError, '序列号 OTHER_CAM 与相机 CAMERA_A 不一致'):
+            kit_inputs.read_kit('single_right_cam_a')
+
+        # Restore derived override; if registry advances without refresh, kit load rejects stale derived file.
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(right=dict(
+                serial='CAMERA_A',
+                intrinsics=dict(front='measured', rear='factory'),
+                gripper=dict(flange_camera='../../grippers/flange_camera/CAMERA_A_right_from_left_rz180.json'),
+            )),
+        ))
+        fc_v2 = write_left_flange(self.root / 'left_v2.json', tz=-0.055)
+        reg_v2 = registry.register_flange_camera(fc_v2)
+        ver2 = reg_v2['version']
+        with self.assertRaisesRegex(ValueError, '落后于当前注册表版本'):
+            kit_inputs.read_kit('single_right_cam_a')
+
+        # Installing via umi-calib install auto-refreshes the derived file to ver2.
+        self.assertEqual(inventory.install(fc_v2), 0)
+        refreshed = gripper_assets.read_flange_camera_geometry(derived_path)
+        self.assertEqual(refreshed['derived_from']['registry_version'], ver2)
+        self.assertAlmostEqual(refreshed['T_camera_flange']['t_m'][2], -0.055)
+        self.assertAlmostEqual(refreshed['T_camera_flange']['R_rows'][0][0], -1.0)
+        self.assertEqual(
+            kit_inputs.read_kit('single_right_cam_a')['arms']['right']['gripper']['flange_camera'],
+            str(derived_path.resolve()),
+        )
+
+        # Rolling back to ver1 via version ID also auto-refreshes the derived file back to ver1.
+        self.assertEqual(inventory.install(ver1), 0)
+        rolled = gripper_assets.read_flange_camera_geometry(derived_path)
+        self.assertEqual(rolled['derived_from']['registry_version'], ver1)
+        self.assertAlmostEqual(rolled['T_camera_flange']['t_m'][2], -0.043)
+
+
 
 
 

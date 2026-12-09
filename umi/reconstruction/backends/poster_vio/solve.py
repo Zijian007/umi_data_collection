@@ -194,17 +194,53 @@ def solve_joint_poster_imu(problem: PosterVioProblem, arms: tuple[ArmSolveInput,
                                   gravity=gravity, gaps=gaps, refine_tilt=refine_tilt, max_rounds=max_rounds)
 
 
+def _extract_arm_viz_landmarks(arm_input, evidence: dict, lookup, board_from_world: np.ndarray) -> dict[str, list[list[float]]]:
+    """Collect post-optimization retained and culled 3D natural landmarks in board coordinates."""
+    retained_keys = {
+        (str(item['key'][0]), int(item['key'][1]))
+        for item in evidence.get('natural_residuals', ())
+        if isinstance(item.get('key'), (list, tuple)) and len(item['key']) == 2
+    }
+    retained: list[list[float]] = []
+    culled: list[list[float]] = []
+    rot = board_from_world[:3, :3]
+    trans = board_from_world[:3, 3]
+    for track in arm_input.natural_tracks:
+        camera = str(track.get('camera', 'rear'))
+        track_id = int(track['track_id'])
+        is_retained = (camera, track_id) in retained_keys
+        pt_board = None
+        if is_retained:
+            pt_world = lookup(camera, track_id)
+            if pt_world is not None:
+                arr = np.asarray(pt_world, dtype=float)
+                if arr.shape == (3,) and np.isfinite(arr).all():
+                    pt_board = rot @ arr + trans
+        if pt_board is None and 'initial_point_m' in track:
+            init_pt = np.asarray(track['initial_point_m'], dtype=float)
+            if init_pt.shape == (3,) and np.isfinite(init_pt).all():
+                pt_board = init_pt
+        if pt_board is not None and np.isfinite(pt_board).all():
+            coords = [round(float(v), 5) for v in pt_board]
+            (retained if is_retained else culled).append(coords)
+    return dict(retained_board_m=retained, culled_board_m=culled)
+
+
 def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementResult,
                            solved: PosterVioResult, *, gravity, gaps, refine_tilt, max_rounds) -> PosterVioResult:
     """Evaluate held-out observations on the recovered solution."""
     world_from_board = refinement.optimized.atPose3(refinement.graph.board_key).matrix()
+    board_from_world = np.linalg.inv(world_from_board)
     vertical_before = board_seed[:3, :3].T @ gravity
     vertical_after = world_from_board[:3, :3].T @ gravity
     tilt_deg = float(np.degrees(np.arctan2(np.linalg.norm(np.cross(vertical_before, vertical_after)),
                                           vertical_before @ vertical_after)))
     rejected = refinement.budget_rejected or solved.quality.status != 'solved'
     rms_values = [solved.quality.reprojection_rms_px]
+    viz_landmarks: dict[str, dict] = {}
     for arm_input in arms:
+        arm_index = request.arms.index(arm_input.arm)
+        lookup = _landmark_lookup(refinement.optimized, arm_index)
         evidence = solved.arm_evidence[arm_input.arm]
         evidence['board_tilt'] = dict(applied=refine_tilt, correction_deg=tilt_deg,
             observation_gap_s=gaps[arm_input.arm], minimum_gap_s=arm_input.parameters.poster_vio.board_tilt_minimum_gap_s)
@@ -215,12 +251,14 @@ def _evaluate_final_result(request, arms, board_seed, refinement: _RefinementRes
         if rms is not None:
             rms_values.append(rms)
         evidence['natural_holdout'], failed, rms = evaluate_natural_holdout(
-            arm_input, solved, _landmark_lookup(refinement.optimized, request.arms.index(arm_input.arm)), world_from_board)
+            arm_input, solved, lookup, world_from_board)
         rejected |= failed
         if rms is not None:
             rms_values.append(rms)
+        viz_landmarks[arm_input.arm] = _extract_arm_viz_landmarks(arm_input, evidence, lookup, board_from_world)
     result = replace(solved, quality=replace(solved.quality, status='rejected' if rejected else 'solved',
-                                            reprojection_rms_px=float(max(rms_values))))
+                                            reprojection_rms_px=float(max(rms_values))),
+                     viz_landmarks=viz_landmarks)
     validate_result(result, request.arms)
     return result
 

@@ -16,6 +16,6 @@ processing:
       base_tag: false  # 此批次关闭夹爪基座标签约束。
 
 capture:
-  kit: kit_001  # hardware/kits/<名称>/kit.yaml 的目录名；定义设备和夹爪资产。
+  kit: dual_par3_m4cp  # hardware/kits/<名称>/kit.yaml 的目录名；定义设备和夹爪资产。
   arms: [left, right]  # 本批次使用手；任务可覆盖为子集，缺片不会自动变单手。
   description: test shelf  # 场景描述；身份来自目录名。

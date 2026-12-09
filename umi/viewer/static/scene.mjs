@@ -10,6 +10,7 @@ export class TrajectoryScene {
     this.canvas = canvas; this.ctx = canvas.getContext('2d'); this.onPick = onPick;
     this.recording = null; this.track = 'flange'; this.index = 0; this.pose = true; this.overlay = false;
     this.map = null; this.showMap = true; this.keyframes = true; this.showMapAxes = true; this.showWorldAxes = true; this.showPoster = true;
+    this.vioViz = null; this.vioTagById = new Map(); this.showRays = true; this.showLandmarks = true; this.showCulled = true;
     this.azimuth = -1.0; this.elevation = .55; this.zoom = 1; this.pan = [0, 0]; this.center = [0, 0, 0]; this.span = 1; this.floor = -.15;
     new ResizeObserver(() => this.draw()).observe(canvas);
     canvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -35,9 +36,61 @@ export class TrajectoryScene {
   }
   load(recording, track = 'flange') {
     this.recording = recording; this.track = track; this.index = 0; this.map = null;
+    this.vioViz = null; this.vioTagById = new Map();
     this.view('home');
   }
   setMap(map) { this.map = map; this.fit(); this.draw(); }
+  setVioViz(viz) {
+    this.vioViz = viz?.available ? viz : null;
+    this.vioTagById = new Map((this.vioViz?.poster_tags || []).map(tag => [tag.id, tag]));
+    this.draw();
+  }
+  activeVioObservations(time = null) {
+    if (!this.vioViz || !this.recording?.times?.length) {
+      return {activeTagIds: new Set(), posterByArm: {}, crossPairs: []};
+    }
+    const idx = clamp(this.index, 0, this.recording.times.length - 1);
+    const t = time ?? this.recording.times[idx];
+    const windowS = this.vioViz.ray_window_s || .065;
+    const activeTagIds = new Set();
+    const posterByArm = {};
+    for (const [arm, armViz] of Object.entries(this.vioViz.arms || {})) {
+      const epochs = armViz.poster_epochs || [];
+      if (!epochs.length) continue;
+      const times = armViz._epochTimes || (armViz._epochTimes = epochs.map(e => e[0]));
+      const near = nearestIndex(times, t);
+      if (Math.abs(times[near] - t) <= windowS) {
+        const ids = epochs[near][1] || [];
+        posterByArm[arm] = ids;
+        for (const id of ids) activeTagIds.add(id);
+      }
+    }
+    const crossPairs = [];
+    const crossEpochs = this.vioViz.cross_base_epochs || [];
+    if (crossEpochs.length) {
+      const bestByPair = new Map();
+      for (const [epTime, observer, owner] of crossEpochs) {
+        const dt = Math.abs(epTime - t);
+        if (dt <= windowS) {
+          const key = `${observer}->${owner}`;
+          const prev = bestByPair.get(key);
+          if (!prev || dt < prev.dt) bestByPair.set(key, {dt, observer, owner});
+        }
+      }
+      for (const {observer, owner} of bestByPair.values()) crossPairs.push([observer, owner]);
+    }
+    return {activeTagIds, posterByArm, crossPairs};
+  }
+  armBodyTracks(arm) {
+    if (!this.recording) return null;
+    if (!this.recording.primary_arm || arm === this.recording.primary_arm) {
+      return this.recording.tracks;
+    }
+    if (this.recording.companion?.arm === arm) {
+      return this.recording.companion_tracks;
+    }
+    return null;
+  }
   get rawMap() { return this.showMap && this.map?.coordinates === 'map'; }
   posterBoard() {
     return this.showPoster && !this.rawMap ? (this.recording?.poster_board || null) : null;
@@ -169,7 +222,7 @@ export class TrajectoryScene {
     label(`${frame.originLabel} · 轴长 ${frame.length} ${frame.unit}`, origin[0] + 7, origin[1] + (world ? -18 : 16), '#c9dcd3');
     ctx.restore();
   }
-  drawPoster() {
+  drawPoster(activeTagIds = null) {
     const board = this.posterBoard();
     if (!board) return;
     const ctx = this.ctx, projected = board.corners.map(c => this.project(c));
@@ -182,6 +235,34 @@ export class TrajectoryScene {
     ctx.strokeStyle = '#91b7f480';
     ctx.lineWidth = 1.3;
     ctx.stroke();
+
+    if (this.vioViz?.poster_tags?.length) {
+      for (const tag of this.vioViz.poster_tags) {
+        const active = Boolean(this.showRays && activeTagIds?.has(tag.id));
+        const pts = tag.corners.map(c => this.project(c));
+        ctx.beginPath();
+        pts.forEach(([x, y], i) => { if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+        ctx.closePath();
+        if (active) {
+          ctx.fillStyle = '#f5c86b36';
+          ctx.fill();
+          ctx.strokeStyle = '#f5c86be6';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else if (tag.observed) {
+          ctx.fillStyle = '#91b7f40f';
+          ctx.fill();
+          ctx.strokeStyle = '#91b7f44c';
+          ctx.lineWidth = .85;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = '#91b7f41e';
+          ctx.lineWidth = .65;
+          ctx.stroke();
+        }
+      }
+    }
+
     const edges = [[0, 1], [1, 2], [2, 3], [3, 0]];
     const topEdge = edges.reduce((best, edge) => (
       board.corners[edge[0]][2] + board.corners[edge[1]][2]
@@ -202,6 +283,97 @@ export class TrajectoryScene {
     ctx.strokeText(label, topMid[0] + 6, topMid[1] - 6);
     ctx.fillStyle = '#91b7f4d8';
     ctx.fillText(label, topMid[0] + 6, topMid[1] - 6);
+    ctx.restore();
+  }
+  drawVioLandmarks() {
+    if (!this.vioViz || this.rawMap) return;
+    const ctx = this.ctx, lm = this.vioViz.landmarks;
+    if (!lm) return;
+    if (this.showLandmarks && lm.retained?.length) {
+      ctx.fillStyle = '#8ee3bfa8';
+      for (const point of lm.retained) {
+        const p = this.project(point);
+        if (p[2] < this.span * 3.4 && p[0] >= 0 && p[0] <= this.width && p[1] >= 0 && p[1] <= this.height) {
+          ctx.fillRect(p[0] - 1, p[1] - 1, 2.1, 2.1);
+        }
+      }
+    }
+    if (this.showCulled && lm.culled?.length) {
+      ctx.save();
+      ctx.strokeStyle = '#ef6b6be6';
+      ctx.lineWidth = 1.25;
+      for (const point of lm.culled) {
+        const p = this.project(point);
+        if (p[2] < this.span * 3.4 && p[0] >= 0 && p[0] <= this.width && p[1] >= 0 && p[1] <= this.height) {
+          ctx.beginPath();
+          ctx.moveTo(p[0] - 2.3, p[1] - 2.3); ctx.lineTo(p[0] + 2.3, p[1] + 2.3);
+          ctx.moveTo(p[0] + 2.3, p[1] - 2.3); ctx.lineTo(p[0] - 2.3, p[1] + 2.3);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+  drawVioRays(index, activeObs) {
+    if (!this.vioViz || !this.showRays || !this.recording || this.rawMap) return;
+    const ctx = this.ctx;
+    ctx.save();
+    // 1. Rear lens -> active poster tag centers
+    for (const [arm, ids] of Object.entries(activeObs.posterByArm)) {
+      if (!ids?.length) continue;
+      const body = this.armBodyTracks(arm);
+      const imuTrack = body?.imu;
+      const fallbackTrack = body?.[this.track];
+      const armViz = this.vioViz.arms?.[arm];
+      let origin = null;
+      if (imuTrack?.position?.[index] && imuTrack?.quaternion?.[index]) {
+        const off = armViz?.rear_offset_imu_m || [0, 0, 0];
+        origin = add(imuTrack.position[index], rotateQuaternion(off, imuTrack.quaternion[index]));
+      } else if (fallbackTrack?.position?.[index]) {
+        origin = fallbackTrack.position[index];
+      }
+      if (!origin) continue;
+      const rayColor = arm === this.recording.companion?.arm ? '#f2a85578' : '#f5c86b78';
+      for (const id of ids) {
+        const tag = this.vioTagById.get(id);
+        if (tag) this.line(origin, tag.center, rayColor, 1.0);
+      }
+      const o2d = this.project(origin);
+      ctx.beginPath(); ctx.arc(o2d[0], o2d[1], 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = '#f5c86be0'; ctx.fill();
+    }
+
+    // 2. Mounted 3D wrist base_tags + front lens -> cross-arm base_tag corner rays
+    const activeOwners = new Set(activeObs.crossPairs.map(([, owner]) => owner));
+    const ownerWorldCorners = {};
+    for (const [arm, armViz] of Object.entries(this.vioViz.arms || {})) {
+      const bt = armViz.base_tag;
+      const imuTrack = this.armBodyTracks(arm)?.imu;
+      if (!bt?.corners_imu_m || !imuTrack?.position?.[index] || !imuTrack?.quaternion?.[index]) continue;
+      const pos = imuTrack.position[index], quat = imuTrack.quaternion[index];
+      const corners = bt.corners_imu_m.map(c => add(pos, rotateQuaternion(c, quat)));
+      ownerWorldCorners[arm] = corners;
+      const isHit = activeOwners.has(arm);
+      const proj = corners.map(c => this.project(c));
+      ctx.beginPath();
+      proj.forEach(([x, y], i) => { if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      ctx.closePath();
+      ctx.fillStyle = isHit ? '#5ad8e645' : '#5ad8e618';
+      ctx.fill();
+      ctx.strokeStyle = isHit ? '#5ad8e6f2' : '#5ad8e666';
+      ctx.lineWidth = isHit ? 1.8 : 1.0;
+      ctx.stroke();
+    }
+
+    for (const [observer, owner] of activeObs.crossPairs) {
+      const corners = ownerWorldCorners[owner];
+      const obsBody = this.armBodyTracks(observer);
+      const obsOrigin = obsBody?.camera?.position?.[index] || obsBody?.imu?.position?.[index] || obsBody?.[this.track]?.position?.[index];
+      if (!corners || !obsOrigin) continue;
+      for (const corner of corners) {
+        this.line(obsOrigin, corner, '#5ad8e6cc', 1.25);
+      }
+    }
     ctx.restore();
   }
   drawMap() {
@@ -233,10 +405,13 @@ export class TrajectoryScene {
     this.width = box.width; this.height = box.height;
     const ctx = this.ctx; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, this.width, this.height);
     this.grid();
-    this.drawPoster();
+    const activeObs = this.vioViz && !this.rawMap ? this.activeVioObservations() : null;
+    this.drawPoster(activeObs?.activeTagIds);
     this.drawMap();
+    this.drawVioLandmarks();
     if (this.recording && !this.rawMap) {
       const track = this.recording.tracks[this.track], position = track.position, index = clamp(this.index, 0, position.length - 1);
+      if (activeObs) this.drawVioRays(index, activeObs);
       if (this.overlay) for (const [name, other] of Object.entries(this.recording.tracks)) if (name !== this.track) this.path(other.position, other.position.length - 1, COLORS[name] + '70', 1, true);
       const companion = this.recording.companion_tracks?.[this.track];
       const primaryColor = companion ? '#8ee3bf' : COLORS[this.track];

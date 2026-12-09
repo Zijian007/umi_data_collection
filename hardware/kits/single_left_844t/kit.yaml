@@ -1,0 +1,7 @@
+# hardware/kits/single_left_844t/kit.yaml
+arms:  # 单手套件；默认继承 hardware/grippers/gripper.yaml。
+  left:  # 左手相机绑定
+    serial: IAQEB26093844T  # 完整相机序列号，须已登记。
+    intrinsics:  # 每镜头选择当前参数来源：measured=实测整包；factory=工厂来源。
+      front: measured  # 工作镜头参数来源（measured / factory）
+      rear: measured  # 环境镜头参数来源（measured / factory）

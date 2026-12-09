@@ -53,6 +53,8 @@ class ViewerHTTPServer(ThreadingHTTPServer):
 class ViewerRequestHandler(BaseHTTPRequestHandler):
     """Serve static assets and read-only trajectory/media endpoints from ``self.server.catalog``."""
 
+    disable_nagle_algorithm = True
+
     def log_message(self, message, *args):
         if args and str(args[1] if len(args) > 1 else '').startswith(('4', '5')):
             super().log_message(message, *args)
@@ -120,6 +122,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         if media_path == '/map':
             self.json(catalog.load_map_points(key))
             return
+        if media_path == '/poster_vio':
+            self.json(catalog.load_poster_vio_viz(key))
+            return
         rear = media_path.startswith('/rear/')
         if rear:
             source = catalog.rear_source(key)
@@ -177,7 +182,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             route = unquote(urlsplit(self.path).path)
             if route == '/api/recordings':
                 self.json(catalog.scan())
-            elif match := re.fullmatch(r'/api/recordings/([0-9a-f]{20})(/playback|/details|/video|/frame|/map|/preview|/preview/video|/rear/(?:video|frame|preview|preview/video))?', route):
+            elif match := re.fullmatch(r'/api/recordings/([0-9a-f]{20})(/playback|/details|/video|/frame|/map|/poster_vio|/preview|/preview/video|/rear/(?:video|frame|preview|preview/video))?', route):
                 key, media_path = match.groups()
                 if media_path == '/playback':
                     self.json(catalog.playback(key))

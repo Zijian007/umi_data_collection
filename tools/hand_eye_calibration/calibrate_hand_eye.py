@@ -1329,6 +1329,7 @@ def format_text_report(
     time_offset_s: float,
     solved: dict[str, Any],
     output_dir: Path,
+    arm: str | None = None,
 ) -> str:
     T_fc = solved['T_flange_camera']
     T_cf = solved['T_camera_flange']
@@ -1386,12 +1387,21 @@ def format_text_report(
     lines.append(f'  t (m)        : {[round(float(v), 6) for v in T_cf[:3, 3]]}')
     lines.append(f'  quat (xyzw)  : {[round(float(v), 6) for v in q_cf]}')
     lines.append(f'  euler xyz(°): {[round(float(v), 3) for v in e_cf]}')
+    inferred_arm = 'left' if T_cf[0, 0] > 0.9 else ('right' if T_cf[0, 0] < -0.9 else None)
+    if inferred_arm is not None:
+        arm_cn = '左臂' if inferred_arm == 'left' else '右臂'
+        lines.append(f'法兰朝向推断   : {arm_cn}法兰方向（R[0,0]={T_cf[0, 0]:+.3f}；安装时建议传 --arm {inferred_arm} 以便溯源）')
 
     outliers = detect_outlier_pose_ids(solved['per_pose'])
-    if notes or outliers:
+    extra_notes = list(notes)
+    if arm and inferred_arm and arm != inferred_arm:
+        extra_notes.append(
+            f'命令行备注 --arm {arm} 与实测法兰朝向推断（{inferred_arm}，R[0,0]={T_cf[0, 0]:+.3f}）相反，请核对是否选错机械臂数据'
+        )
+    if extra_notes or outliers:
         lines.append('')
         lines.append('--- 4. 验收提醒 ---')
-        for note in notes:
+        for note in extra_notes:
             lines.append(f'  * {note}')
         if outliers:
             drop_str = ','.join(str(pid) for pid in outliers)
@@ -1483,7 +1493,7 @@ def _install_to_registry(flange_json: Path, *, serial: str | None) -> int:
     """调用仓库根目录 umi-calib.sh install 登记手眼外参（保持本工具与 umi.* 解耦）。"""
     import subprocess
 
-    calib_script = REPO_ROOT / 'umi-calib.sh'
+    calib_script = PROJECT_ROOT / 'umi-calib.sh'
     if not calib_script.is_file():
         print(f'[安装失败] 找不到 {calib_script}', file=sys.stderr)
         return 2
@@ -1650,6 +1660,7 @@ def main(argv: list[str] | None = None) -> int:
         time_offset_s=time_offset_s,
         solved=solved,
         output_dir=out_dir,
+        arm=args.arm,
     )
     (out_dir / 'report.txt').write_text(report_text, encoding='utf-8')
     print(f'[5/5] 已写入报告与外参文件：{out_dir}')

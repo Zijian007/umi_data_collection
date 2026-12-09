@@ -458,6 +458,8 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(configured.values['port'], 0)
         self.assertEqual(configured.origins['port'], 'command_line:--port')
         self.assertEqual(self.defaults['viewer']['port'], 9092)
+        self.assertEqual(self.defaults['viewer']['preview_workers'], 2)
+        self.assertEqual(self.defaults['viewer']['preview_pending'], 4)
         export_defaults = settings.load('export', environment={})
         self.assertEqual(export_defaults.values['output_root'], 'exports')
         self.assertEqual(export_defaults.values['repo_id_namespace'], 'local')
@@ -602,7 +604,7 @@ class OperationalSettingsTests(unittest.TestCase):
         video.write_bytes(b'video')
         with patch.object(media, 'find_ffmpeg', return_value='/ffmpeg'):
             preview, frame = media._preview_target(video), media.video_version(video)
-            self.overlay('viewer', preview_workers=2, preview_pending=3, preview_timeout_s=900,
+            self.overlay('viewer', preview_workers=3, preview_pending=5, preview_timeout_s=900,
                          preview_encode_threads=2, frame_cache_entries=1)
             self.assertEqual(media._preview_target(video), preview)
             self.assertEqual(media.video_version(video), frame)

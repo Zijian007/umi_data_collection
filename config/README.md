@@ -43,7 +43,7 @@
 | 文件 | 核心参数与当前初始值 | 对缓存的影响 |
 |---|---|---|
 | [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定 1 线程；`video_hwaccel: auto`（可用时自动启用 NVIDIA `h264_cuvid`/`h264_nvenc` 硬编解码，支持 `UMI_VIDEO_HWACCEL` 覆盖）；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
-| [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 1；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
+| [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 2（待处理上限 4）；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
 | [export.yaml](operations/export.yaml) | `python: ""`（默认优先 `UMI_EXPORT_PYTHON`，回退 `PATH` `python3`）；`output_root: exports`（默认导到 `exports/<场景>_<批次>`）；`repo_id_namespace: local`；`fps: 30`；`lerobot_version: v2.1`；`image_size_px: 384`；`max_linear_speed_m_s: 0.20`；`max_angular_speed_deg_s: 60.0` | 不影响重建结果哈希 |
 
 解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_VIDEO_HWACCEL`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、原生标定半幅 `1920×1920`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。

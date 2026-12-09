@@ -322,7 +322,27 @@ def validate_kit(declaration: dict, *, name: str | None = None, intrinsics_sourc
             and isinstance(binding.get('gripper'), dict)
             and binding['gripper'].get('flange_camera') is not None
         )
-        if name is not None and not explicit_arm_flange:
+        if name is not None and explicit_arm_flange:
+            fc_path = Path(camera['gripper']['flange_camera'])
+            if fc_path.is_file():
+                fc_doc = gripper_assets.read_flange_camera_geometry(fc_path)
+                derived_from = fc_doc.get('derived_from')
+                if isinstance(derived_from, dict):
+                    fc_serial = fc_doc.get('camera_serial')
+                    if fc_serial and fc_serial != camera['serial']:
+                        raise ValueError(
+                            f"套件 {name} {arm} 手引用的跨手派生外参 {fc_path.name} 序列号 {fc_serial} "
+                            f"与相机 {camera['serial']} 不一致"
+                        )
+                    if derived_from.get('registry_version'):
+                        current_fc = registry.current_flange_camera_version(camera['serial'])
+                        if current_fc is not None and current_fc != derived_from['registry_version']:
+                            raise ValueError(
+                                f"套件 {name} {arm} 手引用的跨手派生外参 {fc_path.name} 基于旧版本 "
+                                f"{derived_from['registry_version']}，落后于当前注册表版本 {current_fc}；"
+                                f"请运行 ./umi-calib.sh install {current_fc} 自动同步刷新"
+                            )
+        elif name is not None and not explicit_arm_flange:
             fc_version = registry.current_flange_camera_version(camera['serial'])
             if fc_version is not None:
                 gripper_assets.read_flange_camera_geometry(

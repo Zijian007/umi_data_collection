@@ -369,3 +369,247 @@ test('chart seriesBounds and validSegments handle zeroBase, signed heights, and 
   const segs = validSegments([0, 1, 2, 3, 4, 5], [10, 11, null, 12, null, 15], 1);
   assert.deepEqual(segs, [[0, 1], [3], [5]]);
 });
+
+test('poster_vio 3D diagnostics match active rays, cross base_tags, and keep camera framing stable', () => {
+  const board = {
+    size_m: [1.0, 1.5],
+    corners: [[-0.5, 0, 0.75], [0.5, 0, 0.75], [0.5, 0, -0.75], [-0.5, 0, -0.75]],
+    center: [0, 0, 0], top_midpoint: [0, 0, 0.75], normal: [0, -1, 0],
+  };
+  const scene = Object.create(TrajectoryScene.prototype);
+  scene.recording = {
+    times: [0.0, 0.1, 0.4],
+    primary_arm: 'left',
+    poster_board: board,
+    tracks: {
+      flange: {position: [[0, 0.3, 0], [0, 0.3, 0], [0, 0.3, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+      camera: {position: [[0.1, 0.3, 0], [0.1, 0.3, 0], [0.1, 0.3, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+      imu: {position: [[0.1, 0.32, 0], [0.1, 0.32, 0], [0.1, 0.32, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+    },
+    companion: {arm: 'right'},
+    companion_tracks: {
+      flange: {position: [[0.2, 0.3, 0], [0.2, 0.3, 0], [0.2, 0.3, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+      camera: {position: [[0.2, 0.28, 0], [0.2, 0.28, 0], [0.2, 0.28, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+      imu: {position: [[0.2, 0.3, 0], [0.2, 0.3, 0], [0.2, 0.3, 0]], quaternion: [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]},
+    },
+  };
+  scene.track = 'flange';
+  scene.showMap = false;
+  scene.showPoster = true;
+  scene.showRays = true;
+  scene.showLandmarks = true;
+  scene.showCulled = true;
+  scene.index = 1;
+  scene.fit();
+  const baseSpan = scene.span;
+
+  const viz = {
+    available: true,
+    ray_window_s: 0.065,
+    poster_tags: [
+      {id: 12, corners: [[0, 0, 0], [0, 0.1, 0], [0, 0.1, 0.1], [0, 0, 0.1]], center: [0, 0.05, 0.05], observed: true},
+      {id: 13, corners: [[0, 0.2, 0], [0, 0.3, 0], [0, 0.3, 0.1], [0, 0.2, 0.1]], center: [0, 0.25, 0.05], observed: false},
+    ],
+    landmarks: {
+      retained: [[0.02, 0.1, 0.1], [5.0, 5.0, 5.0]],
+      culled: [[0.05, 0.2, -0.1]],
+      retained_count: 2,
+      culled_count: 1,
+      source: 'optimized',
+    },
+    arms: {
+      left: {
+        rear_offset_imu_m: [0.0, -0.02, 0.0],
+        poster_epochs: [[0.11, [12]]],
+        base_tag: null,
+      },
+      right: {
+        rear_offset_imu_m: [0.0, 0.0, 0.0],
+        poster_epochs: [],
+        base_tag: {
+          id: 2,
+          size_m: 0.022,
+          corners_imu_m: [[-0.01, 0.01, 0], [0.01, 0.01, 0], [0.01, -0.01, 0], [-0.01, -0.01, 0]],
+        },
+      },
+    },
+    cross_base_epochs: [[0.09, 'left', 'right']],
+  };
+  scene.draw = () => {};
+  scene.setVioViz(viz);
+  scene.fit();
+  assert.equal(scene.span, baseSpan);
+
+  // At index=1 (t=0.10s), both poster tag 12 (epoch 0.11s) and cross left->right (epoch 0.09s) are active.
+  const active = scene.activeVioObservations();
+  assert.deepEqual([...active.activeTagIds], [12]);
+  assert.deepEqual(active.posterByArm, {left: [12]});
+  assert.deepEqual(active.crossPairs, [['left', 'right']]);
+
+  const drawnLines = [];
+  scene.line = (a, b, color) => drawnLines.push({a, b, color});
+  scene.project = p => [p[0] * 100, p[1] * 100, 0];
+  scene.ctx = {
+    save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    fill() {}, stroke() {}, arc() {}, fillRect() {},
+  };
+  scene.drawVioRays(1, active);
+  // 1 gold poster ray from left rear lens ([0.1, 0.30, 0]) -> tag 12 center ([0, 0.05, 0.05])
+  // + 4 cyan cross-arm base_tag rays from left front camera ([0.1, 0.3, 0]) -> right wrist base_tag corners
+  assert.equal(drawnLines.length, 5);
+  assert.deepEqual(drawnLines[0].a, [0.1, 0.3, 0]);
+  assert.deepEqual(drawnLines[0].b, [0, 0.05, 0.05]);
+  assert.equal(drawnLines.slice(1).length, 4);
+
+  // At index=2 (t=0.40s, blind-spot gap), all active rays turn off cleanly.
+  scene.index = 2;
+  const gapObs = scene.activeVioObservations();
+  assert.equal(gapObs.activeTagIds.size, 0);
+  assert.deepEqual(gapObs.crossPairs, []);
+});
+
+test('companion active playback uses smooth rate catch-up instead of 0.15s GOP hard-seeks', async () => {
+  const listeners = {};
+  let rateWrites = 0, seekWrites = 0, currentRate = 1, currentTime = 1.0;
+  const video = {
+    readyState: 4, paused: true, seeking: false, preload: '',
+    get playbackRate() { return currentRate; },
+    set playbackRate(v) { rateWrites++; currentRate = v; },
+    get currentTime() { return currentTime; },
+    set currentTime(v) { seekWrites++; currentTime = v; },
+    pause() { this.paused = true; },
+    play() { this.paused = false; return Promise.resolve(); },
+    load() {}, canPlayType() { return 'probably'; }, removeAttribute() {}, getAttribute() { return '/right.mp4'; },
+    addEventListener(name, handler) { listeners[name] = handler; },
+  };
+  const root = {querySelector(selector) {
+    if (selector === 'video') return video;
+    if (selector === 'img') return imageStub();
+    return selector === '[data-lens]' ? null : {};
+  }};
+  const player = new CompanionVideo(root);
+  player.reset({arm: 'right', times: [0, 1, 2, 3], video_time_offset_s: 0, video_url: '/right.mp4'});
+  assert.equal(video.preload, 'metadata');
+
+  // Start playback near currentTime=1.0 (drift=0.02s -> no initial seek)
+  player.synchronize(1.02, true, 1);
+  await Promise.resolve();
+  assert.equal(video.paused, false);
+  const initialSeeks = seekWrites;
+  const writesBeforeSteady = rateWrites;
+
+  // Steady sync within 40ms writes neither currentTime nor playbackRate
+  player.synchronize(1.02, true, 1);
+  player.synchronize(1.03, true, 1);
+  assert.equal(seekWrites, initialSeeks);
+  assert.equal(rateWrites, writesBeforeSteady);
+
+  // Moderate lag (0.20s > 0.15s) uses +8% rate catch-up WITHOUT hard-seeking
+  player.synchronize(1.20, true, 1);
+  assert.equal(seekWrites, initialSeeks);
+  assert.ok(Math.abs(video.playbackRate - 1.08) < 1e-6);
+
+  // Once caught up within 40ms, restores nominal rate
+  currentTime = 1.18;
+  player.synchronize(1.20, true, 1);
+  assert.ok(Math.abs(video.playbackRate - 1.0) < 1e-6);
+
+  // Large drift (>0.5s) performs a single hard seek
+  player.synchronize(2.0, true, 1);
+  assert.equal(seekWrites, initialSeeks + 1);
+  assert.ok(Math.abs(video.currentTime - 2.0) < 1e-10);
+
+  // Background WebM preview finishing during smooth playback defers reload until pause
+  player.preview.onReady('/right.webm');
+  assert.equal(player.pendingPreviewUrl, '/right.webm');
+  assert.equal(video.preload, 'metadata');
+  player.synchronize(2.0, false, 1);
+  assert.equal(player.pendingPreviewUrl, null);
+  assert.equal(video.preload, 'auto');
+});
+
+test('primary playback coalesces rapid slider seeks and defers preview swap during healthy playback', async context => {
+  class Element extends EventTarget {
+    constructor() {
+      super();
+      this.attributes = new Map();
+      this.children = new Map();
+      this.paused = true;
+      this.seeking = false;
+      this._time = 0;
+      this.seekTargets = [];
+      this.readyState = 4;
+      this.duration = 10;
+    }
+    get currentTime() { return this._time; }
+    set currentTime(v) {
+      this._time = v;
+      this.seekTargets.push(v);
+      if (this.simulateAsyncSeek) this.seeking = true;
+    }
+    querySelector(selector) {
+      if (!this.children.has(selector)) this.children.set(selector, new Element());
+      return this.children.get(selector);
+    }
+    get currentSrc() { return this.getAttribute('src') || ''; }
+    set src(value) { this.setAttribute('src', value); }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+    getAttribute(name) { return this.attributes.get(name); }
+    removeAttribute(name) { this.attributes.delete(name); }
+    pause() { this.paused = true; }
+    async play() { this.paused = false; }
+    load() {}
+    canPlayType() { return 'probably'; }
+  }
+
+  const originalDocument = globalThis.document, originalAnimation = globalThis.requestAnimationFrame;
+  const originalFetch = globalThis.fetch;
+  globalThis.document = new Element();
+  globalThis.requestAnimationFrame = () => {};
+  let resolvePreview;
+  globalThis.fetch = () => new Promise(resolve => { resolvePreview = resolve; });
+  context.after(() => {
+    globalThis.document = originalDocument;
+    globalThis.requestAnimationFrame = originalAnimation;
+    globalThis.fetch = originalFetch;
+  });
+
+  const root = new Element();
+  const element = id => root.querySelector(id);
+  element('rate').value = '1';
+  const primary = element('video');
+  const playback = createPlayback(element, {renderFrame() {}, message: assert.fail});
+  playback.load({
+    times: [0, .1, .2, .3, .4], video_time_offset_s: 0, primary_arm: 'left',
+    video_url: '/left.mp4', preview_url: '/api/preview/left',
+  });
+  primary.dispatchEvent(new Event('loadedmetadata'));
+  assert.equal(primary.preload, 'metadata');
+
+  // Rapid scrubbing while primary.seeking is true coalesces intermediate targets
+  primary.seekTargets.length = 0;
+  primary.simulateAsyncSeek = true;
+  playback.seek(1);
+  playback.seek(2);
+  playback.seek(4);
+  assert.deepEqual(primary.seekTargets, [.1]);
+  primary.seeking = false;
+  primary.dispatchEvent(new Event('seeked'));
+  assert.deepEqual(primary.seekTargets, [.1, .4]);
+  primary.seeking = false;
+  primary.simulateAsyncSeek = false;
+
+  // Start active playback on raw MP4; when WebM preview finishes, do not interrupt mid-playback
+  await playback.toggle();
+  assert.equal(primary.paused, false);
+  assert.equal(primary.currentSrc, '/left.mp4');
+  resolvePreview({ok: true, json: async () => ({status: 'ready', url: '/left.webm'})});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(primary.currentSrc, '/left.mp4');
+  assert.equal(primary.paused, false);
+
+  // Pausing immediately swaps to the cached WebM preview
+  playback.pause();
+  assert.equal(primary.currentSrc, '/left.webm');
+  assert.equal(primary.preload, 'auto');
+});

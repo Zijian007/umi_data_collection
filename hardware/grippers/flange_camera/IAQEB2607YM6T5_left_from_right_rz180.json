@@ -1,0 +1,75 @@
+{
+  "status": "DERIVED_RZ180_FROM_MEASURED_HAND_EYE",
+  "units": "metres",
+  "arm": "left",
+  "flange_link": "arm_l_end_link",
+  "camera_serial": "IAQEB2607YM6T5",
+  "camera_lens": "front",
+  "derived_from": {
+    "registry_version": "flange_camera_M6T5_50241952317358ba",
+    "source_arm": "right",
+    "transform": "T_camera_flange_target = T_camera_flange_source @ Rz(180 deg)"
+  },
+  "T_flange_camera": {
+    "description": "Pose of front camera optical center in flange (arm_l_end_link) frame: p_flange = R @ p_camera + t; T_world_camera = T_world_flange @ T_flange_camera",
+    "R_rows": [
+      [
+        0.999892837159067,
+        0.013847412491912648,
+        -0.004750091080269492
+      ],
+      [
+        -0.011564799542520338,
+        0.9460991442881618,
+        0.32367061125278285
+      ],
+      [
+        0.008976057571860582,
+        -0.3235809919394023,
+        0.9461579001657068
+      ]
+    ],
+    "t_m": [
+      -0.0006113423769466278,
+      -0.057026338447049046,
+      0.06654009130297225
+    ],
+    "quat_xyzw": [
+      -0.16403947139728198,
+      -0.0034787556463531334,
+      -0.006440472002857707,
+      0.9864266168363633
+    ]
+  },
+  "T_camera_flange": {
+    "description": "Pose of flange (arm_l_end_link) in front camera optical center frame: p_camera = R @ p_flange + t; T_world_flange = T_world_camera @ T_camera_flange",
+    "R_rows": [
+      [
+        0.9998928371590664,
+        -0.01156479954252033,
+        0.008976057571860577
+      ],
+      [
+        0.01384741249191264,
+        0.9460991442881612,
+        -0.3235809919394021
+      ],
+      [
+        -0.004750091080269492,
+        0.32367061125278257,
+        0.9461579001657064
+      ]
+    ],
+    "t_m": [
+      -0.0006454889993956494,
+      0.07549214426426167,
+      -0.04450258717336191
+    ],
+    "quat_xyzw": [
+      0.1640394713972819,
+      0.0034787556463531334,
+      0.006440472002857705,
+      0.9864266168363633
+    ]
+  }
+}

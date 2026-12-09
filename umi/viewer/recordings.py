@@ -378,6 +378,10 @@ class RecordingCatalog:
         directory = self._media_directory(key)
         return maps.load(directory, self.summary(directory))
 
+    def load_poster_vio_viz(self, key: str) -> dict:
+        from umi.viewer import poster_vio_viz
+        return poster_vio_viz.load(self.directory(key), self.contains)
+
     def details(self, key: str) -> dict:
         directory = self.directory(key)
         if result_paths(directory).manifest.is_file():

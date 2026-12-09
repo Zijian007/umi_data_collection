@@ -37,7 +37,7 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 安装变换会在任务图内带先验联合细化，修正量和自身/跨相机残差保存在质量证据中。
 参数与验收边界见 [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)。
 
-推荐在每台装机相机完成手眼标定后直接执行 `./umi-calib.sh install <flange_camera.json>` 将外参登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（版本按相机序列号后四位命名 `flange_camera_<后四位>_<哈希>`，按物理相机–夹爪总成绑定，与套件逻辑左右手角色解耦；任意单手或双手套件只需填写相机序列号即可直接复用）；未登记时回退到 `hardware/grippers/gripper.yaml` 中的默认 `flange_camera.{left,right}`；若某个套件或单手有特例，可在对应手下用 `gripper.flange_camera` 显式覆盖。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
+推荐在每台装机相机完成手眼标定后直接执行 `./umi-calib.sh install <flange_camera.json>` 将外参登记到 `hardware/.registry/cameras/<序列号>/calibrations/flange_camera/`（版本按相机序列号后四位命名 `flange_camera_<后四位>_<哈希>`）；原手套件只需填写相机序列号即可自动读取。当某台相机需要单独跨到另一只手使用（左右机械臂法兰绕自身 Z 轴相差 180°）时，在对应单手 `kit.yaml` 的该手下通过 `gripper.flange_camera` 显式指向 `../../grippers/flange_camera/<序列号>_<目标手>_from_<原手>_rz180.json`（详见 [hardware/grippers/flange_camera/README.md](../grippers/flange_camera/README.md)）；后续若重新 `install` 或回滚该相机的注册表 `flange_camera`，系统会自动同步刷新对应跨手派生文件，并在加载 kit 时校验派生版本未过期。外参格式与方向见[设备与坐标](../../docs/principles/设备与坐标.md#几何资产)。
 
 需要测量两枚夹爪标签中心的实际距离时，统一在 [hardware/grippers/gripper.yaml](../grippers/gripper.yaml)（或单手 `gripper.tag_distance` 覆盖）中填写 `tag_sizes_mm: {"0": 13.0, "1": 13.0}` 以及物理量程端点 `closed_mm: 35.0` / `open_mm: 96.0`：`tag_sizes_mm` 是每枚标签黑色外框实测边长（单位 mm，不含外侧白边，两枚可不同）；`closed_mm` / `open_mm` 是夹爪全闭与全开时的两标签中心距（须满足 `0 < closed_mm < open_mm`），重建阶段据此将 `tag_distance_mm` 线性归一化为 `[0.0, 1.0]` 的 `gripper_closure`（`0.0` 全开、`1.0` 全闭）写入 `trajectory.csv`。导出阶段不读取硬件毫米配置，仅按 `config/operations/export.yaml` 的 `gripper_action_close_threshold` 将 `action.pose` 夹爪列二值化为 `0/1`。这与 AprilGrid 标定板尺寸是不同资产，不修改 `hardware/calibration_targets/aprilgrid.json`。
 
@@ -47,13 +47,17 @@ base tag 固定在不随开合运动的夹爪基座上，配置写在 kit 内（
 hardware/
 ├── grippers/
 │   ├── gripper.yaml
+│   ├── flange_camera/                    # 跨手单臂 Rz(180°) 派生外参（重装原手时自动同步刷新）
 │   └── masks/front_hand_mask.png
 └── kits/
-    ├── kit_001/kit.yaml
-    └── kit_002/kit.yaml
+    ├── dual_par3_m4cp/kit.yaml           # 双手套件：dual_<左后四位>_<右后四位>
+    ├── dual_844t_m6t5/kit.yaml
+    ├── single_left_844t/kit.yaml         # 单手套件：single_<手别>_<后四位>
+    ├── single_right_844t/kit.yaml
+    └── ...
 ```
 
-批次在 `collection.yaml` 中声明 `kit: kit_001`。每次 `run` 读取当前套件，在开始计算前解析测量并复制到运行目录 `devices/<序列号>/`，结果记录实际文件的哈希。修改文件后重跑即可，历史运行保留自己的副本。配置变更适用于下一次运行，无需编辑 `.pipeline/manifest.yaml`。
+批次在 `collection.yaml` 中声明 `kit: dual_844t_m6t5`（或单手如 `single_right_844t`）。每次 `run` 读取当前套件，在开始计算前解析测量并复制到运行目录 `devices/<序列号>/`，结果记录实际文件的哈希。修改文件后重跑即可，历史运行保留自己的副本。配置变更适用于下一次运行，无需编辑 `.pipeline/manifest.yaml`。
 
 `hardware/.registry/` 管理相机档案及每个镜头、每种来源的当前参数，套件 ID 来自目录。`.example.yaml` 可作填写参考，实际配置由 `kit.yaml` 读取。
 
@@ -86,8 +90,8 @@ kit 使用 `intrinsics.front/rear` 选择参数来源，运行时读取各镜头
 
 ```bash
 ./umi-calib.sh devices
-./umi-calib.sh devices --kit kit_002
-./umi-calib.sh devices --kit kit_002 --json
+./umi-calib.sh devices --kit dual_844t_m6t5
+./umi-calib.sh devices --kit single_right_844t --json
 ./umi-scene.sh run scenes/test_shelf/20261120_002 --show-config
 ```
 

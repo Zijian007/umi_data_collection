@@ -1,6 +1,6 @@
 schema_version: 2
 capture:
-  kit: kit_001
+  kit: dual_par3_m4cp
   arms:
   - left
   - right

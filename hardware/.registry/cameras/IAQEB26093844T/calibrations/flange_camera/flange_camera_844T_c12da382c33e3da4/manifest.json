@@ -1,0 +1,15 @@
+{
+  "version": "flange_camera_844T_c12da382c33e3da4",
+  "assets": {
+    "flange_camera.json": "830301a8018bc052ad1550ba13b2d517d464855a5909034f76250bac69ebf9a3"
+  },
+  "kind": "umi_flange_camera_extrinsic",
+  "serial": "IAQEB26093844T",
+  "note": "umi-calib install from /home/zijianwang/umi_data_collection/tools/hand_eye_calibration/recording_left_844T/hand_eye_out_VID_20261209_023902_00_084/flange_camera.json",
+  "summary": {
+    "reproj_rmse_px": 2.141,
+    "loop_board_trans_rms_mm": 1.483,
+    "loop_board_rot_rms_deg": 0.53
+  },
+  "installed_at": "2026-12-09T11:24:47+08:00"
+}

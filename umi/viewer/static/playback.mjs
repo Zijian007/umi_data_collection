@@ -12,9 +12,31 @@ export function createPlayback($, {renderFrame, message}) {
   const state = {
     recording: null, index: 0, playTime: 0, lastTick: 0, playing: false, loop: false,
     sourceGeneration: 0, videoReady: false, frameMode: false, videoSource: null, manualFrameMode: false,
+    pendingSeek: null, pendingPreviewUrl: null,
   };
   const videoSeconds = time => secondsInVideo(state.recording, time);
   const playbackRate = () => Number($('rate').value);
+  const setVideoRate = rate => {
+    if (Math.abs((video.playbackRate || 0) - rate) > 1e-4) video.playbackRate = rate;
+  };
+  function seekPrimaryVideo(seconds, force = false) {
+    if (!state.videoReady) return;
+    const target = Number.isFinite(video.duration) ? Math.min(seconds, video.duration) : seconds;
+    if (!force && video.seeking) {
+      state.pendingSeek = target;
+      return;
+    }
+    state.pendingSeek = null;
+    if (Math.abs(video.currentTime - target) > 1e-4) video.currentTime = target;
+  }
+  function flushPendingPreview() {
+    if (!state.pendingPreviewUrl || state.manualFrameMode) return false;
+    const url = state.pendingPreviewUrl;
+    state.pendingPreviewUrl = null;
+    if (url === state.videoSource) return false;
+    showVideo(url, true);
+    return true;
+  }
   const framePreview = new FramePreview($('video-frame'), index => {
     $('video-empty').hidden = true;
     displayFrame(index, true);
@@ -28,7 +50,12 @@ export function createPlayback($, {renderFrame, message}) {
       $('compatibility-mode').disabled = false;
       if (!canPlayPreview(video)) { enableFrameMode(); return; }
     }
-    if (!state.manualFrameMode && url !== state.videoSource) showVideo(url, true);
+    if (state.manualFrameMode || url === state.videoSource) return;
+    if (state.playing && state.videoReady && !state.frameMode && !video.paused && video.readyState >= 3) {
+      state.pendingPreviewUrl = url;
+      return;
+    }
+    showVideo(url, true);
   }, error => {
     if (state.activeLens === 'rear') {
       $('video-empty').querySelector('p').textContent = error.message;
@@ -74,6 +101,7 @@ export function createPlayback($, {renderFrame, message}) {
     if (!media) return;
     state.sourceGeneration++;
     state.activeLens = lens; state.media = media; state.manualFrameMode = false;
+    state.pendingSeek = null; state.pendingPreviewUrl = null;
     videoPreview.reset(); framePreview.reset();
     state.frameMode = false; state.videoReady = false; state.videoSource = null;
     video.pause(); video.removeAttribute('src'); video.hidden = false;
@@ -97,6 +125,7 @@ export function createPlayback($, {renderFrame, message}) {
 
   function showVideo(url, preview = false) {
     state.sourceGeneration++;
+    state.pendingSeek = null; state.pendingPreviewUrl = null;
     framePreview.reset(); state.frameMode = false; state.videoReady = false; state.videoSource = url;
     video.pause(); video.hidden = false; video.preload = preview ? 'auto' : 'metadata';
     video.src = url; video.load();
@@ -111,10 +140,11 @@ export function createPlayback($, {renderFrame, message}) {
     state.playTime = state.recording.times[index];
     pause();
     displayFrame(index);
-    if (state.videoReady) video.currentTime = videoSeconds(state.playTime);
+    seekPrimaryVideo(videoSeconds(state.playTime));
   }
   function pause() {
     state.playing = false; video.pause();
+    flushPendingPreview();
     companionVideo.synchronize(state.playTime, false, playbackRate());
     $('play').textContent = '▶'; $('play').setAttribute('aria-label', '播放');
   }
@@ -126,8 +156,8 @@ export function createPlayback($, {renderFrame, message}) {
     state.playing = true; $('play').textContent = 'Ⅱ'; $('play').setAttribute('aria-label', '暂停');
     companionVideo.synchronize(state.playTime, true, playbackRate());
     if (state.videoReady) {
-      video.currentTime = videoSeconds(state.playTime);
-      video.playbackRate = playbackRate();
+      seekPrimaryVideo(videoSeconds(state.playTime), true);
+      setVideoRate(playbackRate());
       await resumeVideo();
     }
   }
@@ -142,13 +172,18 @@ export function createPlayback($, {renderFrame, message}) {
   function tick(now) {
     if (state.playing && state.recording) {
       const times = state.recording.times;
-      if (state.videoReady) state.playTime = videoTimeOffset(state.recording) + video.currentTime;
-      else state.playTime += Math.min((now - state.lastTick) / 1000, .2) * playbackRate();
+      if (state.videoReady) {
+        if (!video.seeking && state.pendingSeek === null) {
+          state.playTime = videoTimeOffset(state.recording) + video.currentTime;
+        }
+      } else {
+        state.playTime += Math.min((now - state.lastTick) / 1000, .2) * playbackRate();
+      }
       if (state.playTime >= times.at(-1)) {
         if (state.loop) {
           state.playTime = times[0];
-          if (state.videoReady) {
-            video.currentTime = videoSeconds(times[0]);
+          if (!flushPendingPreview() && state.videoReady) {
+            seekPrimaryVideo(videoSeconds(times[0]), true);
             resumeVideo();
           }
         }
@@ -162,11 +197,20 @@ export function createPlayback($, {renderFrame, message}) {
   video.addEventListener('loadedmetadata', () => {
     if (state.frameMode || !state.videoSource || !video.currentSrc.endsWith(state.videoSource)) return;
     state.videoReady = true; $('video-empty').hidden = true;
-    video.playbackRate = playbackRate();
-    video.currentTime = videoSeconds(state.playTime);
+    setVideoRate(playbackRate());
+    seekPrimaryVideo(videoSeconds(state.playTime), true);
     displayFrame(nearestIndex(state.recording.times, state.playTime));
     if (state.playing) resumeVideo();
   });
+  video.addEventListener('seeked', () => {
+    if (state.pendingSeek === null || state.frameMode || !state.videoReady || video.seeking) return;
+    const next = state.pendingSeek;
+    state.pendingSeek = null;
+    if (Math.abs(video.currentTime - next) > 1e-4) video.currentTime = next;
+  });
+  const swapOnStall = () => { if (state.playing) flushPendingPreview(); };
+  video.addEventListener('waiting', swapOnStall);
+  video.addEventListener('stalled', swapOnStall);
   function enableFrameMode() {
     if (state.frameMode) return true;
     if (!state.media?.frame_url) {
@@ -175,6 +219,7 @@ export function createPlayback($, {renderFrame, message}) {
       return false;
     }
     state.sourceGeneration++;
+    state.pendingSeek = null; state.pendingPreviewUrl = null;
     state.frameMode = true; state.videoReady = false; state.videoSource = null;
     video.pause(); video.removeAttribute('src'); video.load(); video.hidden = true;
     framePreview.reset(state.media.frame_url);
@@ -199,7 +244,7 @@ export function createPlayback($, {renderFrame, message}) {
   $('next-frame').addEventListener('click', () => step(1));
   $('rate').addEventListener('change', () => {
     const rate = playbackRate();
-    video.playbackRate = rate;
+    setVideoRate(rate);
     companionVideo.synchronize(state.playTime, state.playing, rate);
   });
   $('loop').addEventListener('click', () => { state.loop = !state.loop; $('loop').setAttribute('aria-pressed', String(state.loop)); });

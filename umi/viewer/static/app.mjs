@@ -101,14 +101,70 @@ function updatePosterControls() {
   $('show-poster').disabled = !hasPoster;
   $('show-poster').checked = scene.showPoster;
   $('legend-poster').hidden = !hasPoster || !scene.showPoster || scene.rawMap;
+  updateVioControls();
+}
+function updateVioControls() {
+  const viz = scene.vioViz;
+  const hasVio = Boolean(viz?.available);
+  $('vio-group').hidden = !hasVio;
+  $('show-vio-rays').checked = scene.showRays;
+  $('show-vio-landmarks').checked = scene.showLandmarks;
+  $('show-vio-culled').checked = scene.showCulled;
+  const hasCross = Boolean(hasVio && ((viz.cross_base_epochs?.length > 0) || Object.values(viz.arms || {}).some(a => a.base_tag)));
+  $('legend-vio-ray').hidden = !hasVio || !scene.showRays || scene.rawMap;
+  $('legend-vio-cross').hidden = !hasVio || !scene.showRays || !hasCross || scene.rawMap;
+  $('legend-vio-retained').hidden = !hasVio || !scene.showLandmarks || !viz?.landmarks?.retained?.length || scene.rawMap;
+  $('legend-vio-culled').hidden = !hasVio || !scene.showCulled || !viz?.landmarks?.culled?.length || scene.rawMap;
+}
+function formatVioStatus(viz) {
+  const tags = viz.poster_tags || [];
+  const obsTags = tags.filter(t => t.observed).length;
+  const lm = viz.landmarks || {};
+  const parts = [];
+  if (tags.length) parts.push(`海报标签 ${obsTags}/${tags.length}`);
+  const srcNote = lm.source === 'optimized' ? '联合优化' : '三角化初值';
+  parts.push(`自然路标 保留 ${(lm.retained_count ?? 0).toLocaleString()} / 剔除 ${(lm.culled_count ?? 0).toLocaleString()}（${srcNote}）`);
+  const crossCount = viz.cross_base_epochs?.length || 0;
+  if (crossCount > 0) parts.push(`跨手 base_tag ${crossCount} 处`);
+  return parts.join(' · ');
+}
+async function loadPosterVioViz(id, request) {
+  try {
+    const viz = await api(`/api/recordings/${id}/poster_vio`);
+    if (request !== state.load) return;
+    if (viz?.available) {
+      scene.setVioViz(viz);
+      $('map-status').hidden = false;
+      $('map-status').textContent = formatVioStatus(viz);
+    } else {
+      $('map-status').hidden = true;
+      $('map-status').textContent = '';
+    }
+    updateMapLegend();
+  } catch {
+    if (request === state.load) {
+      $('map-status').hidden = true;
+      $('map-status').textContent = '';
+      updateMapLegend();
+    }
+  }
 }
 async function loadMaps(id, request) {
   state.maps = [];
   $('map-select').replaceChildren();
   $('map-group').hidden = true;
+  $('vio-group').hidden = true;
   for (const name of ['map-select', 'show-map', 'show-keyframes', 'show-map-axes']) $(name).disabled = true;
   $('axes-note').textContent = '世界轴：虚线 · 米';
-  if (state.recording?.summary?.mode === 'poster') {
+  const summary = state.recording?.summary;
+  if (summary?.reconstruction_backend === 'poster_vio') {
+    $('map-status').hidden = false;
+    $('map-status').textContent = '正在加载三维约束与自然路标…';
+    updateMapLegend();
+    await loadPosterVioViz(id, request);
+    return;
+  }
+  if (summary?.mode === 'poster') {
     $('map-status').hidden = true;
     $('map-status').textContent = '';
     updateMapLegend();
@@ -164,6 +220,7 @@ function updateMapLegend() {
   $('legend-companion').hidden = scene.rawMap || !state.recording?.companion_tracks?.[state.track];
   $('legend-poster').hidden = scene.rawMap || !scene.showPoster || !state.recording?.poster_board;
   $('legend-map').hidden = !scene.showMap || !scene.map;
+  updateVioControls();
   $('show-map-axes').disabled = !scene.showMap || !scene.map;
   $('show-world-axes').disabled = !state.recording || scene.rawMap;
   $('show-world-axes').title = scene.rawMap ? '此子地图未对齐，不能叠加世界坐标轴' : `轨迹原点与坐标轴，单位为米 · ${axes}`;
@@ -317,6 +374,15 @@ $('show-map-axes').addEventListener('change', event => { scene.showMapAxes = eve
 $('show-world-axes').addEventListener('change', event => { scene.showWorldAxes = event.target.checked; scene.draw(); });
 $('show-poster').addEventListener('change', event => {
   scene.showPoster = event.target.checked; scene.fit(); scene.draw(); updateMapLegend();
+});
+$('show-vio-rays').addEventListener('change', event => {
+  scene.showRays = event.target.checked; scene.draw(); updateVioControls();
+});
+$('show-vio-landmarks').addEventListener('change', event => {
+  scene.showLandmarks = event.target.checked; scene.draw(); updateVioControls();
+});
+$('show-vio-culled').addEventListener('change', event => {
+  scene.showCulled = event.target.checked; scene.draw(); updateVioControls();
 });
 document.querySelectorAll('[data-track]').forEach(button => button.addEventListener('click', () => setTrack(button.dataset.track)));
 document.querySelectorAll('[data-chart]').forEach(button => button.addEventListener('click', () => setChartMode(button.dataset.chart)));

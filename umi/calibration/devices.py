@@ -254,6 +254,16 @@ def _install_base_tag_asset(asset: Path, *, camera_serial: str | None = None) ->
     return 0
 
 
+def _sync_derived_flange_cameras(serial: str, version: str) -> None:
+    updated, skipped = gripper_assets.refresh_derived_flange_cameras(
+        serial, version, registry.flange_camera_path(serial, version),
+    )
+    for path in updated:
+        runtime.console.write(f'已同步刷新跨手派生外参：{path.name} ← {version}', state='完成')
+    for path, reason in skipped:
+        runtime.console.write(f'未刷新跨手派生外参 {path.name}：{reason}', state='提醒')
+
+
 def _install_flange_camera_asset(asset: Path, *, camera_serial: str | None = None) -> int:
     asset = Path(asset).expanduser().resolve()
     try:
@@ -270,6 +280,7 @@ def _install_flange_camera_asset(asset: Path, *, camera_serial: str | None = Non
         f"已更新当前标定：相机 {result['serial']}；flange_camera{arm_text} → {result['version']}",
         state='完成',
     )
+    _sync_derived_flange_cameras(result['serial'], result['version'])
     return 0
 
 
@@ -329,6 +340,8 @@ def _activate_archived_version(version_id: str) -> int:
         f"已切换当前标定：相机 {result['serial']}；{detail} → {result['version']}",
         state='完成',
     )
+    if result['lens'] == 'flange_camera':
+        _sync_derived_flange_cameras(result['serial'], result['version'])
     return 0
 
 

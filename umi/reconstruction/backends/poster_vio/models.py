@@ -129,6 +129,7 @@ class PosterVioResult:
     trajectories: dict[str, np.ndarray]
     quality: PosterVioQuality
     arm_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
+    viz_landmarks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def track_key(track):

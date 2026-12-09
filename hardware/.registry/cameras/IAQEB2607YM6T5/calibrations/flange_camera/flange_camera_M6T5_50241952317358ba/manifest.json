@@ -1,0 +1,15 @@
+{
+  "version": "flange_camera_M6T5_50241952317358ba",
+  "assets": {
+    "flange_camera.json": "fa8004e56e100227f63e512beba5dd3aa03d9710730ed913b0f84dec0597c961"
+  },
+  "kind": "umi_flange_camera_extrinsic",
+  "serial": "IAQEB2607YM6T5",
+  "note": "umi-calib install from /home/zijianwang/umi_data_collection/tools/hand_eye_calibration/recording_right_M6T5/hand_eye_out_VID_20261209_023938_00_148/flange_camera.json",
+  "summary": {
+    "reproj_rmse_px": 2.1767,
+    "loop_board_trans_rms_mm": 1.447,
+    "loop_board_rot_rms_deg": 0.445
+  },
+  "installed_at": "2026-12-09T11:22:48+08:00"
+}

@@ -346,6 +346,9 @@ class ViewerDataTests(unittest.TestCase):
 
 
 class HTTPContractTests(unittest.TestCase):
+    def test_request_handler_disables_nagle_algorithm(self):
+        self.assertTrue(ViewerRequestHandler.disable_nagle_algorithm)
+
     def test_video_ranges(self):
         for header, expected in [('bytes=0-3', (0, 3)), ('bytes=8-', (8, 9)), ('bytes=-3', (7, 9)), ('bytes=0-99', (0, 9))]:
             self.assertEqual(byte_range(header, 10), expected)

@@ -171,6 +171,12 @@ def _validated_solution(inputs, request, problem, arms, board_seed, quality_path
         quality=asdict(solved.quality),
         arms={arm_input.arm: results[arm_input.arm].evidence['poster_vio'] for arm_input in arms},
         scene_map_priors_used=False, actual_error='not_measured'))
+    if solved.viz_landmarks:
+        write_json(quality_path.parent / 'landmarks.json', dict(
+            kind='umi_poster_vio_landmarks',
+            schema_version=1,
+            arms=solved.viz_landmarks,
+        ))
     return solved, results, T_output_board
 
 
