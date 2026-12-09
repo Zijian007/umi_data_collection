@@ -2,7 +2,7 @@ import {nearestIndex, formatTime} from './math.mjs';
 import {TrajectoryScene} from './scene.mjs';
 import {SpeedChart} from './chart.mjs';
 import {createPlayback} from './playback.mjs';
-import {api, createLibrary, recordingLabel} from './library.mjs';
+import {api, apiPost, createLibrary, recordingLabel} from './library.mjs';
 import {formatTagDistance, tagDistanceReadout} from './measurements.mjs';
 import {QualityTimeline, frameQuality, qualityLabels} from './quality.mjs';
 
@@ -11,7 +11,7 @@ const state = {recording: null, maps: [], track: 'flange', chartMode: 'speed', l
 const playback = createPlayback($, {renderFrame, message});
 const library = createLibrary({
   search: $('search'), list: $('recording-list'), count: $('record-count'), root: $('root-path'),
-  refreshButton: $('refresh'), onSelect: load, onError: text => message(text, true),
+  refreshButton: $('refresh'), filters: $('library-filters'), onSelect: load, onError: text => message(text, true),
 });
 const seekTime = time => {
   if (state.recording) playback.seek(nearestIndex(state.recording.times, time));
@@ -43,6 +43,46 @@ function renderDualHandSummary(recording) {
   }
   root.hidden = false;
 }
+function renderExclusionState(recording) {
+  const badge = $('excluded-badge');
+  const button = $('exclude-toggle');
+  if (!recording || !recording.excludable) {
+    badge.hidden = true;
+    button.hidden = true;
+    return;
+  }
+  const excluded = Boolean(recording.excluded);
+  badge.hidden = !excluded;
+  button.hidden = false;
+  button.disabled = false;
+  button.classList.toggle('is-excluded', excluded);
+  button.textContent = excluded ? '恢复有效' : '标记废片';
+  button.title = excluded
+    ? '恢复为有效 take：重新参与后续 umi-scene 与 umi-export'
+    : '标记为废片（软排除）：保留原片和结果，后续 umi-scene / umi-export 将自动跳过，随时可恢复';
+}
+async function toggleExclusion() {
+  const recording = state.recording;
+  if (!recording || !recording.excludable) return;
+  const button = $('exclude-toggle');
+  const nextExcluded = !Boolean(recording.excluded);
+  button.disabled = true;
+  try {
+    const result = await apiPost(`/api/recordings/${recording.id}/exclusion`, {excluded: nextExcluded});
+    if (state.recording !== recording) return;
+    Object.assign(recording, result);
+    renderExclusionState(recording);
+    library.updateEntry(recording.id, result);
+    message(nextExcluded
+      ? '已标记为废片（软排除）：后续 umi-scene / umi-export 将自动跳过，随时可点「恢复有效」。'
+      : '已恢复有效：该 take 将重新参与后续 umi-scene 与 umi-export。');
+  } catch (error) {
+    if (state.recording === recording) {
+      button.disabled = false;
+      message(`更新排除状态失败：${error.message}`, true);
+    }
+  }
+}
 async function load(id) {
   const request = ++state.load;
   playback.pause(); message('正在加载轨迹和视频…'); $('play').disabled = true;
@@ -66,6 +106,7 @@ async function load(id) {
     $('record-meta').textContent = `${recording.name} · ${summary.scene?.frame_id || summary.mode || 'handheld'}`;
     $('status-badge').textContent = summary.scene?.scope === 'task_poster' ? '海报轨迹 · 任务坐标' : summary.mode === 'local' ? '独立回退 · 局部坐标' : summary.status === 'ok' ? '抽取成功' : summary.status === 'failed' ? '抽取失败' : '已加载轨迹';
     $('status-badge').classList.toggle('failed', summary.status === 'failed');
+    renderExclusionState(recording);
     $('stat-duration').replaceChildren(document.createTextNode((recording.times.at(-1) - recording.times[0]).toFixed(1)), unit(' s'));
     $('detail-serial').textContent = selection.serial || '未记录'; $('detail-calibration').textContent = selection.id || '未记录';
     if (recording.companion) {
@@ -389,6 +430,7 @@ document.querySelectorAll('[data-chart]').forEach(button => button.addEventListe
 function setView(view) { scene.view(view); document.querySelectorAll('[data-view]').forEach(button => button.classList.toggle('active', button.dataset.view === view)); }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => setView(button.dataset.view)));
 $('help-button').addEventListener('click', () => $('help-dialog').showModal());
+$('exclude-toggle').addEventListener('click', toggleExclusion);
 $('details-button').addEventListener('click', async () => {
   const recording = state.recording;
   if (!recording) return;

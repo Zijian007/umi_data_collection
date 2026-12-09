@@ -613,3 +613,109 @@ test('primary playback coalesces rapid slider seeks and defers preview swap duri
   assert.equal(primary.currentSrc, '/left.webm');
   assert.equal(primary.preload, 'auto');
 });
+
+test('createLibrary filters all/active/excluded entries and updates exclusion state in place', async context => {
+  const {createLibrary} = await import('../../umi/viewer/static/library.mjs');
+
+  class FakeElement extends EventTarget {
+    constructor(tag = 'div', dataset = {}) {
+      super();
+      this.tagName = tag.toUpperCase();
+      this.dataset = {...dataset};
+      this.children = [];
+      this.attributes = new Map();
+      this.className = '';
+      this.textContent = '';
+      this.value = '';
+      this.disabled = false;
+      this.title = '';
+      this.classList = {
+        toggle: (name, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force) set.add(name); else set.delete(name);
+          this.className = [...set].join(' ');
+        },
+        contains: name => this.className.split(/\s+/).includes(name),
+      };
+    }
+    get ownerDocument() { return {createElement: tag => new FakeElement(tag)}; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    setAttribute(k, v) { this.attributes.set(k, v); }
+    querySelector(selector) {
+      const m = selector.match(/^\[data-filter-count="([^"]+)"\]$/);
+      if (m) return this._counts?.get(m[1]) || null;
+      return null;
+    }
+    querySelectorAll(selector) {
+      if (selector === '[data-filter]') return this._buttons || [];
+      return [];
+    }
+  }
+
+  const originalFetch = globalThis.fetch;
+  const originalLocation = globalThis.location;
+  globalThis.location = {href: 'http://127.0.0.1:9092/'};
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      root: '/scenes/demo',
+      recordings: [
+        {id: 'a', name: 'demo/kit/b1/take_001', path: 'b1/take_001/results', status: 'ok', available: true, excluded: true, excludable: true, duration: 5, rows: 100},
+        {id: 'b', name: 'demo/kit/b1/take_002', path: 'b1/take_002/results', status: 'ok', available: true, excluded: false, excludable: true, duration: 6, rows: 120},
+      ],
+    }),
+  });
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.location = originalLocation;
+  });
+
+  const filters = new FakeElement('div');
+  filters._counts = new Map();
+  filters._buttons = ['all', 'active', 'excluded'].map(key => {
+    const btn = new FakeElement('button', {filter: key});
+    const span = new FakeElement('span');
+    filters._counts.set(key, span);
+    btn.append(span);
+    return btn;
+  });
+
+  const list = new FakeElement('div');
+  const selected = [];
+  const library = createLibrary({
+    search: new FakeElement('input'),
+    count: new FakeElement('span'),
+    list,
+    root: new FakeElement('span'),
+    refreshButton: new FakeElement('button'),
+    filters,
+    onSelect: async id => { selected.push(id); },
+    onError: assert.fail,
+  });
+
+  await library.refresh(true);
+  // 首次自动选中优先跳过已排除的 take_001，选中有效的 take_002
+  assert.deepEqual(selected, ['b']);
+  assert.equal(filters._counts.get('all').textContent, '2');
+  assert.equal(filters._counts.get('active').textContent, '1');
+  assert.equal(filters._counts.get('excluded').textContent, '1');
+  assert.equal(list.children.length, 2);
+  assert.ok(list.children[0].className.includes('excluded'));
+  assert.ok(!list.children[1].className.includes('excluded'));
+
+  // 切换到「有效」只显示 take_002
+  filters._buttons[1].dispatchEvent(new Event('click'));
+  assert.equal(list.children.length, 1);
+
+  // 原地更新 take_002 为已排除后，计数与列表同步刷新
+  library.updateEntry('b', {excluded: true});
+  assert.equal(filters._counts.get('active').textContent, '0');
+  assert.equal(filters._counts.get('excluded').textContent, '2');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.children[0].className, 'empty-list');
+
+  // 切换到「已排除」显示全部 2 条
+  filters._buttons[2].dispatchEvent(new Event('click'));
+  assert.equal(list.children.length, 2);
+});

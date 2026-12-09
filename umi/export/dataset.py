@@ -9,21 +9,20 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from umi.config import operational_settings as settings
 from umi.export import (
-    DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
-    DEFAULT_LEROBOT_VERSION,
     LEROBOT_VERSIONS,
     validate_export_target,
 )
 from umi.export.episode import (
     ARMS,
-    discover_results,
+    discover_results_detailed,
     load_episode,
     validate_gripper_action_close_threshold,
     validate_speed_limit,
@@ -45,6 +44,9 @@ class ExportResult:
     episodes: int
     frames: int
     skipped: tuple[Path, ...]
+    instructions: tuple[str, ...] = ()
+    gripper_summary: dict[str, dict] = field(default_factory=dict)
+    excluded: tuple[Path, ...] = ()
 
 
 def _episode_label(publication: Path) -> str:
@@ -119,7 +121,7 @@ def _validate_export_options(
     max_linear_speed_m_s: float | None,
     max_angular_speed_deg_s: float | None,
     force: bool = False,
-) -> tuple[Path, list[tuple[Path, object]], list[Path]]:
+) -> tuple[Path, list[tuple[Path, object]], tuple[Path, ...], tuple[Path, ...]]:
     if type(fps) is not int or fps <= 0:
         raise ValueError('帧率必须是正整数')
     if lerobot_version not in LEROBOT_VERSIONS:
@@ -134,13 +136,13 @@ def _validate_export_options(
     resolved_output = output.expanduser().absolute()
     resolved_output = resolved_output.parent.resolve() / resolved_output.name
     validate_export_target(resolved_output, force=force)
-    sources, skipped = discover_results(inputs)
+    sources, skipped, excluded = discover_results_detailed(inputs)
     if any(
         resolved_output.is_relative_to(paths.run) or paths.run.is_relative_to(resolved_output)
         for _, paths in sources
     ):
         raise ValueError(f'目标目录不能位于已发布轨迹的运行目录内或包含源目录：{resolved_output}')
-    return resolved_output, sources, skipped
+    return resolved_output, sources, skipped, excluded
 
 
 def _episode_contract(episode) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], tuple[str, str]]:
@@ -478,7 +480,44 @@ def _batch_label(source: str) -> str:
     return path.parent.name or source
 
 
-def _warn_saturated_grippers(episode_records: list[dict]) -> None:
+def _summarize_exported_grippers(episode_records: list[dict]) -> dict[str, dict]:
+    accum: dict[str, dict] = {}
+    for record in episode_records:
+        weight = max(1, int(record.get('frames') or 1))
+        for arm, info in (record.get('gripper') or {}).items():
+            diag = info.get('diagnostics') if isinstance(info, dict) else None
+            if not isinstance(diag, dict):
+                continue
+            bucket = accum.setdefault(
+                arm,
+                dict(weight=0, low=0.0, high=0.0, p05=[], p95=[]),
+            )
+            bucket['weight'] += weight
+            bucket['low'] += weight * float(diag.get('clipped_low_fraction', 0.0))
+            bucket['high'] += weight * float(diag.get('clipped_high_fraction', 0.0))
+            if 'distance_mm_p05' in diag and 'distance_mm_p95' in diag:
+                bucket['p05'].append(float(diag['distance_mm_p05']))
+                bucket['p95'].append(float(diag['distance_mm_p95']))
+    summary: dict[str, dict] = {}
+    for arm in ARMS:
+        if arm not in accum or accum[arm]['weight'] <= 0:
+            continue
+        bucket = accum[arm]
+        low = bucket['low'] / bucket['weight']
+        high = bucket['high'] / bucket['weight']
+        entry: dict[str, float] = dict(
+            clipped_low_fraction=round(low, 4),
+            continuous_fraction=round(max(0.0, 1.0 - low - high), 4),
+            clipped_high_fraction=round(high, 4),
+        )
+        if bucket['p05'] and bucket['p95']:
+            entry['distance_mm_p05'] = round(float(np.median(bucket['p05'])), 1)
+            entry['distance_mm_p95'] = round(float(np.median(bucket['p95'])), 1)
+        summary[arm] = entry
+    return summary
+
+
+def _warn_gripper_clipping(episode_records: list[dict]) -> None:
     grouped: dict[tuple[str, str], dict] = {}
     for record in episode_records:
         batch = _batch_label(str(record.get('source', '')))
@@ -491,27 +530,55 @@ def _warn_saturated_grippers(episode_records: list[dict]) -> None:
                 dict(
                     total=0,
                     saturated=0,
+                    both_ends=0,
                     min_values=[],
                     max_values=[],
+                    both_fractions=[],
+                    p05=[],
+                    p95=[],
                 ),
             )
             bucket['total'] += 1
             if diag.get('saturated'):
                 bucket['saturated'] += 1
+            if diag.get('both_ends_clipped'):
+                bucket['both_ends'] += 1
+                bucket['both_fractions'].append(
+                    float(
+                        diag.get(
+                            'clipped_both_ends_fraction',
+                            float(diag.get('clipped_low_fraction', 0.0)) + float(diag.get('clipped_high_fraction', 0.0)),
+                        )
+                    )
+                )
             bucket['min_values'].append(float(diag['state_min']))
             bucket['max_values'].append(float(diag['state_max']))
+            if 'distance_mm_p05' in diag and 'distance_mm_p95' in diag:
+                bucket['p05'].append(float(diag['distance_mm_p05']))
+                bucket['p95'].append(float(diag['distance_mm_p95']))
     arm_labels = {'left': '左手', 'right': '右手'}
     for (batch, arm), stats in grouped.items():
-        if stats['saturated'] <= 0:
-            continue
-        low = min(stats['min_values'])
-        high = max(stats['max_values'])
-        print(
-            f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["saturated"]}/{stats["total"]} 条 episode '
-            f'超过 95% 帧被截断为单一端值（归一化闭合度范围 {low:.3f}~{high:.3f}）；'
-            '如非刻意保持单态，请检查 hardware/grippers/gripper.yaml 的 closed_mm / open_mm 后重新运行 umi-scene.sh',
-            file=sys.stderr,
-        )
+        mm_hint = ''
+        if stats['p05'] and stats['p95']:
+            mm_hint = f'；实测指尖距 P05–P95 约 {np.median(stats["p05"]):.1f}–{np.median(stats["p95"]):.1f} mm'
+        if stats['saturated'] > 0:
+            low = min(stats['min_values'])
+            high = max(stats['max_values'])
+            print(
+                f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["saturated"]}/{stats["total"]} 条 episode '
+                f'超过 95% 帧被截断为单一端值（归一化闭合度范围 {low:.3f}~{high:.3f}{mm_hint}）；'
+                '如非刻意保持单态，请检查 hardware/grippers/gripper.yaml 的 closed_mm / open_mm 后重新运行 umi-scene.sh',
+                file=sys.stderr,
+            )
+        if stats['both_ends'] > 0:
+            avg_clipped = float(np.mean(stats['both_fractions']))
+            print(
+                f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["both_ends"]}/{stats["total"]} 条 episode '
+                f'超过 90% 帧被双端截断为 0 或 1（平均截断 {avg_clipped:.1%}，连续态仅 {max(0.0, 1.0 - avg_clipped):.1%}{mm_hint}）；'
+                'state 疑似因 hardware/grippers/gripper.yaml 的 closed_mm / open_mm 范围过窄退化为二值'
+                '（调 action 闭合点请改 config/operations/export.yaml 的 gripper_action_close_threshold）',
+                file=sys.stderr,
+            )
 
 
 def export_dataset(
@@ -519,16 +586,23 @@ def export_dataset(
     output: Path,
     *,
     repo_id: str,
-    fps: int = 30,
-    lerobot_version: str = DEFAULT_LEROBOT_VERSION,
-    gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
+    fps: int | None = None,
+    lerobot_version: str | None = None,
+    gripper_action_close_threshold: float | None = None,
     image_size: int | None = None,
     workers: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
     force: bool = False,
 ) -> ExportResult:
-    output, sources, skipped = _validate_export_options(
+    export_defaults = settings.values('export')
+    if fps is None:
+        fps = int(export_defaults['fps'])
+    if lerobot_version is None:
+        lerobot_version = str(export_defaults['lerobot_version'])
+    if gripper_action_close_threshold is None:
+        gripper_action_close_threshold = float(export_defaults['gripper_action_close_threshold'])
+    output, sources, skipped, excluded = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
         gripper_action_close_threshold=gripper_action_close_threshold,
         image_size=image_size, workers=workers,
@@ -592,6 +666,7 @@ def export_dataset(
             action_last_frame='clamp',
             episodes=episode_records,
             skipped=list(map(str, skipped)),
+            excluded=list(map(str, excluded)),
         )
         if max_linear_speed_m_s is not None or max_angular_speed_deg_s is not None:
             export_meta['retiming'] = dict(
@@ -599,7 +674,7 @@ def export_dataset(
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
-        _warn_saturated_grippers(episode_records)
+        _warn_gripper_clipping(episode_records)
         if not uses_v3:
             export_meta['video_codec'] = 'h264'
         if image_size is not None:
@@ -629,7 +704,14 @@ def export_dataset(
         else:
             staged.rename(output)
 
-    return ExportResult(output, len(episode_records), frame_count, skipped)
+    instructions = tuple(dict.fromkeys(instruction for _, instruction, _, _ in endpoints))
+    gripper_summary = _summarize_exported_grippers(episode_records)
+    return ExportResult(
+        output, len(episode_records), frame_count, skipped,
+        instructions=instructions,
+        gripper_summary=gripper_summary,
+        excluded=excluded,
+    )
 
 
 def _load_lerobot(version: str):

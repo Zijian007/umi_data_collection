@@ -155,6 +155,8 @@ def preflight_recordings(episode: Episode, task_console: Console, *, enabled: bo
                     if check.name == 'initial_static' and check.status == 'WARN':
                         task_console.write(f'{hand} · 开头静止不足（仅记录，不影响 poster_vio 求解）',
                                            state='提醒', visible=verbose)
+                    elif check.name == 'exposure' and check.status == 'WARN':
+                        task_console.write(f'{hand} · {check.message}', state='提醒', force_visible=True)
                     else:
                         task_console.write(f'{hand} · {check.message}', state='提醒')
     else:

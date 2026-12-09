@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 
 from umi.config import operational_settings as settings
 from umi.export import (
-    DEFAULT_LEROBOT_VERSION,
     LEROBOT_VERSIONS,
     default_export_output,
     default_repo_id,
@@ -172,7 +171,7 @@ def main(argv=None) -> int:
     if args.max_angular_speed is not None and args.max_angular_speed < 0.0:
         parser.error('--max-angular-speed 必须大于等于 0（0 表示关闭限速）')
 
-    lerobot_version = DEFAULT_LEROBOT_VERSION
+    lerobot_version = args.lerobot_version or ''
     try:
         defaults = settings.load('export')
         explicit = {
@@ -240,9 +239,30 @@ def main(argv=None) -> int:
 
     for path in result.skipped:
         print(f'跳过未发布的 take · {path}')
+    for path in result.excluded:
+        print(f'跳过已排除的 take · {path}')
+    excluded_part = f' · 跳过已排除 {len(result.excluded)} 个' if result.excluded else ''
     print(
-        f'已导出 LeRobot {lerobot_version}（flange）· {result.episodes} 个 episode · {result.frames} 帧 · {result.output}'
+        f'已导出 LeRobot {lerobot_version}（flange）· {result.episodes} 个 episode · {result.frames} 帧{excluded_part} · {result.output}'
     )
+    if result.instructions:
+        rendered = ' | '.join(repr(text) if text else '（空）' for text in result.instructions)
+        print(f'任务指令（{len(result.instructions)} 种）：{rendered}')
+    arm_labels = {'left': '左手', 'right': '右手'}
+    close_threshold = configured.values['gripper_action_close_threshold']
+    for arm, stats in result.gripper_summary.items():
+        mm_part = (
+            f' · 实测 P05–P95 {stats["distance_mm_p05"]:.1f}–{stats["distance_mm_p95"]:.1f} mm'
+            if 'distance_mm_p05' in stats and 'distance_mm_p95' in stats
+            else ''
+        )
+        print(
+            f'夹爪 state（{arm_labels.get(arm, arm)}）：'
+            f'0 占 {stats["clipped_low_fraction"]:.1%} · '
+            f'连续 (0,1) 占 {stats["continuous_fraction"]:.1%} · '
+            f'1 占 {stats["clipped_high_fraction"]:.1%} · '
+            f'action 闭合阈值 {close_threshold:g}{mm_part}'
+        )
     return 0
 
 

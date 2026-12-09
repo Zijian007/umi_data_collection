@@ -226,7 +226,7 @@ def _collect_exportable_results(result: list[dict]) -> tuple[list[Path], int, in
             skipped_local += 1
             continue
         if status not in ('ok', 'skipped'):
-            if status != 'planned':
+            if status not in ('planned', 'excluded'):
                 failed_count += 1
             continue
         raw_output = item.get('output')
@@ -433,7 +433,7 @@ def _run(args):
         print(scene_run.format_batch_summary(result, elapsed_s=time.monotonic() - started,
                                             color=use_color(sys.stdout), verbose=args.verbose or args.dry_run,
                                             summary_paths=summary_paths))
-    run_code = int(any(item['status'] not in ('ok', 'skipped', 'local_ok', 'local_skipped', 'planned') for item in result))
+    run_code = int(any(item['status'] not in ('ok', 'skipped', 'local_ok', 'local_skipped', 'planned', 'excluded') for item in result))
     if export_config is None:
         return run_code
     export_code = _run_auto_export(export_config, result, dry_run=args.dry_run, json_mode=args.json)
@@ -477,7 +477,8 @@ def _status(args):
     for item in report['tasks']:
         attempt = item.get('attempt', {})
         run = Path(attempt['run']).name if attempt.get('run') else '—'
-        print(f'{item["path"]}  任务 {item["status"]}  最近尝试 {run} {attempt.get("status", "")} {item.get("reason", "")}')
+        excl_tag = ' [已排除]' if item.get('excluded') else ''
+        print(f'{item["path"]}{excl_tag}  任务 {item["status"]}  最近尝试 {run} {attempt.get("status", "")} {item.get("reason", "")}')
         if published := item.get('published'):
             label = '当前结果' if item['current'] else '上次发布'
             print(f'  {label} {published["path"]}  运行 {Path(published["run"]).name}')

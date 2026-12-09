@@ -7,6 +7,7 @@ from umi.scene.collection.task import read_episode
 from umi.scene.errors import ITEM_FAILURES
 from umi.scene.maps import epochs, versions
 from umi.store import layout, runs
+from umi.store.exclusions import take_exclusion
 
 
 def inspect(paths: list[Path]) -> dict:
@@ -19,7 +20,12 @@ def inspect(paths: list[Path]) -> dict:
     tasks = []
     for path in episode_paths(paths):
         try:
-            tasks.append(runs.task_status(read_episode(path, verify=False)))
+            info = runs.task_status(read_episode(path, verify=False))
+            excl = take_exclusion(layout.owner(path))
+            info['excluded'] = excl is not None
+            if excl is not None:
+                info['excluded_reason'] = excl.get('reason', '')
+            tasks.append(info)
         except ITEM_FAILURES as error:
             tasks.append(dict(path=str(path), status='invalid', reason=str(error)))
     return dict(batches=maps, tasks=tasks)

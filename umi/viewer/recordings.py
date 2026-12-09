@@ -24,6 +24,7 @@ from umi.viewer.trajectory import (
 from umi.viewer.video import rear_source
 from umi.infra.files import read_yaml
 from umi.store import layout
+from umi.store.exclusions import read_excluded_takes, set_take_excluded
 from umi.store.task_results import (
     arm_evidence,
     is_published_arm,
@@ -245,6 +246,7 @@ class RecordingCatalog:
             raise ViewerDataError(f'数据目录不存在：{self.root}')
         self.run_root = result_paths(self.root).run
         self.directories: dict[str, Path] = {}
+        self.task_dirs: dict[str, tuple[Path, str]] = {}
 
     def contains(self, path: Path) -> bool:
         resolved = path.resolve()
@@ -279,14 +281,57 @@ class RecordingCatalog:
         except (OSError, ValueError, TypeError, KeyError, IndexError):
             return dict(status='pending')
 
-    def _unpublished_entry(self, directory: Path, capture: dict) -> dict:
+    def _task_target(self, directory: Path) -> tuple[Path, str] | None:
+        batch = directory.parent.resolve()
+        if layout.is_batch(batch) and batch.is_relative_to(self.root):
+            return batch, directory.name
+        return None
+
+    def _exclusion_fields(
+        self,
+        task_target: tuple[Path, str] | None,
+        cache: dict[Path, dict[str, dict[str, str]]] | None = None,
+    ) -> dict:
+        if task_target is None:
+            return dict(excludable=False, excluded=False, excluded_reason='', excluded_at='')
+        batch, take_name = task_target
+        if cache is not None and batch in cache:
+            excluded_map = cache[batch]
+        else:
+            try:
+                excluded_map = read_excluded_takes(batch)
+            except ValueError:
+                excluded_map = {}
+            if cache is not None:
+                cache[batch] = excluded_map
+        info = excluded_map.get(take_name)
+        return dict(
+            excludable=True,
+            excluded=info is not None,
+            excluded_reason=(info or {}).get('reason', ''),
+            excluded_at=(info or {}).get('excluded_at', ''),
+        )
+
+    def _unpublished_entry(
+        self,
+        directory: Path,
+        capture: dict,
+        exclusion: dict,
+    ) -> dict:
         return dict(id=recording_key(directory),
                     name='/'.join(str(capture[name]) for name in ('scene', 'kit', 'session', 'name')),
                     path=str(directory.relative_to(self.root)), status=capture['status'],
                     available=False, serial=', '.join(capture['expected_arms']),
-                    reason=capture.get('attempt', {}).get('reason', ''))
+                    reason=capture.get('attempt', {}).get('reason', ''),
+                    **exclusion)
 
-    def _published_entry(self, episode: Path, task_name: str, capture: dict) -> tuple[dict, dict[str, Path]]:
+    def _published_entry(
+        self,
+        episode: Path,
+        task_name: str,
+        capture: dict,
+        exclusion: dict,
+    ) -> tuple[dict, dict[str, Path]]:
         metadata, arms = read_episode(episode, self.contains)
         key = recording_key(episode)
         interval = metadata['common_interval_s']
@@ -299,27 +344,36 @@ class RecordingCatalog:
                     '双手场景' if len(arms) == 2 else '场景任务'), status=capture.get('status', metadata['status']),
             published=capture.get('published'), current=capture.get('current'), attempt=capture.get('attempt'),
             available=True, duration=interval[1] - interval[0],
-            rows=metadata.get('rows'), calibration=scene['version'])
+            rows=metadata.get('rows'), calibration=scene['version'],
+            **exclusion)
         index = {key: episode.resolve()}
         index.update((recording_key(path), path) for path in arms.values())
         return entry, index
 
     def scan(self) -> dict:
         directories = {}
+        task_dirs: dict[str, tuple[Path, str]] = {}
+        excluded_cache: dict[Path, dict[str, dict[str, str]]] = {}
         entries = []
         for current, children, files in os.walk(self.root, followlinks=False):
             directory = Path(current)
             children[:] = sorted(name for name in children if name not in _SKIP_DIRECTORIES and not name.startswith('.'))
             capture = {}
             episode = directory
+            task_target = None
             capture_path = layout.manifest(directory, 'episode.yaml')
             if capture_path.is_file() and self.contains(capture_path):
                 children.clear()
                 capture = self._capture(directory)
+                task_target = self._task_target(directory)
                 published = capture.get('published')
                 if not published:
                     if 'scene' in capture:
-                        entries.append(self._unpublished_entry(directory, capture))
+                        exclusion = self._exclusion_fields(task_target, excluded_cache)
+                        entry = self._unpublished_entry(directory, capture, exclusion)
+                        entries.append(entry)
+                        if task_target is not None:
+                            task_dirs[entry['id']] = task_target
                     continue
                 episode = directory / Path(published['path']).name
 
@@ -327,16 +381,39 @@ class RecordingCatalog:
             if result_paths(episode).manifest.is_file():
                 children.clear()
                 try:
-                    entry, index = self._published_entry(episode, directory.name, capture)
+                    exclusion = self._exclusion_fields(task_target, excluded_cache)
+                    entry, index = self._published_entry(episode, directory.name, capture, exclusion)
                 except (ViewerDataError, OSError, ValueError, KeyError):
                     continue
                 entries.append(entry)
                 directories.update(index)
+                if task_target is not None:
+                    task_dirs[entry['id']] = task_target
             elif 'episode.json' in files:
                 children.clear()
         self.directories = directories
+        self.task_dirs = task_dirs
         entries.sort(key=lambda entry: (entry.get('available', True), entry['name']), reverse=True)
         return dict(root=str(self.root), recordings=entries)
+
+    def set_exclusion(self, key: str, *, excluded: bool, reason: str = '') -> dict:
+        target = self.task_dirs.get(key)
+        if target is None:
+            if key in self.directories:
+                raise ViewerDataError('当前条目不属于可排除的场景批次任务。')
+            raise KeyError(key)
+        batch, take_name = target
+        if not batch.is_relative_to(self.root) or not layout.is_batch(batch):
+            raise ViewerDataError('排除目标超出当前查看目录。')
+        updated = set_take_excluded(batch, take_name, excluded=excluded, reason=reason)
+        info = updated.get(take_name)
+        return dict(
+            id=key,
+            excludable=True,
+            excluded=info is not None,
+            excluded_reason=(info or {}).get('reason', ''),
+            excluded_at=(info or {}).get('excluded_at', ''),
+        )
 
     def directory(self, key: str) -> Path:
         directory = self.directories.get(key)
@@ -402,6 +479,7 @@ class RecordingCatalog:
                 base = f'/api/recordings/{media_key}/rear'
                 arm['rear'] = (video_urls(base, path) if clip is None else
                                dict(preview_url=f'{base}/preview', frame_url=f'{base}/frame'))
+        recording.update(self._exclusion_fields(self.task_dirs.get(key)))
         return recording
 
     def load(self, key: str, *, playback_only: bool = False) -> dict:

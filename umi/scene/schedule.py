@@ -25,12 +25,13 @@ from umi.devices import camera_selection
 from umi.scene.maps import binding, epochs
 from umi.scene.episode.run import backend_preview, preflight_recordings, run_episode as execute_episode
 from umi.store import layout, retention, runs
+from umi.store.exclusions import read_excluded_takes
 from umi.scene.models import Episode, EpisodeRunResult, SceneExecutionOptions
 
 console = Console('场景')
-_STATUS_LABELS = {'ok': '成功', 'skipped': '复用', 'local_ok': '局部成功', 'local_skipped': '局部复用', 'planned': '预览'}
-_STATUS_COLORS = {'ok': '32', 'skipped': '36', 'local_ok': '33', 'local_skipped': '33', 'planned': '36'}
-_SUCCESS_STATUSES = _STATUS_LABELS.keys() - {'planned'}
+_STATUS_LABELS = {'ok': '成功', 'skipped': '复用', 'local_ok': '局部成功', 'local_skipped': '局部复用', 'planned': '预览', 'excluded': '已排除'}
+_STATUS_COLORS = {'ok': '32', 'skipped': '36', 'local_ok': '33', 'local_skipped': '33', 'planned': '36', 'excluded': '90'}
+_SUCCESS_STATUSES = _STATUS_LABELS.keys() - {'planned', 'excluded'}
 
 
 def _resolve_options(
@@ -232,7 +233,7 @@ def _format_completion_line(completed: int, total: int, label: str, result: dict
 
 
 def _needs_attention(item: dict) -> bool:
-    return item.get('status') not in ('ok', 'skipped') or bool(item.get('fallback')) or any(
+    return item.get('status') not in ('ok', 'skipped', 'excluded') or bool(item.get('fallback')) or any(
         map(_distance_failed, _arm_quality(item)))
 
 
@@ -287,6 +288,8 @@ def format_batch_summary(
         totals.append(f'局部回退 {local}')
     if counts['planned']:
         totals.append(f'预览 {counts["planned"]}')
+    if counts['excluded']:
+        totals.append(f'已排除 {counts["excluded"]}')
     if elapsed_s is not None:
         totals.append(f'总耗时 {format_duration(elapsed_s)}')
     lines = ['', style('场景处理结果', '1', enabled=color), '  ' + ' · '.join(totals)]
@@ -439,20 +442,41 @@ def _prepare_targets(paths, options: SceneExecutionOptions):
                                                overrides=options.overrides, previews=previews,
                                                map_epoch=options.map_epoch)
             new = {Path(item['path']): item for item in imported['episodes']}
+            excluded_takes = read_excluded_takes(batch)
             if selected is None:
                 registered = batches.episode_paths([batch])
-                targets = list(dict.fromkeys([*new, *registered]))
+                all_targets = list(dict.fromkeys([*new, *registered]))
+                active_targets = [path for path in all_targets if layout.owner(path).name not in excluded_takes]
+                excluded_targets = [path for path in all_targets if layout.owner(path).name in excluded_takes]
+                excl_part = f' · 已跳过排除 {len(excluded_targets)} 个' if excluded_targets else ''
                 console.write(
                     f'原片 {imported.get("total_scanned", 0)} 段 · '
-                    f'{"拟登记" if options.dry_run else "新登记"} {len(imported["episodes"])} 个 · 共 {len(targets)} 个任务',
+                    f'{"拟登记" if options.dry_run else "新登记"} {len(imported["episodes"])} 个 · '
+                    f'共 {len(active_targets)} 个任务{excl_part}',
                     recording=batch.name, state='预览' if options.dry_run else '登记')
-                if not targets:
+                if not all_targets:
                     raise ValueError(f'没有任务原片，请放入 {batch}/take_001/left/ 或 right/')
+                for path in excluded_targets:
+                    name = layout.owner(path).name
+                    summaries.append(dict(
+                        path=str(path),
+                        name=name,
+                        status='excluded',
+                        reason=excluded_takes[name].get('reason', ''),
+                    ))
                 if not options.dry_run:
-                    return registered
-            elif not options.dry_run:
-                return selected
+                    return [path for path in registered if layout.owner(path).name not in excluded_takes]
+                targets = active_targets
             else:
+                for path in selected:
+                    name = layout.owner(path).name
+                    if name in excluded_takes:
+                        console.write(
+                            f'{name} 当前在 excluded_takes.json 中标记为已排除，按显式指定继续运行',
+                            recording=f'{batch.name}/{name}', state='提示',
+                        )
+                if not options.dry_run:
+                    return selected
                 targets = selected
             for path in targets:
                 if selected is None or path in new or path.is_file():

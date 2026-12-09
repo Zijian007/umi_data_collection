@@ -178,16 +178,16 @@ class ExportTests(unittest.TestCase):
         expected_right = np.array([0.0, 0.125, 0.25, 0.375, 0.5, 0.625])
         np.testing.assert_allclose(episode.state[:, 9], expected_left, atol=1e-6)
         np.testing.assert_allclose(episode.state[:, 19], expected_right, atol=1e-6)
-        self.assertEqual(episode.provenance['gripper']['left']['action_close_threshold'], 0.15)
+        self.assertEqual(episode.provenance['gripper']['left']['action_close_threshold'], 0.25)
 
         # Pose columns shift forward by 1 frame and clamp the final frame;
-        # gripper action shifts forward by 1 frame and binarizes against gripper_action_close_threshold (0.15).
+        # gripper action shifts forward by 1 frame and binarizes against gripper_action_close_threshold (0.25).
         pose_cols = [*range(0, 9), *range(10, 19)]
         np.testing.assert_array_equal(episode.action[:-1, pose_cols], episode.state[1:, pose_cols])
         np.testing.assert_array_equal(episode.action[-1, pose_cols], episode.state[-1, pose_cols])
-        # Left shifted=[0.225, 0.35, 0.475, 0.6, 0.725, 0.725] >= 0.15 -> all 1.0
-        np.testing.assert_array_equal(episode.action[:, 9], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-        # Right shifted=[0.125, 0.25, 0.375, 0.5, 0.625, 0.625] >= 0.15 -> [0, 1, 1, 1, 1, 1]
+        # Left shifted=[0.225, 0.35, 0.475, 0.6, 0.725, 0.725] >= 0.25 -> [0, 1, 1, 1, 1, 1]
+        np.testing.assert_array_equal(episode.action[:, 9], [0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        # Right shifted=[0.125, 0.25, 0.375, 0.5, 0.625, 0.625] >= 0.25 -> [0, 1, 1, 1, 1, 1]
         np.testing.assert_array_equal(episode.action[:, 19], [0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
 
         # 自定义导出阈值可直接切换二值化判定点。
@@ -250,7 +250,7 @@ class ExportTests(unittest.TestCase):
     def test_gripper_median_filter_action_threshold_and_saturation_warning(self):
         import io
         from contextlib import redirect_stderr
-        from umi.export.dataset import _warn_saturated_grippers
+        from umi.export.dataset import _summarize_exported_grippers, _warn_gripper_clipping
 
         # 左手第 1 帧注入单帧毛刺 0.0（其余均为 1.0），3 帧中值滤波应将其完全抹平为 1.0；
         # 右手测试平滑闭合过程：[0.0, 0.25, 0.75, 1.0]。
@@ -287,10 +287,41 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(diag['saturated'])
         self.assertEqual(diag['clipped_high_fraction'], 1.0)
         with redirect_stderr(io.StringIO()) as err_buf:
-            _warn_saturated_grippers([ep_sat.provenance])
+            _warn_gripper_clipping([ep_sat.provenance])
         warning_text = err_buf.getvalue()
         self.assertIn('超过 95% 帧被截断为单一端值', warning_text)
         self.assertIn('1.000~1.000', warning_text)
+
+        # 双端各截断约一半（如 closed_mm / open_mm 过窄）时，both_ends_clipped 为 True 且发出专门告警。
+        both_take = write_take(
+            self.batch,
+            'take_both_ends',
+            arms=('right',),
+            gripper_closures_fn=lambda _arm, idx, _t: (0.0 if idx < 2 else 1.0, True),
+        )
+        ep_both = load_episode(*discover_results([both_take / 'results'])[0][0], fps=10)
+        both_diag = ep_both.provenance['gripper']['right']['diagnostics']
+        self.assertFalse(both_diag['saturated'])
+        self.assertTrue(both_diag['both_ends_clipped'])
+        self.assertGreaterEqual(both_diag['clipped_both_ends_fraction'], 0.9)
+        self.assertIn('distance_mm_p05', both_diag)
+        self.assertIn('distance_mm_p95', both_diag)
+        with redirect_stderr(io.StringIO()) as both_err:
+            _warn_gripper_clipping([ep_both.provenance])
+        both_warning = both_err.getvalue()
+        self.assertIn('超过 90% 帧被双端截断为 0 或 1', both_warning)
+        self.assertIn('gripper_action_close_threshold', both_warning)
+        self.assertIn('实测指尖距 P05–P95', both_warning)
+
+        summary = _summarize_exported_grippers([ep_both.provenance])
+        self.assertIn('right', summary)
+        self.assertAlmostEqual(
+            summary['right']['clipped_low_fraction']
+            + summary['right']['continuous_fraction']
+            + summary['right']['clipped_high_fraction'],
+            1.0,
+            places=3,
+        )
 
     def test_flange_poses_pass_through_to_rot6d_and_cli_defaults(self):
         from umi.apps.export import build_parser
@@ -797,12 +828,88 @@ class ExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
             validate_export_target(link, force=True)
 
-        # 4. umi-export CLI 透传 --force。
+        # 4. umi-export CLI 透传 --force 并打印任务指令与夹爪状态摘要。
+        import io
+        from contextlib import redirect_stdout
+
         take = write_take(self.batch, 'take_force_cli')
-        fake_result = ExportResult(existing_ds, 1, 10, ())
-        with patch.object(export_cli, '_run_export_with_cache', return_value=fake_result) as run_mock:
+        fake_result = ExportResult(
+            existing_ds,
+            1,
+            10,
+            (),
+            instructions=('Pick up the drink and drop it into the basket.',),
+            gripper_summary={
+                'right': dict(
+                    clipped_low_fraction=0.6,
+                    continuous_fraction=0.3,
+                    clipped_high_fraction=0.1,
+                    distance_mm_p05=56.0,
+                    distance_mm_p95=106.5,
+                )
+            },
+        )
+        with (
+            patch.object(export_cli, '_run_export_with_cache', return_value=fake_result) as run_mock,
+            redirect_stdout(io.StringIO()) as out_buf,
+        ):
             self.assertEqual(export_cli.main([str(take / 'results'), '--output', str(existing_ds), '--force']), 0)
         self.assertTrue(run_mock.call_args.kwargs['force'])
+        cli_out = out_buf.getvalue()
+        self.assertIn('任务指令（1 种）：', cli_out)
+        self.assertIn('Pick up the drink and drop it into the basket.', cli_out)
+        self.assertIn('夹爪 state（右手）：0 占 60.0% · 连续 (0,1) 占 30.0% · 1 占 10.0%', cli_out)
+        self.assertIn('实测 P05–P95 56.0–106.5 mm', cli_out)
+
+    def test_excluded_takes_skipped_in_batch_and_rejected_when_explicit(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from umi.apps import export as export_cli
+        from umi.export.dataset import ExportResult
+        from umi.export.episode import discover_results_detailed
+        from umi.store.exclusions import set_take_excluded
+
+        take1 = write_take(self.batch, 'take_001')
+        take2 = write_take(self.batch, 'take_002')
+        set_take_excluded(self.batch, 'take_002', excluded=True, reason='废片')
+
+        # 批次扫描自动跳过已排除的 take_002，并单独记录在 excluded 列表中
+        sources, skipped, excluded = discover_results_detailed([self.batch])
+        self.assertEqual([pub for pub, _ in sources], [take1 / 'results'])
+        self.assertEqual(skipped, ())
+        self.assertEqual(excluded, (take2,))
+        compat_sources, compat_skipped = discover_results([self.batch])
+        self.assertEqual(compat_sources, sources)
+        self.assertEqual(compat_skipped, ())
+
+        # 显式传入单个已排除 take（或其 results 目录）时明确报错提醒
+        for target in (take2, take2 / 'results'):
+            with self.assertRaisesRegex(ValueError, 'excluded_takes.json.*umi-view'):
+                discover_results([target])
+
+        # 全部排除时报错并说明已排除
+        set_take_excluded(self.batch, 'take_001', excluded=True)
+        with self.assertRaisesRegex(ValueError, '没有可导出的已发布 take.*已排除'):
+            discover_results([self.batch])
+
+        # 恢复有效后重新参与导出
+        set_take_excluded(self.batch, 'take_001', excluded=False)
+        set_take_excluded(self.batch, 'take_002', excluded=False)
+        restored, _, restored_excluded = discover_results_detailed([self.batch])
+        self.assertEqual([pub for pub, _ in restored], [take1 / 'results', take2 / 'results'])
+        self.assertEqual(restored_excluded, ())
+
+        # CLI 输出展示跳过已排除的 take 明细与汇总计数
+        fake_result = ExportResult(self.root / 'out_excl', 1, 10, (), excluded=(take2,))
+        with (
+            patch.object(export_cli, '_run_export_with_cache', return_value=fake_result),
+            redirect_stdout(io.StringIO()) as out_buf,
+        ):
+            self.assertEqual(export_cli.main([str(self.batch), '--output', str(self.root / 'out_excl')]), 0)
+        cli_out = out_buf.getvalue()
+        self.assertIn(f'跳过已排除的 take · {take2}', cli_out)
+        self.assertIn('跳过已排除 1 个', cli_out)
 
     @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
     def test_force_overwrite_replaces_dataset_and_preserves_old_on_failure(self):

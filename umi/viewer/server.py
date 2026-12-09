@@ -200,6 +200,59 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(error, (BrokenPipeError, ConnectionResetError)):
                 self.json({'error': f'无法读取文件：{error}'}, 404)
 
+    def _same_origin_ok(self) -> bool:
+        origin = self.headers.get('Origin')
+        if not origin:
+            return True
+        origin_host = urlsplit(origin).netloc.strip().lower()
+        request_host = (self.headers.get('Host') or '').strip().lower()
+        return bool(origin_host and request_host and origin_host == request_host)
+
+    def do_POST(self):
+        try:
+            route = unquote(urlsplit(self.path).path)
+            match = re.fullmatch(r'/api/recordings/([0-9a-f]{20})/exclusion', route)
+            if not match:
+                self.json({'error': '接口不存在'}, 404)
+                return
+            if not self._same_origin_ok():
+                self.json({'error': '拒绝跨源写请求'}, 403)
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                self.json({'error': '无效的请求体长度'}, 400)
+                return
+            if length <= 0 or length > 4096:
+                self.json({'error': '请求体为空或超过 4 KB 上限'}, 400)
+                return
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self.json({'error': '请求体必须是有效 JSON'}, 400)
+                return
+            if not isinstance(body, dict) or not isinstance(body.get('excluded'), bool):
+                self.json({'error': '字段 excluded 必须是布尔值'}, 400)
+                return
+            reason = body.get('reason', '')
+            if not isinstance(reason, str) or len(reason) > 500:
+                self.json({'error': '字段 reason 必须是长度不超过 500 的字符串'}, 400)
+                return
+            result = self.server.catalog.set_exclusion(
+                match.group(1),
+                excluded=body['excluded'],
+                reason=reason,
+            )
+            self.json(result, 200)
+        except KeyError:
+            self.json({'error': '录像不存在，请刷新列表。'}, 404)
+        except (ViewerDataError, ValueError) as error:
+            self.json({'error': str(error)}, 400)
+        except OSError as error:
+            if not isinstance(error, (BrokenPipeError, ConnectionResetError)):
+                self.json({'error': f'无法写入排除清单：{error}'}, 500)
+
 
 def parse_port(value: str) -> int:
     port = int(value)

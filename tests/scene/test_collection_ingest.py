@@ -599,7 +599,6 @@ class SessionManagementTests(unittest.TestCase):
             episode_paths([unrelated])
 
     def test_import_video_with_hardlink(self):
-        import os
         src = self.f.root / 'video_to_link.insv'
         src.write_bytes(b'test_link_content')
         meta = dict(serial='CAM_LINK', sha256=artifact_identity.file_hash(src))
@@ -658,7 +657,21 @@ class RecordingCheckTests(unittest.TestCase):
         records=dict(records=[dict(id=4,offset=100,size=1600)])
         data=b''.join(struct.pack('<Qd',i,0.05) for i in range(100))
         with patch.object(recording_checks.insv_reader,'parse_trailer',return_value=records),patch.object(recording_checks.insv_reader,'read_record_bytes',return_value=data):
-            self.assertEqual(recording_checks.check_exposure(path,self.cfg).status,'FAIL')
+            slow = recording_checks.check_exposure(path,self.cfg)
+            self.assertEqual(slow.status,'FAIL')
+            self.assertFalse(slow.passed)
+        # 自动曝光波动（快门在 8ms / 16ms 间切换，中位未超限）降级为 WARN 提醒并放行交由后端质量验收
+        varying=b''.join(struct.pack('<Qd',i,0.008 if i%2 else 0.016) for i in range(100))
+        with patch.object(recording_checks.insv_reader,'parse_trailer',return_value=records),patch.object(recording_checks.insv_reader,'read_record_bytes',return_value=varying):
+            auto_exp = recording_checks.check_exposure(path,self.cfg)
+            self.assertEqual(auto_exp.status,'WARN')
+            self.assertTrue(auto_exp.passed)
+            self.assertIn('自动曝光', auto_exp.message)
+        stable=b''.join(struct.pack('<Qd',i,0.010) for i in range(100))
+        with patch.object(recording_checks.insv_reader,'parse_trailer',return_value=records),patch.object(recording_checks.insv_reader,'read_record_bytes',return_value=stable):
+            ok = recording_checks.check_exposure(path,self.cfg)
+            self.assertEqual(ok.status,'PASS')
+            self.assertTrue(ok.passed)
 
     def test_stream_tolerance_is_absolute_and_matches_extraction_contract(self):
         container=MagicMock();container.__enter__.return_value=container

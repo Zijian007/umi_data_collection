@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from umi.config.operational_settings import DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD
+from umi.config import operational_settings as settings
 from umi.core.arms import ARMS
 from umi.core.geometry import resample_pose_series
 from umi.export.defaults import is_batch_directory
@@ -22,6 +22,7 @@ from umi.export.frames import (
     matrix_to_rot6d,
 )
 from umi.infra.provenance import canonical_hash
+from umi.store.exclusions import read_excluded_takes, take_exclusion
 from umi.store.task_results import (
     POSE_COLUMNS,
     ResultPaths,
@@ -34,6 +35,7 @@ from umi.store.task_results import (
 TIME_TOLERANCE_S = 1e-9  # trajectory.csv 保留 9 位小数
 GRIPPER_COLUMNS = ('tag_distance_valid', 'gripper_closure')
 GRIPPER_SATURATION_FRACTION = 0.95
+GRIPPER_BOTH_ENDS_CLIP_FRACTION = 0.90
 ARM_GRIPPER_COLUMN = {'left': 9, 'right': 19}
 
 
@@ -46,6 +48,7 @@ class ArmRecording:
     quaternions: np.ndarray
     gripper_closure: np.ndarray
     gripper_valid: np.ndarray
+    gripper_distance_mm: np.ndarray | None = None
 
     @property
     def valid_gripper_times(self) -> np.ndarray:
@@ -114,9 +117,12 @@ def _is_stale_batch_publication(take: Path, publication: Path) -> bool:
     return (take / attempt_run).resolve() != result_paths(publication).run.resolve()
 
 
-def discover_results(inputs: list[Path]) -> tuple[list[tuple[Path, ResultPaths]], tuple[Path, ...]]:
+def discover_results_detailed(
+    inputs: list[Path],
+) -> tuple[list[tuple[Path, ResultPaths]], tuple[Path, ...], tuple[Path, ...]]:
     results = {}
     skipped = []
+    excluded = []
     for raw in inputs:
         raw_path = raw.expanduser().absolute()
         if not raw_path.is_dir():
@@ -126,6 +132,7 @@ def discover_results(inputs: list[Path]) -> tuple[list[tuple[Path, ResultPaths]]
         for source in sources:
             batch = is_batch_directory(source)
             if batch:
+                excluded_takes = read_excluded_takes(source)
                 candidates = {source / record.name for record in (source / '.pipeline/tasks').glob('*') if record.is_dir()}
                 candidates.update(
                     child
@@ -135,8 +142,19 @@ def discover_results(inputs: list[Path]) -> tuple[list[tuple[Path, ResultPaths]]
                 )
                 takes = sorted(candidates)
             else:
+                excluded_takes = {}
                 takes = [source]
             for take in takes:
+                if batch:
+                    if take.name in excluded_takes:
+                        excluded.append(take)
+                        continue
+                else:
+                    logical_take = take.parent if take.name == 'results' else take
+                    if take_exclusion(logical_take) is not None:
+                        raise ValueError(
+                            f'{logical_take} 已在 excluded_takes.json 中标记排除，如需导出请先在 umi-view 恢复'
+                        )
                 result = take / 'results'
                 publication = result if batch or result.exists() or result.is_symlink() else take
                 if batch and not publication.exists() and not publication.is_symlink():
@@ -152,9 +170,19 @@ def discover_results(inputs: list[Path]) -> tuple[list[tuple[Path, ResultPaths]]
                     raise ValueError(f'重复输入：{publication}（也来自 {results[paths.manifest][0]}）')
                 results[paths.manifest] = (publication, paths)
     if not results:
-        detail = '、'.join(str(take) for take in skipped)
+        detail_parts = []
+        if excluded:
+            detail_parts.append('已排除：' + '、'.join(str(take) for take in dict.fromkeys(excluded)))
+        if skipped:
+            detail_parts.append('、'.join(str(take) for take in dict.fromkeys(skipped)))
+        detail = '；'.join(detail_parts)
         raise ValueError('没有可导出的已发布 take' + (f'：{detail}' if detail else ''))
-    return list(results.values()), tuple(dict.fromkeys(skipped))
+    return list(results.values()), tuple(dict.fromkeys(skipped)), tuple(dict.fromkeys(excluded))
+
+
+def discover_results(inputs: list[Path]) -> tuple[list[tuple[Path, ResultPaths]], tuple[Path, ...]]:
+    results, skipped, _excluded = discover_results_detailed(inputs)
+    return results, skipped
 
 
 def validate_gripper_action_close_threshold(value: float) -> float:
@@ -278,10 +306,12 @@ def load_episode(
     paths: ResultPaths,
     fps: int,
     *,
-    gripper_action_close_threshold: float = DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD,
+    gripper_action_close_threshold: float | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
 ) -> ExportEpisode:
+    if gripper_action_close_threshold is None:
+        gripper_action_close_threshold = float(settings.values('export')['gripper_action_close_threshold'])
     close_th = validate_gripper_action_close_threshold(gripper_action_close_threshold)
     v_max = validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
     w_max_deg = validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
@@ -341,18 +371,30 @@ def load_episode(
         series = state[:, col]
         clipped_low = float(np.mean(series <= 1e-6))
         clipped_high = float(np.mean(series >= 1.0 - 1e-6))
+        clipped_both = clipped_low + clipped_high
+        saturated = bool(
+            clipped_low >= GRIPPER_SATURATION_FRACTION or clipped_high >= GRIPPER_SATURATION_FRACTION
+        )
+        both_ends_clipped = bool(clipped_both >= GRIPPER_BOTH_ENDS_CLIP_FRACTION and not saturated)
+        diagnostics = dict(
+            state_min=round(float(series.min()), 4),
+            state_max=round(float(series.max()), 4),
+            clipped_low_fraction=round(clipped_low, 4),
+            clipped_high_fraction=round(clipped_high, 4),
+            clipped_both_ends_fraction=round(clipped_both, 4),
+            saturated=saturated,
+            both_ends_clipped=both_ends_clipped,
+        )
+        raw_mm = arms[arm].gripper_distance_mm
+        if raw_mm is not None:
+            valid_mm = raw_mm[arms[arm].gripper_valid & np.isfinite(raw_mm)]
+            if len(valid_mm):
+                diagnostics['distance_mm_p05'] = round(float(np.percentile(valid_mm, 5)), 1)
+                diagnostics['distance_mm_p95'] = round(float(np.percentile(valid_mm, 95)), 1)
         gripper_meta[arm] = dict(
             filter='median_3',
             action_close_threshold=close_th,
-            diagnostics=dict(
-                state_min=round(float(series.min()), 4),
-                state_max=round(float(series.max()), 4),
-                clipped_low_fraction=round(clipped_low, 4),
-                clipped_high_fraction=round(clipped_high, 4),
-                saturated=bool(
-                    clipped_low >= GRIPPER_SATURATION_FRACTION or clipped_high >= GRIPPER_SATURATION_FRACTION
-                ),
-            ),
+            diagnostics=diagnostics,
             valid_interval_s=[float(arms[arm].valid_gripper_times[0]), float(arms[arm].valid_gripper_times[-1])],
         )
     provenance = dict(
@@ -388,6 +430,8 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
             raise ValueError(f'{trajectory} 缺少归一化夹爪列 gripper_closure，请重新运行 umi-scene.sh 发布该任务')
         values = []
         closures = []
+        distances_mm = []
+        has_distance_mm = 'tag_distance_mm' in fieldnames
         valid_flags = []
         for index, row in enumerate(reader):
             try:
@@ -404,13 +448,19 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
                     if not np.isfinite(closure) or not (-1e-6 <= closure <= 1.0 + 1e-6):
                         raise ValueError('有效行的 gripper_closure 必须在 [0, 1] 内')
                     closures.append(float(np.clip(closure, 0.0, 1.0)))
+                    if has_distance_mm:
+                        raw_mm_str = (row.get('tag_distance_mm') or '').strip()
+                        distances_mm.append(float(raw_mm_str) if raw_mm_str else np.nan)
                 else:
                     closures.append(np.nan)
+                    if has_distance_mm:
+                        distances_mm.append(np.nan)
             except (ValueError, TypeError) as error:
                 raise ValueError(f'{trajectory} 第 {index + 2} 行无效：{error}') from error
     samples = np.asarray(values, dtype=float)
     gripper_closure = np.asarray(closures, dtype=float)
     gripper_valid = np.asarray(valid_flags, dtype=bool)
+    gripper_distance_mm = np.asarray(distances_mm, dtype=float) if has_distance_mm else None
     if len(samples) < 2 or not np.isfinite(samples).all():
         raise ValueError(f'{trajectory} 需要至少两行有限位姿')
     if np.any(np.diff(samples[:, 0]) <= 0):
@@ -430,7 +480,10 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
         shape = (stream.height, stream.width, 3)
         if stream.frames and stream.frames != len(samples):
             raise ValueError(f'{video} 视频帧数 {stream.frames} 与轨迹行数 {len(samples)} 不符')
-    return ArmRecording(video, shape, samples[:, 0], samples[:, 1:4], samples[:, 4:], gripper_closure, gripper_valid)
+    return ArmRecording(
+        video, shape, samples[:, 0], samples[:, 1:4], samples[:, 4:],
+        gripper_closure, gripper_valid, gripper_distance_mm,
+    )
 
 
 def _median_filter_3(values: np.ndarray) -> np.ndarray:

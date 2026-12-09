@@ -90,8 +90,8 @@ recording_preflight:
   maximum_static_gyro_rad_s: 1.0         # [验收红线] 静止窗角速度 P95 上限（rad/s）
   maximum_static_gravity_deviation_m_s2: 2.0 # [验收红线] 静止窗加速度模长偏离重力上限（m/s²）
   maximum_static_acc_std_m_s2: 0.8       # [验收红线] 静止窗加速度模长标准差上限（m/s²）
-  maximum_shutter_s: 0.020               # [验收红线] 快门时长中位数上限（s）；快门太慢会导致拖影
-  maximum_shutter_variation: 0.25        # [验收红线] 快门变异系数上限
+  maximum_shutter_s: 0.020               # [验收红线] 快门时长中位数上限（s）；60fps 单帧 16.68ms，超限直接拒收
+  maximum_shutter_variation: 0.25        # [提醒阈值] 快门变异系数上限；超限触发自动曝光提醒，交由后端质量指标验收
 
 recording_pairing:
   start_tolerance_s: 2.0     # pending/ 自动配对时，文件名起始时间最大差值（s）

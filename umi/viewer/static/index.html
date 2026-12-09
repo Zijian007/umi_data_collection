@@ -16,13 +16,13 @@
 <aside class="library">
   <div class="library-heading"><div><span class="eyebrow">RECORDINGS</span><h2>录像库 <span id="record-count">0</span></h2></div><button id="refresh" class="icon-button" aria-label="刷新录像列表" title="刷新录像列表">↻</button></div>
   <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索录像或设备…" aria-label="搜索录像或设备"></label>
-  <div class="library-filters"><span class="selected-filter">全部录像</span><span>本地数据</span></div>
+  <div class="library-filters" id="library-filters" role="group" aria-label="筛选录像状态"><button type="button" class="filter-pill active" data-filter="all">全部 <span data-filter-count="all">0</span></button><button type="button" class="filter-pill" data-filter="active">有效 <span data-filter-count="active">0</span></button><button type="button" class="filter-pill" data-filter="excluded">已排除 <span data-filter-count="excluded">0</span></button></div>
   <div class="recording-list" id="recording-list" aria-label="录像列表"></div>
   <div class="library-footer"><span class="local-dot"></span><span id="root-path" title="当前数据目录">正在读取数据目录…</span></div>
 </aside>
 <main>
   <section class="recording-heading">
-    <div class="recording-title"><span class="eyebrow">TRAJECTORY INSPECTOR</span><h1 id="record-title">选择一段录像，开始查看</h1><div class="recording-subtitle"><span class="status-badge" id="status-badge">等待加载</span><span id="record-meta">从左侧选择已抽取的 UMI 轨迹</span></div></div>
+    <div class="recording-title"><span class="eyebrow">TRAJECTORY INSPECTOR</span><h1 id="record-title">选择一段录像，开始查看</h1><div class="recording-subtitle"><span class="status-badge" id="status-badge">等待加载</span><span class="status-badge excluded-badge" id="excluded-badge" hidden>已排除</span><span id="record-meta">从左侧选择已抽取的 UMI 轨迹</span><button type="button" class="exclude-toggle" id="exclude-toggle" hidden>标记废片</button></div></div>
     <div class="summary-stats"><div><span>时长</span><strong id="stat-duration">—<small> s</small></strong></div><div><span>法兰路程</span><strong id="stat-path">—<small> m</small></strong></div><div><span id="coverage-label">视觉约束</span><strong id="stat-coverage">—<small> %</small></strong></div><div id="stat-poster-wrap" hidden><span>海报重投影</span><strong id="stat-poster-rms">—<small> px</small></strong></div></div>
   </section>
   <div id="message" class="message" role="status" aria-live="polite" hidden></div>

@@ -110,9 +110,23 @@ def check_exposure(path: Path, parameters: ReconstructionParameters) -> CheckRes
             return CheckResult('exposure', 'UNKNOWN', '曝光记录含无效数值')
         median, cv = float(np.median(shutters)), float(shutters.std() / shutters.mean())
         preflight = parameters.recording_preflight
-        good = median <= preflight.maximum_shutter_s and cv <= preflight.maximum_shutter_variation
-        return CheckResult('exposure', 'PASS' if good else 'FAIL',
-            '快门和曝光稳定性正常' if good else '快门过慢或曝光变化过大', dict(median_shutter_s=median, exposure_cv=cv))
+        metrics = dict(median_shutter_s=median, exposure_cv=cv)
+        if median > preflight.maximum_shutter_s:
+            return CheckResult(
+                'exposure',
+                'FAIL',
+                f'快门过慢（中位 {median * 1000:.1f} ms > 上限 {preflight.maximum_shutter_s * 1000:g} ms）',
+                metrics,
+            )
+        if cv > preflight.maximum_shutter_variation:
+            return CheckResult(
+                'exposure',
+                'WARN',
+                f'快门波动较大（CV={cv:.2f} > {preflight.maximum_shutter_variation:g}，疑似自动曝光；'
+                '建议锁定手动快门，本次以视觉与融合质量继续判断）',
+                metrics,
+            )
+        return CheckResult('exposure', 'PASS', '快门和曝光稳定性正常', metrics)
     except (OSError, ValueError, RuntimeError, struct.error) as error:
         return CheckResult('exposure', 'UNKNOWN', f'无法评估曝光：{error}')
 

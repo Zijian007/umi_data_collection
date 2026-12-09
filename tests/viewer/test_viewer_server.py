@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
-from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
-    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
-    bright_markers, independent_poster_fixture, make_poster_inputs,
-    poster_fusion_fixture, poster_layout_fixture, poster_pose,
-    poster_recording, scene_motion,
+    SceneWorkflowWorkspace,
 )
-from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import csv
 import io
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,8 +36,7 @@ from umi.devices import registry
 from umi.infra import provenance
 from umi.evaluation import evaluate_rigid_pair
 from umi.infra import provenance as artifact_identity
-from umi.infra.files import publish_link, write_json, write_yaml
-from umi.scene import schedule as workflow
+from umi.infra.files import write_json, write_yaml
 from umi.scene.collection import batch as batch_inputs
 from umi.scene.collection import batch as batch_inputs_task_manifest
 from umi.scene.collection import batch as batches
@@ -57,9 +47,6 @@ from umi.scene.collection import kit as kit_inputs
 from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader as metadata
 from umi.store import layout
-from umi.store.task_results import arm_evidence
-from umi.store.task_results import result_paths
-from umi.store.task_results import scene_reference
 
 
 def _write_scene_episode(root: Path) -> tuple[Path, Path]:
@@ -933,5 +920,130 @@ class RelativeEvaluationTests(unittest.TestCase):
         self.reference_path.write_text(json.dumps(self.reference))
         with self.assertRaisesRegex(ValueError, '完整落在'):
             evaluate_rigid_pair(self.run, self.reference_path)
+
+
+class TakeExclusionStoreAndServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_exclusions_store_atomic_roundtrip_and_validation(self):
+        from umi.store.exclusions import (
+            EXCLUSIONS_FILENAME,
+            exclusion_file,
+            read_excluded_takes,
+            set_take_excluded,
+            take_exclusion,
+        )
+
+        batch = self.root / '20261209_001'
+        take = batch / 'take_002'
+        take.mkdir(parents=True)
+
+        self.assertEqual(read_excluded_takes(batch), {})
+        self.assertIsNone(take_exclusion(take))
+
+        updated = set_take_excluded(batch, 'take_002', excluded=True, reason='  画面晃动  ')
+        self.assertIn('take_002', updated)
+        self.assertEqual(updated['take_002']['reason'], '画面晃动')
+        self.assertTrue(updated['take_002']['excluded_at'])
+        self.assertEqual(exclusion_file(batch), batch / EXCLUSIONS_FILENAME)
+        self.assertTrue((batch / EXCLUSIONS_FILENAME).is_file())
+        self.assertEqual(take_exclusion(take)['reason'], '画面晃动')
+
+        # 恢复最后一条后自动清理空文件
+        cleared = set_take_excluded(batch, 'take_002', excluded=False)
+        self.assertEqual(cleared, {})
+        self.assertFalse((batch / EXCLUSIONS_FILENAME).exists())
+        self.assertIsNone(take_exclusion(take))
+
+        # 非法 take 名称与损坏 JSON 均报错
+        for bad_name in ('', '../escape', 'a/b', '.hidden', ' take_001'):
+            with self.assertRaisesRegex(ValueError, 'take 名称'):
+                set_take_excluded(batch, bad_name, excluded=True)
+        (batch / EXCLUSIONS_FILENAME).write_text('{bad json', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, '无法解析排除清单'):
+            read_excluded_takes(batch)
+
+    def test_viewer_http_exclusion_toggle_and_security_checks(self):
+        import urllib.error
+        import urllib.request
+        from umi.viewer.server import ViewerHTTPServer
+
+        with SceneWorkflowWorkspace() as f:
+            f.build_scene()
+            from umi.scene import schedule as scene_schedule
+
+            scene_schedule.run_episode(f.episode_path)
+            catalog = RecordingCatalog(f.root)
+            listing = catalog.scan()
+            self.assertEqual(len(listing['recordings']), 1)
+            entry = listing['recordings'][0]
+            key = entry['id']
+            self.assertTrue(entry['excludable'])
+            self.assertFalse(entry['excluded'])
+
+            server = ViewerHTTPServer(('127.0.0.1', 0), catalog)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+            base = f'http://127.0.0.1:{server.server_port}'
+
+            def post_json(path: str, payload: dict, *, headers: dict | None = None):
+                data = json.dumps(payload).encode('utf-8')
+                req = urllib.request.Request(
+                    f'{base}{path}',
+                    data=data,
+                    method='POST',
+                    headers={'Content-Type': 'application/json', **(headers or {})},
+                )
+                with urllib.request.urlopen(req) as resp:
+                    return resp.status, json.loads(resp.read().decode('utf-8'))
+
+            # 1. 同源标记废片
+            status, body = post_json(
+                f'/api/recordings/{key}/exclusion',
+                {'excluded': True, 'reason': '误碰夹爪'},
+                headers={'Origin': base},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(body['excluded'])
+            self.assertEqual(body['excluded_reason'], '误碰夹爪')
+            self.assertTrue((f.batch_root / 'excluded_takes.json').is_file())
+
+            # 2. GET /api/recordings 与 /playback 同步体现已排除状态
+            with urllib.request.urlopen(f'{base}/api/recordings') as resp:
+                listed = json.loads(resp.read().decode('utf-8'))['recordings'][0]
+            self.assertTrue(listed['excluded'])
+            with urllib.request.urlopen(f'{base}/api/recordings/{key}/playback') as resp:
+                playback = json.loads(resp.read().decode('utf-8'))
+            self.assertTrue(playback['excludable'])
+            self.assertTrue(playback['excluded'])
+
+            # 3. 跨源写请求被 403 拦截
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                post_json(
+                    f'/api/recordings/{key}/exclusion',
+                    {'excluded': False},
+                    headers={'Origin': 'http://evil.example:9999'},
+                )
+            self.assertEqual(err.exception.code, 403)
+
+            # 4. 非法参数 400、未知录像 ID 404
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                post_json(f'/api/recordings/{key}/exclusion', {'excluded': 'yes'})
+            self.assertEqual(err.exception.code, 400)
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                post_json('/api/recordings/0123456789abcdef0123/exclusion', {'excluded': True})
+            self.assertEqual(err.exception.code, 404)
+
+            # 5. 恢复有效后自动清理 excluded_takes.json
+            status, body = post_json(f'/api/recordings/{key}/exclusion', {'excluded': False})
+            self.assertEqual(status, 200)
+            self.assertFalse(body['excluded'])
+            self.assertFalse((f.batch_root / 'excluded_takes.json').exists())
+
 
 

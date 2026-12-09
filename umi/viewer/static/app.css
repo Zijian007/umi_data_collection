@@ -256,12 +256,37 @@ h2 {
 
 .library-filters {
   display:flex;
-  justify-content:space-between;
+  gap:6px;
   font-size:10px;
-  color:#617779;
   border-bottom:1px solid var(--line);
-  padding:0 8px 12px;
+  padding:0 4px 12px;
   margin-bottom:12px
+}
+
+.filter-pill {
+  flex:1;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:4px;
+  padding:5px 6px;
+  border:1px solid transparent;
+  border-radius:5px;
+  background:transparent;
+  color:var(--muted);
+  font-size:10px;
+  white-space:nowrap
+}
+
+.filter-pill span {
+  font:9px ui-monospace,monospace;
+  opacity:.8
+}
+
+.filter-pill.active {
+  color:var(--mint);
+  background:#1c2d29;
+  border-color:#2f4c43
 }
 
 .selected-filter {
@@ -310,10 +335,37 @@ h2 {
 .recording-item .record-index {
   display:flex;
   justify-content:space-between;
+  align-items:center;
   color:#819d94;
   font:9px monospace;
   letter-spacing:1px;
   margin-bottom:9px
+}
+
+.recording-item .record-index-meta {
+  display:inline-flex;
+  align-items:center;
+  gap:6px
+}
+
+.recording-item.excluded {
+  opacity:.62
+}
+
+.recording-item.excluded strong {
+  text-decoration:line-through;
+  color:#99a8a9
+}
+
+.excluded-tag {
+  font-style:normal;
+  font-size:9px;
+  letter-spacing:0;
+  padding:1px 5px;
+  border-radius:3px;
+  border:1px solid #6c463d;
+  background:#34221e;
+  color:#edaf9f
 }
 
 .recording-item strong {
@@ -422,6 +474,40 @@ main {
   color:#edaf9f;
   background:#382520;
   border-color:#70443b
+}
+
+.status-badge.excluded-badge {
+  color:#edaf9f;
+  background:#382520;
+  border-color:#70443b
+}
+
+.exclude-toggle {
+  padding:3px 9px;
+  font-size:11px;
+  border-radius:4px;
+  border:1px solid #59433d;
+  background:#241c1a;
+  color:#e7b7aa;
+  white-space:nowrap
+}
+
+.exclude-toggle:hover:not(:disabled) {
+  background:#382520;
+  border-color:#8a564b;
+  color:#ffd5c9
+}
+
+.exclude-toggle.is-excluded {
+  border-color:#345c4d;
+  background:#1d3028;
+  color:var(--mint)
+}
+
+.exclude-toggle.is-excluded:hover:not(:disabled) {
+  background:#254035;
+  border-color:#4b856f;
+  color:#d9fff0
 }
 
 .summary-stats {

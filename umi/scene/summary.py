@@ -22,6 +22,7 @@ from umi.scene.collection.resolve import read_collection
 from umi.scene.collection.task import read_episode
 from umi.scene.errors import ITEM_FAILURES
 from umi.store import layout, runs, task_results
+from umi.store.exclusions import read_excluded_takes
 
 BATCH_SUMMARY_KIND = 'umi_scene_batch_summary'
 BATCH_SUMMARY_SCHEMA_VERSION = 1
@@ -45,7 +46,8 @@ FAILED_STATUSES = frozenset({'failed', 'rejected_preflight'})
 PENDING_STATUSES = frozenset({'pending', 'incomplete'})
 _LOCAL_STATUSES = frozenset({'local_ok', 'local_skipped'})
 _STATUS_LABELS = dict(ok='成功', skipped='复用', local_ok='局部成功', local_skipped='局部复用',
-                      failed='失败', rejected_preflight='预检拒绝', pending='待处理', incomplete='原片不全', invalid='无效')
+                      failed='失败', rejected_preflight='预检拒绝', pending='待处理', incomplete='原片不全',
+                      invalid='无效', excluded='已排除')
 
 
 def _finite(value):
@@ -103,10 +105,13 @@ def _published_metrics(output: str) -> dict:
                 common_interval_s=interval, duration_s=duration, quality=dict(arms=arms))
 
 
-def _task_record(batch: Path, path: Path, run_item: dict | None) -> dict:
+def _task_record(batch: Path, path: Path, run_item: dict | None,
+                 exclusion: dict[str, str] | None = None) -> dict:
     task = layout.owner(path)
     row = dict(name=task.name, path=str(path), log_path=_log_path(batch, task), quality=None,
-               touched_in_last_run=run_item is not None)
+               touched_in_last_run=run_item is not None,
+               excluded=exclusion is not None,
+               excluded_reason=(exclusion or {}).get('reason', ''))
     if run_item is not None:
         row['elapsed_s'] = _finite(run_item.get('elapsed_s'))
     try:
@@ -138,6 +143,8 @@ def _metric_stats(pairs: list[tuple[str, float]], *, extremum: Literal['max', 'm
 
 def _arm_samples(tasks: list[dict]):
     for task in tasks:
+        if task.get('excluded'):
+            continue
         if task['status'] in SUCCESS_STATUSES and (quality := task['quality']):
             arms = quality['arms']
             for arm, values in arms.items():
@@ -146,12 +153,17 @@ def _arm_samples(tasks: list[dict]):
 
 
 def _aggregate(tasks: list[dict]) -> tuple[dict, dict]:
-    counts = Counter(row['status'] for row in tasks)
-    successful = [row for row in tasks if row['status'] in SUCCESS_STATUSES]
+    excluded_count = sum(1 for row in tasks if row.get('excluded'))
+    active_tasks = [row for row in tasks if not row.get('excluded')]
+    counts = Counter(row['status'] for row in active_tasks)
+    if excluded_count:
+        counts['excluded'] = excluded_count
+    successful = [row for row in active_tasks if row['status'] in SUCCESS_STATUSES]
     published = [row for row in successful if row['quality'] is not None]
     durations = [row['duration_s'] for row in published if row['duration_s'] is not None]
     total_duration = sum(durations, 0.)
     overview = dict(total=len(tasks), succeeded=len(successful), by_status=dict(counts),
+                    excluded=excluded_count,
                     local_fallback=sum(counts[key] for key in _LOCAL_STATUSES),
                     failed=sum(counts[key] for key in FAILED_STATUSES),
                     pending=sum(counts[key] for key in PENDING_STATUSES), invalid=counts['invalid'],
@@ -213,8 +225,13 @@ def build_batch_summary(
     task_items = [item for item in items if item.get('path') and Path(item['path']).resolve() != batch]
     by_path = {Path(item['path']).resolve(): item for item in task_items}
     by_name = {item['name']: item for item in task_items if item.get('name')}
+    try:
+        excluded_takes = read_excluded_takes(batch)
+    except ValueError:
+        excluded_takes = {}
     paths = sorted(episode_paths([batch]), key=lambda path: layout.owner(path).name)
-    tasks = [_task_record(batch, path, by_path.get(path.resolve(), by_name.get(layout.owner(path).name)))
+    tasks = [_task_record(batch, path, by_path.get(path.resolve(), by_name.get(layout.owner(path).name)),
+                          exclusion=excluded_takes.get(layout.owner(path).name))
              for path in paths]
     overview, metrics = _aggregate(tasks)
     elapsed = _finite(elapsed_s)
@@ -226,7 +243,7 @@ def build_batch_summary(
     if not full_batch_requested:
         last_run['touched_tasks'] = list(by_name)
     failures = [{key: row[key] for key in ('name', 'status', 'reason', 'log_path')}
-                for row in tasks if row['status'] not in SUCCESS_STATUSES]
+                for row in tasks if not row.get('excluded') and row['status'] not in SUCCESS_STATUSES]
     return _json_finite(dict(kind=BATCH_SUMMARY_KIND, schema_version=BATCH_SUMMARY_SCHEMA_VERSION,
                              batch=batch.name, batch_path=str(batch), **identity, code_revision=git_revision(),
                              map=map_status, last_run=last_run, overview=overview, metrics=metrics,
@@ -331,7 +348,14 @@ def _arm_values(arms: dict, key: str, spec: str, unit: str, *, dual: bool) -> st
 
 def _task_lines(row: dict) -> list[str]:
     backend = row.get('backend') or '—'
-    fields = [row['name'], _STATUS_LABELS.get(row['status'], row['status']), backend]
+    status_text = _STATUS_LABELS.get(row['status'], row['status'])
+    if row.get('excluded'):
+        status_text = f'已排除（原状态：{status_text}）' if row['status'] in SUCCESS_STATUSES else '已排除'
+    fields = [row['name'], status_text, backend]
+    if row.get('excluded'):
+        if reason := ' '.join((row.get('excluded_reason') or '').split()):
+            fields.append(reason if len(reason) <= 120 else reason[:119] + '…')
+        return [' · '.join(fields)]
     if row['status'] not in SUCCESS_STATUSES:
         if row['log_path']:
             fields.append(f'日志 {row["log_path"]}')
@@ -389,10 +413,11 @@ def format_batch_report(summary: dict) -> str:
     if last['batch_error']:
         lines.append(f'本次批次错误：{last["batch_error"]}')
     backends = '、'.join(f'{name} {count}' for name, count in overview['by_backend'].items()) or '—'
+    excluded_summary = f' · 已排除 {overview["excluded"]}' if overview.get('excluded') else ''
     lines += [
         '', '[整体总览]',
         f'任务总数：{overview["total"]} · 成功 {overview["succeeded"]} · 失败 {overview["failed"]}'
-        f' · 待处理 {overview["pending"]} · 无效 {overview["invalid"]}',
+        f' · 待处理 {overview["pending"]} · 无效 {overview["invalid"]}{excluded_summary}',
         f'后端分布：{backends}（回退 {overview["fallback_count"]}，局部 {overview["local_fallback"]}）',
     ]
     if overview['mean_duration_s'] is not None:

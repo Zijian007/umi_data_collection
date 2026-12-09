@@ -2,72 +2,33 @@
 
 from __future__ import annotations
 
-from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
-    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
-    bright_markers, independent_poster_fixture, make_poster_inputs,
-    poster_fusion_fixture, poster_layout_fixture, poster_pose,
-    poster_recording, scene_motion,
+    SceneWorkflowWorkspace,
 )
-from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import io
 import json
-import math
 import os
-import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event
-from types import SimpleNamespace
 from unittest.mock import patch
-import numpy as np
-from tests.fakes.registry import read_task_configuration, write_batch, write_kit, write_task_configuration
+from tests.fakes.registry import write_batch, write_task_configuration
 from umi.apps import scene as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
-from umi.devices import registry
-from umi.infra import provenance as artifact_identity
-from umi.infra.cache import mark_used
 from umi.infra.files import read_yaml, write_json, write_yaml
-from umi.perception.audio.specialist import AudioSyncEstimate
-from umi.reconstruction.backends.scene_map import task as episode_execution
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
-from umi.reconstruction.estimation.fixed_map import poster
-from umi.reconstruction.backend_result import BackendResult
-from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene.episode.inputs import detections as measurements
-from umi.scene.maps import epochs as map_epoch_selection
-from umi.scene.episode import backend_inputs, routing
-from umi.store import retention as cleanup, runs as episodes
-from umi.scene.episode import run as trajectory_writers
-from umi.scene import schedule as processing
+from umi.scene.episode import backend_inputs
+from umi.store import runs as episodes
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as batches
 from umi.scene.collection import task as episode_inputs
-from umi.scene.collection import batch as processing_batch
 from umi.scene.collection import ingest
-from umi.scene.collection import kit as kit_inputs
-from umi.config.reconstruction import load_reconstruction
-from umi.scene.collection.resolve import read_synchronization
-from umi.scene.episode.inputs import preflight
-from umi.scene.episode.inputs import prepare as recordings
-from umi.scene.episode.inputs import sync as synchronization
-from umi.scene.maps import binding as map_lifecycle_binding
-from umi.scene.maps import epochs as processing_epochs
-from umi.scene.collection.batch import episode_paths as discover_episode_paths
 from umi.scene.collection.task import read_episode as read_task_episode
-from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
-from umi.store import layout as processing_layout
 from umi.scene.episode.inputs.prepare import EpisodeInputs
-from umi.store.task_results import pose_rows
 from umi.store.task_results import result_paths
 
 
@@ -362,6 +323,65 @@ class EpisodeLifecycleTests(unittest.TestCase):
         result=json.loads(stdout.getvalue())
         self.assertEqual(code,1)
         self.assertEqual({item['status'] for item in result},{'failed'})
+
+    def test_batch_run_skips_excluded_takes_while_explicit_take_still_runs(self):
+        from umi.infra import provenance as artifact_identity
+        from umi.store.exclusions import set_take_excluded
+
+        # 新增第二条任务 take_002（独立原片路径，避免与 take_001 复用同一文件）
+        other_manifest = self.f.batch_root / '.pipeline/tasks/take_002/episode.yaml'
+        other_root = layout.owner(other_manifest)
+        other_root.mkdir()
+        other_recordings = {}
+        for arm in ('left', 'right'):
+            clip = self.f.source / f'{arm}_2.insv'
+            clip.write_bytes(f'fake-{arm}-take2'.encode('utf-8'))
+            self.f.cameras[clip] = self.f.cameras[self.f.recording_paths[arm]]
+            self.f.prepared_recordings[clip] = self.f.prepared_recordings[self.f.recording_paths[arm]]
+            other_recordings[arm] = dict(
+                path=str(clip),
+                sha256=artifact_identity.file_hash(clip),
+                serial='SERIAL_' + arm,
+            )
+        write_yaml(other_manifest, dict(schema_version=5, recordings=other_recordings))
+        set_take_excluded(self.f.batch_root, 'take_002', excluded=True, reason='废片')
+
+        # 整批运行自动跳过 take_002，不报错、不浪费重建算力
+        with redirect_stdout(io.StringIO()) as stdout:
+            code = cli.main(['run', str(self.f.batch_root), '--json'])
+        self.assertEqual(code, 0, stdout.getvalue())
+        by_name = {item['name']: item for item in json.loads(stdout.getvalue())}
+        self.assertEqual(by_name['take_001']['status'], 'ok')
+        self.assertEqual(by_name['take_002']['status'], 'excluded')
+        self.assertFalse((other_root / 'results').exists())
+
+        # summary.txt / summary.json 不把已排除任务记为失败，且统计为「已排除」
+        summary_text = (self.f.batch_root / 'summary.txt').read_text(encoding='utf-8')
+        summary_json = json.loads((self.f.batch_root / '.pipeline/summary.json').read_text(encoding='utf-8'))
+        self.assertEqual(summary_json['overview']['excluded'], 1)
+        self.assertEqual(summary_json['failures'], [])
+        self.assertIn('已排除 1', summary_text)
+        self.assertNotIn('excluded 1', summary_text)
+        self.assertNotIn('[失败与异常任务', summary_text)
+
+        # --status 显示 [已排除]
+        with redirect_stdout(io.StringIO()) as status_out:
+            self.assertEqual(cli.main([str(self.f.batch_root), '--status']), 0)
+        self.assertIn('[已排除]', status_out.getvalue())
+
+        # 全部排除时整批运行仍正常返回 0
+        set_take_excluded(self.f.batch_root, 'take_001', excluded=True)
+        with redirect_stdout(io.StringIO()) as stdout:
+            code = cli.main(['run', str(self.f.batch_root), '--json'])
+        self.assertEqual(code, 0, stdout.getvalue())
+        self.assertEqual({item['status'] for item in json.loads(stdout.getvalue())}, {'excluded'})
+
+        # 显式指定单个被排除的 take 时仍允许运行
+        with redirect_stdout(io.StringIO()) as stdout:
+            code = cli.main(['run', str(other_manifest), '--json'])
+        self.assertEqual(code, 0, stdout.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())[0]['status'], 'ok')
+        self.assertTrue((other_root / 'results').exists())
 
 
 """任务指令、时间同步及结果状态。"""
