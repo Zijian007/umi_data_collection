@@ -14,6 +14,7 @@
 ## 示例（将原左手相机 `IAQEB26093844T` 单独作为右手）
 
 ```yaml
+gripper: ../../grippers/gripper.yaml
 arms:
   right:
     serial: IAQEB26093844T
@@ -23,5 +24,7 @@ arms:
     gripper:
       flange_camera: ../../grippers/flange_camera/IAQEB26093844T_right_from_left_rz180.json
 ```
+
+> 注意：当单手套件在 `arms.<hand>.gripper` 下显式覆盖 `flange_camera` 时，必须在顶层写 `gripper: ../../grippers/gripper.yaml`，否则不会自动继承共享的遮手图与夹爪测距配置。
 
 > 换算公式：`T_camera_flange_target = T_camera_flange_source @ diag(-1, -1, 1, 1)`，`T_flange_camera_target = inv(T_camera_flange_target)`。若原手重新做过手眼标定，需同步重新派生对应文件。

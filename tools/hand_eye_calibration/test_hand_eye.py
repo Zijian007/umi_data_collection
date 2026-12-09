@@ -376,8 +376,14 @@ class HandEyeCalibrationTests(unittest.TestCase):
     def test_arm_and_install_cli_options(self):
         parser = he.build_parser()
         parsed = parser.parse_args(['/tmp/data', '--arm', 'left', '--install'])
+        self.assertEqual(parsed.input_dir, Path('/tmp/data'))
         self.assertEqual(parsed.arm, 'left')
         self.assertTrue(parsed.install)
+        fallback = parser.parse_args(['--default-input-dir', '/tmp/default', '--install'])
+        self.assertIsNone(fallback.input_dir)
+        self.assertEqual(fallback.default_input_dir, Path('/tmp/default'))
+        override = parser.parse_args(['--default-input-dir', '/tmp/default', '/tmp/override'])
+        self.assertEqual(override.input_dir, Path('/tmp/override'))
         payload = he.build_flange_camera_payload(
             np.eye(4), np.eye(4), serial='TEST_SERIAL', arm='left', verdict='PASS',
         )

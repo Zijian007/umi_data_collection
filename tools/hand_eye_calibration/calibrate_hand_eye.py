@@ -1015,7 +1015,7 @@ def solve_hand_eye(
             }
             if best_init is None or rmse < best_init[0]:
                 best_init = (rmse, name, T_fc, T_wb)
-        except Exception as error:
+        except (cv2.error, ValueError, RuntimeError, np.linalg.LinAlgError) as error:
             axxb_results[name] = {'error': str(error)}
 
     if best_init is None:
@@ -1479,7 +1479,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog='calibrate_hand_eye.py',
         description='独立手眼标定工具（给定含 1 个 .insv 和 1 个 .csv 的目录 -> 光心 ↔ 法兰外参 flange_camera.json）',
     )
-    parser.add_argument('input_dir', type=Path, help='放有 1 个 .insv 和 1 个 .csv 的数据目录')
+    parser.add_argument('input_dir', nargs='?', type=Path, default=None, help='放有 1 个 .insv 和 1 个 .csv 的数据目录')
+    parser.add_argument('--default-input-dir', type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path, default=None, help='输出目录（留空默认输出到 <目录>/hand_eye_out_<录像名>）')
     parser.add_argument('--drop-poses', default='', help='可选：剔除离群姿态 pose_id，逗号分隔，如 3,15')
     parser.add_argument('--tag-size-mm', type=float, default=24.0, help='可选：标定板单格黑框边长 mm（默认 24.0）')
@@ -1514,8 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    input_dir = args.input_dir if args.input_dir is not None else args.default_input_dir
+    if input_dir is None:
+        parser.error('缺少必需参数：input_dir')
     try:
-        insv_path, csv_path, out_dir = resolve_io_paths(args.input_dir, output=args.output)
+        insv_path, csv_path, out_dir = resolve_io_paths(input_dir, output=args.output)
     except ValueError as error:
         parser.error(str(error))
 

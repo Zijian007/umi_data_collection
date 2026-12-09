@@ -1,9 +1,10 @@
 # hardware/kits/single_left_m6t5/kit.yaml
-arms:  # 单手套件；默认继承 hardware/grippers/gripper.yaml。
+gripper: ../../grippers/gripper.yaml  # 显式继承共享遮手图与夹爪测距，再由下方局部覆盖 flange_camera。
+arms:  # 单手套件。
   left:  # 左手相机绑定
     serial: IAQEB2607YM6T5  # 完整相机序列号，须已登记。
     intrinsics:  # 每镜头选择当前参数来源：measured=实测整包；factory=工厂来源。
       front: measured  # 工作镜头参数来源（measured / factory）
       rear: measured  # 环境镜头参数来源（measured / factory）
     gripper:  # 原注册表实测为 right 臂法兰；跨作 left 臂时显式使用绕法兰 Z 轴旋转 180° 的派生外参。
-      flange_camera: ../../grippers/flange_camera/IAQEB2607YM6T5_left_from_right_rz180.json
+      flange_camera: ../../grippers/flange_camera/IAQEB2607YM6T5_left_from_right_rz180.json  # 由 right 实测外参绕法兰 Z 轴旋转 180° 派生的 left 外参。

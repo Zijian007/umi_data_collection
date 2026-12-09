@@ -10,8 +10,8 @@ tag_distance:
   tag_sizes_mm:
     "0": 13.0  # 指尖标签 ID 0 黑框边长（mm）
     "1": 13.0  # 指尖标签 ID 1 黑框边长（mm）
-  closed_mm: 88.0  # 全闭时的两标签中心距（mm，归一化为 1.0）
-  open_mm: 96.0  # 全开时的两标签中心距（mm，归一化为 0.0）
+  closed_mm: 35.0  # 硬件真实空夹全闭时的两标签中心距（mm，仅用于连续 state 归一化为 1.0；勿用于调 action 触发点）
+  open_mm: 106.5  # 硬件真实机械全开时的两标签中心距（mm，仅用于连续 state 归一化为 0.0；action 阈值见 config/operations/export.yaml）
 
 # 夹爪基座标签（hands 互看，DICT_4X4_100，1 格黑边，实测黑框边长 mm，不含白边）
 base_tag:
