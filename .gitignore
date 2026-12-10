@@ -14,6 +14,7 @@ calibration_result/
 *_calibration_verification/
 umi_calib_rear_out/
 tools/hand_eye_calibration/recording*/
+tools/insv_organizer/.workspace/
 hand_eye_out_*/
 .*.calibration.lock
 .pytest_cache/

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "insv-organizer"
+version = "0.1.0"
+description = "Local web organizer for Insta360 INSV recordings"
+requires-python = ">=3.11"
+dependencies = ["ruamel.yaml>=0.19"]
+
+[project.scripts]
+insv-organizer = "insv_organizer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"insv_organizer.web" = ["static/*.html", "static/*.css", "static/*.js"]

@@ -66,7 +66,7 @@ QUICK_TESTS = (
 
 def _python_env() -> dict[str, str]:
     env = dict(os.environ)
-    entries = [str(ROOT_DIR)]
+    entries = [str(ROOT_DIR), str(ROOT_DIR / 'tools' / 'insv_organizer' / 'src')]
     if existing := env.get('PYTHONPATH'):
         entries.append(existing)
     env['PYTHONPATH'] = os.pathsep.join(entries)

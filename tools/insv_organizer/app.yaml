@@ -1,0 +1,17 @@
+# 日常采集只需修改以下 4 项；完整可选参数见 docs/配置参考.md。
+schema_version: 1
+
+scene:
+  id: 20261209_shuirongC_right
+  instruction: "Pick up the drink and drop it into the basket."
+
+paths:
+  inbox: /mnt/sda/zijianwang/umi_data/20261209_shuirongC_right
+  # 支持单个套件名或候选列表（同一场景可配多台不同相机 kit，不能有重复序列号）
+  kit: [single_right_844t, single_right_m6t5]
+  output_root: /mnt/sda/zijianwang/umi  # 归档目录（自动写入 <output_root>/scenes/<场景>/<批次>）
+
+# 默认直接走命令行 auto（不开网页、不自动分建图）；需要网页时直接运行 `./umi-organize.sh web`。
+# 如需按场景内去重或调大双臂时钟容差，可按需取消下方注释：
+# archive: { dedup_scope: scene }
+# suggestions: { pairing: { offset_spread_seconds: 10.0 } }

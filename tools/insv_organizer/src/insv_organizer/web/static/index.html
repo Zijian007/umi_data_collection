@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>INSV Organizer</title>
+  <link rel="stylesheet" href="/static/index.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>INSV Organizer</h1>
+    </div>
+    <div id="job" class="job" hidden>
+      <span id="job-text"></span>
+      <progress id="job-progress" max="1" value="0"></progress>
+    </div>
+    <div class="top-actions">
+      <button id="scan-button" type="button">重新扫描</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="context">
+        <span class="muted small">当前场景</span>
+        <strong id="scene-name"></strong>
+      </div>
+
+      <nav class="views" aria-label="视图">
+        <button class="view-link" data-view="inbox" type="button">
+          <span>收件箱</span><span class="count" id="inbox-count">0</span>
+        </button>
+        <div class="view-group">批次</div>
+        <div id="batch-links"></div>
+        <button class="view-link" data-view="ignored" type="button">
+          <span>已忽略</span><span class="count" id="ignored-count">0</span>
+        </button>
+      </nav>
+    </aside>
+
+    <main id="main" class="main"></main>
+  </div>
+
+  <div id="toast" class="toast" hidden>
+    <span id="toast-text"></span>
+    <button id="undo-button" type="button" hidden>撤销</button>
+  </div>
+  <script src="/static/index.js"></script>
+</body>
+</html>
