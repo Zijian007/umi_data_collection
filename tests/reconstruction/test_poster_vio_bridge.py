@@ -112,7 +112,6 @@ class PosterVioWorkflowTests(unittest.TestCase):
     def test_arm_seed_uses_observations_without_a_run_directory(self):
         from umi.core.geometry import imu_from_camera
         from umi.core.timing import video_to_imu_seconds
-        from umi.perception.poster.geometry import camera_model
         from umi.reconstruction.backends.poster_vio.initialize import seed_arm
         from umi.reconstruction.backends.poster_vio.models import NaturalCamera
 
@@ -136,7 +135,6 @@ class PosterVioWorkflowTests(unittest.TestCase):
     def test_arm_seed_bridges_long_gap_without_recovery_trigger(self):
         from umi.core.geometry import imu_from_camera
         from umi.core.timing import video_to_imu_seconds
-        from umi.perception.poster.geometry import camera_model
         from umi.reconstruction.backends.poster_vio.initialize import seed_arm
         from umi.reconstruction.backends.poster_vio.models import NaturalCamera
 

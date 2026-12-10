@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
-    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
-    bright_markers, independent_poster_fixture, make_poster_inputs,
-    poster_fusion_fixture, poster_layout_fixture, poster_pose,
-    poster_recording, scene_motion, vio_input,
+    PosterVioWorkspace, SceneWorkflowWorkspace,
+    bright_markers, poster_fusion_fixture, poster_layout_fixture, poster_recording, vio_input,
 )
-from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import csv
 import json
 import shutil
@@ -21,12 +14,10 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 import av
-import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
-from umi.config import reconstruction
 from umi.config.collection_schema import normalize_collection
 from umi.config.reconstruction import load_reconstruction
 from umi.core import frame
@@ -44,11 +35,10 @@ from umi.infra.files import write_yaml
 from umi.infra.terminal import Console
 from umi.perception.video.decode import VideoDecode
 from umi.perception.gripper import sampling
-from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector, crop_gray
+from umi.perception.gripper.detection import FrameDetector, crop_gray
 from umi.perception.video.recording import RecordingData, RecordingPaths
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import layout as poster_layout
-from umi.perception.orb import merge as merge_frames
 from umi.perception.video import lens as make_lens_video
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError

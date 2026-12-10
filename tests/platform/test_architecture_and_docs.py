@@ -5,7 +5,6 @@ from __future__ import annotations
 from tests.fakes.scene_workspace import ProcessingWorkspace, SceneWorkflowWorkspace
 import ast
 import json
-import os
 import re
 import shlex
 import shutil

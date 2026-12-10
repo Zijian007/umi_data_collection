@@ -285,7 +285,6 @@ class BaseTagCalibrationTests(unittest.TestCase):
                 inputs.discover_recordings(rear)
 
     def test_board_pnp_skips_degenerate_sqpnp_frame_instead_of_crashing(self):
-        import cv2
 
         kb4 = board_pnp.read_kb4(SAMPLE_CAMERA_JSON)
         grid = inputs.load_board(24.0)

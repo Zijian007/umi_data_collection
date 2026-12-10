@@ -6,7 +6,7 @@
 - 精确 1:1 矢量 ArUco 码图（单整黑框 + 内部白格，无缝抗锯齿）+ 居中浅灰 ID 注释
 - 左下角水平 100 mm 打印校尺 + 右下角右侧竖直 100 mm 打印校尺
 - 右下角 100% 实际尺寸打印与平整亚光张贴提示
-- 若环境安装了 reportlab 自动使用 ReportLab 渲染；否则使用内置零依赖精确矢量 PDF 1.4 引擎，输出视觉与尺寸一致。
+- 内置零依赖精确矢量 PDF 1.4 引擎，保证跨环境输出视觉与尺寸一致。
 
 用法示例：
   # 生成内置的全部多规格海报文件夹到 hardware/environment_poster/<规格名>/
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import sys
 import zlib
@@ -285,105 +284,8 @@ def _layout_metrics(spec: PosterSpec) -> dict:
     )
 
 
-def _build_with_reportlab(spec: PosterSpec, m: dict) -> bytes:
-    """使用 ReportLab 生成与原版同源的矢量 PDF。"""
-    from reportlab.pdfgen import canvas as rl_canvas
-
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
-    buffer = io.BytesIO()
-    c = rl_canvas.Canvas(buffer, pagesize=(m['w_pt'], m['h_pt']))
-    c.setTitle(m['title_meta'])
-    c.setSubject(m['subject_meta'])
-    c.setAuthor('UMI Data Collection')
-    c.setCreator('tools/generate_poster_pdf.py')
-
-    # 纯白背景
-    c.setFillColorGray(1.0)
-    c.rect(0, 0, m['w_pt'], m['h_pt'], stroke=0, fill=1)
-
-    # 顶部居中标题
-    c.setFillColorGray(0.1)
-    c.setFont('Helvetica-Bold', m['title_size'])
-    c.drawCentredString(m['w_pt'] * 0.5, m['y_title'], m['title'])
-    c.setFillColorGray(0.25)
-    c.setFont('Helvetica', m['sub_size'])
-    c.drawCentredString(m['w_pt'] * 0.5, m['y_sub'], m['subtitle'])
-
-    # 矢量 ArUco 网格 + 居中 ID
-    tag_id = spec.start_id
-    for r in range(spec.rows):
-        y_top = m['h_pt'] - (m['my_pt'] + r * m['pitch_pt'])
-        y_bot = y_top - m['tag_pt']
-        for col in range(spec.cols):
-            x_left = m['mx_pt'] + col * m['pitch_pt']
-            c.setFillColorGray(0.0)
-            c.rect(x_left, y_bot, m['tag_pt'], m['tag_pt'], stroke=0, fill=1)
-            grid = cv2.aruco.generateImageMarker(dictionary, tag_id, 6)
-            c.setFillColorGray(1.0)
-            for gr in range(1, 5):
-                gc = 1
-                while gc < 5:
-                    if grid[gr, gc] > 0:
-                        run_start = gc
-                        while gc < 5 and grid[gr, gc] > 0:
-                            gc += 1
-                        c.rect(
-                            x_left + run_start * m['cell_pt'],
-                            y_top - (gr + 1) * m['cell_pt'],
-                            (gc - run_start) * m['cell_pt'],
-                            m['cell_pt'],
-                            stroke=0,
-                            fill=1,
-                        )
-                    else:
-                        gc += 1
-            y_label = y_bot - m['gap_pt'] * 0.45
-            if y_label > m['y_footer_top'] + m['footer_bold_size']:
-                c.setFillColorGray(0.45)
-                c.setFont('Helvetica', m['id_size'])
-                c.drawCentredString(x_left + m['tag_pt'] * 0.5, y_label, f'ID {tag_id}')
-            tag_id += 1
-
-    # 左下角水平 100 mm 校尺
-    c.setStrokeColorGray(0.1)
-    c.setLineWidth(1.2)
-    x0, x1, yh, tick = m['mx_pt'], m['mx_pt'] + m['ruler_pt'], m['y_h_ruler'], m['tick_pt']
-    c.line(x0, yh, x1, yh)
-    c.line(x0, yh - tick, x0, yh + tick)
-    c.line(x1, yh - tick, x1, yh + tick)
-    c.setFillColorGray(0.2)
-    c.setFont('Helvetica', m['ruler_text_size'])
-    c.drawCentredString((x0 + x1) * 0.5, m['y_h_ruler_label'], m['ruler_label'])
-
-    # 右下角右侧竖直 100 mm 校尺
-    xv, y0, y1 = m['x_v_ruler'], m['y_v_ruler_bot'], m['y_v_ruler_top']
-    c.line(xv, y0, xv, y1)
-    c.line(xv - tick, y0, xv + tick, y0)
-    c.line(xv - tick, y1, xv + tick, y1)
-    c.saveState()
-    c.translate(xv + m['ruler_text_size'] * 1.45, (y0 + y1) * 0.5)
-    c.rotate(90)
-    c.setFillColorGray(0.2)
-    c.setFont('Helvetica', m['ruler_text_size'])
-    c.drawCentredString(0.0, 0.0, m['ruler_label'])
-    c.restoreState()
-
-    # 右下角打印提示
-    x_right = m['w_pt'] - m['mx_pt']
-    c.setFillColorGray(0.1)
-    c.setFont('Helvetica-Bold', m['footer_bold_size'])
-    c.drawRightString(x_right, m['y_footer_top'], m['footer_top'])
-    c.setFillColorGray(0.25)
-    c.setFont('Helvetica', m['footer_sub_size'])
-    c.drawRightString(x_right, m['y_footer_bot'], m['footer_bot'])
-
-    c.showPage()
-    c.save()
-    return buffer.getvalue()
-
-
 def _build_with_native_pdf(spec: PosterSpec, m: dict) -> bytes:
-    """内置零依赖精确矢量 PDF 1.4 渲染器（视觉、尺寸与 ReportLab 输出一致）。"""
+    """内置零依赖精确矢量 PDF 1.4 渲染器。"""
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
     ops: list[str] = []
 
@@ -511,14 +413,10 @@ def _build_with_native_pdf(spec: PosterSpec, m: dict) -> bytes:
 
 
 def build_poster_pdf_bytes(spec: PosterSpec) -> tuple[bytes, str]:
-    """生成精确 1:1 矢量 PDF 字节流，优先使用 ReportLab，未安装时自动回退至内置矢量 PDF 引擎。"""
+    """使用内置零依赖矢量 PDF 1.4 引擎生成精确 1:1 海报字节流。"""
     spec.validate()
     metrics = _layout_metrics(spec)
-    try:
-        import reportlab  # noqa: F401
-    except ImportError:
-        return _build_with_native_pdf(spec, metrics), 'native_pdf'
-    return _build_with_reportlab(spec, metrics), 'reportlab'
+    return _build_with_native_pdf(spec, metrics), 'native_pdf'
 
 
 def generate_and_verify(spec: PosterSpec, poster_dir: Path) -> dict:

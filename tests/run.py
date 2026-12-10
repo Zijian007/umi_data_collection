@@ -75,9 +75,12 @@ def _python_env() -> dict[str, str]:
 
 def _discover_test_modules() -> list[str]:
     modules: list[str] = []
-    for py in sorted(TESTS_DIR.rglob('test_*.py')):
-        rel = py.relative_to(ROOT_DIR).with_suffix('')
-        modules.append('.'.join(rel.parts))
+    for root in (TESTS_DIR, ROOT_DIR / 'tools'):
+        if not root.is_dir():
+            continue
+        for py in sorted(root.rglob('test_*.py')):
+            rel = py.relative_to(ROOT_DIR).with_suffix('')
+            modules.append('.'.join(rel.parts))
     return modules
 
 

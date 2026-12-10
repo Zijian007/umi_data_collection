@@ -28,7 +28,6 @@ class PrecheckCliTests(unittest.TestCase):
     def test_precheck_cli_readonly_ok_and_fail_exit_codes(self):
         import io
         from contextlib import redirect_stdout
-        from umi.apps import calib as calib_cli
         from umi.calibration import precheck
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,8 +90,6 @@ class PrecheckCliTests(unittest.TestCase):
             self.assertEqual(codes.get('mixup.a_b_swapped'), 'WARN')
 
     def test_session_batch_orchestration_runs_fronts_then_deferred_base_tag_then_rears(self):
-        from umi.apps import calib as calib_cli
-        from umi.calibration import workflow as calibration_workflow
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -210,9 +207,6 @@ class PrecheckCliTests(unittest.TestCase):
                 self.assertEqual(calib_cli.main(['run', str(cam1)], parallel=True), 0)
 
     def test_evaluate_pair_updates_both_reports_and_blocks_severe_time_offset_mismatch(self):
-        from scipy.spatial.transform import Rotation
-        from umi.calibration import result_io, workflow as calibration_workflow
-        from umi.devices import calibration_assets
 
         def write_candidate(out_dir: Path, *, lens: str, p_vec, q_xyzw, toff_ns: int):
             (out_dir / 'run' / 'work').mkdir(parents=True, exist_ok=True)
@@ -307,7 +301,6 @@ class PrecheckCliTests(unittest.TestCase):
     def test_rear_is_fully_independent_of_front_in_backend_lens_settings_and_registry(self):
         from types import SimpleNamespace
         from umi.config.reconstruction import load_reconstruction
-        from umi.devices import calibration_assets
         from umi.perception.video import lens
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,8 +428,6 @@ class PrecheckCliTests(unittest.TestCase):
         self.assertIn('[WARN] 交叉  · ', line_c)
 
     def test_uninstall_clears_camera_registry_and_archives_for_clean_recalibration(self):
-        from umi.apps import calib as calib_cli
-        from umi.devices import calibration_assets
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -571,7 +562,6 @@ class DualPrecheckTests(unittest.TestCase):
             self.assertEqual(dual_rep['mixups'][0]['code'], 'mixup.duplicate_dual_recording')
 
     def test_precheck_flags_wild_or_duplicate_apriltags_and_acceptance_fails_severe_low_a_corners(self):
-        from umi.calibration.pipeline.board_detection import GridDetector
 
         det = GridDetector(refine=False)
         fake_corners = [np.zeros((1, 4, 2), dtype=np.float32)] * 2

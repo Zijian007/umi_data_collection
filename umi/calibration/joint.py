@@ -6,7 +6,6 @@ import copy
 import json
 import math
 import multiprocessing
-import os
 import shlex
 import shutil
 import time
@@ -28,7 +27,6 @@ from umi.calibration.validation.joint_trajectory import compare_c
 from umi.config import loader
 from umi.core.geometry import imu_from_camera
 from umi.devices.calibration_assets import make_result, read_basalt
-from umi.devices.x3.factory_geometry import Kb4Model
 from umi.devices.x3.imu_reader import read_imu_and_meta
 from umi.devices.x3.insv_reader import inspect
 from umi.infra.execution import available_cpu_count

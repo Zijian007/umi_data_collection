@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.registry import FIXTURES_DIR
 from tests.fakes.scene_workspace import (
-    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
-    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
-    bright_markers, independent_poster_fixture, make_poster_inputs,
-    poster_fusion_fixture, poster_layout_fixture, poster_pose, poster_pose as pose,
-    poster_recording, scene_motion,
+    SceneWorkflowWorkspace,
+    make_poster_inputs,
+    poster_fusion_fixture, poster_layout_fixture, poster_pose as pose,
+    poster_recording,
 )
-from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
 import copy
 import json
 import shutil
@@ -37,38 +33,15 @@ from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as poster_layout
 from umi.perception.poster.layout import DEFAULT_LAYOUT, load
 from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
-from umi.reconstruction.backends import PosterVioQualityError
-from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
-from umi.reconstruction.backends.poster_independent import task as poster_independent
-from umi.reconstruction.backends.poster_vio import task as poster_vio
-from umi.reconstruction.backends.poster_vio.initialize import PosterInitializationQualityError
-from umi.reconstruction.backends.scene_map import task as scene_reconstruction
 from umi.reconstruction.estimation import poster_factors
 from umi.reconstruction.estimation.fixed_map import fusion, poster
-from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.reconstruction.estimation.fusion import poster as fusion_poster
-from umi.reconstruction.estimation.fusion import solver as fusion_solver
-from umi.reconstruction.estimation.fusion.models import FusionInputs
-from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import backend_inputs, routing
 from umi.scene import schedule as workflow
-from umi.scene.collection import batch as batches
-from umi.scene.collection import task as episode_inputs
 from umi.config.reconstruction import load_reconstruction
 from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.errors import MapCompatibilityError, MapUnavailableError
-from umi.scene.maps import binding as map_lifecycle_binding
-from umi.scene.maps import binding as map_repository_binding
-from umi.scene.maps import versions as map_repository
-from umi.scene.maps.binding import MapSelection
-from umi.store.coordinates import OutputCoordinates
-from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import read_arm_summary
 from umi.store.task_results import result_paths
-from umi.store.task_results import scene_reference
 
 
 class TagBoardTests(unittest.TestCase):
@@ -918,7 +891,6 @@ class PosterWorkflowTests(unittest.TestCase):
     def test_configuration_requires_layout_and_valid_thresholds(self):
         import tempfile
 
-        from umi.infra.files import write_yaml
         from umi.scene.collection import resolve as scene_inputs
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
@@ -960,9 +932,6 @@ class PosterWorkflowTests(unittest.TestCase):
         import shutil
 
 
-        from umi.infra.files import read_yaml, write_yaml
-        from umi.scene import schedule as workflow
-        from umi.store.task_results import read_arm_summary
         helper = self.enterContext(SceneWorkflowWorkspace())
         helper.build_scene()
         original = helper.root/'poster.json'
@@ -1006,7 +975,6 @@ class PosterWorkflowTests(unittest.TestCase):
 
     def test_result_distinguishes_rear_localization_from_poster_fusion(self):
 
-        from umi.reconstruction.backend_result import FusedTrajectory
         from umi.scene.episode import publish as trajectory_writers
         helper = self.enterContext(SceneWorkflowWorkspace())
         recording = helper.prepared_recordings[helper.recording_paths['left']]

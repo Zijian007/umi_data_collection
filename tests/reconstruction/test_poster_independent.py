@@ -2,72 +2,46 @@
 
 from __future__ import annotations
 
-from umi.infra.paths import PROJECT_ROOT
-from tests.fakes.registry import FIXTURES_DIR, v2_calibration_bundle
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
-    PosterIndependentWorkspace, PosterVioWorkspace, ProcessingWorkspace,
-    RegistryVersionWorkspace, SceneFallbackWorkspace, SceneWorkflowWorkspace,
-    bright_markers, independent_poster_fixture, make_poster_inputs,
-    poster_fusion_fixture, poster_layout_fixture, poster_pose,
-    poster_recording, scene_motion,
+    SceneFallbackWorkspace, SceneWorkflowWorkspace,
+    independent_poster_fixture,
 )
-from tests.fakes.calibration_workspace import calibration_simulation, factory_bundle, native_mei, sample_trajectory
-import copy
 import json
-import shutil
-import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
-from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-import av
-import cv2
 import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
 from umi.core.geometry import resample_pose_series
-from umi.infra import provenance
 from umi.infra.files import read_yaml, write_yaml
 from umi.perception.poster import detection as poster_detection
 from umi.perception.poster import geometry as poster_pose
 from umi.perception.poster import layout as poster_layout
-from umi.perception.poster.layout import DEFAULT_LAYOUT, load
-from umi.perception.poster.quality import corner_sigma_px, whitened_corner_errors_px, whitened_tag_rms_px
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_independent import task as independent_reconstruction
 from umi.reconstruction.backends.poster_independent import task as poster_independent
 from umi.reconstruction.backends.poster_vio import task as poster_vio
-from umi.reconstruction.backends.poster_vio.initialize import PosterInitializationQualityError
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
-from umi.reconstruction.estimation import poster_factors
-from umi.reconstruction.estimation.fixed_map import fusion, poster
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
-from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.estimation.fusion import poster as fusion_poster
 from umi.reconstruction.estimation.fusion import solver as fusion_solver
-from umi.reconstruction.estimation.fusion.models import FusionInputs
-from umi.reconstruction.backend_result import BackendResult
 from umi.reconstruction.backend_result import FusedTrajectory
 from umi.scene.episode.inputs import detections as measurements
 from umi.scene.episode import backend_inputs, routing
 from umi.scene import schedule as workflow
 from umi.scene.collection import batch as batches
 from umi.scene.collection import task as episode_inputs
-from umi.config.reconstruction import load_reconstruction
 from umi.scene.collection.resolve import SceneOverrides
 from umi.scene.errors import MapCompatibilityError, MapUnavailableError
 from umi.scene.maps import binding as map_lifecycle_binding
 from umi.scene.maps import binding as map_repository_binding
 from umi.scene.maps import versions as map_repository
-from umi.scene.maps.binding import MapSelection
-from umi.store.coordinates import OutputCoordinates
 from umi.scene.episode.inputs.prepare import EpisodeInputs
 from umi.store.task_results import read_arm_summary
-from umi.store.task_results import result_paths
 from umi.store.task_results import scene_reference
 
 
@@ -243,7 +217,6 @@ class IndependentPosterTests(unittest.TestCase):
             self.solve(inputs, limited)
 
     def test_warm_start_tracks_renumbered_exposures_and_preserves_new_seeds(self):
-        import gtsam
         from gtsam.symbol_shorthand import B, V, X
 
         def states(times):
@@ -422,7 +395,6 @@ class IndependentPosterPipelineTests(unittest.TestCase):
 
     def test_single_arm_fallback_carries_scene_tags_to_native_engine(self):
         import json
-        from types import SimpleNamespace
 
 
         from umi.reconstruction.local_orb import environment_assets as calibration_assets
@@ -883,7 +855,6 @@ class PosterIndependentAdapterTests(unittest.TestCase):
         h.episode.recordings['right'].write_bytes(b'fixture')
         rear = h.root / 'rear.json'
         write_camera(rear, inputs.poster.measured, rear=True)
-        from types import SimpleNamespace
         h.recording = replace(h.recording, camera=SimpleNamespace(
             files=dict(h.recording.camera.files, rear=rear), measurements=dict(rear=inputs.poster.measured)))
         self.observations = inputs.poster.observations

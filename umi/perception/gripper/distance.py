@@ -211,11 +211,13 @@ def _measurement_inputs(request: TagDistanceRequest, detections: SampledDetectio
         recovery_candidate_limit=request.recovery_candidate_limit,
         recovery_batch_size=request.recovery_batch_size,
     )
+    tag_sizes = request.measurement['tag_sizes_mm']
+    # 三维毫米距仅取决于标签物理边长，不依赖 closed_mm / open_mm；调整夹爪行程时直接命中测距缓存。
     return dict(
         recording_sha256=request.recording_sha256,
-        measurement_sha256=request.measurement_sha256,
+        tag_sizes_sha256=artifact_identity.canonical_hash(tag_sizes),
         camera_sha256=request.camera_sha256,
-        measurement=request.measurement,
+        measurement=dict(tag_sizes_mm=tag_sizes),
         camera={name: request.camera[name] for name in ('camera_type', 'resolution', 'fx', 'fy', 'cx', 'cy', 'k')},
         policy=asdict(request.quality), roi_px=list(request.roi_px), code=code, detections=dict(detections.hashes))
 

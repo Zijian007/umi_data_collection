@@ -17,7 +17,6 @@ import gtsam
 import numpy as np
 from scipy.spatial.transform import Rotation
 from umi.devices.x3.factory_geometry import Kb4Model
-from umi.reconstruction.backends.poster_vio.constraints import graph
 from umi.reconstruction.backends.poster_vio.assets import track_cameras
 from umi.reconstruction.backends.poster_vio.prepare import PosterVioRequest
 from umi.reconstruction.backends.poster_vio.track import (
@@ -331,7 +330,6 @@ class PosterVioFrontendTests(unittest.TestCase):
             triangulate_track(np.array([0., .5]), pixels[:2], self.poses, np.eye(4), self.model)
 
     def test_small_archive_budget_keeps_renewing_tracks_through_end_of_video(self):
-        from dataclasses import replace
 
         count = 18
         poses = np.tile(np.eye(4), (count, 1, 1))
@@ -390,7 +388,6 @@ class PosterVioFrontendTests(unittest.TestCase):
         self.assertEqual(len({track['track_id'] for track in tracks}), len(tracks))
 
     def test_natural_factor_jacobians_match_gtsam_pose_retract_and_point_differences(self):
-        import gtsam
         from scipy.spatial.transform import Rotation
 
         from umi.reconstruction.estimation.poster_factors import natural_track_error
@@ -424,7 +421,6 @@ class PosterVioFrontendTests(unittest.TestCase):
         np.testing.assert_allclose(point_jacobian, numerical_point, atol=1e-5)
 
     def test_natural_factor_cost_batches_only_valid_depths_without_derivatives(self):
-        import gtsam
 
         from umi.reconstruction.estimation.poster_factors import add_natural_track_factors, natural_track_error
 
@@ -449,7 +445,6 @@ class PosterVioFrontendTests(unittest.TestCase):
         np.testing.assert_array_equal(actual, expected)
 
     def test_native_natural_factor_matches_reference_cost_and_linearization(self):
-        import gtsam
         try:
             from _umi_gtsam_factors import NaturalTrackFactor
         except ModuleNotFoundError as error:
@@ -501,7 +496,6 @@ class PosterVioFrontendTests(unittest.TestCase):
                     np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-9)
 
     def test_natural_factor_keeps_negative_depth_finite_for_refinement(self):
-        import gtsam
 
         from umi.reconstruction.estimation.poster_factors import natural_track_error
 

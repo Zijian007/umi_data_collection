@@ -72,7 +72,6 @@ from umi.infra.files import write_json
 from umi.perception.video.lens import LensSettings, LensVideo
 from umi.perception.video.recording import RecordingData
 from umi.reconstruction.backends.scene_map import task as scene_reconstruction
-from umi.reconstruction.estimation.fixed_map import fusion
 from umi.reconstruction.prepare_recording import PreparedRecording
 
 

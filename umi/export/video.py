@@ -37,7 +37,7 @@ def nvenc_worker_pool_kwargs(worker_count: int, mp_context) -> Iterator[dict]:
     """多卡 NVENC 就绪时生成 ProcessPoolExecutor 的轮询绑定参数，退出时清理队列资源。"""
     try:
         use_nvenc = hwaccel.use_pyav_nvenc()
-    except Exception:
+    except (RuntimeError, ValueError):
         use_nvenc = False
     gpu_count = hwaccel.nvidia_gpu_count() if use_nvenc else 0
     if not use_nvenc or gpu_count <= 1 or worker_count <= 1:
@@ -150,7 +150,7 @@ def encode_arm_video_and_stats(
     try:
         try:
             _run_encode(want_nvenc)
-        except Exception:
+        except (av.FFmpegError, OSError, RuntimeError):
             if not want_nvenc or hw_mode != 'auto':
                 raise
             Path(output_path).unlink(missing_ok=True)

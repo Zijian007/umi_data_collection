@@ -24,7 +24,6 @@ from umi.perception.poster.geometry import project_observations
 from umi.reconstruction.backends.poster_vio.observations import quality as observation_quality
 from umi.reconstruction.backends.poster_vio.observations import selection as observation_selection
 from umi.reconstruction.backends.poster_vio.constraints import base_tag as base_tags
-from umi.reconstruction.backends.poster_vio.constraints import graph
 from umi.reconstruction.backends.poster_vio import assets as vio_assets
 from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
 from umi.reconstruction.backends.poster_vio import task as poster_vio
@@ -813,7 +812,6 @@ class BaseTagWorkflowTests(unittest.TestCase):
 
 class BaseTagDetectionTests(unittest.TestCase):
     def test_front_detector_reads_working_half_and_never_reads_environment_half(self):
-        import cv2
 
         from umi.perception.poster.detection import DetectionSettings, PosterDetection
         image = np.full((1920, 3840), 255, np.uint8)
@@ -971,7 +969,6 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         np.testing.assert_allclose(rows.times, [0.13], atol=1e-9)
 
     def test_gyro_adaptive_cross_sigma_and_thin_border_local_apriltag_refinement(self):
-        import cv2
         from umi.perception.poster.detection import DetectionSettings, PosterDetection, PosterDetector
 
         params = load_reconstruction()
@@ -1016,9 +1013,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
 
     def test_scene_map_bimanual_base_tag_fusion_locks_relative_hand_pose_with_async_nodes(self):
         from umi.perception.poster.detection import TagObservations
-        from umi.reconstruction.backend_result import FusedTrajectory
         from umi.reconstruction.estimation.fixed_map import base_tag_fusion, fusion
-        from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 
         params = load_reconstruction()
         n = 41
@@ -1227,7 +1222,6 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
     def test_orb_localization_cache_decouples_base_tag_extrinsic_and_shared_decode_caches_base_tags(self):
         from umi.infra.files import write_json
         from umi.reconstruction.backends.scene_map import localization as scene_loc
-        from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 
         # 1. ORB localization cache key ignores base_tag, base_tag_extrinsic, flange_camera, and (on front) rear.
         cam_before = SimpleNamespace(
@@ -1311,7 +1305,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
     def test_specialist_rear_only_natural_default_min_depth_and_holdout_vetting(self):
         from umi.reconstruction.backends.poster_vio import assets as vio_assets
         from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
-        from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, _FeatureTracker
+        from umi.reconstruction.backends.poster_vio.track import _FeatureTracker
 
         from umi.reconstruction.backends.poster_vio import constants as vio_constants
         default_params = load_reconstruction()
@@ -1417,9 +1411,7 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
         self.assertEqual(ev_inv_bad['invalid_depth_observations'], 2)
 
     def test_front_purification_cauchy_and_window_bridge_fallback(self):
-        from umi.config.reconstruction import load_reconstruction
         from umi.devices.x3.factory_geometry import Kb4Model
-        from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
         from umi.reconstruction.backends.poster_vio.recovery import merge_imu_windows
 
         # 1. Window merging expands by margin and merges overlapping blind-spot intervals.
@@ -1465,7 +1457,6 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
             self_frames={'left': 0, 'right': 0},
             poster_gap_arms=('left', 'right'),
         )
-        default_params = load_reconstruction()
         helper.inputs.episode.scene.parameters = helper.inputs.episode.scene.parameters.with_overrides({
             'poster_vio.frontend.use_front_natural': False,
             'poster_vio.frontend.front_natural_fallback': True,
@@ -1478,8 +1469,6 @@ class BaseTagFullStackPolishTests(unittest.TestCase):
                 if s.camera == 'front':
                     captured_front_windows.append((video.stem, float(s.video_times_s[0]), float(s.video_times_s[-1])))
                     # Synthesize clean static front landmarks over the requested bridge window nodes
-                    arm_name = video.stem
-                    true_poses = helper.poses(arm_name, s.seed_poses.shape[0] and (helper.inputs.recordings[arm_name].video_times_s + .023))
                     # Project onto s.seed_poses (exact in synthetic fixture up to board transform)
                     cam_poses = s.seed_poses @ np.linalg.inv(s.camera_from_imu)
                     tracks = []

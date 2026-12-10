@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from tests.fakes.scene_workspace import scene_motion
 import contextlib
 import copy
 import csv
@@ -46,7 +45,6 @@ from umi.reconstruction.estimation.fusion.models import MapAnchor, MapPlacements
 from umi.reconstruction.estimation.inertial import camera_gyro_rotations
 from dataclasses import replace
 from unittest.mock import patch
-from umi.core import frame
 from umi.perception.orb import merge as merge_frames
 
 

@@ -24,8 +24,9 @@ from umi.perception.poster.quality import cull_decision, cull_threshold, whitene
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.backends.poster_vio.constants import INITIALIZATION_MAXIMUM_HYPOTHESES
 from umi.reconstruction.backends.poster_vio.observations.selection import (
-    sample_tag_frames, select_holdout_frames, select_keyframes, select_tag_observations,
+    select_holdout_frames, select_keyframes, select_tag_observations,
 )
+from umi.reconstruction.estimation.base_tag import sample_tag_frames
 from umi.reconstruction.estimation.inertial import build_inertial_graph, integrate_gyro_rotation, preintegrate_samples
 from umi.reconstruction.estimation.metric_initialization import (
     INERTIAL_KEYFRAME_S,

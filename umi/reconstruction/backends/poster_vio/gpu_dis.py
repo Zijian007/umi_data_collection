@@ -253,7 +253,7 @@ def _get_triton_sor_kernel():
                 tl.store(dWv_ptr + idx, dv_new, mask=active)
 
             _TRITON_SOR_KERNEL = _vr_sor_color_kernel
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
             _TRITON_SOR_KERNEL = False
         return _TRITON_SOR_KERNEL
 
@@ -410,7 +410,7 @@ def _get_triton_diag_kernel():
                 tl.store(Sy_ptr + bp, oy)
 
             _TRITON_DIAG_KERNEL = _diag_kernel
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
             _TRITON_DIAG_KERNEL = False
         return _TRITON_DIAG_KERNEL
 

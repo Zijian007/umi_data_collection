@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.fakes.poster_vio import observation, selected_tag_frames, solve_joint_poster_imu
+from tests.fakes.poster_vio import selected_tag_frames, solve_joint_poster_imu
 from tests.fakes.scene_workspace import (
     PosterVioWorkspace,
     poster_fusion_fixture,
@@ -1348,7 +1348,6 @@ class PosterVioNumericalParityTests(unittest.TestCase):
         np.testing.assert_array_equal(got_ev.supported_nodes, natural_support_nodes(ref_nodes_by_cam['rear']))
 
         # 3. Cached inertial subgraph produces identical _solve_once result and leaves cached Values untouched.
-        from umi.reconstruction.backends.poster_vio.models import PosterVioObservation, PosterVioProblem
         from umi.reconstruction.backends.poster_vio.constraints.graph import board_pose_prior
 
         vio_params = load_reconstruction()
@@ -1412,7 +1411,6 @@ class PosterVioNumericalParityTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2.0)
 
     def test_inprocess_slam_localization_capabilities_validation_and_fallback(self):
-        import json
         from types import SimpleNamespace
         from unittest.mock import patch
         from umi.perception.orb import install

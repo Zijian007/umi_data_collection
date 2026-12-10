@@ -53,13 +53,11 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
             self.assertNotEqual(cpu_identity, gpu_identity)
 
     @unittest.skipUnless(hwaccel.torch_cuda_available(), '需要 PyTorch CUDA 环境（如 .deps/env）')
-    def test_gpu_dis_engine_hamming_and_tracker_end_to_end(self):
+    def test_gpu_hamming_knn2_matches_opencv_bfmatcher(self):
         import torch
         from umi.reconstruction.backends.poster_vio import gpu_dis
 
         device = torch.device('cuda:0')
-
-        # 1. 验证 GPU Hamming Top-2 与 OpenCV BFMatcher 完全一致
         rng = np.random.default_rng(7)
         query = rng.integers(0, 256, size=(32, 32), dtype=np.uint8)
         target = rng.integers(0, 256, size=(96, 32), dtype=np.uint8)
@@ -72,7 +70,12 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
         self.assertEqual(int(best_i[3]), 10)
         self.assertEqual(int(best_d[3]), 0)
 
-        # 2. 验证 GPU DIS 亚像素平移估计精度
+    @unittest.skipUnless(hwaccel.torch_cuda_available(), '需要 PyTorch CUDA 环境（如 .deps/env）')
+    def test_gpu_dis_subpixel_translation_and_mask_equivalence(self):
+        import torch
+        from umi.reconstruction.backends.poster_vio import gpu_dis
+
+        device = torch.device('cuda:0')
         yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
         tex = (
             127.5
@@ -89,16 +92,46 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
         self.assertLess(abs(float(np.median(flow[..., 0])) - shift_x), 0.2)
         self.assertLess(abs(float(np.median(flow[..., 1])) - shift_y), 0.2)
 
-        # 3. 验证 GpuFeatureTracker 端到端三角化、遮挡掩膜与留出集契约
+        mask_u8 = np.full((256, 256), 255, dtype=np.uint8)
+        mask_u8[:32, :] = 0
+        tex_gpu = torch.as_tensor(tex, dtype=torch.float32, device=device)
+        pts_u8 = gpu_dis.detect_shi_tomasi_gpu(tex_gpu, mask_u8, max_corners=60, min_distance=10)
+        pts_gpu_mask = gpu_dis.detect_shi_tomasi_gpu(
+            tex_gpu, mask_gpu=torch.as_tensor(mask_u8 > 0, device=device), max_corners=60, min_distance=10
+        )
+        np.testing.assert_array_equal(pts_u8, pts_gpu_mask)
+
+    def test_greedy_radius_suppress_2d_matches_reference(self):
+        from umi.reconstruction.backends.poster_vio import gpu_dis
+
+        rng = np.random.default_rng(7)
+        xs_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
+        ys_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
+        grid_pts = gpu_dis._greedy_radius_suppress_2d(
+            xs_cand, ys_cand, CROP, CROP, max_corners=400, min_distance=10
+        )
+        kept_ref = []
+        for xv, yv in zip(xs_cand.tolist(), ys_cand.tolist()):
+            if not any((xv - kx) ** 2 + (yv - ky) ** 2 < 100.0 for kx, ky in kept_ref):
+                kept_ref.append((xv, yv))
+                if len(kept_ref) >= 400:
+                    break
+        np.testing.assert_array_equal(grid_pts, np.asarray(kept_ref, dtype=np.float32))
+
+    @unittest.skipUnless(hwaccel.torch_cuda_available(), '需要 PyTorch CUDA 环境（如 .deps/env）')
+    def test_gpu_feature_tracker_triangulates_tracks_end_to_end(self):
+        import torch
+
         model = Kb4Model(fx=520.0, fy=520.0, cx=960.0, cy=960.0, k1=0.0, k2=0.0, k3=0.0, k4=0.0)
         n_frames = 12
         poses = np.repeat(np.eye(4)[None], n_frames, axis=0)
         poses[:, 0, 3] = np.linspace(0.0, 0.24, n_frames)
 
-        pts_3d = []
-        for gx in np.linspace(-0.7, 0.7, 9):
-            for gy in np.linspace(-0.7, 0.7, 9):
-                pts_3d.append([gx, gy, 1.8 + 0.15 * np.sin(gx * 3.0)])
+        pts_3d = [
+            [gx, gy, 1.8 + 0.15 * np.sin(gx * 3.0)]
+            for gx in np.linspace(-0.7, 0.7, 9)
+            for gy in np.linspace(-0.7, 0.7, 9)
+        ]
         pts_3d_arr = np.asarray(pts_3d, dtype=np.float64)
 
         full_frames = []
@@ -161,30 +194,7 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
             self.assertGreater(tr['initial_point_m'][2], 1.0)
             self.assertEqual(len(tr['holdout_mask']), len(tr['pixels']))
 
-        # 4. 验证 2D 网格贪心半径抑制与 mask_gpu 路径逐位一致
-        xs_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
-        ys_cand = rng.integers(0, CROP, size=2400).astype(np.float32)
-        grid_pts = gpu_dis._greedy_radius_suppress_2d(
-            xs_cand, ys_cand, CROP, CROP, max_corners=400, min_distance=10
-        )
-        kept_ref = []
-        for xv, yv in zip(xs_cand.tolist(), ys_cand.tolist()):
-            if not any((xv - kx) ** 2 + (yv - ky) ** 2 < 100.0 for kx, ky in kept_ref):
-                kept_ref.append((xv, yv))
-                if len(kept_ref) >= 400:
-                    break
-        np.testing.assert_array_equal(grid_pts, np.asarray(kept_ref, dtype=np.float32))
-
-        mask_u8 = np.full((256, 256), 255, dtype=np.uint8)
-        mask_u8[:32, :] = 0
-        tex_gpu = torch.as_tensor(tex, dtype=torch.float32, device=device)
-        pts_u8 = gpu_dis.detect_shi_tomasi_gpu(tex_gpu, mask_u8, max_corners=60, min_distance=10)
-        pts_gpu_mask = gpu_dis.detect_shi_tomasi_gpu(
-            tex_gpu, mask_gpu=torch.as_tensor(mask_u8 > 0, device=device), max_corners=60, min_distance=10
-        )
-        np.testing.assert_array_equal(pts_u8, pts_gpu_mask)
-
-    def test_optimize_graph_rejects_nonfinite_initial_error_and_restores_opencv_threads(self):
+    def test_optimize_graph_rejects_nonfinite_initial_error(self):
         import gtsam
         from umi.reconstruction.backends.poster_vio.constraints.graph import optimize_graph
         from umi.reconstruction.backends.poster_vio.models import PosterSolveQualityError
@@ -197,6 +207,7 @@ class PosterVioGpuRoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(PosterSolveQualityError, '非有限'):
             optimize_graph(g, vals, gtsam.LevenbergMarquardtParams(), None)
 
+    def test_track_frames_restores_opencv_threads(self):
         prev_threads = cv2.getNumThreads()
         try:
             cv2.setNumThreads(32)

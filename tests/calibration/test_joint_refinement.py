@@ -836,7 +836,7 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
             refine_mock.assert_not_called()
 
     def test_e_segment_polish_blur_filter_se3_interp_grazing_gate_and_joint_refresh(self):
-        from umi.calibration import base_tag as bt, precheck
+        from umi.calibration import base_tag as bt
         from umi.calibration.models import Step
 
         # 1. Observer IMU blur filter removes fast handheld jerk frames (> 28 deg/s) when calm frames >= 15.

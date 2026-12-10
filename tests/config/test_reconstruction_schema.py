@@ -11,11 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from tests.fakes.collection_defaults import defaults_document, patched_defaults
 from umi.config import collection_schema
-from umi.config import loader as config
 from umi.config import reconstruction as reconstruction_config
 from umi.config.collection_schema import (
     BackendPolicy,
-    EdgeTrimPatch,
     EdgeTrimPolicy,
     MapPolicy,
     SyncPolicy,

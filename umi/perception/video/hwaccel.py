@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import lru_cache
+import importlib
 import os
 from pathlib import Path
 import shutil
@@ -21,9 +22,13 @@ FlowBackend = Literal['lk_cpu', 'dis_cuda']
 def configured_hwaccel(override: str | None = None) -> HwaccelMode:
     """读取当前生效的视频硬件编解码配置（支持显式覆盖与环境变量）。"""
     mode = (override or os.environ.get('UMI_VIDEO_HWACCEL') or settings.values('runtime')['video_hwaccel']).strip()
-    if mode not in ('auto', 'cuda', 'cpu'):
-        raise ValueError(f'无效的 video_hwaccel 策略：{mode!r}；可选 auto / cuda / cpu')
-    return mode  # type: ignore[return-value]
+    if mode == 'auto':
+        return 'auto'
+    if mode == 'cuda':
+        return 'cuda'
+    if mode == 'cpu':
+        return 'cpu'
+    raise ValueError(f'无效的 video_hwaccel 策略：{mode!r}；可选 auto / cuda / cpu')
 
 
 @lru_cache(maxsize=1)
@@ -91,10 +96,9 @@ def torch_cuda_available() -> bool:
     if not _nvidia_driver_ready():
         return False
     try:
-        import torch  # type: ignore[import-not-found]
-
+        torch = importlib.import_module('torch')
         return bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return False
 
 
@@ -105,12 +109,14 @@ def pyav_cuvid_available() -> bool:
         return False
     try:
         import av
-
+    except ImportError:
+        return False
+    try:
         if 'h264_cuvid' not in av.codecs_available:
             return False
         av.Codec('h264_cuvid', 'r').create()
         return True
-    except Exception:
+    except (av.FFmpegError, OSError, RuntimeError):
         return False
 
 
@@ -121,9 +127,11 @@ def pyav_nvenc_available() -> bool:
         return False
     try:
         import av
-
+    except ImportError:
+        return False
+    try:
         return 'h264_nvenc' in av.codecs_available
-    except Exception:
+    except (av.FFmpegError, OSError, RuntimeError):
         return False
 
 
@@ -191,8 +199,6 @@ def use_ffmpeg_nvenc(mode: str | None = None) -> tuple[bool, bool]:
     """返回 ffmpeg CLI 应否启用 (cuda_decode, nvenc_encode)。"""
     resolved = configured_hwaccel(mode)
     if resolved == 'cpu':
-        return False, False
-    if resolved == 'auto' and hasattr(subprocess.run, '_mock_name'):
         return False, False
     dec_ok, enc_ok = ffmpeg_cuda_available()
     if resolved == 'cuda' and not (dec_ok and enc_ok):
@@ -313,7 +319,7 @@ def iter_decoded_frames(
                     yielded_any = True
                     yield _attach_stream_timing(frame, stream)
             return
-        except Exception:
+        except (av.FFmpegError, OSError, RuntimeError):
             if resolved_mode == 'cuda' or yielded_any:
                 raise
             container.seek(0)
@@ -321,7 +327,7 @@ def iter_decoded_frames(
             if ctx is not None and hasattr(ctx, 'close'):
                 try:
                     ctx.close()
-                except Exception:
+                except (av.FFmpegError, OSError, RuntimeError):
                     pass
 
     if configure_sw is not None:

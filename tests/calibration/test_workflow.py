@@ -325,10 +325,10 @@ class StageCacheTests(unittest.TestCase):
             self.assertEqual(set(doc['measurements']), {Step.INTRINSICS})
 
     def test_worker_budget_and_invalid_values(self):
-        with patch.object(calibration_recordings.os, 'sched_getaffinity', return_value=set(range(64))):
+        with patch.object(os, 'sched_getaffinity', return_value=set(range(64))):
             self.assertEqual(calibration_recordings.n_workers(), 24)
             self.assertEqual(calibration_recordings.n_workers(8), 8)
-        with patch.object(calibration_recordings.os, 'sched_getaffinity', return_value={0}):
+        with patch.object(os, 'sched_getaffinity', return_value={0}):
             self.assertEqual(calibration_recordings.n_workers(), 1)
             self.assertEqual(calibration_recordings.n_workers(8), 1)
         for value in (0, -1, True):
@@ -781,7 +781,7 @@ class ResultReportTests(unittest.TestCase):
                     registry.register('other_camera', out)
             load.assert_not_called()
     def test_registry_always_checks_version_assets(self):
-        fixture = self.enterContext(RegistryVersionWorkspace())
+        self.enterContext(RegistryVersionWorkspace())
         sample = registry.get('CAMERA_A')
         for path in (Path(sample['json']),):
             original = artifact_identity.file_hash

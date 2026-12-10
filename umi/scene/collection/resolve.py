@@ -21,12 +21,12 @@ from umi.config.collection_schema import (
 )
 from umi.config.parameter_models import ReconstructionParameters
 from umi.config.reconstruction import apply_overlay, load_reconstruction, validate_fusion_method
-from umi.core.arms import ARMS, read_arms, resolve_arms
+from umi.core.arms import ARMS, read_arms
 from umi.devices import registry
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import read_yaml
-from umi.infra.paths import ENVIRONMENT_POSTER_LAYOUT, PROJECT_ROOT
+from umi.infra.paths import PROJECT_ROOT
 from umi.scene.maps import epochs as epoch_selection
 from umi.store import layout
 from umi.scene.models import Scene

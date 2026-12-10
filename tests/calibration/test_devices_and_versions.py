@@ -33,7 +33,6 @@ from copy import deepcopy
 from tests.fakes.registry import SAMPLE_CAMERA_JSON
 from umi.apps import scene as scene_cli
 from umi.calibration.models import RunPaths
-from umi.calibration.validation import factory_comparison as factory
 from umi.devices import calibration_assets as calibration_source
 from umi.devices import calibration_assets as origin
 from umi.devices.x3 import factory_geometry as optical
@@ -46,12 +45,9 @@ from umi.scene.maps import versions as map_repository
 from unittest.mock import patch
 from tests.fakes.registry import v2_calibration_bundle
 from umi.calibration import result_io
-from umi.calibration.validation import gravity
 from umi.devices import calibration_assets
 from umi.devices import registry
 from umi.infra.files import read_yaml, write_json, write_yaml
-from umi.reconstruction.estimation.fixed_map import geometry
-from umi.scene.collection import kit
 
 
 class CheckpointContractTests(unittest.TestCase):

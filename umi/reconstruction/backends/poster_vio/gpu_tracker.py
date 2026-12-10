@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 import itertools
+from typing import Any
 import cv2
 import numpy as np
 
@@ -184,8 +185,8 @@ class GpuFeatureTracker:
         self.flow_scale = CUDA_FLOW_SCALE
         self.fb_threshold_px = CUDA_FB_THRESHOLD_PX
         self.device = _select_cuda_device(device_index)
-        self._dis_fwd = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=5)
-        self._dis_bwd = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=2)
+        self._dis_fwd: Any = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=5)
+        self._dis_bwd: Any = gpu_dis.BatchedDisFlowEngine(self.device, vr_iter=2)
 
         self.active: dict[int, _ActiveTrack] = {}
         self.retained: dict[int, list[dict]] = {}
@@ -213,9 +214,9 @@ class GpuFeatureTracker:
         self._processed_index = 0
         self._has_submitted_any = False
         self._worker_prev_crop: np.ndarray | None = None
-        self._pinned_u8 = torch.empty((_BATCH_PAIRS + 1, CROP, CROP), dtype=torch.uint8, pin_memory=True)
-        self._base_mask_gpu = torch.as_tensor(self.mask > 0, device=self.device)
-        self._pinned_mask_u8 = torch.empty((CROP, CROP), dtype=torch.uint8, pin_memory=True)
+        self._pinned_u8: Any = torch.empty((_BATCH_PAIRS + 1, CROP, CROP), dtype=torch.uint8, pin_memory=True)
+        self._base_mask_gpu: Any = torch.as_tensor(self.mask > 0, device=self.device)
+        self._pinned_mask_u8: Any = torch.empty((CROP, CROP), dtype=torch.uint8, pin_memory=True)
         self._pinned_mask_np: np.ndarray | None = self._pinned_mask_u8.numpy()
         self._buffer: list[tuple[int, np.ndarray, int, float]] = []
         self._orb = cv2.ORB_create() if parameters.revisit.enabled else None
@@ -573,12 +574,12 @@ class GpuFeatureTracker:
             self._pending_batch.cancel()
         self._worker.shutdown(wait=True)
         self._pending_batch = None
-        self._pinned_u8 = None  # type: ignore[assignment]
-        self._base_mask_gpu = None  # type: ignore[assignment]
+        self._pinned_u8 = None
+        self._base_mask_gpu = None
         self._pinned_mask_np = None
-        self._pinned_mask_u8 = None  # type: ignore[assignment]
-        self._dis_fwd = None  # type: ignore[assignment]
-        self._dis_bwd = None  # type: ignore[assignment]
+        self._pinned_mask_u8 = None
+        self._dis_fwd = None
+        self._dis_bwd = None
 
     def finish(self) -> tuple[dict, ...]:
         try:

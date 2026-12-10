@@ -1244,7 +1244,6 @@ class PosterMappingWorkflowTests(unittest.TestCase):
     def detections(self, helper, *, empty=False, shifted=False):
 
         from umi.perception.poster import detection as poster_detection
-        from umi.perception.poster import geometry as poster_pose
         times, truth, _ = scene_motion()
         frame_indices = np.arange(0,len(times),3)
         samples = np.repeat(np.arange(len(frame_indices)),3)

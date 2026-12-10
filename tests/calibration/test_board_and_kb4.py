@@ -15,7 +15,6 @@ from umi.calibration.pipeline import inputs
 from umi.calibration.pipeline.board_detection import GridDetector
 from umi.calibration.solve import board_pnp
 from umi.config import loader as config
-from umi.devices import calibration_assets as calibration
 import copy
 from unittest.mock import patch
 from tests.fakes.registry import SAMPLE_CAMERA_JSON
@@ -203,8 +202,6 @@ class FisheyeRefinementAndMaskTests(unittest.TestCase):
             self.assertEqual(int(combined[935, 988]), 0)
 
     def test_intrinsics_monotonicity_gate_and_fov_band_diagnostics(self):
-        from umi.calibration.models import Decision
-        from umi.devices import calibration_assets as tcal
 
         reference = tcal.read_basalt(SAMPLE_CAMERA_JSON)
         checks_cfg = config.load('calibration').values.checks

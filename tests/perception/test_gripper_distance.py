@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.fakes.scene_workspace import RegistryVersionWorkspace, SceneWorkflowWorkspace, bright_markers
+from tests.fakes.scene_workspace import RegistryVersionWorkspace, SceneWorkflowWorkspace
 import csv
 import json
 import tempfile
@@ -16,7 +16,6 @@ import cv2
 import numpy as np
 from umi.config import reconstruction
 from umi.config.reconstruction import load_reconstruction
-from umi.core import frame
 from umi.perception.gripper.detection import FrameDetection, FrameDetector, MarkerDetector
 import io
 import os
@@ -505,12 +504,26 @@ class DistancePipelineTests(unittest.TestCase):
                     patch.object(FrameDetector, 'detect', return_value=found):
                 first=measure_tag_distances()
                 again=measure_tag_distances()
+                wide_range=measure_tag_distances(dict(SIZES,closed_mm=35.,open_mm=106.))
+                narrow_range=measure_tag_distances(dict(SIZES,closed_mm=88.,open_mm=96.))
                 doubled=measure_tag_distances(dict(tag_sizes_mm={'0':12.,'1':12.}))
                 measure_tag_distances(camera=dict(CAMERA,fx=530.))
                 self.assertEqual(decode.call_count,1)
+            # 仅改 closed_mm / open_mm 不产生新的 3D 距离缓存，但实时重算归一化 closure。
             self.assertEqual(len(list((root/'tag_distance').glob('*/ready.json'))),3)
             np.testing.assert_allclose(first.samples.distance_mm,expected,atol=1e-5)
             np.testing.assert_array_equal(first.samples.distance_mm,again.samples.distance_mm)
+            np.testing.assert_array_equal(wide_range.samples.distance_mm,first.samples.distance_mm)
+            np.testing.assert_allclose(
+                wide_range.samples.closure,
+                tag_distance.normalize_gripper_closure(expected, closed_mm=35., open_mm=106.),
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                narrow_range.samples.closure,
+                tag_distance.normalize_gripper_closure(expected, closed_mm=88., open_mm=96.),
+                atol=1e-5,
+            )
             np.testing.assert_allclose(doubled.samples.distance_mm,2*expected,atol=1e-5)
             np.testing.assert_allclose(first.samples.times_s,[-.12,1/30-.12])
             # 任一缓存篡改都不能静默当作有效距离。
@@ -1193,7 +1206,6 @@ class SourceFrameSelectionTests(unittest.TestCase):
 
 class TagDistanceAcceptanceTests(unittest.TestCase):
     def test_default_threshold_and_configuration_bounds(self):
-        from umi.config.reconstruction import load_reconstruction
 
         def tag_override(payload):
             return dict(gripper_tags=payload)
@@ -1215,7 +1227,6 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
 
     def test_shared_default_roi_matches_reconstruction_config_and_width_commands_removed(self):
         from umi.apps.calib import build_parser
-        from umi.config.reconstruction import load_reconstruction
         from umi.perception.gripper import default_tag_roi
         self.assertEqual(tuple(load_reconstruction().gripper_tags.roi_px), default_tag_roi())
         for command in ('preview-width', 'detect-width'):

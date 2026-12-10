@@ -21,7 +21,7 @@ from umi.reconstruction.backends.poster_vio.models import track_key
 from umi.reconstruction.backends.poster_vio.models import training_tags
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_track
 
-from umi.reconstruction.estimation.base_tag import forward_fov_mask, sample_tag_frames
+from umi.reconstruction.estimation.base_tag import forward_fov_mask
 from umi.reconstruction.estimation.metric_initialization import PosterInitializationQualityError
 
 

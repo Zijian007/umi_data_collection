@@ -1,7 +1,6 @@
 """Prepare the recorded inputs used by Poster VIO."""
 from __future__ import annotations
 
-import os
 import shutil
 from contextlib import contextmanager
 from dataclasses import replace
@@ -215,7 +214,7 @@ def _seeked_selected_exposures(container, stream, selected: set[int], time_by_fr
     seek_pts = int(seek_time / float(stream.time_base))
     try:
         container.seek(seek_pts, stream=stream, backward=True, any_frame=False)
-    except Exception:
+    except (av.FFmpegError, OSError, ValueError):
         container.seek(0)
         frames = hwaccel.iter_decoded_frames(container, stream, configure_sw=configure_decoder)
         yield from _selected_exposures(frames, selected, fast_luma=fast_luma)

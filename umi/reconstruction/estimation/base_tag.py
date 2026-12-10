@@ -12,7 +12,6 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from umi.config.parameter_models import ReconstructionParameters
-from umi.core.geometry import validate_transform
 from umi.devices.x3.factory_geometry import Kb4Model
 from umi.perception.poster.geometry import skew_batch
 from umi.perception.poster.pnp import solve_frame_candidates
