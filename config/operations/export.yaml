@@ -5,6 +5,7 @@ repo_id_namespace: local  # 未显式指定 --repo-id 时的默认命名空间�
 fps: 30  # 导出采样帧率（正整数）。
 lerobot_version: "v2.1"  # 目标 LeRobot 数据集格式版本（v2.1 或 v3.0）。
 gripper_action_close_threshold: 0.25  # 导出 action 夹爪二值化阈值（0 < 阈值 < 1；仅控制 action 0/1 触发点，state 保持连续 [0,1]）。
+action_shift_frames: 1  # 导出 action 相对 state 前移帧数（非负整数；0 不错帧，1 表示 action[t] 取 state[t+1]，尾部沿用末帧）。
 image_size_px: 384  # 可选导出视频正方形边长，单位 px（偶数，如 224、480）；null 保持源视频原始分辨率。
 max_linear_speed_m_s: 0.20  # 可选导出自适应限速线速度上限，单位 m/s（> 0 仅拉慢超速段以对齐真机控制包络，null 关闭）。
 max_angular_speed_deg_s: 60.0  # 可选导出自适应限速角速度上限，单位 deg/s（> 0 仅拉慢超速段，null 关闭）。

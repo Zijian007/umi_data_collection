@@ -24,6 +24,7 @@ from umi.export.episode import (
     ARMS,
     discover_results_detailed,
     load_episode,
+    validate_action_shift_frames,
     validate_gripper_action_close_threshold,
     validate_speed_limit,
 )
@@ -116,6 +117,7 @@ def _validate_export_options(
     fps: int,
     lerobot_version: str,
     gripper_action_close_threshold: float,
+    action_shift_frames: int,
     image_size: int | None,
     workers: int | None,
     max_linear_speed_m_s: float | None,
@@ -127,6 +129,7 @@ def _validate_export_options(
     if lerobot_version not in LEROBOT_VERSIONS:
         raise ValueError(f'不支持的 LeRobot 数据集版本：{lerobot_version}')
     validate_gripper_action_close_threshold(gripper_action_close_threshold)
+    validate_action_shift_frames(action_shift_frames)
     validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
     validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
     if image_size is not None and (type(image_size) is not int or image_size <= 0 or image_size % 2 != 0):
@@ -206,6 +209,7 @@ def _preflight_v21_sources(
     gripper_action_close_threshold: float,
     ffmpeg_error: type[Exception],
     *,
+    action_shift_frames: int = 1,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
@@ -219,6 +223,7 @@ def _preflight_v21_sources(
                 paths,
                 fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                action_shift_frames=action_shift_frames,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
@@ -241,6 +246,7 @@ def _prepare_v21_episodes(
     *,
     fps: int,
     gripper_action_close_threshold: float,
+    action_shift_frames: int,
     image_size: int | None,
     workers: int | None,
     output: Path,
@@ -262,7 +268,7 @@ def _prepare_v21_episodes(
                 index, publication, paths, fps,
                 video_targets_list[index], camera_keys, encoder_threads, image_size,
                 gripper_action_close_threshold,
-                max_linear_speed_m_s, max_angular_speed_deg_s,
+                max_linear_speed_m_s, max_angular_speed_deg_s, action_shift_frames,
             )
             prepared[index] = item
             print(
@@ -280,7 +286,7 @@ def _prepare_v21_episodes(
                         prepare_v21_episode, index, publication, paths, fps,
                         video_targets_list[index], camera_keys, encoder_threads, image_size,
                         gripper_action_close_threshold,
-                        max_linear_speed_m_s, max_angular_speed_deg_s,
+                        max_linear_speed_m_s, max_angular_speed_deg_s, action_shift_frames,
                     ): (index, publication, time.monotonic())
                     for index, (publication, paths) in enumerate(sources)
                 }
@@ -312,6 +318,7 @@ def _export_v21_episodes(
     repo_id: str,
     fps: int,
     gripper_action_close_threshold: float,
+    action_shift_frames: int,
     image_size: int | None,
     workers: int | None,
     dataset_arms: tuple[str, ...],
@@ -336,6 +343,7 @@ def _export_v21_episodes(
         sources, video_targets_list, camera_keys,
         fps=fps,
         gripper_action_close_threshold=gripper_action_close_threshold,
+        action_shift_frames=action_shift_frames,
         image_size=image_size, workers=workers, output=output,
         max_linear_speed_m_s=max_linear_speed_m_s,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
@@ -361,6 +369,7 @@ def _export_v30_episodes(
     repo_id: str,
     fps: int,
     gripper_action_close_threshold: float,
+    action_shift_frames: int,
     image_size: int | None,
     ffmpeg_error: type[Exception],
     max_linear_speed_m_s: float | None = None,
@@ -383,6 +392,7 @@ def _export_v30_episodes(
                 paths,
                 fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                action_shift_frames=action_shift_frames,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
             )
@@ -589,6 +599,7 @@ def export_dataset(
     fps: int | None = None,
     lerobot_version: str | None = None,
     gripper_action_close_threshold: float | None = None,
+    action_shift_frames: int | None = None,
     image_size: int | None = None,
     workers: int | None = None,
     max_linear_speed_m_s: float | None = None,
@@ -602,9 +613,12 @@ def export_dataset(
         lerobot_version = str(export_defaults['lerobot_version'])
     if gripper_action_close_threshold is None:
         gripper_action_close_threshold = float(export_defaults['gripper_action_close_threshold'])
+    if action_shift_frames is None:
+        action_shift_frames = int(export_defaults['action_shift_frames'])
     output, sources, skipped, excluded = _validate_export_options(
         inputs, output, fps=fps, lerobot_version=lerobot_version,
         gripper_action_close_threshold=gripper_action_close_threshold,
+        action_shift_frames=action_shift_frames,
         image_size=image_size, workers=workers,
         max_linear_speed_m_s=max_linear_speed_m_s,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
@@ -619,6 +633,7 @@ def export_dataset(
         # Fail fast across all episodes before allocating worker processes or encoding videos.
         dataset_arms, camera_shapes = _preflight_v21_sources(
             sources, fps, gripper_action_close_threshold, FFmpegError,
+            action_shift_frames=action_shift_frames,
             max_linear_speed_m_s=max_linear_speed_m_s,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
         )
@@ -632,6 +647,7 @@ def export_dataset(
                 dataset_class, sources, staged, output,
                 repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                action_shift_frames=action_shift_frames,
                 image_size=image_size, workers=workers,
                 dataset_arms=dataset_arms, output_shapes=output_shapes, ffmpeg_error=FFmpegError,
                 max_linear_speed_m_s=max_linear_speed_m_s,
@@ -642,6 +658,7 @@ def export_dataset(
                 dataset_class, sources, staged, writer,
                 repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                action_shift_frames=action_shift_frames,
                 image_size=image_size, ffmpeg_error=FFmpegError,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
@@ -662,7 +679,7 @@ def export_dataset(
             gripper_action_representation='binary_0_1',
             gripper_filter='median_3',
             gripper_action_close_threshold=float(gripper_action_close_threshold),
-            action_shift_frames=1,
+            action_shift_frames=int(action_shift_frames),
             action_last_frame='clamp',
             episodes=episode_records,
             skipped=list(map(str, skipped)),

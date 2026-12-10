@@ -468,13 +468,16 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['gripper_action_close_threshold'], 0.25)
+        self.assertEqual(export_defaults.values['action_shift_frames'], 1)
         self.assertEqual(export_defaults.values['image_size_px'], 384)
         self.assertEqual(export_defaults.values['max_linear_speed_m_s'], 0.20)
         self.assertEqual(export_defaults.values['max_angular_speed_deg_s'], 60.0)
-        self.overlay('export', gripper_action_close_threshold=0.2)
+        self.overlay('export', gripper_action_close_threshold=0.2, action_shift_frames=0)
         custom_th = settings.load('export', environment={})
         self.assertEqual(custom_th.values['gripper_action_close_threshold'], 0.2)
         self.assertIs(type(custom_th.values['gripper_action_close_threshold']), float)
+        self.assertEqual(custom_th.values['action_shift_frames'], 0)
+        self.assertIs(type(custom_th.values['action_shift_frames']), int)
         overridden_export = settings.load('export', environment={'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'})
         self.assertEqual(overridden_export.values['python'], '/opt/lerobot/bin/python')
         self.assertEqual(overridden_export.origins['python'], 'environment:UMI_EXPORT_PYTHON')
@@ -499,6 +502,9 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('export', {'gripper_action_close_threshold': 0.0}),
                  ('export', {'gripper_action_close_threshold': 1.0}),
                  ('export', {'gripper_action_close_threshold': True}),
+                 ('export', {'action_shift_frames': -1}),
+                 ('export', {'action_shift_frames': 1.5}),
+                 ('export', {'action_shift_frames': True}),
                  ('export', {'output_root': ''}),
                  ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '}),
                  ('export', {'image_size_px': 0}), ('export', {'image_size_px': 225}), ('export', {'image_size_px': True}),

@@ -191,6 +191,12 @@ def validate_gripper_action_close_threshold(value: float) -> float:
     return float(value)
 
 
+def validate_action_shift_frames(value: int) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError('action_shift_frames 必须是非负整数')
+    return value
+
+
 def validate_speed_limit(value: float | None, name: str) -> float | None:
     if value is None:
         return None
@@ -307,12 +313,17 @@ def load_episode(
     fps: int,
     *,
     gripper_action_close_threshold: float | None = None,
+    action_shift_frames: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
 ) -> ExportEpisode:
+    export_defaults = settings.values('export')
     if gripper_action_close_threshold is None:
-        gripper_action_close_threshold = float(settings.values('export')['gripper_action_close_threshold'])
+        gripper_action_close_threshold = float(export_defaults['gripper_action_close_threshold'])
+    if action_shift_frames is None:
+        action_shift_frames = int(export_defaults['action_shift_frames'])
     close_th = validate_gripper_action_close_threshold(gripper_action_close_threshold)
+    shift = validate_action_shift_frames(action_shift_frames)
     v_max = validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
     w_max_deg = validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
     manifest = read_result(paths)
@@ -354,10 +365,14 @@ def load_episode(
             states.append(np.broadcast_to(IDENTITY_ARM_POSE, (len(times), len(IDENTITY_ARM_POSE))).copy())
 
     state = np.concatenate(states, axis=1).astype(np.float32)
-    action = np.empty_like(state)
-    if len(state) > 1:
-        action[:-1] = state[1:]
-    action[-1] = state[-1]
+    if shift == 0:
+        action = state.copy()
+    elif shift < len(state):
+        action = np.empty_like(state)
+        action[:-shift] = state[shift:]
+        action[-shift:] = state[-1]
+    else:
+        action = np.broadcast_to(state[-1], state.shape).copy()
     for arm in active_arms:
         col = ARM_GRIPPER_COLUMN[arm]
         action[:, col] = np.where(action[:, col] >= close_th, 1.0, 0.0).astype(np.float32)

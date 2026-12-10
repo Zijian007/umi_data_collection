@@ -43,6 +43,13 @@ def build_parser() -> argparse.ArgumentParser:
         help='导出 action 夹爪二值化阈值（0 < 阈值 < 1；闭合度 >= 阈值记 1.0 闭；默认读 config/operations/export.yaml）',
     )
     parser.add_argument(
+        '--action-shift-frames',
+        default=None,
+        type=int,
+        metavar='整数',
+        help='导出 action 相对 state 前移帧数（非负整数；0 不错帧，1 表示 action[t]=state[t+1]，默认读 config/operations/export.yaml）',
+    )
+    parser.add_argument(
         '--image-size',
         default=None,
         type=int,
@@ -126,6 +133,7 @@ def _run_export_with_cache(
     fps: int,
     lerobot_version: str,
     gripper_action_close_threshold: float,
+    action_shift_frames: int,
     image_size: int | None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
@@ -145,6 +153,7 @@ def _run_export_with_cache(
                 fps=fps,
                 lerobot_version=lerobot_version,
                 gripper_action_close_threshold=gripper_action_close_threshold,
+                action_shift_frames=action_shift_frames,
                 image_size=image_size,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
@@ -166,6 +175,8 @@ def main(argv=None) -> int:
         parser.error('--image-size 必须是大于 0 的偶数')
     if args.gripper_action_close_threshold is not None and not (0.0 < args.gripper_action_close_threshold < 1.0):
         parser.error('--gripper-action-close-threshold 必须在 (0, 1) 内')
+    if args.action_shift_frames is not None and args.action_shift_frames < 0:
+        parser.error('--action-shift-frames 必须是非负整数')
     if args.max_linear_speed is not None and args.max_linear_speed < 0.0:
         parser.error('--max-linear-speed 必须大于等于 0（0 表示关闭限速）')
     if args.max_angular_speed is not None and args.max_angular_speed < 0.0:
@@ -176,7 +187,7 @@ def main(argv=None) -> int:
         defaults = settings.load('export')
         explicit = {
             ('image_size_px' if key == 'image_size' else key): getattr(args, key)
-            for key in ('fps', 'lerobot_version', 'gripper_action_close_threshold', 'image_size')
+            for key in ('fps', 'lerobot_version', 'gripper_action_close_threshold', 'action_shift_frames', 'image_size')
             if getattr(args, key) is not None
         }
         if args.max_linear_speed is not None:
@@ -218,6 +229,7 @@ def main(argv=None) -> int:
             fps=configured.values['fps'],
             lerobot_version=lerobot_version,
             gripper_action_close_threshold=configured.values['gripper_action_close_threshold'],
+            action_shift_frames=configured.values['action_shift_frames'],
             image_size=configured.values['image_size_px'],
             max_linear_speed_m_s=configured.values['max_linear_speed_m_s'],
             max_angular_speed_deg_s=configured.values['max_angular_speed_deg_s'],

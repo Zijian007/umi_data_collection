@@ -195,6 +195,21 @@ class ExportTests(unittest.TestCase):
         np.testing.assert_array_equal(high_th_episode.action[:, 9], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
         np.testing.assert_array_equal(high_th_episode.action[:, 19], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
 
+        # 自定义错帧数：0 不错帧、2 前移 2 帧并夹持尾 2 帧、超出长度全夹持末帧。
+        zero_shift = load_episode(*results[0], fps=20, action_shift_frames=0)
+        np.testing.assert_array_equal(zero_shift.action[:, pose_cols], episode.state[:, pose_cols])
+        np.testing.assert_array_equal(zero_shift.action[:, 9], [0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+        shift2 = load_episode(*results[0], fps=20, action_shift_frames=2)
+        np.testing.assert_array_equal(shift2.action[:-2, pose_cols], episode.state[2:, pose_cols])
+        np.testing.assert_array_equal(shift2.action[-2:, pose_cols], np.broadcast_to(episode.state[-1, pose_cols], (2, len(pose_cols))))
+        np.testing.assert_array_equal(shift2.action[:, 9], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        shift_huge = load_episode(*results[0], fps=20, action_shift_frames=99)
+        np.testing.assert_array_equal(shift_huge.action[:, pose_cols], np.broadcast_to(episode.state[-1, pose_cols], (6, len(pose_cols))))
+        with self.assertRaisesRegex(ValueError, 'action_shift_frames'):
+            load_episode(*results[0], fps=20, action_shift_frames=-1)
+        with self.assertRaisesRegex(ValueError, 'action_shift_frames'):
+            load_episode(*results[0], fps=20, action_shift_frames=True)
+
         self.assertEqual(episode.provenance['pose_frame'], 'world')
         self.assertEqual(episode.provenance['video_rows'], dict(left=[0, 1, 1, 2, 2, 3], right=[0, 0, 1, 1, 2, 2]))
         for arm, images in zip(CAMERAS, zip(*episode.images(), strict=True), strict=True):
@@ -359,12 +374,15 @@ class ExportTests(unittest.TestCase):
         self.assertIsNone(default_args.fps)
         self.assertIsNone(default_args.lerobot_version)
         self.assertIsNone(default_args.gripper_action_close_threshold)
+        self.assertIsNone(default_args.action_shift_frames)
         self.assertFalse(default_args.show_config)
         custom_args = parser.parse_args([
             'batch', '--output', 'out', '--repo-id', 'local/test',
             '--gripper-action-close-threshold', '0.25',
+            '--action-shift-frames', '2',
         ])
         self.assertEqual(custom_args.gripper_action_close_threshold, 0.25)
+        self.assertEqual(custom_args.action_shift_frames, 2)
 
     def test_supported_coordinate_versions_and_rejects_legacy_versions(self):
         take = write_take(self.batch, 'take_009', version=SCENE_RESULT_VERSION)
@@ -640,7 +658,7 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(
                 export_cli.main([
                     str(batch_dir), '--show-config', '--fps', '15', '--image-size', '224',
-                    '--gripper-action-close-threshold', '0.2',
+                    '--gripper-action-close-threshold', '0.2', '--action-shift-frames', '3',
                 ]),
                 0,
             )
@@ -648,10 +666,12 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(report['program'], 'umi-export')
         self.assertEqual(report['effective']['fps'], 15)
         self.assertEqual(report['effective']['gripper_action_close_threshold'], 0.2)
+        self.assertEqual(report['effective']['action_shift_frames'], 3)
         self.assertEqual(report['effective']['image_size_px'], 224)
         self.assertEqual(report['effective']['output'].endswith('exports/test_shelf_20261109_002'), True)
         self.assertEqual(report['effective']['repo_id'], 'local/test_shelf_20261109_002')
         self.assertEqual(report['configuration']['origins']['fps'], 'command_line:--fps')
+        self.assertEqual(report['configuration']['origins']['action_shift_frames'], 'command_line:--action-shift-frames')
         self.assertEqual(report['configuration']['origins']['image_size_px'], 'command_line:--image-size')
 
         with self.assertRaisesRegex(ValueError, '输入路径不存在'):
@@ -693,6 +713,38 @@ class ExportTests(unittest.TestCase):
                 np.testing.assert_allclose(sample[camera].mean(), 20 / 255, atol=5 / 255)
         provenance = json.loads((output / 'meta/umi_export.json').read_text())
         self.assertEqual(provenance['image_size_px'], 16)
+
+    @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
+    def test_v21_custom_action_shift_frames(self):
+        import os
+        from unittest.mock import patch
+
+        if find_spec('lerobot.common.datasets.lerobot_dataset') is None:
+            self.skipTest('需要 LeRobot v2.1 环境')
+
+        take = write_take(self.root, 'take_shift')
+        output = self.root / 'exported_shift'
+        with patch.dict(os.environ, {'HF_DATASETS_CACHE': str(self.root / 'hf_cache')}):
+            result = export_dataset(
+                [take],
+                output,
+                repo_id='local/shift2',
+                fps=20,
+                lerobot_version='v2.1',
+                action_shift_frames=2,
+                workers=1,
+            )
+            self.assertEqual(result.frames, 6)
+            from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+
+            dataset = LeRobotDataset('local/shift2', root=output, video_backend='pyav')
+            pose_cols = [*range(0, 9), *range(10, 19)]
+            states = np.stack([dataset[i][STATE_KEY].numpy() for i in range(6)])
+            actions = np.stack([dataset[i][ACTION_KEY].numpy() for i in range(6)])
+            np.testing.assert_allclose(actions[:-2, pose_cols], states[2:, pose_cols], atol=1e-6)
+            np.testing.assert_allclose(actions[-2:, pose_cols], np.broadcast_to(states[-1, pose_cols], (2, len(pose_cols))), atol=1e-6)
+        provenance = json.loads((output / 'meta/umi_export.json').read_text())
+        self.assertEqual(provenance['action_shift_frames'], 2)
 
     def test_batch_discover_skips_stale_failed_attempt_and_rejects_legacy_poster_board(self):
         good = write_take(self.batch, 'take_001', arms=('right',))

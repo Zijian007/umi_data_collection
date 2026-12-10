@@ -75,6 +75,7 @@ SCHEMA = {
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'gripper_action_close_threshold': (float, 0.0, 1.0),
+        'action_shift_frames': (int, 0, None),
         'image_size_px': (int, 2, None),
         'max_linear_speed_m_s': (float, 0.0, None),
         'max_angular_speed_deg_s': (float, 0.0, None),

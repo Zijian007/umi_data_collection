@@ -186,6 +186,7 @@ def prepare_v21_episode(
     gripper_action_close_threshold: float = 0.15,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    action_shift_frames: int = 1,
 ) -> tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]:
     """在独立 worker 中加载轨迹、直编 H.264 视频并计算视频统计量。"""
     try:
@@ -194,6 +195,7 @@ def prepare_v21_episode(
             paths,
             fps,
             gripper_action_close_threshold=gripper_action_close_threshold,
+            action_shift_frames=action_shift_frames,
             max_linear_speed_m_s=max_linear_speed_m_s,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
         )
