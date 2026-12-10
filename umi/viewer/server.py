@@ -267,8 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog='示例：\n  ./umi-view.sh\n  ./umi-view.sh scenes/test_shelf --port 9092\n'
                '  ./umi-view.sh /path/to/take_001/results\n启动后按终端地址访问网页，Ctrl+C 停止。\n'
                '完整参数参考：docs/命令行参数.md。')
-    parser.add_argument('root', nargs='?', type=Path, default=DEFAULT_ROOT, metavar='数据目录',
-                        help='场景/批次/任务目录或单个结果目录；默认扫描本项目的 scenes/')
+    parser.add_argument('root', nargs='?', type=Path, default=None, metavar='数据目录',
+                        help='场景/批次/任务目录或单个结果目录；默认读 config/operations/viewer.yaml 的 scenes_root')
     parser.add_argument('--host', default=None, help='监听地址，默认 viewer.yaml 的 host（127.0.0.1）；远程访问可指定 0.0.0.0')
     parser.add_argument('--port', type=parse_port, default=None,
                         help='监听端口，默认 viewer.yaml 的 port（9092）；范围 0–65535，0 自动选择空闲端口')
@@ -286,11 +286,17 @@ def main(argv: list[str] | None = None) -> int:
         configured = settings.load('viewer', environment={settings.SNAPSHOT_ENV: json.dumps({'viewer': defaults.report()})},
                                    overrides=explicit)
         args.host, args.port = configured.values['host'], configured.values['port']
+        default_root = settings.resolve_viewer_scenes_root(defaults.values['scenes_root'])
+        effective_root = (
+            args.root.expanduser().resolve()
+            if args.root is not None
+            else settings.resolve_viewer_scenes_root(configured.values['scenes_root'])
+        )
         if args.show_config:
             configuration = configured.report()
             print(json.dumps(dict(program='umi-view', operation='serve', scope='configuration_only',
-                precedence=configuration['precedence'], defaults=dict(root=str(DEFAULT_ROOT), **defaults.values),
-                effective=dict(root=str(args.root.expanduser().resolve()), **configured.values),
+                precedence=configuration['precedence'], defaults=dict(root=str(default_root), **defaults.values),
+                effective=dict(root=str(effective_root), **configured.values),
                 configuration=configuration,
                 map_export=dict(timeout_s=export_budget.values['map_export_timeout_s'],
                                 origin=export_budget.origins['map_export_timeout_s']),
@@ -298,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                            else 'XDG_CACHE_HOME/umi-view or ~/.cache/umi-view')),
                 ensure_ascii=False, indent=2))
             return 0
-        catalog = RecordingCatalog(args.root)
+        catalog = RecordingCatalog(effective_root)
         catalog.scan()
         server = ViewerHTTPServer((args.host, args.port), catalog)
     except (OSError, ValueError) as error:

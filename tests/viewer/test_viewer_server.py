@@ -322,6 +322,58 @@ class ViewerDataTests(unittest.TestCase):
             record(outside)
             self.assertIsNone(catalog.rear_source('left'))
 
+    def test_rear_source_supports_relative_path_and_relocated_legacy_absolute_path(self):
+        from umi.viewer.video import rear_source
+        from umi.store.task_results import recording_identity
+
+        take = self.root / 'take_001'
+        run = self.root / '.pipeline' / 'tasks' / take.name / 'runs' / 'completed'
+        arm = run / 'published/left'
+        arm.mkdir(parents=True)
+        frames = run / 'evidence/left/details/frames.csv'
+        frames.parent.mkdir(parents=True)
+        frames.write_text('video_frame,source_video_frame\n0,0\n1,2\n')
+        raw = take / 'left' / 'camera.insv'
+        raw.parent.mkdir(parents=True)
+        raw.write_bytes(b'fixture')
+        geometry = dict(profile='x3_360_4k_60', source_px=[3840, 1920], frame_step=2,
+                        rear_lens=dict(crop_xywh=[240, 240, 1440, 1440]))
+        manifest = arm.parent / 'episode.json'
+        contains = RecordingCatalog(self.root).contains
+
+        # 1. 新格式：相对批次目录路径
+        rel_id = recording_identity(raw, relative_to=self.root)
+        self.assertEqual(rel_id['path'], 'take_001/left/camera.insv')
+        manifest.write_text(json.dumps(dict(
+            schema_version=9, inputs=dict(recordings=dict(left=rel_id)),
+            arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
+        )))
+        self.assertEqual(rear_source(arm, contains)[0], raw.resolve())
+
+        # 2. 路径越界（../）必须拒绝
+        traversal_id = dict(rel_id, path='../../etc/passwd.insv')
+        manifest.write_text(json.dumps(dict(
+            schema_version=9, inputs=dict(recordings=dict(left=traversal_id)),
+            arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
+        )))
+        self.assertIsNone(rear_source(arm, contains))
+
+        # 3. 老格式：搬家后旧绝对路径已不存在，但尾部 take_001/left/camera.insv 匹配且大小/mtime一致
+        legacy_moved_id = dict(rel_id, path='/old/home/scenes/scene_x/batch_1/take_001/left/camera.insv')
+        manifest.write_text(json.dumps(dict(
+            schema_version=9, inputs=dict(recordings=dict(left=legacy_moved_id)),
+            arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
+        )))
+        self.assertEqual(rear_source(arm, contains)[0], raw.resolve())
+
+        # 4. 老格式尾部任务或手不匹配，必须拒绝
+        wrong_task_id = dict(rel_id, path='/old/home/scenes/scene_x/batch_1/take_002/left/camera.insv')
+        manifest.write_text(json.dumps(dict(
+            schema_version=9, inputs=dict(recordings=dict(left=wrong_task_id)),
+            arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
+        )))
+        self.assertIsNone(rear_source(arm, contains))
+
     def test_bad_frame_times_are_unknown_instead_of_misleading(self):
         episode, _ = _write_scene_episode(self.root / 'results')
         path = episode / 'evidence/left/details/frames.csv'

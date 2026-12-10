@@ -45,11 +45,9 @@ from umi.infra.paths import CONFIG_ROOT, PROJECT_ROOT
 
 DIRECTORY = CONFIG_ROOT / 'operations'
 SNAPSHOT_ENV = 'UMI_SETTINGS_SNAPSHOT'
-DEFAULT_LEROBOT_VERSION = 'v2.1'
-EXPORT_LEROBOT_VERSIONS = (DEFAULT_LEROBOT_VERSION, 'v3.0')
-DEFAULT_GRIPPER_ACTION_CLOSE_THRESHOLD = 0.15
+EXPORT_LEROBOT_VERSIONS = ('v2.1', 'v3.0')
 RUNTIME_VIDEO_HWACCELS = ('auto', 'cuda', 'cpu')
-# Schema only: numeric defaults live exclusively in config/operations/*.yaml.
+# Schema only: defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
     'runtime': {
         **{k: (int, 1, None) for k in ('decode_threads', 'opencv_threads', 'scene_jobs',
@@ -65,6 +63,7 @@ SCHEMA = {
             'preview_encode_threads', 'preview_decode_threads', 'decode_wait_s',
             'frame_timeout_s', 'preview_timeout_s')},
         'frame_cache_entries': (int, 0, None),
+        'scenes_root': (str, None, None),
         'host': (str, None, None), 'port': (int, 0, 65535),
         'frame_quality': (int, 2, 31), 'preview_crf': (int, 0, 63),
         'map_max_points': (int, 1, 50000),
@@ -195,6 +194,13 @@ def resolve_export_python(configured_python: str, *, fallback_python: str | None
 
 def resolve_export_output_root(output_root: str) -> Path:
     root = Path(output_root).expanduser()
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    return root.resolve()
+
+
+def resolve_viewer_scenes_root(scenes_root: str) -> Path:
+    root = Path(scenes_root).expanduser()
     if not root.is_absolute():
         root = PROJECT_ROOT / root
     return root.resolve()

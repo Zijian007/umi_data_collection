@@ -85,7 +85,8 @@ class ArmTrajectory:
 def _verify_frozen_inputs(episode, input_identity: dict, *, batch_map, map_attempt_episode=None) -> None:
     """Reject publication if source inputs changed after reconstruction started."""
     current_recordings = {
-        arm: recording_identity(video) for arm, video in episode.recordings.items()
+        arm: recording_identity(video, relative_to=episode.session.root)
+        for arm, video in episode.recordings.items()
     }
     if input_identity['recordings'] != current_recordings:
         raise ValueError('任务期间录像发生变化，拒绝发布')

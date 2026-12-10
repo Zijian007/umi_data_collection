@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from umi.config.collection_schema import apply_scene_map_poster_policy
@@ -104,7 +105,10 @@ def episode_inputs(episode, cameras, map_manifest) -> dict:
         # Scene.path 总是 collection.yaml（read_scene 已强制）。
         scene_manifest_sha256=artifact_identity.canonical_hash(scene_definition(
             {'description': collection.description}, episode.scene.name)),
-        recordings={arm: recording_identity(video) for arm, video in episode.recordings.items()},
+        recordings={
+            arm: recording_identity(video, relative_to=episode.session.root)
+            for arm, video in episode.recordings.items()
+        },
         cameras={arm: camera.trajectory_identity() for arm, camera in cameras.items()},
         synchronization_sha256=artifact_identity.canonical_hash(episode.synchronization),
         tag_distance=tag_distance_assets,
@@ -248,6 +252,36 @@ def current_auto_identity(resolved: ResolvedInputs, previous: dict) -> dict | No
     return result_reuse_identity(resolved.episode, identity, backends)
 
 
+def _normalize_stored_reuse_identity(stored: dict, episode: Episode) -> dict:
+    """Normalize legacy absolute recording paths inside stored reuse_identity for comparison."""
+    common = stored.get('common')
+    recordings = common.get('recordings') if isinstance(common, dict) else None
+    if not isinstance(recordings, dict):
+        return stored
+    batch_root = episode.session.root.resolve()
+    updated = None
+    for arm, entry in recordings.items():
+        if not isinstance(entry, dict) or arm not in episode.recordings:
+            continue
+        raw_str = entry.get('path')
+        if not isinstance(raw_str, str) or not raw_str:
+            continue
+        raw_path = Path(raw_str)
+        if not raw_path.is_absolute():
+            continue
+        try:
+            rel = episode.recordings[arm].resolve().relative_to(batch_root)
+        except ValueError:
+            continue
+        if len(raw_path.parts) >= len(rel.parts) and raw_path.parts[-len(rel.parts):] == rel.parts:
+            if updated is None:
+                updated = dict(recordings)
+            updated[arm] = {**entry, 'path': rel.as_posix()}
+    if updated is None:
+        return stored
+    return {**stored, 'common': {**common, 'recordings': updated}}
+
+
 def reuse_episode(episode: Episode, input_identity: dict, *, force: bool, identify_previous=None) -> EpisodeRunResult | None:
     """Return a valid published result with the same input identity, if one exists."""
     if force:
@@ -268,7 +302,7 @@ def reuse_episode(episode: Episode, input_identity: dict, *, force: bool, identi
             continue
         stored = stored_reuse_identity(old.get('inputs') or {})
         current = identify_previous(old) if identify_previous is not None else input_identity.get('reuse_identity')
-        if not stored or stored != current:
+        if not stored or _normalize_stored_reuse_identity(stored, episode) != current:
             continue
         if 'runtime_overrides' in old:
             try:

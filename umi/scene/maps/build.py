@@ -33,7 +33,8 @@ console = Console('场景')
 
 
 def _recording_hashes(scene: Scene) -> dict:
-    return {arm: dict(recording_identity(video), sha256=artifact_identity.file_hash(video))
+    batch_root = scene.batch_root or scene.root
+    return {arm: dict(recording_identity(video, relative_to=batch_root), sha256=artifact_identity.file_hash(video))
             for arm, video in scene.recordings.items()}
 
 

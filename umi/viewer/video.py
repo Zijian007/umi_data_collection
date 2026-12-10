@@ -23,6 +23,8 @@ from umi.infra.provenance import canonical_hash
 from umi.store.task_results import SCENE_RESULT_VERSION
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import is_published_arm
+from umi.store.task_results import published_arm_batch
+from umi.store.task_results import resolve_recording_path
 
 class PreviewService:
     """Owns the preview encoder pool, decoder concurrency budget and pending jobs."""
@@ -294,8 +296,15 @@ def rear_source(directory: Path, contains, *, contains_raw=None) -> tuple[Path, 
         if info is None:
             return None
         identity, clip = info
-        raw = Path(identity['path'])
-        if not raw.is_absolute() or raw.suffix.lower() != '.insv' or not contains_raw(raw) or not raw.is_file():
+        batch_info = published_arm_batch(directory)
+        batch_root, task_name = batch_info if batch_info is not None else (None, None)
+        raw = resolve_recording_path(
+            identity['path'],
+            batch_root=batch_root,
+            task_name=task_name,
+            arm=directory.name,
+        )
+        if raw is None or raw.suffix.lower() != '.insv' or not contains_raw(raw) or not raw.is_file():
             return None
         raw = raw.resolve()
         stat = raw.stat()

@@ -524,3 +524,48 @@ class TaskCleanupTests(unittest.TestCase):
         write_yaml(collection_path, explicit_doc)
         self.assertEqual(build_reuse_hash(), omitted_hash)
 
+    def test_episode_inputs_records_relative_path_and_normalizes_legacy_absolute(self):
+        from dataclasses import replace
+        from umi.scene.episode.reuse import (
+            _normalize_stored_reuse_identity,
+            episode_inputs as reuse_episode_inputs,
+            result_reuse_identity,
+        )
+
+        episode = read_task_episode(self.f.episode_path, verify=False)
+        cameras = {arm: self.f.cameras[video] for arm, video in episode.recordings.items()}
+
+        # 外部原片回退为绝对路径
+        ext_identity = reuse_episode_inputs(episode, cameras, None)
+        for entry in ext_identity['recordings'].values():
+            self.assertTrue(Path(entry['path']).is_absolute())
+
+        # 批次内原片写入相对批次路径，并兼容已搬家旧数据的绝对路径复用
+        local_recordings = {}
+        local_cameras = {}
+        for arm, video in episode.recordings.items():
+            dest = episode.root / arm / video.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(video.read_bytes())
+            local_recordings[arm] = dest
+            local_cameras[arm] = cameras[arm]
+        local_episode = replace(episode, recordings=local_recordings)
+        identity = reuse_episode_inputs(local_episode, local_cameras, None)
+        for arm, entry in identity['recordings'].items():
+            self.assertFalse(Path(entry['path']).is_absolute())
+            self.assertEqual((local_episode.session.root / entry['path']).resolve(), local_recordings[arm].resolve())
+
+        current = result_reuse_identity(local_episode, identity, ('poster_vio',))
+        legacy = {
+            **current,
+            'common': {
+                **current['common'],
+                'recordings': {
+                    arm: {**entry, 'path': f"/old/disk/scenes/demo/batch_1/{entry['path']}"}
+                    for arm, entry in current['common']['recordings'].items()
+                },
+            },
+        }
+        self.assertNotEqual(legacy, current)
+        self.assertEqual(_normalize_stored_reuse_identity(legacy, local_episode), current)
+

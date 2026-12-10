@@ -63,6 +63,14 @@ def published_arm_run(directory: Path) -> Path:
     return result_paths(directory.resolve().parent).run
 
 
+def published_arm_batch(directory: Path) -> tuple[Path, str] | None:
+    """Return (batch_root, task_name) for a published arm inside a batch pipeline."""
+    run = published_arm_run(directory)
+    if not _internal_run(run):
+        return None
+    return run.parents[4], run.parents[1].name
+
+
 def arm_evidence(directory: Path, name: str) -> Path:
     """Locate a per-arm diagnostic in the same run."""
     return result_paths(directory.resolve().parent).evidence / directory.name / 'details' / name
@@ -316,10 +324,52 @@ def quality_summary(arm_results: dict, coordinates: OutputCoordinates, common_in
     )
 
 
-def recording_identity(path: Path) -> dict:
-    """不读内容的原片身份（路径、大小、修改时间），用于运行期间的变化检测。"""
-    stat = path.stat()
-    return dict(path=str(path), bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+def recording_identity(path: Path, *, relative_to: Path | None = None) -> dict:
+    """不读内容的原片身份（路径、大小、修改时间），用于运行期间的变化检测。
+
+    传入 ``relative_to``（通常为批次根目录）时，批次内的原片优先记录相对 POSIX 路径，
+    使整个场景/批次目录可自由搬移而不受绝对路径变化影响；外部原片回退为绝对路径。
+    """
+    resolved = path.resolve()
+    stat = resolved.stat()
+    stored_path = str(path)
+    if relative_to is not None:
+        base = relative_to.resolve()
+        try:
+            stored_path = resolved.relative_to(base).as_posix()
+        except ValueError:
+            stored_path = str(resolved)
+    return dict(path=stored_path, bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+
+
+def resolve_recording_path(
+    stored: str,
+    *,
+    batch_root: Path | None = None,
+    task_name: str | None = None,
+    arm: str | None = None,
+) -> Path | None:
+    """Resolve a stored recording path (relative to batch root, or legacy absolute)."""
+    if not isinstance(stored, str) or not stored:
+        return None
+    raw = Path(stored)
+    if not raw.is_absolute():
+        if batch_root is None:
+            return None
+        base = batch_root.resolve()
+        candidate = (base / raw).resolve()
+        if not candidate.is_relative_to(base):
+            return None
+        return candidate
+    if raw.is_file():
+        return raw.resolve()
+    if batch_root is not None and task_name and arm and len(raw.parts) >= 3:
+        if raw.parts[-3:] == (task_name, arm, raw.name):
+            arm_dir = (batch_root / task_name / arm).resolve()
+            candidate = (arm_dir / raw.name).resolve()
+            if candidate.is_relative_to(arm_dir) and candidate.is_file():
+                return candidate
+    return None
 
 
 def published_episode_arms(paths: ResultPaths, manifest: dict) -> dict[str, Path]:
