@@ -29,7 +29,7 @@ import struct
 from unittest.mock import MagicMock, patch
 import numpy as np
 from tests.fakes.registry import write_batch, write_task
-from umi.apps import scene as cli
+from umi.apps import solve as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.scene.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader
@@ -608,7 +608,7 @@ class SessionManagementTests(unittest.TestCase):
 
     def test_run_requires_a_batch_and_does_not_create_scene_configuration(self):
         root = self.f.root / 'new_scene'
-        self.assertEqual(cli.main(['run', str(root), '--dry-run']), 2)
+        self.assertEqual(cli.main([str(root), '--dry-run']), 2)
         self.assertFalse(root.exists())
 
 

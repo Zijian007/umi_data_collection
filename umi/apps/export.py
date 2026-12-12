@@ -1,4 +1,4 @@
-"""将已发布的双手轨迹和视频导出到本地 LeRobot 数据集。"""
+"""将已发布的轨迹和视频增量导出到本地 LeRobot 数据集。"""
 
 import argparse
 import json
@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from umi.config import operational_settings as settings
 from umi.export import (
     LEROBOT_VERSIONS,
-    default_export_output,
-    default_repo_id,
+    resolve_default_export_targets,
+    validate_export_target,
 )
 
 
@@ -20,13 +20,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='umi-export.sh',
         description=__doc__,
-        epilog='默认值来自 config/operations/export.yaml；省略 --output 时默认导出到 exports/<场景>_<批次>。',
+        epilog='默认值来自 config/operations/export.yaml 与 storage.yaml；省略 --output 时默认按任务分别增量导出到 datasets/<任务名>（支持一次传多个任务）。',
     )
-    parser.add_argument('inputs', nargs='*', type=Path, metavar='路径', help='场景、采集批次、take 或 results 目录')
+    parser.add_argument('inputs', nargs='*', type=Path, metavar='任务名或路径', help='一个或多个任务名、采集批次、take 或 results 目录')
     parser.add_argument('--output', type=Path, default=None, metavar='目录',
-                        help='新的本地数据集目录（默认按 config/operations/export.yaml 的 output_root/<场景>_<批次> 推导）')
-    parser.add_argument('--repo-id', default=None, metavar='命名空间/名称',
-                        help='本地 LeRobot 数据集标识（默认 <repo_id_namespace>/<目录名>）')
+                        help='指定合并输出数据集目录（省略时默认按任务分别聚合全部有效批次并增量导出至 <data_root>/datasets/<任务名>）')
     parser.add_argument('--fps', default=None, type=int, metavar='整数',
                         help='导出帧率，正整数（默认读 config/operations/export.yaml）')
     parser.add_argument(
@@ -71,9 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
         help='导出自适应限速角速度上限，单位 deg/s（> 0 仅拉慢超速段，0 关闭；默认读 config/operations/export.yaml）',
     )
     parser.add_argument(
-        '--force',
+        '--full',
         action='store_true',
-        help='目标导出目录已存在时，导出并校验通过后安全覆盖旧数据集（拒绝非空无关目录）',
+        help='跳过历史 MP4 增量复用，强制全量重新编码所有视频',
     )
     parser.add_argument('--show-config', action='store_true',
                         help='只输出生效导出配置 JSON，不读取轨迹或启动 LeRobot')
@@ -85,16 +83,14 @@ def _normalize_output(path: Path) -> Path:
     return absolute.parent.resolve() / absolute.name
 
 
-def _resolve_target(args: argparse.Namespace, output_root: Path, namespace: str) -> tuple[Path, str]:
-    chosen_output = args.output if args.output is not None else default_export_output(args.inputs, output_root)
-    normalized_output = _normalize_output(chosen_output)
-    if args.repo_id is not None:
-        repo_id = args.repo_id.strip()
-        if not repo_id:
-            raise ValueError('--repo-id 不能为空')
-    else:
-        repo_id = default_repo_id(normalized_output, namespace)
-    return normalized_output, repo_id
+def _resolve_export_targets(args: argparse.Namespace, datasets_root: Path) -> list[tuple[Path, list[Path]]]:
+    resolved_inputs = [settings.resolve_task_input(path) for path in args.inputs]
+    if args.output is not None:
+        return [(_normalize_output(args.output), resolved_inputs)]
+    return [
+        (_normalize_output(output), task_inputs)
+        for output, task_inputs in resolve_default_export_targets(resolved_inputs, datasets_root)
+    ]
 
 
 def _build_show_config_report(
@@ -103,17 +99,19 @@ def _build_show_config_report(
     configured,
     *,
     resolved_python: str,
-    output_root: Path,
+    datasets_root: Path,
 ) -> dict:
     effective = dict(
         configured.values,
         resolved_python=resolved_python,
-        resolved_output_root=str(output_root),
+        resolved_datasets_root=str(datasets_root),
     )
     if args.inputs:
-        normalized_output, repo_id = _resolve_target(args, output_root, configured.values['repo_id_namespace'])
-        effective['output'] = str(normalized_output)
-        effective['repo_id'] = repo_id
+        targets = _resolve_export_targets(args, datasets_root)
+        if len(targets) == 1:
+            effective['output'] = str(targets[0][0])
+        else:
+            effective['outputs'] = [str(output) for output, _ in targets]
     return dict(
         program='umi-export',
         operation='export',
@@ -129,7 +127,6 @@ def _run_export_with_cache(
     inputs: list[Path],
     output: Path,
     *,
-    repo_id: str,
     fps: int,
     lerobot_version: str,
     gripper_action_close_threshold: float,
@@ -137,7 +134,7 @@ def _run_export_with_cache(
     image_size: int | None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
-    force: bool = False,
+    full: bool = False,
 ):
     with TemporaryDirectory(prefix='umi-export-cache.') as cache:
         # LeRobot 读回本地 Parquet 时会构建 Arrow 缓存。
@@ -149,7 +146,6 @@ def _run_export_with_cache(
             return export_dataset(
                 inputs,
                 output,
-                repo_id=repo_id,
                 fps=fps,
                 lerobot_version=lerobot_version,
                 gripper_action_close_threshold=gripper_action_close_threshold,
@@ -157,13 +153,55 @@ def _run_export_with_cache(
                 image_size=image_size,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
-                force=force,
+                full=full,
             )
         finally:
             if previous_cache is None:
                 os.environ.pop('HF_DATASETS_CACHE', None)
             else:
                 os.environ['HF_DATASETS_CACHE'] = previous_cache
+
+
+def _print_export_result(
+    result,
+    *,
+    lerobot_version: str,
+    close_threshold: float,
+    include_training_snippet: bool = True,
+) -> None:
+    for path in result.skipped:
+        print(f'跳过未发布的 take · {path}')
+    for path in result.excluded:
+        print(f'跳过已排除的 take · {path}')
+    reuse_part = (
+        f'（复用视频 {result.reused_episodes} 个，新编码 {result.episodes - result.reused_episodes} 个）'
+        if result.reused_episodes > 0
+        else ''
+    )
+    excluded_part = f' · 跳过已排除 {len(result.excluded)} 个' if result.excluded else ''
+    print(
+        f'已导出 LeRobot {lerobot_version}（flange）· {result.episodes} 个 episode{reuse_part} · {result.frames} 帧{excluded_part} · {result.output}'
+    )
+    if result.instructions:
+        rendered = ' | '.join(repr(text) if text else '（空）' for text in result.instructions)
+        print(f'任务指令（{len(result.instructions)} 种）：{rendered}')
+    arm_labels = {'left': '左手', 'right': '右手'}
+    for arm, stats in result.gripper_summary.items():
+        mm_part = (
+            f' · 实测 P05–P95 {stats["distance_mm_p05"]:.1f}–{stats["distance_mm_p95"]:.1f} mm'
+            if 'distance_mm_p05' in stats and 'distance_mm_p95' in stats
+            else ''
+        )
+        print(
+            f'夹爪 state（{arm_labels.get(arm, arm)}）：'
+            f'0 占 {stats["clipped_low_fraction"]:.1%} · '
+            f'连续 (0,1) 占 {stats["continuous_fraction"]:.1%} · '
+            f'1 占 {stats["clipped_high_fraction"]:.1%} · '
+            f'action 闭合阈值 {close_threshold:g}{mm_part}'
+        )
+    if include_training_snippet and result.arms:
+        cameras_yaml = ', '.join(f'hand_{arm}_color' for arm in result.arms)
+        print(f'下游训练配置：\n  data:\n    path: {result.output}\n    cameras: [{cameras_yaml}]')
 
 
 def main(argv=None) -> int:
@@ -205,7 +243,7 @@ def main(argv=None) -> int:
             },
         )
         lerobot_version = configured.values['lerobot_version']
-        output_root = settings.resolve_export_output_root(configured.values['output_root'])
+        datasets_root = settings.resolve_datasets_root()
         resolved_python = settings.resolve_export_python(
             configured.values['python'],
             fallback_python=os.environ.get('_UMI_CALLER_PYTHON3'),
@@ -213,28 +251,80 @@ def main(argv=None) -> int:
 
         if args.show_config:
             report = _build_show_config_report(
-                args, defaults, configured, resolved_python=resolved_python, output_root=output_root
+                args, defaults, configured, resolved_python=resolved_python, datasets_root=datasets_root
             )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
 
         if not args.inputs:
-            parser.error('需要至少一个输入路径（查看生效配置请使用 --show-config）')
+            parser.error('需要至少一个任务名或输入路径（查看生效配置请使用 --show-config）')
 
-        normalized_output, repo_id = _resolve_target(args, output_root, configured.values['repo_id_namespace'])
-        result = _run_export_with_cache(
-            args.inputs,
-            normalized_output,
-            repo_id=repo_id,
+        targets = _resolve_export_targets(args, datasets_root)
+        for normalized_output, _ in targets:
+            validate_export_target(normalized_output)
+
+        close_threshold = configured.values['gripper_action_close_threshold']
+        export_kwargs = dict(
             fps=configured.values['fps'],
             lerobot_version=lerobot_version,
-            gripper_action_close_threshold=configured.values['gripper_action_close_threshold'],
+            gripper_action_close_threshold=close_threshold,
             action_shift_frames=configured.values['action_shift_frames'],
             image_size=configured.values['image_size_px'],
             max_linear_speed_m_s=configured.values['max_linear_speed_m_s'],
             max_angular_speed_deg_s=configured.values['max_angular_speed_deg_s'],
-            force=bool(args.force),
+            full=bool(args.full),
         )
+
+        if len(targets) == 1:
+            normalized_output, export_inputs = targets[0]
+            result = _run_export_with_cache(export_inputs, normalized_output, **export_kwargs)
+            _print_export_result(
+                result,
+                lerobot_version=lerobot_version,
+                close_threshold=close_threshold,
+                include_training_snippet=True,
+            )
+            return 0
+
+        succeeded = []
+        failed: list[tuple[str, str]] = []
+        for index, (normalized_output, export_inputs) in enumerate(targets, start=1):
+            prefix = '\n' if index > 1 else ''
+            print(f'{prefix}[{index}/{len(targets)}] 导出任务 {normalized_output.name} → {normalized_output}', flush=True)
+            try:
+                result = _run_export_with_cache(export_inputs, normalized_output, **export_kwargs)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f'umi-export：[{normalized_output.name}] {error}', file=sys.stderr, flush=True)
+                failed.append((normalized_output.name, str(error)))
+                continue
+            succeeded.append(result)
+            _print_export_result(
+                result,
+                lerobot_version=lerobot_version,
+                close_threshold=close_threshold,
+                include_training_snippet=False,
+            )
+
+        total_episodes = sum(item.episodes for item in succeeded)
+        total_reused = sum(item.reused_episodes for item in succeeded)
+        total_frames = sum(item.frames for item in succeeded)
+        reuse_part = (
+            f'（复用视频 {total_reused} 个，新编码 {total_episodes - total_reused} 个）'
+            if total_reused > 0
+            else ''
+        )
+        failed_part = f' · 失败 {len(failed)} 个' if failed else ''
+        print(
+            f'\n批量导出完成：成功 {len(succeeded)}/{len(targets)} 个任务{failed_part}'
+            f' · 共 {total_episodes} 个 episode{reuse_part} · {total_frames} 帧'
+        )
+        if succeeded:
+            arm_sets = {item.arms for item in succeeded if item.arms}
+            if len(arm_sets) == 1:
+                cameras_yaml = ', '.join(f'hand_{arm}_color' for arm in next(iter(arm_sets)))
+                sources_yaml = '\n'.join(f'      - {item.output}' for item in succeeded)
+                print(f'下游训练配置：\n  data:\n    sources:\n{sources_yaml}\n    cameras: [{cameras_yaml}]')
+        return 1 if failed else 0
     except KeyboardInterrupt:
         print('umi-export：导出中断', file=sys.stderr)
         return 130
@@ -248,34 +338,6 @@ def main(argv=None) -> int:
     except (OSError, ValueError, RuntimeError) as error:
         print(f'umi-export：{error}', file=sys.stderr)
         return 1
-
-    for path in result.skipped:
-        print(f'跳过未发布的 take · {path}')
-    for path in result.excluded:
-        print(f'跳过已排除的 take · {path}')
-    excluded_part = f' · 跳过已排除 {len(result.excluded)} 个' if result.excluded else ''
-    print(
-        f'已导出 LeRobot {lerobot_version}（flange）· {result.episodes} 个 episode · {result.frames} 帧{excluded_part} · {result.output}'
-    )
-    if result.instructions:
-        rendered = ' | '.join(repr(text) if text else '（空）' for text in result.instructions)
-        print(f'任务指令（{len(result.instructions)} 种）：{rendered}')
-    arm_labels = {'left': '左手', 'right': '右手'}
-    close_threshold = configured.values['gripper_action_close_threshold']
-    for arm, stats in result.gripper_summary.items():
-        mm_part = (
-            f' · 实测 P05–P95 {stats["distance_mm_p05"]:.1f}–{stats["distance_mm_p95"]:.1f} mm'
-            if 'distance_mm_p05' in stats and 'distance_mm_p95' in stats
-            else ''
-        )
-        print(
-            f'夹爪 state（{arm_labels.get(arm, arm)}）：'
-            f'0 占 {stats["clipped_low_fraction"]:.1%} · '
-            f'连续 (0,1) 占 {stats["continuous_fraction"]:.1%} · '
-            f'1 占 {stats["clipped_high_fraction"]:.1%} · '
-            f'action 闭合阈值 {close_threshold:g}{mm_part}'
-        )
-    return 0
 
 
 def _interrupt(_signum, _frame):

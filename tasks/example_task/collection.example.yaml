@@ -1,4 +1,4 @@
-# 复制到 scenes/<scene>/<batch>/collection.yaml；示例文件不被自动发现。
+# 复制到 tasks/<task>/<batch>/collection.yaml；示例文件不被自动发现。
 # 未填写的可选项使用以下说明的默认或继承规则；若全部继承 config/collection_defaults.yaml，可省略整个 processing 块。
 # 标注“项目默认”的字段省略时取 config/collection_defaults.yaml 的同名字段。
 # processing.tasks.<take> 下可覆盖的键（instruction、arms、sync、map、edge_trim、backend）与批次同名同形。
@@ -10,7 +10,7 @@ processing:  # 可选：仅需覆盖项目默认值或补充任务级设置时�
     # algorithm: specialist  # 省略用项目默认；specialist=音量包络互相关；kiwi=频谱指纹和 GCC-PHAT，要求相机型号和录制模式一致。
 
   poster:  # 可选：场景中的环境海报；poster_vio/poster_independent/auto 必须提供。各阶段是否使用由 map.poster_scale 和 backend 决定。
-    layout: ../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json  # 支持海报文件夹、.json 或 .pdf；相对 scenes/<scene>/，也可绝对路径。
+    layout: ../../hardware/environment_poster/poster_1000x1500mm_7x11_tag100mm/poster_1000x1500mm_7x11_tag100mm.json  # 支持海报文件夹、.json 或 .pdf；相对 tasks/<task>/，也可绝对路径。
     # detection: true  # 可选：省略则随用途/后端自动推导；true=检测（可仅作诊断）；false=显式关闭，与海报后端或 poster_scale 冲突。
 
   map:  # 可选：scene_map/auto 的地图布局和默认绑定；无地图后端忽略地图选择。
@@ -54,5 +54,5 @@ processing:  # 可选：仅需覆盖项目默认值或补充任务级设置时�
 capture:  # 由 insv_organizer 自动生成或手工填写的采集事实。
   kit: kit_001  # 必填：hardware/kits/ 下已有目录名；字母/数字/中文/下划线/连字符，kit 决定设备与安装资产。
   arms: [left, right]  # 必填：本批次使用手，候选 [left] / [right] / [left, right]；必须是 kit 设备绑定的非空子集，不能由缺失录像推断。
-  description: example scene  # 可选：任意文本，可为 ""；场景身份来自目录名，不影响几何定义。
+  description: example task  # 可选：任意文本，可为 ""；任务身份来自目录名，不影响几何定义。
   # instruction: 拿起物体并放到指定位置  # 可选：批次通用指令，任务可覆盖。

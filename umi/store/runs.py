@@ -194,7 +194,7 @@ class RunAudit:
     schema_version = 1
 
     def __init__(self, task: Path, *, session: str, run_directory: Path,
-                 input_identity: dict | None = None, command: str = 'umi-scene run'):
+                 input_identity: dict | None = None, command: str = 'umi-solve'):
         self.directory = layout.run_audit(run_directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()

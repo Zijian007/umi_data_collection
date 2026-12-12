@@ -24,7 +24,7 @@ import numpy as np
 from tests.fakes.collection_defaults import defaults_document, patched_defaults
 from scipy.spatial.transform import Rotation
 from tests.fakes.registry import SAMPLE_CAMERA_JSON
-from umi.apps import scene as cli
+from umi.apps import solve as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.core.geometry import imu_from_camera
 from umi.devices import calibration_assets
@@ -1384,10 +1384,10 @@ class SceneWorkflowTests(unittest.TestCase):
 
         import io
 
-        from umi.apps import scene as cli
+        from umi.apps import solve as cli
         stdout = io.StringIO()
         with patch('sys.stdout', stdout), patch.object(workflow.console, 'write'):
-            code = cli.main(['run', str(self.session_path), '--jobs', '2', '--json'])
+            code = cli.main([str(self.session_path), '--jobs', '2', '--json'])
         self.assertEqual(code, 0)
         output = json.loads(stdout.getvalue().strip())
         self.assertEqual(len(output), 2)
@@ -1471,7 +1471,7 @@ class ProcessingTests(unittest.TestCase):
     def test_show_config_reads_batch_without_inspecting_videos_or_writing_snapshot(self):
         with patch.object(batches.x3_metadata, 'inspect') as inspect, \
              redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--show-config', '--json']), 0)
+            self.assertEqual(cli.main([str(self.batch), '--show-config', '--json']), 0)
         inspect.assert_not_called()
         self.assertFalse((self.batch/'.pipeline').exists())
         configuration = json.loads(output.getvalue())['configuration'][0]
@@ -1496,7 +1496,7 @@ class ProcessingTests(unittest.TestCase):
             gripper_tags=dict(maximum_missing_frames=20)))
         originals = {path: path.read_bytes() for path in (self.f.scene_path, self.batch/'collection.yaml', kit_inputs.KITS/'rig/kit.yaml')}
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--expert-config', str(override_path), '--jobs', '2', '--json']), 0)
+            self.assertEqual(cli.main([str(self.batch), '--expert-config', str(override_path), '--jobs', '2', '--json']), 0)
         self.assertEqual(json.loads(output.getvalue())[0]['status'], 'ok')
         batch = batch_inputs.read_batch(self.batch)
         map_path = batch.scene.map_root/'versions'/batch.map_version/'manifest.json'
@@ -1536,7 +1536,7 @@ class ProcessingTests(unittest.TestCase):
 
     def test_force_rebuilds_bound_map_with_current_expert_parameters(self):
         override_path = self.f.root / 'override.yaml'
-        command = ['run', str(self.batch), '--expert-config', str(override_path), '--json']
+        command = [str(self.batch), '--expert-config', str(override_path), '--json']
         previous = None
         for threshold in (.2, .3):
             write_yaml(override_path, dict(scene_map=dict(
@@ -1568,7 +1568,7 @@ class ProcessingTests(unittest.TestCase):
         before = {path: path.read_bytes() for path in (declaration, kit)}
         self.assertFalse((self.batch / '.pipeline').exists())
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(declaration), '--json']), 0)
+            self.assertEqual(cli.main([str(declaration), '--json']), 0)
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         result = json.loads(output.getvalue())
         self.assertEqual([item['status'] for item in result], ['ok'])
@@ -1743,7 +1743,7 @@ class ProcessingTests(unittest.TestCase):
         ))
         before = {p: p.read_bytes() for p in self.batch.rglob('*') if p.is_file()}
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--dry-run', '--json']), 1)
+            self.assertEqual(cli.main([str(self.batch), '--dry-run', '--json']), 1)
         report = json.loads(output.getvalue())
         mismatch = next(item for item in report if item['status'] == 'failed')
         self.assertEqual(mismatch['details'][0]['serial'], 'SERIAL_left')
@@ -1902,9 +1902,9 @@ class ProcessingTests(unittest.TestCase):
 
     def test_status_reports_unbound_default_map_and_pending_epochs(self):
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--status', '--json']), 0)
+            self.assertEqual(cli.main([str(self.batch), '--status', '--json']), 0)
         self.assertEqual(json.loads(output.getvalue())['batches'][0]['map_status'],
-                         '批次尚未登记；运行 ./umi-scene.sh run 后生成')
+                         '批次尚未登记；运行 ./umi-solve.sh 后生成')
         processing_batch.prepare_batch(self.batch)
         write_yaml(self.batch / '.pipeline/map_epochs.yaml', dict(
             schema_version=1,
@@ -1912,7 +1912,7 @@ class ProcessingTests(unittest.TestCase):
                        recording='mapping/map.INSV')],
             tasks=[dict(task='take_001', sequence=1)]))
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--status', '--json']), 0)
+            self.assertEqual(cli.main([str(self.batch), '--status', '--json']), 0)
         report = json.loads(output.getvalue())
         batch = report['batches'][0]
         self.assertEqual(batch['map_status'], '默认地图尚未绑定')
@@ -1920,7 +1920,7 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(batch['map_epochs']['assignments']['take_001']['status'], 'pending')
         self.assertEqual(len(report['tasks']), 1)
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(['run', str(self.batch), '--status']), 0)
+            self.assertEqual(cli.main([str(self.batch), '--status']), 0)
         self.assertIn('地图 epoch：epoch_001 地图尚未构建', output.getvalue())
 
     def test_preview_and_registration_agree_when_all_clips_are_already_registered(self):
@@ -2015,7 +2015,7 @@ class ProcessingTests(unittest.TestCase):
     def test_root_programs_match_the_public_entry_points(self):
         project = PROJECT_ROOT
         self.assertEqual(sorted(path.name for path in project.glob('umi*') if path.is_file()),
-                         ['umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-scene.sh', 'umi-view.sh'])
+                         ['umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-organize.sh', 'umi-solve.sh', 'umi-view.sh'])
 
     def test_task_discovery_skips_batches_already_handled_by_processor(self):
         from unittest.mock import Mock

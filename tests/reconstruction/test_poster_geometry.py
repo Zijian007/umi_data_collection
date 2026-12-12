@@ -319,6 +319,31 @@ class PosterDetectionTests(unittest.TestCase):
         self.assertLess(best_rms, 0.5)
         np.testing.assert_allclose(best_pose[:3, 3], t_true, atol=5e-3)
 
+    def test_multi_tag_pnp_filters_peripheral_out_of_fov_tags_while_keeping_single_tag_strict(self):
+        from umi.devices.x3.factory_geometry import Kb4Model
+        from umi.perception.poster.pnp import solve_frame, solve_frame_candidates
+
+        model = Kb4Model(fx=500., fy=500., cx=960., cy=960., k1=0.05, k2=0.0, k3=0.0, k4=0.0)
+        base = np.array([[-0.05, 0.05, 0.], [0.05, 0.05, 0.], [0.05, -0.05, 0.], [-0.05, -0.05, 0.]])
+        # Two tags well inside <85 deg FOV (~30 deg), plus one peripheral tag at ~87 deg off-axis.
+        tag_a = base + np.array([-0.15, 0.0, 0.0])
+        tag_b = base + np.array([0.15, 0.0, 0.0])
+        tag_edge = base + np.array([5.5, 0.0, 0.0])
+        R_true = np.eye(3)
+        t_true = np.array([0.0, 0.0, 0.28])
+
+        # Single peripheral tag (4 corners) must still be strictly rejected.
+        edge_pixels = model.project(tag_edge @ R_true.T + t_true)
+        with self.assertRaisesRegex(ValueError, '有效视野内'):
+            solve_frame_candidates(tag_edge, edge_pixels, model)
+
+        # Multi-tag poster with 2 in-FOV tags + 1 peripheral >85 deg tag must filter out the edge tag and succeed.
+        all_pts = np.vstack((tag_a, tag_b, tag_edge))
+        all_pixels = model.project(all_pts @ R_true.T + t_true)
+        pose, rms = solve_frame(all_pts, all_pixels, model, maximum_rms_px=2.0)
+        self.assertLess(rms, 0.5)
+        np.testing.assert_allclose(pose[:3, 3], t_true, atol=5e-3)
+
 
 class FusionBeforeTagsTests(unittest.TestCase):
     def test_refactoring_preserves_saved_prechange_solution(self):

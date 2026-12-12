@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class SceneExecutionOptions:
-    """umi-scene 单次运行的执行预算与覆盖参数；不写入批次元数据。"""
+    """umi-solve 单次运行的执行预算与覆盖参数；不写入批次元数据。"""
     jobs: int = 1
     force: bool = False
     cores: str = ''

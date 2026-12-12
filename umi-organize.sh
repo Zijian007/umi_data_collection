@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# umi-organize.sh：整理 INSV 原片并按相机套件归档为采集批次。
+# umi-organize.sh：整理 INSV 原片并按相机套件归档为任务采集批次。
 #
 # 常用命令（完整参数运行 ./umi-organize.sh --help）：
-#   ./umi-organize.sh
-#   ./umi-organize.sh --inbox /path/to/raw --scene <场景名> --instruction "<指令>" --kit <套件1,套件2> -y
-#   ./umi-organize.sh config check [--inbox ... --scene ... --kit ...]
-#   ./umi-organize.sh web
+#   ./umi-organize.sh [<任务名或原片目录>] [--solve] [--export] [-y]
+#   ./umi-organize.sh <新任务名或原片目录> --instruction "<指令>" [-y]
+#   ./umi-organize.sh --show-config
 #
-# 环境变量：UMI_ORGANIZE_PYTHON、UMI_DEPS；默认配置见 tools/insv_organizer/app.yaml。
+# 环境变量：UMI_DATA_ROOT、UMI_ORGANIZE_PYTHON、UMI_DEPS；默认配置见根目录 organize.yaml。
 set -euo pipefail
 
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")

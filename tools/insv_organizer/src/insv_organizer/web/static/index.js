@@ -4,7 +4,7 @@
 const state = {
   config: {},
   data: { batches: [], inbox: [], ignored: [], plan: { errors: [], entries: [] }, undo: null, job: null },
-  view: { kind: "inbox" },          // { kind: "inbox" } | { kind: "ignored" } | { kind: "batch", scene, batch }
+  view: { kind: "inbox" },          // { kind: "inbox" } | { kind: "ignored" } | { kind: "batch", task, batch }
   selected: new Set(),              // 收件箱中勾选的视频
   detailId: null,                   // 详情面板中的视频
   receipt: null,
@@ -132,7 +132,7 @@ async function refresh() {
   const inboxIds = new Set(state.data.inbox.map((item) => item.id));
   state.selected.forEach((id) => { if (!inboxIds.has(id)) state.selected.delete(id); });
   if (state.detailId !== null && !findRecording(state.detailId)) state.detailId = null;
-  if (state.view.kind === "batch" && !findBatch(state.view.scene, state.view.batch)) state.view = { kind: "inbox" };
+  if (state.view.kind === "batch" && !findBatch(state.view.task, state.view.batch)) state.view = { kind: "inbox" };
   render();
 }
 
@@ -157,8 +157,8 @@ function media(kind, recording) {
   return `/media/${kind}/${recording.id}?v=${encodeURIComponent(recording.media_key)}`;
 }
 
-function findBatch(scene, batch) {
-  return state.data.batches.find((item) => item.scene_id === scene && item.batch_id === batch) || null;
+function findBatch(task, batch) {
+  return state.data.batches.find((item) => item.task_id === task && item.batch_id === batch) || null;
 }
 
 function batchOf(id) {
@@ -167,8 +167,8 @@ function batchOf(id) {
 
 // ---------- 待提交批次 ----------
 
-function openBatch(scene, batch) {
-  state.view = { kind: "batch", scene, batch };
+function openBatch(task, batch) {
+  state.view = { kind: "batch", task, batch };
   state.detailId = null;
   render();
 }
@@ -176,14 +176,14 @@ function openBatch(scene, batch) {
 async function stage() {
   const result = await api("/api/stage", { method: "POST" });
   await refresh();
-  openBatch(result.scene_id, result.batch_id);
+  openBatch(result.task_id, result.batch_id);
 }
 
 async function showDraft() {
   const draft = state.data.batches.find((batch) => batch.pending);
   if (draft) {
-    if (state.view.kind !== "batch" || !findBatch(state.view.scene, state.view.batch)?.pending) {
-      openBatch(draft.scene_id, draft.batch_id);
+    if (state.view.kind !== "batch" || !findBatch(state.view.task, state.view.batch)?.pending) {
+      openBatch(draft.task_id, draft.batch_id);
     }
   } else if (state.data.inbox.some((recording) => recording.captured_at && recording.status !== "missing")) {
     await stage();
@@ -202,12 +202,12 @@ function renderSidebar() {
   byId("inbox-count").textContent = state.data.inbox.length;
   byId("ignored-count").textContent = state.data.ignored.length;
   byId("batch-links").innerHTML = state.data.batches.map((batch) => {
-    const active = state.view.kind === "batch" && state.view.scene === batch.scene_id && state.view.batch === batch.batch_id;
+    const active = state.view.kind === "batch" && state.view.task === batch.task_id && state.view.batch === batch.batch_id;
     const badge = batch.issues ? `<span class="count bad">${batch.issues} 待处理</span>`
       : batch.pending ? `<span class="count">${batch.pending} 待提交</span>` : '<span class="count ok">已提交</span>';
     return `<button class="view-link ${active ? "active" : ""}" type="button"
-        data-scene="${esc(batch.scene_id)}" data-batch="${esc(batch.batch_id)}">
-        <span>${esc(batch.scene_id)} / ${esc(batch.batch_id)}</span>${badge}</button>`;
+        data-task="${esc(batch.task_id)}" data-batch="${esc(batch.batch_id)}">
+        <span>${esc(batch.task_id)} / ${esc(batch.batch_id)}</span>${badge}</button>`;
   }).join("");
   document.querySelectorAll(".view-link[data-view]").forEach((link) => {
     link.classList.toggle("active", state.view.kind === link.dataset.view);
@@ -217,7 +217,7 @@ function renderSidebar() {
 function renderMain() {
   const main = byId("main");
   let content;
-  if (state.view.kind === "batch") content = batchView(findBatch(state.view.scene, state.view.batch));
+  if (state.view.kind === "batch") content = batchView(findBatch(state.view.task, state.view.batch));
   else if (state.view.kind === "ignored") content = ignoredView();
   else content = inboxView();
   const detail = state.detailId !== null ? findRecording(state.detailId) : null;
@@ -291,8 +291,8 @@ function suggestion(recording) {
 function inboxCard(recording) {
   const checked = state.selected.has(recording.id);
   const missing = recording.status === "missing";
-  // 收件箱里的视频本来就还没有用途、场景和批次，只显示其余问题（如缺录制时间）。
-  const issues = recording.issues.filter((issue) => !/必须选择视频用途|必须填写场景|录像尚未编入批次/.test(issue));
+  // 收件箱里的视频本来就还没有用途、任务和批次，只显示其余问题（如缺录制时间）。
+  const issues = recording.issues.filter((issue) => !/必须选择视频用途|必须填写任务|录像尚未编入批次/.test(issue));
   const thumbnail = missing ? '<span class="missing">源文件不在 inbox</span>'
     : state.config.preview?.enabled === false ? ""
     : `<img alt="" data-poster="${media("thumbnail", recording)}" onerror="this.remove()">`;
@@ -360,11 +360,11 @@ function batchView(batch) {
   if (!batch) return '<div class="empty">批次不存在。</div>';
   const maps = batch.events.filter((event) => event.kind === "map").length;
   const takes = batch.events.filter((event) => event.kind === "take").length;
-  const key = `${batch.scene_id}/${batch.batch_id}`;
+  const key = `${batch.task_id}/${batch.batch_id}`;
   const destination = state.data.plan.batches[key] || {};
   return `
     <div class="view-header">
-      <div><h2>${esc(batch.scene_id)} / ${esc(batch.batch_id)}</h2>
+      <div><h2>${esc(batch.task_id)} / ${esc(batch.batch_id)}</h2>
         <p class="muted">${maps} 轮建图 · ${takes} 个 take · ${batch.pending} 段待提交${batch.issues ? ` · <span class="bad">${batch.issues} 段有问题</span>` : ""}</p></div>
       ${batch.pending ? '<button type="button" data-action="reorganize">重新按时间编排</button>' : ""}
     </div>
@@ -501,9 +501,9 @@ function reviewView(batch, destination) {
 function receiptView() {
   if (!state.receipt?.batches?.length) return "";
   const current = state.receipt.batches.filter((batch) => state.view.kind !== "batch"
-    || (batch.scene === state.view.scene && batch.batch === state.view.batch));
+    || (batch.task === state.view.task && batch.batch === state.view.batch));
   return current.map((batch) => `<section class="batch-review receipt">
-    <strong>已提交 ${esc(batch.scene)}/${esc(batch.batch)} · 新增 ${batch.takes} 个 take · ${batch.recordings} 段原片</strong>
+    <strong>已提交 ${esc(batch.task)}/${esc(batch.batch)} · 新增 ${batch.takes} 个 take · ${batch.recordings} 段原片</strong>
     <p class="batch-path">${esc(batch.path)}</p>
     <div class="muted small">在 ${esc(batch.working_directory)} 运行</div>
     <div class="command"><code>${esc(batch.command)}</code><button type="button" data-copy="${esc(batch.command)}">复制命令</button></div>
@@ -533,7 +533,7 @@ function bind() {
     if (link.dataset.view) {
       state.view = { kind: link.dataset.view };
     } else {
-      openBatch(link.dataset.scene, link.dataset.batch);
+      openBatch(link.dataset.task, link.dataset.batch);
       return;
     }
     render();
@@ -589,7 +589,7 @@ function bind() {
         else {
           const result = await api("/api/batches/renumber", { method: "POST", body: JSON.stringify(batchPayload()) });
           await refresh();
-          openBatch(result.scene_id, result.batch_id);
+          openBatch(result.task_id, result.batch_id);
         }
       } catch (error) {
         toast(error.message, "bad");
@@ -642,7 +642,7 @@ async function init() {
   bind();
   try {
     state.config = await api("/api/config");
-    byId("scene-name").textContent = state.config.scene.name || state.config.scene.id;
+    byId("task-name").textContent = state.config.task.name || state.config.task.id;
     await refresh();
     if (state.data.job?.state === "running") {
       await followJob(state.data.job);

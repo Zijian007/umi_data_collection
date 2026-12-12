@@ -17,7 +17,7 @@ from unittest.mock import patch
 from tests.fakes.collection_defaults import defaults_document, patched_defaults
 from tests.fakes.registry import write_batch, write_kit
 from umi.apps import calib as calibration_cli
-from umi.apps import scene as scene_cli
+from umi.apps import solve as scene_cli
 from umi.viewer import server
 from umi.config import reconstruction as reconstruction_config
 from umi.devices import registry
@@ -1006,7 +1006,6 @@ class EffectiveConfigurationTests(unittest.TestCase):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             code = scene_cli.main([
-                'run',
                 str(collection.parent),
                 '--backend',
                 'poster_vio',
@@ -1113,7 +1112,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
 
         with patch.object(scene_cli.scene_run, 'run') as run, \
              patch.object(Path, 'open', count_reads), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(scene_cli.main(['run', str(collection.parent), '--show-config', '--json', '--force']), 0)
+            self.assertEqual(scene_cli.main([str(collection.parent), '--show-config', '--json', '--force']), 0)
         run.assert_not_called()
         self.assertEqual(collection_reads, [collection])
         report = json.loads(output.getvalue())
@@ -1141,7 +1140,7 @@ class EffectiveConfigurationTests(unittest.TestCase):
         expert = self.root/'expert.yaml'
         write_yaml(expert, dict(solver=dict(node_stride=3),
                                 scene_map=dict(localization=dict(minimum_localized_fraction=0.6))))
-        arguments = ['run', str(collection.parent), '--show-config', '--expert-config', str(expert)]
+        arguments = [str(collection.parent), '--show-config', '--expert-config', str(expert)]
         with patch.object(scene_cli.scene_run, 'run') as run, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(scene_cli.main(arguments), 0)
         run.assert_not_called()

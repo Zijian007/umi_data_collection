@@ -370,17 +370,18 @@ class ExportTests(unittest.TestCase):
         parser = build_parser()
         default_args = parser.parse_args(['batch'])
         self.assertIsNone(default_args.output)
-        self.assertIsNone(default_args.repo_id)
+        self.assertFalse(default_args.full)
         self.assertIsNone(default_args.fps)
         self.assertIsNone(default_args.lerobot_version)
         self.assertIsNone(default_args.gripper_action_close_threshold)
         self.assertIsNone(default_args.action_shift_frames)
         self.assertFalse(default_args.show_config)
         custom_args = parser.parse_args([
-            'batch', '--output', 'out', '--repo-id', 'local/test',
+            'batch', '--output', 'out', '--full',
             '--gripper-action-close-threshold', '0.25',
             '--action-shift-frames', '2',
         ])
+        self.assertTrue(custom_args.full)
         self.assertEqual(custom_args.gripper_action_close_threshold, 0.25)
         self.assertEqual(custom_args.action_shift_frames, 2)
 
@@ -412,12 +413,12 @@ class ExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '找不到已发布的结果清单'):
             discover_results([unpublished])
 
-    def test_existing_output_is_preserved(self):
-        output = self.root / 'exports'
+    def test_existing_unrelated_output_is_preserved(self):
+        output = self.root / 'datasets'
         output.mkdir()
         (output / 'existing').write_text('keep')
-        with self.assertRaisesRegex(ValueError, '目标目录已存在'):
-            export_dataset([self.batch], output, repo_id='local/test')
+        with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
+            export_dataset([self.batch], output)
         self.assertEqual((output / 'existing').read_text(), 'keep')
 
     def test_single_arm_export_fills_identity_pose_and_rejects_mixed_or_local(self):
@@ -458,7 +459,7 @@ class ExportTests(unittest.TestCase):
         dual_take = write_take(self.batch, 'take_dual', arms=('left', 'right'))
         with patch('umi.export.dataset._load_lerobot', return_value=unittest.mock.MagicMock()):
             with self.assertRaisesRegex(ValueError, '有效手集合.*不一致'):
-                export_dataset([dual_take / 'results', right_take / 'results'], self.root / 'mixed_out', repo_id='local/mixed')
+                export_dataset([dual_take / 'results', right_take / 'results'], self.root / 'mixed_out')
 
     @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
     def test_v21_single_arm_round_trip(self):
@@ -478,9 +479,9 @@ class ExportTests(unittest.TestCase):
             write_take(self.batch, 'take_001', arms=('right',))
             write_take(self.batch, 'take_002', arms=('right',), instruction='抓取水杯')
             output = self.root / 'dataset_right'
-            result = export_dataset([self.batch], output, repo_id='local/right_test', fps=20, workers=1)
+            result = export_dataset([self.batch], output, fps=20, workers=1)
             self.assertEqual((result.episodes, result.frames), (2, 12))
-            dataset = LeRobotDataset(repo_id='local/right_test', root=output, video_backend='pyav')
+            dataset = LeRobotDataset(repo_id='local/dataset_right', root=output, video_backend='pyav')
             info = json.loads((output / 'meta/info.json').read_text())
             self.assertIn(CAMERAS['right'], info['features'])
             self.assertNotIn(CAMERAS['left'], info['features'])
@@ -563,14 +564,14 @@ class ExportTests(unittest.TestCase):
             interrupt_patch = patch.object(dataset_class, 'save_episode', side_effect=KeyboardInterrupt)
         with interrupt_patch:
             with self.assertRaises(KeyboardInterrupt):
-                export_dataset([self.batch], output, repo_id='local/test', fps=20, **format_args)
+                export_dataset([self.batch], output, fps=20, **format_args)
         self.assertFalse(output.exists())
         self.assertFalse(list(self.root.glob('.dataset.*')))
 
         extra_kwargs = {'workers': 2} if version == 'v2.1' else {}
-        result = export_dataset([self.batch], output, repo_id='local/test', fps=20, **format_args, **extra_kwargs)
+        result = export_dataset([self.batch], output, fps=20, **format_args, **extra_kwargs)
         self.assertEqual((result.episodes, result.frames), (2, 12))
-        dataset = dataset_class(repo_id='local/test', root=output, video_backend='pyav')
+        dataset = dataset_class(repo_id='local/dataset', root=output, video_backend='pyav')
         info = json.loads((output / 'meta/info.json').read_text())
         self.assertEqual(info['codebase_version'], version)
         self.assertEqual(info['features'][STATE_KEY]['names'], POSE_NAMES)
@@ -617,41 +618,47 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(provenance['gripper_filter'], 'median_3')
         self.assertEqual(provenance['gripper_state_representation'], 'continuous_0_1')
         self.assertEqual(provenance['gripper_action_representation'], 'binary_0_1')
-        self.assertEqual(provenance['gripper_action_close_threshold'], 0.15)
+        from umi.config import operational_settings as settings
+
+        expected_threshold = settings.values('export')['gripper_action_close_threshold']
+        self.assertEqual(provenance['gripper_action_close_threshold'], expected_threshold)
         self.assertEqual(provenance['action_shift_frames'], 1)
         self.assertEqual(provenance['episodes'][0]['pose_frame'], 'world')
         self.assertEqual(provenance['episodes'][0]['coordinates']['frame_id'], 'poster:take_001')
-        self.assertEqual(provenance['episodes'][0]['gripper']['left']['action_close_threshold'], 0.15)
+        self.assertEqual(provenance['episodes'][0]['gripper']['left']['action_close_threshold'], expected_threshold)
         self.assertEqual(
             provenance['episodes'][1]['video_rows'], {'left': [0, 1, 1, 2, 2, 3], 'right': [0, 0, 1, 1, 2, 2]}
         )
 
-    def test_default_export_output_and_show_config(self):
+    def test_default_export_output_task_aggregation_and_show_config(self):
         import io
         from contextlib import redirect_stdout
         from umi.apps import export as export_cli
-        from umi.export import default_export_output
+        from umi.export import default_export_output, expand_task_inputs
 
-        scene_dir = self.root / 'scenes' / 'test_shelf'
-        batch_dir = scene_dir / '20261109_002'
+        task_dir = self.root / 'tasks' / 'test_shelf'
+        batch_dir = task_dir / '20261109_002'
         batch_dir.mkdir(parents=True)
         take_dir = write_take(batch_dir)
-        out_root = self.root / 'exports'
+        out_root = self.root / 'datasets'
 
-        self.assertEqual(default_export_output([batch_dir], out_root), out_root / 'test_shelf_20261109_002')
-        self.assertEqual(default_export_output([take_dir], out_root), out_root / 'test_shelf_20261109_002')
-        self.assertEqual(default_export_output([take_dir / 'results'], out_root), out_root / 'test_shelf_20261109_002')
-        self.assertEqual(default_export_output([scene_dir], out_root), out_root / 'test_shelf_20261109_002')
+        # 单批次、单 take 或任务目录统一推导为 datasets/<任务名>
+        self.assertEqual(default_export_output([batch_dir], out_root), out_root / 'test_shelf')
+        self.assertEqual(default_export_output([take_dir], out_root), out_root / 'test_shelf')
+        self.assertEqual(default_export_output([take_dir / 'results'], out_root), out_root / 'test_shelf')
+        self.assertEqual(default_export_output([task_dir], out_root), out_root / 'test_shelf')
 
-        second_batch = scene_dir / '20261110_001'
+        second_batch = task_dir / '20261110_001'
         second_batch.mkdir(parents=True)
         (second_batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
-        self.assertEqual(default_export_output([scene_dir], out_root), out_root / 'test_shelf')
+        self.assertEqual(default_export_output([task_dir], out_root), out_root / 'test_shelf')
+        self.assertEqual(expand_task_inputs([batch_dir]), [task_dir.resolve()])
+        self.assertEqual(expand_task_inputs([batch_dir, second_batch]), [task_dir.resolve()])
 
-        other_batch = self.root / 'scenes' / 'other_scene' / '20261111_001'
+        other_batch = self.root / 'tasks' / 'other_task' / '20261111_001'
         other_batch.mkdir(parents=True)
         (other_batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, '多个场景'):
+        with self.assertRaisesRegex(ValueError, '多个任务'):
             default_export_output([batch_dir, other_batch], out_root)
 
         with redirect_stdout(io.StringIO()) as stdout_buf:
@@ -668,8 +675,8 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(report['effective']['gripper_action_close_threshold'], 0.2)
         self.assertEqual(report['effective']['action_shift_frames'], 3)
         self.assertEqual(report['effective']['image_size_px'], 224)
-        self.assertEqual(report['effective']['output'].endswith('exports/test_shelf_20261109_002'), True)
-        self.assertEqual(report['effective']['repo_id'], 'local/test_shelf_20261109_002')
+        self.assertTrue(report['effective']['output'].endswith('datasets/test_shelf'))
+        self.assertNotIn('repo_id', report['effective'])
         self.assertEqual(report['configuration']['origins']['fps'], 'command_line:--fps')
         self.assertEqual(report['configuration']['origins']['action_shift_frames'], 'command_line:--action-shift-frames')
         self.assertEqual(report['configuration']['origins']['image_size_px'], 'command_line:--image-size')
@@ -679,11 +686,11 @@ class ExportTests(unittest.TestCase):
 
         take_two = write_take(second_batch, 'take_002')
         (second_batch / 'take_003').mkdir()
-        sources, skipped = discover_results([scene_dir])
+        sources, skipped = discover_results([task_dir])
         self.assertEqual([pub for pub, _ in sources], [take_dir / 'results', take_two / 'results'])
         self.assertEqual(skipped, (second_batch / 'take_003',))
         with self.assertRaisesRegex(ValueError, '重复输入'):
-            discover_results([scene_dir, batch_dir])
+            discover_results([task_dir, batch_dir])
 
     @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
     def test_export_resized_images_v21(self):
@@ -696,7 +703,6 @@ class ExportTests(unittest.TestCase):
             result = export_dataset(
                 [take],
                 output,
-                repo_id='local/resized',
                 fps=10,
                 lerobot_version='v2.1',
                 image_size=16,
@@ -705,7 +711,7 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(result.frames, 3)
             from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
-            dataset = LeRobotDataset('local/resized', root=output, video_backend='pyav')
+            dataset = LeRobotDataset('local/exported_resized', root=output, video_backend='pyav')
             sample = dataset[0]
             for arm, camera in CAMERAS.items():
                 self.assertEqual(tuple(sample[camera].shape), (3, 16, 16))
@@ -728,7 +734,6 @@ class ExportTests(unittest.TestCase):
             result = export_dataset(
                 [take],
                 output,
-                repo_id='local/shift2',
                 fps=20,
                 lerobot_version='v2.1',
                 action_shift_frames=2,
@@ -737,7 +742,7 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(result.frames, 6)
             from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
-            dataset = LeRobotDataset('local/shift2', root=output, video_backend='pyav')
+            dataset = LeRobotDataset('local/exported_shift', root=output, video_backend='pyav')
             pose_cols = [*range(0, 9), *range(10, 19)]
             states = np.stack([dataset[i][STATE_KEY].numpy() for i in range(6)])
             actions = np.stack([dataset[i][ACTION_KEY].numpy() for i in range(6)])
@@ -846,49 +851,46 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(report['configuration']['origins']['max_linear_speed_m_s'], 'command_line:--max-linear-speed')
         self.assertEqual(report['configuration']['origins']['max_angular_speed_deg_s'], 'command_line:--max-angular-speed')
 
-    def test_force_overwrite_target_validation_and_cli_forwarding(self):
+    def test_default_incremental_target_validation_and_cli_forwarding(self):
         from unittest.mock import patch
         from umi.apps import export as export_cli
         from umi.export import validate_export_target
         from umi.export.dataset import ExportResult
 
-        # 1. 不存在路径允许通过；已存在目录在 force=False 时报错。
+        # 1. 不存在路径、已存在合法导出数据集与空目录均默认允许增量写入。
         missing = self.root / 'not_yet'
-        validate_export_target(missing, force=False)
+        validate_export_target(missing)
 
         existing_ds = self.root / 'existing_dataset'
         (existing_ds / 'meta').mkdir(parents=True)
         (existing_ds / 'meta/info.json').write_text('{}')
-        with self.assertRaisesRegex(ValueError, '目标目录已存在'):
-            validate_export_target(existing_ds, force=False)
-        validate_export_target(existing_ds, force=True)
+        validate_export_target(existing_ds)
 
-        # 2. 空目录在 force=True 时允许覆盖。
         empty_dir = self.root / 'empty_dir'
         empty_dir.mkdir()
-        validate_export_target(empty_dir, force=True)
+        validate_export_target(empty_dir)
 
-        # 3. 非空无关目录与符号链接即使 force=True 也拒绝覆盖。
+        # 2. 非空无关目录与符号链接无条件拒绝覆盖。
         unrelated = self.root / 'unrelated_dir'
         unrelated.mkdir()
         (unrelated / 'notes.txt').write_text('keep me')
         with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
-            validate_export_target(unrelated, force=True)
+            validate_export_target(unrelated)
 
         link = self.root / 'link_ds'
         link.symlink_to(existing_ds)
         with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
-            validate_export_target(link, force=True)
+            validate_export_target(link)
 
-        # 4. umi-export CLI 透传 --force 并打印任务指令与夹爪状态摘要。
+        # 3. umi-export CLI 透传 --full 并打印复用统计、任务指令、夹爪摘要与下游训练配置片段。
         import io
         from contextlib import redirect_stdout
 
-        take = write_take(self.batch, 'take_force_cli')
+        take = write_take(self.batch, 'take_full_cli')
         fake_result = ExportResult(
             existing_ds,
-            1,
-            10,
+            2,
+            20,
             (),
             instructions=('Pick up the drink and drop it into the basket.',),
             gripper_summary={
@@ -900,18 +902,22 @@ class ExportTests(unittest.TestCase):
                     distance_mm_p95=106.5,
                 )
             },
+            arms=('right',),
+            reused_episodes=1,
         )
         with (
             patch.object(export_cli, '_run_export_with_cache', return_value=fake_result) as run_mock,
             redirect_stdout(io.StringIO()) as out_buf,
         ):
-            self.assertEqual(export_cli.main([str(take / 'results'), '--output', str(existing_ds), '--force']), 0)
-        self.assertTrue(run_mock.call_args.kwargs['force'])
+            self.assertEqual(export_cli.main([str(take / 'results'), '--output', str(existing_ds), '--full']), 0)
+        self.assertTrue(run_mock.call_args.kwargs['full'])
         cli_out = out_buf.getvalue()
+        self.assertIn('复用视频 1 个，新编码 1 个', cli_out)
         self.assertIn('任务指令（1 种）：', cli_out)
         self.assertIn('Pick up the drink and drop it into the basket.', cli_out)
         self.assertIn('夹爪 state（右手）：0 占 60.0% · 连续 (0,1) 占 30.0% · 1 占 10.0%', cli_out)
         self.assertIn('实测 P05–P95 56.0–106.5 mm', cli_out)
+        self.assertIn('cameras: [hand_right_color]', cli_out)
 
     def test_excluded_takes_skipped_in_batch_and_rejected_when_explicit(self):
         import io
@@ -964,33 +970,45 @@ class ExportTests(unittest.TestCase):
         self.assertIn('跳过已排除 1 个', cli_out)
 
     @unittest.skipUnless(find_spec('lerobot'), '需要对应版本的 LeRobot 环境')
-    def test_force_overwrite_replaces_dataset_and_preserves_old_on_failure(self):
+    def test_incremental_update_reuses_mp4_and_preserves_old_on_failure(self):
         import os
         from unittest.mock import patch
+        from umi.export import video as export_video
 
-        take = write_take(self.root, 'take_force')
-        output = self.root / 'exported_force'
+        if find_spec('lerobot.common.datasets.lerobot_dataset') is None:
+            self.skipTest('需要 LeRobot v2.1 环境')
+
+        take1 = write_take(self.root, 'take_inc_1', arms=('right',))
+        take2 = write_take(self.root, 'take_inc_2', arms=('right',), instruction='Pick second')
+        output = self.root / 'exported_incremental'
         with patch.dict(os.environ, {'HF_DATASETS_CACHE': str(self.root / 'hf_cache')}):
-            first = export_dataset([take], output, repo_id='local/force_test', fps=10, workers=1)
-            self.assertEqual(first.frames, 3)
+            first = export_dataset([take1], output, fps=10, workers=1)
+            self.assertEqual((first.episodes, first.reused_episodes, first.frames), (1, 0, 3))
             marker = output / 'meta/old_marker.txt'
             marker.write_text('old')
-
-            # 默认禁止覆盖。
-            with self.assertRaisesRegex(ValueError, '目标目录已存在'):
-                export_dataset([take], output, repo_id='local/force_test', fps=10, workers=1)
-            self.assertTrue(marker.is_file())
 
             # 中途校验失败时，保留原目录完好无损。
             with patch('umi.export.dataset._verify_exported_dataset', side_effect=RuntimeError('boom')):
                 with self.assertRaisesRegex(RuntimeError, 'boom'):
-                    export_dataset([take], output, repo_id='local/force_test', fps=20, workers=1, force=True)
+                    export_dataset([take1, take2], output, fps=10, workers=1)
             self.assertTrue(marker.is_file())
 
-            # 成功时原子替换为新数据集。
-            second = export_dataset([take], output, repo_id='local/force_test', fps=20, workers=1, force=True)
-            self.assertEqual(second.frames, 6)
+            # 增量添加 take2：take1 直接复用历史 MP4（不重跑编码器），仅对 take2 调用 1 次编码。
+            with patch.object(
+                export_video, 'encode_arm_video_and_stats', wraps=export_video.encode_arm_video_and_stats
+            ) as encode_spy:
+                second = export_dataset([take1, take2], output, fps=10, workers=1)
+            self.assertEqual((second.episodes, second.reused_episodes, second.frames), (2, 1, 6))
+            self.assertEqual(encode_spy.call_count, 1)
             self.assertFalse(marker.exists())
+
+            # full=True 强制跳过缓存全量重编码。
+            with patch.object(
+                export_video, 'encode_arm_video_and_stats', wraps=export_video.encode_arm_video_and_stats
+            ) as full_spy:
+                third = export_dataset([take1, take2], output, fps=10, workers=1, full=True)
+            self.assertEqual((third.episodes, third.reused_episodes), (2, 0))
+            self.assertEqual(full_spy.call_count, 2)
 
     def test_nvenc_worker_pool_shards_gpus_round_robin(self):
         import multiprocessing
@@ -1017,6 +1035,115 @@ class ExportTests(unittest.TestCase):
         ):
             with export_video.nvenc_worker_pool_kwargs(16, mp_ctx) as kwargs:
                 self.assertEqual(kwargs, {})
+
+    def test_multi_task_batch_export_without_output_and_partial_failure(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        from umi.apps import export as export_cli
+        from umi.config import operational_settings as settings
+        from umi.export import resolve_default_export_targets
+        from umi.export.dataset import ExportResult
+
+        task_a = self.root / 'tasks' / 'task_alpha'
+        batch_a1 = task_a / '20261209_001'
+        batch_a2 = task_a / '20261210_001'
+        batch_a1.mkdir(parents=True)
+        batch_a2.mkdir(parents=True)
+        (batch_a1 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+        (batch_a2 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+
+        task_b = self.root / 'tasks' / 'task_beta'
+        batch_b1 = task_b / '20261211_001'
+        batch_b1.mkdir(parents=True)
+        (batch_b1 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+
+        out_root = self.root / 'datasets'
+        targets = resolve_default_export_targets([batch_a1, batch_b1, batch_a2], out_root)
+        self.assertEqual(
+            targets,
+            [
+                (out_root / 'task_alpha', [task_a.resolve()]),
+                (out_root / 'task_beta', [task_b.resolve()]),
+            ],
+        )
+
+        # 同名但路径不同的任务目录拒绝隐式推导，避免互相覆盖
+        dup_batch = self.root / 'other_tasks' / 'task_alpha' / '20261212_001'
+        dup_batch.mkdir(parents=True)
+        (dup_batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, '同名'):
+            resolve_default_export_targets([batch_a1, dup_batch], out_root)
+
+        # --show-config 传入多个任务时输出 outputs 列表
+        with (
+            patch.object(settings, 'resolve_datasets_root', return_value=out_root),
+            redirect_stdout(io.StringIO()) as show_buf,
+        ):
+            self.assertEqual(export_cli.main([str(task_a), str(task_b), '--show-config']), 0)
+        report = json.loads(show_buf.getvalue())
+        self.assertEqual(
+            report['effective']['outputs'],
+            [str(out_root / 'task_alpha'), str(out_root / 'task_beta')],
+        )
+        self.assertNotIn('output', report['effective'])
+
+        # 省略 --output 时按任务分别增量导出，并在末尾给出多数据源训练配置
+        def fake_run(inputs, output, **_kwargs):
+            return ExportResult(
+                output=output,
+                episodes=3 if output.name == 'task_alpha' else 2,
+                frames=30 if output.name == 'task_alpha' else 20,
+                skipped=(),
+                instructions=(f'instruction for {output.name}',),
+                arms=('right',),
+                reused_episodes=1 if output.name == 'task_alpha' else 0,
+            )
+
+        with (
+            patch.object(settings, 'resolve_datasets_root', return_value=out_root),
+            patch.object(export_cli, '_run_export_with_cache', side_effect=fake_run) as run_mock,
+            redirect_stdout(io.StringIO()) as out_buf,
+        ):
+            self.assertEqual(export_cli.main([str(batch_a1), str(batch_b1)]), 0)
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[0].args, ([task_a.resolve()], out_root / 'task_alpha'))
+        self.assertEqual(run_mock.call_args_list[1].args, ([task_b.resolve()], out_root / 'task_beta'))
+        batch_out = out_buf.getvalue()
+        self.assertIn('[1/2] 导出任务 task_alpha', batch_out)
+        self.assertIn('[2/2] 导出任务 task_beta', batch_out)
+        self.assertIn('批量导出完成：成功 2/2 个任务 · 共 5 个 episode（复用视频 1 个，新编码 4 个） · 50 帧', batch_out)
+        self.assertIn('sources:', batch_out)
+        self.assertIn(f'- {out_root / "task_alpha"}', batch_out)
+        self.assertIn(f'- {out_root / "task_beta"}', batch_out)
+
+        # 显式传入 --output 时仍合并导出到单一目录
+        merged_dir = out_root / 'merged_ab'
+        with (
+            patch.object(settings, 'resolve_datasets_root', return_value=out_root),
+            patch.object(export_cli, '_run_export_with_cache', side_effect=fake_run) as merge_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(export_cli.main([str(task_a), str(task_b), '--output', str(merged_dir)]), 0)
+        self.assertEqual(merge_mock.call_count, 1)
+        self.assertEqual(merge_mock.call_args.args, ([task_a, task_b], merged_dir))
+
+        # 单个任务失败时继续导出其余任务，返回非零退出码并汇总失败数量
+        def partial_fail(inputs, output, **_kwargs):
+            if output.name == 'task_alpha':
+                raise ValueError('没有可导出的已发布结果')
+            return fake_run(inputs, output)
+
+        with (
+            patch.object(settings, 'resolve_datasets_root', return_value=out_root),
+            patch.object(export_cli, '_run_export_with_cache', side_effect=partial_fail),
+            redirect_stdout(io.StringIO()) as partial_out,
+            redirect_stderr(io.StringIO()) as partial_err,
+        ):
+            self.assertEqual(export_cli.main([str(task_a), str(task_b)]), 1)
+        self.assertIn('[task_alpha] 没有可导出的已发布结果', partial_err.getvalue())
+        self.assertIn('成功 1/2 个任务 · 失败 1 个', partial_out.getvalue())
+
 
 
 

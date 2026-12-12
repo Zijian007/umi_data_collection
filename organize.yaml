@@ -1,0 +1,46 @@
+# INSV 原片归档配置（umi-organize.sh 默认读取本文件）。
+# 数据根目录默认继承 config/operations/storage.yaml 的 data_root（raw/<task.id> → tasks/<task.id>/<批次>）。
+# 注意：本文件所有字段均不接受 null，如需使用推导默认值请保持注释或省略。
+
+# ==================== 日常采集配置（换任务改这里） ====================
+task:
+  id: 20261211_right_WeiTa                                  # 任务名称（决定扫描 raw/<id> 与归档目录 tasks/<id>/<批次>）。
+  instruction: "Pick up the drink and drop it into the basket." # 写入批次 collection.yaml 与导出数据集的任务语言指令。
+  # name: "水溶 C 抓取任务"                                     # 可选：人类可读任务描述（写入 collection.yaml 的 capture.description；省略时网页显示 id）。
+
+paths:
+  kit: [single_right_844t, single_right_m6t5]                   # 候选相机套件名或列表（解析至 hardware/kits/<套件>/kit.yaml，按序列号自动分批；与 kit_yaml 二选一）。
+  # inbox: /path/to/raw/<task.id>                               # 可选：手动覆盖扫描目录（省略时自动推导为 <data_root>/raw/<task.id>）。
+  # output_root: /path/to/umi_data                              # 可选：手动覆盖数据根目录（省略时继承 config/operations/storage.yaml 的 data_root）。
+  # workspace: tools/insv_organizer/.workspace                  # 可选：哈希缓存、索引、预览与提交日志目录（省略时默认 tools/insv_organizer/.workspace）。
+
+# ==================== 低频运行与高级默认值（平时不用改） ====================
+run:
+  auto:
+    enabled: true               # 是否启用命令行自动整理（默认入口）。
+    confirm: true               # 提交前展示归档计划并等待 y/N 确认（单次可用 -y / --yes 跳过）。
+  web:
+    enabled: false              # 设为 true 后运行 ./umi-organize.sh 即打开本地网页手动整理（用于双手漏录等例外处理）。
+    host: 127.0.0.1             # 网页服务监听地址（远程访问可改为 0.0.0.0）。
+    port: 9088                  # 网页服务端口（1–65535）。
+    open_browser: true          # 启动网页服务后是否自动打开浏览器。
+
+archive:
+  dedup_scope: all              # 历史归档去重范围：all（查 tasks/ 下全部任务）| task（仅查当前 task.id 下的历史批次）。
+
+suggestions:
+  mapping:
+    enabled: false              # 无地图海报主线默认关闭；设为 true 时将长录像自动建议为建图视频。
+    duration_threshold_seconds: 120.0  # 开启建图建议时的时长阈值（单位 s，正数）。
+  pairing:
+    enabled: true               # 是否自动按录制顺序配对左右手原片；设为 false 时需在网页手动指定 take。
+    offset_spread_seconds: 3.0  # 双手各对开始时间差允许的最大波动（单位 s，超过则暂停自动编号以防错位）。
+    max_clock_offset_seconds: 120.0    # 左右手两台相机时钟偏差绝对值上限（单位 s）。
+
+preview:
+  enabled: true                 # 网页模式下是否生成缩略图与快速预览视频（纯命令行模式不生效）。
+  quick_duration_seconds: 12    # 网页快速预览截取时长（单位 s，正数）。
+
+logging:
+  enabled: true                 # 网页模式下是否将运行日志追加写入文件。
+  # file_path: tools/insv_organizer/.workspace/logs/organizer.log  # 可选：日志文件路径（省略时默认 <workspace>/logs/organizer.log）。

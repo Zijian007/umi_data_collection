@@ -11,8 +11,8 @@ from insv_organizer.recordings.store import RecordingStore
 
 
 def _labelled_batches(store: RecordingStore) -> set[tuple[str, str]]:
-    return {(str(record["scene_id"]), str(record["batch_id"])) for record in store.list_recordings("all")
-            if record.get("role") in {"mapping", "work"} and record.get("scene_id") and record.get("batch_id")
+    return {(str(record["task_id"]), str(record["batch_id"])) for record in store.list_recordings("all")
+            if record.get("role") in {"mapping", "work"} and record.get("task_id") and record.get("batch_id")
             and record.get("status") not in {"committed", "ignored"}}
 
 
@@ -26,13 +26,13 @@ def organize(store: RecordingStore, config: dict[str, Any], *, reset_batch: tupl
     limits = pairing_limits(config)
     if reset_batch is not None:
         for record in store.list_recordings("all"):
-            if ((record.get("scene_id"), record.get("batch_id")) == reset_batch
+            if ((record.get("task_id"), record.get("batch_id")) == reset_batch
                     and record.get("status") not in {"committed", "ignored"}
                     and record.get("role") in {"mapping", "work"}):
                 store.update_recording(record["id"], {"mapping_epoch": None, "take_id": None})
     batches = sorted(_labelled_batches(store))
-    for scene_id, batch_id in batches:
-        assign_takes(store, scene_id, batch_id, **limits)
+    for task_id, batch_id in batches:
+        assign_takes(store, task_id, batch_id, **limits)
     records = store.list_recordings("all")
     missing_epochs = [record["id"] for record in records
                       if record.get("role") == "mapping" and not record.get("mapping_epoch")
@@ -101,18 +101,21 @@ def build_timeline(store: RecordingStore, plan: dict[str, Any]) -> dict[str, Any
     for record in records:
         if record.get("status") == "ignored":
             ignored.append(_recording_view(record, issues))
-        elif record.get("role") in {"mapping", "work"} and record.get("scene_id") and record.get("batch_id"):
-            batches.setdefault((str(record["scene_id"]), str(record["batch_id"])), []).append(record)
+        elif record.get("role") in {"mapping", "work"} and record.get("task_id") and record.get("batch_id"):
+            batches.setdefault((str(record["task_id"]), str(record["batch_id"])), []).append(record)
         else:
             inbox.append(_recording_view(record, issues))
-    by_time = lambda item: (item["captured_at"] is None, item["captured_at"] or "", item["name"])  # noqa: E731
+
+    def by_time(item: dict[str, Any]) -> tuple[bool, str, str]:
+        return (item["captured_at"] is None, item["captured_at"] or "", item["name"])
+
     return {
         "batches": [
-            {"scene_id": scene_id, "batch_id": batch_id,
+            {"task_id": task_id, "batch_id": batch_id,
              "events": _batch_events(scoped, issues, offsets),
              "issues": sum(1 for record in scoped if record["id"] in issues),
              "pending": sum(1 for record in scoped if record.get("status") != "committed")}
-            for (scene_id, batch_id), scoped in sorted(batches.items())
+            for (task_id, batch_id), scoped in sorted(batches.items())
         ],
         "inbox": sorted(inbox, key=by_time),
         "ignored": sorted(ignored, key=by_time),

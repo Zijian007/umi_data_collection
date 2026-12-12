@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import math
 from collections import Counter
 from datetime import datetime
@@ -29,6 +30,10 @@ BATCH_SUMMARY_SCHEMA_VERSION = 1
 SUMMARY_TEXT_NAME = 'summary.txt'
 SUMMARY_JSON_NAME = 'summary.json'
 PERCENTILE_MIN_SAMPLES = 20
+SUSPICIOUS_MIN_DURATION_S = 4.0
+SUSPICIOUS_MAX_DURATION_MULTIPLIER = 2.5
+SUSPICIOUS_MAX_DURATION_EXTRA_S = 10.0
+SUSPICIOUS_MIN_GRIPPER_SPAN = 0.25
 
 
 @lru_cache(maxsize=1)
@@ -73,8 +78,34 @@ def _log_path(batch: Path, task: Path) -> str | None:
         return None
 
 
+def _gripper_closure_span(trajectory_csv: Path) -> tuple[float | None, float | None, float | None]:
+    if not trajectory_csv.is_file():
+        return None, None, None
+    low: float | None = None
+    high: float | None = None
+    try:
+        with trajectory_csv.open(encoding='utf-8', newline='') as stream:
+            for row in csv.DictReader(stream):
+                if row.get('tag_distance_valid') != '1':
+                    continue
+                raw = row.get('gripper_closure')
+                if not raw:
+                    continue
+                val = float(raw)
+                if not math.isfinite(val):
+                    continue
+                low = val if low is None or val < low else low
+                high = val if high is None or val > high else high
+    except (OSError, ValueError, KeyError):
+        return None, None, None
+    if low is None or high is None:
+        return None, None, None
+    return round(low, 4), round(high, 4), round(high - low, 4)
+
+
 def _published_metrics(output: str) -> dict:
-    manifest = task_results.read_result(task_results.result_paths(Path(output)))
+    paths = task_results.result_paths(Path(output))
+    manifest = task_results.read_result(paths)
     coordinates = task_results.read_coordinates(manifest)
     routing = task_results.result_routing(manifest)
     interval = manifest['common_interval_s']
@@ -88,6 +119,7 @@ def _published_metrics(output: str) -> dict:
     for arm, metrics in quality['arms'].items():
         fractions = (metrics.get('position_support') or {}).get('fractions') or {}
         distance = metrics.get('tag_distance')
+        g_min, g_max, g_span = _gripper_closure_span(paths.published / arm / 'trajectory.csv')
         arms[arm] = dict(
             position_supported_fraction=_finite(fractions.get('position_supported')),
             longest_position_support_gap_s=_finite(metrics.get('longest_position_support_gap_s')),
@@ -99,6 +131,9 @@ def _published_metrics(output: str) -> dict:
             tag_distance_valid_fraction=_finite(distance.get('valid_fraction')) if distance is not None else None,
             tag_distance_longest_missing_frames=(
                 _finite(distance.get('longest_missing_frames')) if distance is not None else None),
+            gripper_closure_min=g_min,
+            gripper_closure_max=g_max,
+            gripper_closure_span=g_span,
         )
     return dict(backend=coordinates.backend, local_fallback=coordinates.scope == 'local',
                 fallback=bool(routing.get('fallback')), trimmed=bool(routing.get('recording_trim')),
@@ -150,6 +185,54 @@ def _arm_samples(tasks: list[dict]):
             for arm, values in arms.items():
                 label = f'{task["name"]}/{arm}' if len(arms) > 1 else task['name']
                 yield task, label, values
+
+
+def collect_suspicious_takes(tasks: list[dict]) -> list[dict]:
+    """筛出已发布但存在回退、时长偏离、定位盲区超限或夹爪无开合动作的可疑 take，供人工抽检。"""
+    limits = acceptance_limits()
+    published = [
+        row for row in tasks
+        if not row.get('excluded') and row['status'] in SUCCESS_STATUSES and row.get('quality') is not None
+    ]
+    durations = [row['duration_s'] for row in published if _finite(row.get('duration_s')) is not None]
+    median_duration = float(np.median(durations)) if len(durations) >= 5 else None
+
+    suspicious: list[dict] = []
+    for row in published:
+        reasons: list[str] = []
+        if row.get('local_fallback'):
+            reasons.append('局部独立坐标回退')
+        elif row.get('fallback'):
+            reasons.append(f'后端降级至 {row.get("backend") or "回退后端"}')
+        duration = _finite(row.get('duration_s'))
+        if duration is not None:
+            if duration < SUSPICIOUS_MIN_DURATION_S:
+                reasons.append(f'时长偏短 ({duration:.1f}s)')
+            elif (
+                median_duration is not None
+                and median_duration > 0
+                and duration > max(median_duration * SUSPICIOUS_MAX_DURATION_MULTIPLIER,
+                                   median_duration + SUSPICIOUS_MAX_DURATION_EXTRA_S)
+            ):
+                reasons.append(f'时长异常偏长 ({duration:.1f}s，本批中位 {median_duration:.1f}s)')
+        arms = (row.get('quality') or {}).get('arms') or {}
+        dual = len(arms) > 1
+        for arm, metrics in arms.items():
+            prefix = f'{arm_label(arm)}' if dual else ''
+            gap = _finite(metrics.get('longest_position_support_gap_s'))
+            if gap is not None and gap > limits['poster_gap_s']:
+                reasons.append(f'{prefix}定位缺口超限 ({gap:.2f}s > {limits["poster_gap_s"]:g}s)')
+            rms = _finite(metrics.get('poster_rms_px'))
+            if rms is not None and rms > limits['poster_rms_px']:
+                reasons.append(f'{prefix}海报重投影偏高 ({rms:.2f} px > {limits["poster_rms_px"]:g} px)')
+            if metrics.get('tag_distance_passed') is False:
+                reasons.append(f'{prefix}夹爪测距未通过')
+            span = _finite(metrics.get('gripper_closure_span'))
+            if span is not None and span < SUSPICIOUS_MIN_GRIPPER_SPAN:
+                reasons.append(f'{prefix}夹爪无明显开合 (幅度 {span:.2f})')
+        if reasons:
+            suspicious.append(dict(name=row['name'], reasons=reasons))
+    return suspicious
 
 
 def _aggregate(tasks: list[dict]) -> tuple[dict, dict]:
@@ -244,10 +327,11 @@ def build_batch_summary(
         last_run['touched_tasks'] = list(by_name)
     failures = [{key: row[key] for key in ('name', 'status', 'reason', 'log_path')}
                 for row in tasks if not row.get('excluded') and row['status'] not in SUCCESS_STATUSES]
+    suspicious_takes = collect_suspicious_takes(tasks)
     return _json_finite(dict(kind=BATCH_SUMMARY_KIND, schema_version=BATCH_SUMMARY_SCHEMA_VERSION,
                              batch=batch.name, batch_path=str(batch), **identity, code_revision=git_revision(),
                              map=map_status, last_run=last_run, overview=overview, metrics=metrics,
-                             failures=failures, tasks=tasks))
+                             failures=failures, suspicious_takes=suspicious_takes, tasks=tasks))
 
 
 def _distribution(stats: dict, spec: str, unit: str, *, percentile: bool | None = None) -> str:
@@ -437,6 +521,11 @@ def format_batch_report(summary: dict) -> str:
             lines.append(f'- {row["name"]} [{row["status"]}] {row["reason"]}'.rstrip())
             if row['log_path']:
                 lines.append(f'  日志：{row["log_path"]}')
+    suspicious = summary.get('suspicious_takes') or []
+    if suspicious:
+        lines += ['', f'[建议人工抽检（{len(suspicious)}）]']
+        for item in suspicious:
+            lines.append(f'- {item["name"]}：{"；".join(item["reasons"])}')
     tasks = summary['tasks']
     lines.extend(('', f'[任务明细（{len(tasks)}）]'))
     for task in tasks:

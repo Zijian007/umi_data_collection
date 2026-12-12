@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     suggestion_role TEXT,
     suggestion_reason TEXT,
     role TEXT,
-    scene_id TEXT,
+    task_id TEXT,
     batch_id TEXT,
     mapping_epoch TEXT,
     take_id TEXT,
@@ -36,12 +36,12 @@ CREATE TABLE IF NOT EXISTS recordings (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
-CREATE INDEX IF NOT EXISTS idx_recordings_scene_batch ON recordings(scene_id, batch_id);
+CREATE INDEX IF NOT EXISTS idx_recordings_task_batch ON recordings(task_id, batch_id);
 """
 
 
 # 人工或自动编排写入的标注字段；status 由用途推导，也一并快照。
-LABEL_FIELDS = ("role", "scene_id", "batch_id", "mapping_epoch", "take_id",
+LABEL_FIELDS = ("role", "task_id", "batch_id", "mapping_epoch", "take_id",
                 "arm", "review_note", "status")
 
 
@@ -236,19 +236,19 @@ class RecordingStore:
 
         skipped = [
             record["id"] for record in mappings
-            if targeted(record) and (not record.get("scene_id") or not record.get("batch_id") or not record.get("captured_at"))
+            if targeted(record) and (not record.get("task_id") or not record.get("batch_id") or not record.get("captured_at"))
         ]
         scopes: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for mapping in mappings:
-            if mapping["id"] not in skipped and mapping.get("scene_id") and mapping.get("batch_id"):
-                scopes.setdefault((str(mapping["scene_id"]), str(mapping["batch_id"])), []).append(mapping)
+            if mapping["id"] not in skipped and mapping.get("task_id") and mapping.get("batch_id"):
+                scopes.setdefault((str(mapping["task_id"]), str(mapping["batch_id"])), []).append(mapping)
 
         updated: list[dict[str, Any]] = []
         scope_results: list[dict[str, Any]] = []
         tolerance = max(0.0, float(pair_tolerance_seconds))
-        for (scene_id, batch_id), scoped in sorted(scopes.items()):
+        for (task_id, batch_id), scoped in sorted(scopes.items()):
             kept = [record for record in scoped if not targeted(record)]
-            offset = (clock_offsets or {}).get((scene_id, batch_id))
+            offset = (clock_offsets or {}).get((task_id, batch_id))
             targets = sorted((record for record in scoped if targeted(record)),
                              key=lambda record: (aligned_seconds(record, offset) or 0.0, record["source_name"]))
             if not targets:
@@ -267,7 +267,7 @@ class RecordingStore:
                 for record in group:
                     updated.append(self.update_recording(record["id"], {"mapping_epoch": epoch}))
             scope_results.append({
-                "scene_id": scene_id,
+                "task_id": task_id,
                 "batch_id": batch_id,
                 "epochs": epoch_names,
                 "recording_ids": [record["id"] for record in targets],

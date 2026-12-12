@@ -47,7 +47,7 @@ def read_episode_document(path: Path) -> dict:
     document = read_yaml(path)
     require_keys(document, {'schema_version', 'session', 'recordings'}, {'schema_version', 'recordings'}, 'episode')
     if type(document['schema_version']) is not int or document['schema_version'] != 5:
-        raise ValueError('任务清单需要 schema_version: 5；旧任务请重新运行 ./umi-scene.sh run 登记')
+        raise ValueError('任务清单需要 schema_version: 5；旧任务请重新运行 ./umi-solve.sh 登记')
     session_path = layout.manifest(root.parent, 'manifest.yaml')
     if (
         'session' in document

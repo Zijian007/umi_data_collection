@@ -1,4 +1,4 @@
-# 示例专家覆盖配置：./umi-scene.sh run scenes/<场景>/<批次> --expert-config docs/examples/poster_vio_front_bridge.yaml
+# 示例专家覆盖配置：./umi-solve.sh tasks/<任务>/<批次> --expert-config docs/examples/poster_vio_front_bridge.yaml
 # 用于调优 poster_vio 盲区工作镜头（front）局部自然特征桥接窗口与夹爪测距验收门槛。
 poster_vio:
   maximum_position_support_gap_s: 2.0

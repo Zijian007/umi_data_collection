@@ -1,5 +1,4 @@
-# 浏览器查看器默认值；单次运行可用命令行路径及 --host、--port 调整。
-scenes_root: /mnt/sda/zijianwang/umi/scenes  # 未传路径时的默认扫描根目录（相对路径相对项目根目录）。
+# 浏览器查看器默认值；未传路径时默认打开 config/operations/storage.yaml 的 <data_root>/tasks。
 host: "127.0.0.1"  # HTTP 监听地址。
 port: 9092  # HTTP 监听端口；0 表示自动选择空闲端口。
 decode_concurrency: 2  # 同时解码原始视频的任务数。

@@ -11,7 +11,7 @@
 | 流程 | 阅读入口 |
 |---|---|
 | 标定 | [标定代码指南](../../umi/calibration/README.md)：`umi/apps/calib.py` → `calibration/workflow.run()` / `verify()` |
-| 场景任务 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/scene.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
+| 轨迹解算 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/solve.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
 | 任务后端 | `scene/episode/run.run_episode()` → `scene/episode/routing.choose()` → [scene_map](../../umi/reconstruction/backends/scene_map/README.md) / [poster_independent](../../umi/reconstruction/backends/poster_independent/README.md) / [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)（`auto` 由 `_AutoRoute` 按顺序尝试） |
 | 本地 ORB 重建 | `scene` 回退或前摄标定 C 调用 `local_orb/reconstruct.reconstruct_prepared()` → `attempts.run_attempts()`。环境检查用 `python -m umi.apps.check`。[重建指南](../../umi/reconstruction/local_orb/README.md) |
 | 共用估计与因子 | [estimation 代码指南](../../umi/reconstruction/estimation/README.md)：三个后端及 `local_orb/` 共用的惯性、初始化、对齐与因子原语 |
@@ -31,7 +31,7 @@
 
 | 层（上 → 下） | 目录 | 职责 |
 |---|---|---|
-| apps | [umi/apps](../../umi/apps) | 命令入口 `calib.py`、`scene.py`、`export.py`、`eval.py` 与环境自检 `check.py` |
+| apps | [umi/apps](../../umi/apps) | 命令入口 `calib.py`、`solve.py`、`export.py`、`eval.py` 与环境自检 `check.py` |
 | viewer / export | [umi/viewer](../../umi/viewer) · [umi/export](../../umi/export) | 只读 `store/`：查看器提供浏览器播放与地图预览，导出模块将已发布双手结果导出为 LeRobot 数据集；两者同层且不互相依赖 |
 | calibration | [umi/calibration](../../umi/calibration) | 标定与验收流程 |
 | scene | [umi/scene](../../umi/scene) | 批次准备、任务清单、地图、后端选择与轨迹发布 |
@@ -69,7 +69,7 @@
 
 缓存和结果复用**只依据数据输入**：原片内容、所选标定与资产、参数与配置。代码和外部引擎的版本不参与判断，也不需要维护任何源文件清单。
 
-- 场景算法或引擎变化后，用 `umi-scene.sh run --force` 重算实际执行的阶段。场景运行和直接调用 `scene/maps/build.py` 的 `build_version(force=True)` 都通过 `infra/cache.py` 设定复用范围。运行开始前的缓存会跳过，同次运行生成的缓存可以复用。建图重试用 `StageCache.stage(refresh=True)` 重做指定阶段。标定用 `umi-calib.sh run --recompute` 建立新版本。
+- 场景算法或引擎变化后，用 `umi-solve.sh --force` 重算实际执行的阶段。场景运行和直接调用 `scene/maps/build.py` 的 `build_version(force=True)` 都通过 `infra/cache.py` 设定复用范围。运行开始前的缓存会跳过，同次运行生成的缓存可以复用。建图重试用 `StageCache.stage(refresh=True)` 重做指定阶段。标定用 `umi-calib.sh run --recompute` 建立新版本。
 - 结果、地图清单、本地重建设置和标定记录写入 `code_revision`（git 提交号及 `umi/` 是否有未提交改动），只用于追溯。
 - `infra/provenance.py` 统一计算文件 SHA256、生成资产哈希清单，并核对文件路径和内容完整性。数组缓存通过 `infra.cache` 的 `read_npz_cache()` 和 `write_npz_cache()` 读写。完成标记记录输入身份和数组文件哈希，输入身份按 JSON 规范形式比较。
 
@@ -117,16 +117,16 @@ Node 只用于查看器前端测试，运行查看器不需要 Node。Python 测
 
 ### 黄金回归
 
-单元测试使用替代引擎，不能证明真实录像上的数值不变。改动求解、融合、检测或流程编排时，用 [tests/golden/golden.py](../../tests/golden/golden.py) 在保留批次 `scenes/test_shelf/20261120_002` 上对三个后端做端到端比对：
+单元测试使用替代引擎，不能证明真实录像上的数值不变。改动求解、融合、检测或流程编排时，用 [tests/golden/golden.py](../../tests/golden/golden.py) 在保留批次 `tasks/test_shelf/20261120_002` 上对三个后端做端到端比对：
 
 ```bash
-.deps/env/bin/python tests/golden/golden.py prepare            # 用硬链接生成 scenes/golden_<后端>/ 三个变体
+.deps/env/bin/python tests/golden/golden.py prepare            # 用硬链接生成 tasks/golden_<后端>/ 三个变体
 .deps/env/bin/python tests/golden/golden.py run                # 依次重算，三个后端约 10 分钟
 .deps/env/bin/python tests/golden/golden.py snapshot ~/umi_golden/new
 .deps/env/bin/python tests/golden/golden.py compare ~/umi_golden/base ~/umi_golden/new
 ```
 
-流水线是确定性的：同一代码从零运行两次，三个后端的轨迹逐位一致（ORB-SLAM3 使用离线同步模式）。因此默认容差为 0.1 mm / 0.01°，纯重构应得到 0.0；算法改动若有意改变结果，先确认差异再更新基线快照。`scenes/golden_*/` 已被 git 忽略。
+流水线是确定性的：同一代码从零运行两次，三个后端的轨迹逐位一致（ORB-SLAM3 使用离线同步模式）。因此默认容差为 0.1 mm / 0.01°，纯重构应得到 0.0；算法改动若有意改变结果，先确认差异再更新基线快照。`tasks/golden_*/` 已被 git 忽略。
 
 复用测试夹具时导入模块或独立 fixture，避免把其他文件的 `TestCase` 类直接导入测试模块顶层：unittest 会再次收集该类。查重应比较源码文件、类和方法；仅按测试 ID 检查会漏掉 `tests.test_x` 与 `test_x` 的别名重复。
 

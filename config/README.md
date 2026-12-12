@@ -10,11 +10,11 @@
 
 | 层级 | 权威入口 | 负责内容 | 典型修改者 |
 |---|---|---|---|
-| 采集声明 | 批次 `collection.yaml`（v2）、套件 `hardware/kits/<kit>/kit.yaml` | 使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
+| 采集声明 | 根目录 [`organize.yaml`](../organize.yaml)、批次 `collection.yaml`（v2）、套件 `hardware/kits/<kit>/kit.yaml` | 归档当前任务与指令、使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
 | 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
-| 运行与查看器预算 | `operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
+| 运行与存储配置 | `operations/storage.yaml`、`operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | 数据根目录、CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
 
-- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-scene.sh run` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: true`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
+- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-solve.sh` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: true`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
 - **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
 - 已发布结果（`episode.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
 
@@ -25,14 +25,15 @@
 正式运行前可用 `--show-config` 打印合并后的配置及其每一项来源（不读取视频、不启动引擎或监听端口）：
 
 ```bash
-./umi-scene.sh run scenes/<场景>/<批次> --show-config
-./umi-scene.sh run scenes/<场景>/<批次> --show-config --json
+./umi-organize.sh --show-config
+./umi-solve.sh tasks/<任务>/<批次> --show-config
+./umi-solve.sh tasks/<任务>/<批次> --show-config --json
 ./umi-calib.sh run /path/to/front --show-config
-./umi-view.sh scenes/<场景> --port 9092 --show-config
+./umi-view.sh <任务> --port 9092 --show-config
 ./umi-export.sh --show-config
 ```
 
-`umi-scene` 的 `--show-config` 摘要输出后端、任务覆盖、地图、同步、基座标签、与默认不同的参数及执行资源；`--show-config`、`--status` 与 `--dry-run` 互斥。
+`umi-solve` 的 `--show-config` 摘要输出后端、任务覆盖、地图、同步、基座标签、与默认不同的参数及执行资源；`--show-config`、`--status` 与 `--dry-run` 互斥。
 
 ---
 
@@ -42,9 +43,11 @@
 
 | 文件 | 核心参数与当前初始值 | 对缓存的影响 |
 |---|---|---|
-| [runtime.yaml](operations/runtime.yaml) | 解码 8 线程、场景 OpenCV 4 线程、标定 1 线程；`video_hwaccel: auto`（可用时自动启用 NVIDIA `h264_cuvid`/`h264_nvenc` 硬编解码，支持 `UMI_VIDEO_HWACCEL` 覆盖）；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
-| [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`；解码并发 2、预览并发 2（待处理上限 4）；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
-| [export.yaml](operations/export.yaml) | `python: ""`（默认优先 `UMI_EXPORT_PYTHON`，回退 `PATH` `python3`）；`output_root: exports`（默认导到 `exports/<场景>_<批次>`）；`repo_id_namespace: local`；`fps: 30`；`lerobot_version: v2.1`；`image_size_px: 384`；`max_linear_speed_m_s: 0.20`；`max_angular_speed_deg_s: 60.0` | 不影响重建结果哈希 |
+| [storage.yaml](operations/storage.yaml) | `data_root`（统一派生 `<data_root>/raw`、`<data_root>/tasks`、`<data_root>/datasets`，支持 `UMI_DATA_ROOT` 环境变量覆盖） | 不影响算法结果哈希与复用 |
+| [organize.yaml](../organize.yaml)（根目录） | `task.id`、`task.instruction`、`paths.kit`（可选 `run.web.enabled` 开启网页手动整理） | 不影响已归档批次与算法缓存 |
+| [runtime.yaml](operations/runtime.yaml) | `solve_jobs: 4`；解码 8 线程、求解 OpenCV 4 线程、标定 1 线程；`video_hwaccel: auto`（可用时自动启用 NVIDIA `h264_cuvid`/`h264_nvenc` 硬编解码，支持 `UMI_VIDEO_HWACCEL` 覆盖）；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
+| [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`（默认打开 `<data_root>/tasks`）；解码并发 2、预览并发 2（待处理上限 4）；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
+| [export.yaml](operations/export.yaml) | `python: ""`（默认优先 `UMI_EXPORT_PYTHON`，回退 `PATH` `python3`）；默认聚合导出至 `<data_root>/datasets/<任务>`（自动增量复用未改动 MP4）；`fps: 30`；`lerobot_version: v2.1`；`image_size_px: 384`；`max_linear_speed_m_s: 0.20`；`max_angular_speed_deg_s: 60.0` | 不影响重建结果哈希 |
 
 解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_VIDEO_HWACCEL`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、原生标定半幅 `1920×1920`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
 
@@ -57,14 +60,14 @@
 | 配置文件 | 覆盖路径 / 消费入口 | 主要管理内容 |
 |---|---|---|
 | [calibration.yaml](algorithms/calibration.yaml) | `umi-calib.sh run / verify / recheck`（支持 `--expert-config`） | AprilGrid 采样、PnP、factory MEI→KB4 检查、D 静止窗口与 A/B/C/D 验收阈值；`trajectory_validation.config` 可指向 C 段重建覆盖 |
-| [common.yaml](algorithms/reconstruction/common.yaml) | 顶层扁平参数组（`video` / `orb` / `imu` / `alignment` / `visual` / `solver` / `zupt` / `poster` / `base_tag` / `poster_independent` / `segment_engine` / `gripper_tags` / `recording_pairing` / `recording_preflight`，`umi-scene`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`poster` 几何门限、`base_tag` 跨手先验、`poster_independent` 门限、夹爪标签检测与测距参数、配对容差与预检参数（`schema_version: 5`） |
+| [common.yaml](algorithms/reconstruction/common.yaml) | 顶层扁平参数组（`video` / `orb` / `imu` / `alignment` / `visual` / `solver` / `zupt` / `poster` / `base_tag` / `poster_independent` / `segment_engine` / `gripper_tags` / `recording_pairing` / `recording_preflight`，`umi-solve`、`segment` 与标定 C 共用） | 视频处理、ORB 参数、`imu.noise`（同时作用于标定 B 与融合）、运动段对齐、`poster` 几何门限、`base_tag` 跨手先验、`poster_independent` 门限、夹爪标签检测与测距参数、配对容差与预检参数（`schema_version: 5`） |
 | [scene_map.yaml](algorithms/reconstruction/scene_map.yaml) | `scene_map.*` | 建图与尺度校验（`mapping_alignment` / `mapping_placement` / `mapping_poster_scale`）、正向定位与双向补全（`localization` / `reverse_fill`）、固定地图融合权重与局部回退门槛 |
 | [poster_vio.yaml](algorithms/reconstruction/poster_vio.yaml) | `poster_vio.*` | 多标签鲁棒初始化、关键帧选帧、自然特征跟踪（`frontend`，`flow_backend: auto` 默认首轮稀疏 `lk_cpu`、有显卡时遇盲区按需升级 `dis_cuda`）/重关联（`revisit`）、有限轮剔除、留出集验收与工作镜头局部桥接 |
 | [kiwi.yaml](algorithms/audio_sync/kiwi.yaml) / [specialist.yaml](algorithms/audio_sync/specialist.yaml) | `collection.yaml.processing.sync.algorithm` 选择；全团队统一修改 YAML | 音频指纹投票/GCC-PHAT（`* _hz` / `_samples` / `_frames` / `_bins` 显式单位字段）与音量包络互相关参数，参数快照参与 `sync.json` 复用 |
 
 ### `--expert-config` 示例
 
-场景 `--expert-config` 支持覆盖 `schema_version: 5` 扁平重建参数树（最大嵌套 3 层，如 `video`、`orb`、`imu`、`alignment`、`visual`、`solver`、`zupt`、`poster`、`base_tag`、`poster_independent`、`segment_engine`、`gripper_tags`、`recording_pairing`、`recording_preflight`、`scene_map`、`poster_vio`；YAML 1.2，拒绝未知字段、重复键与 NaN/Inf）。修改注释或覆盖文件路径不触发重算；修改算法代码或重编 ORB/GTSAM 后需加 `umi-scene.sh run --force`。
+场景 `--expert-config` 支持覆盖 `schema_version: 5` 扁平重建参数树（最大嵌套 3 层，如 `video`、`orb`、`imu`、`alignment`、`visual`、`solver`、`zupt`、`poster`、`base_tag`、`poster_independent`、`segment_engine`、`gripper_tags`、`recording_pairing`、`recording_preflight`、`scene_map`、`poster_vio`；YAML 1.2，拒绝未知字段、重复键与 NaN/Inf）。修改注释或覆盖文件路径不触发重算；修改算法代码或重编 ORB/GTSAM 后需加 `umi-solve.sh --force`。
 
 <!-- check: scene-expert -->
 ```yaml
@@ -79,8 +82,8 @@ scene_map:
 ```
 
 ```bash
-./umi-scene.sh run scenes/<场景>/<批次> --expert-config experiment.yaml --show-config
-./umi-scene.sh run scenes/<场景>/<批次> --backend poster_vio --expert-config experiment.yaml --show-config
+./umi-solve.sh tasks/<任务>/<批次> --expert-config experiment.yaml --show-config
+./umi-solve.sh tasks/<任务>/<批次> --backend poster_vio --expert-config experiment.yaml --show-config
 ```
 
 ---

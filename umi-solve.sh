@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# umi-scene.sh：读取批次配置与原片，自动完成同步、按需建图、轨迹求解与结果发布。
+# umi-solve.sh：读取任务/批次配置与原片，自动完成同步、按需建图、轨迹求解与结果发布。
 #
-# 常用命令（完整参数运行 ./umi-scene.sh --help）：
-#   ./umi-scene.sh scenes/<场景>/<批次> [--jobs 4] [--export]
-#   ./umi-scene.sh scenes/<场景>/<批次> --status | --dry-run | --show-config
+# 常用命令（完整参数运行 ./umi-solve.sh --help）：
+#   ./umi-solve.sh <任务名或路径> [--jobs 4] [--export]
+#   ./umi-solve.sh <任务名或路径> --status | --dry-run | --show-config
 #
-# 环境变量：UMI_DEPS（默认 .deps）、UMI_PY、UMI_EXPORT_PYTHON；详见 docs/03-场景配置与运行.md。
+# 环境变量：UMI_DATA_ROOT、UMI_DEPS（默认 .deps）、UMI_PY、UMI_EXPORT_PYTHON；详见 docs/03-场景配置与运行.md。
 set -euo pipefail
 
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -23,4 +23,4 @@ else
   export UMI_PY=${UMI_PY:-$DEPENDENCY_ROOT/env/bin/python}
 fi
 export PYTHONPATH="$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec "$UMI_PY" -m umi.apps.scene "$@"
+exec "$UMI_PY" -m umi.apps.solve "$@"

@@ -58,8 +58,8 @@ function renderExclusionState(recording) {
   button.classList.toggle('is-excluded', excluded);
   button.textContent = excluded ? '恢复有效' : '标记废片';
   button.title = excluded
-    ? '恢复为有效 take：重新参与后续 umi-scene 与 umi-export'
-    : '标记为废片（软排除）：保留原片和结果，后续 umi-scene / umi-export 将自动跳过，随时可恢复';
+    ? '恢复为有效 take：重新参与后续 umi-solve 与 umi-export'
+    : '标记为废片（软排除）：保留原片和结果，后续 umi-solve / umi-export 将自动跳过，随时可恢复';
 }
 async function toggleExclusion() {
   const recording = state.recording;
@@ -74,8 +74,8 @@ async function toggleExclusion() {
     renderExclusionState(recording);
     library.updateEntry(recording.id, result);
     message(nextExcluded
-      ? '已标记为废片（软排除）：后续 umi-scene / umi-export 将自动跳过，随时可点「恢复有效」。'
-      : '已恢复有效：该 take 将重新参与后续 umi-scene 与 umi-export。');
+      ? '已标记为废片（软排除）：后续 umi-solve / umi-export 将自动跳过，随时可点「恢复有效」。'
+      : '已恢复有效：该 take 将重新参与后续 umi-solve 与 umi-export。');
   } catch (error) {
     if (state.recording === recording) {
       button.disabled = false;

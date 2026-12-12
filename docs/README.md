@@ -2,6 +2,7 @@
 
 ## 使用教程
 
+0. **日常采数、补采增量导出与质检一页式手册**：[日常采集、处理与导出 SOP](日常采集与导出SOP.md)
 1. 安装环境，并用默认海报主线完成一次采集、查看与导出。[01 快速开始与日常采集](01-快速开始与日常采集.md)
 2. 录制 A/B/C/D（可选 E）段、求解并登记相机参数，以及双镜头联合标定。[02 相机标定](02-相机标定.md)
 3. 配置 v2 `collection.yaml`、选择轨迹后端、启用 `scene_map` 建图、批量运行与排障。[03 场景配置与运行](03-场景配置与运行.md)
@@ -16,7 +17,7 @@
 |---|---|
 | 四个工具的子命令、选项与环境变量 | [命令行参数参考](命令行参数.md) |
 | `kit.yaml` 的设备、镜头来源与夹爪资产字段 | [套件配置](../hardware/kits/README.md) |
-| `collection.yaml` 的完整字段与默认策略 | [批次模板](../scenes/example_scene/collection.example.yaml) · [项目默认值](../config/collection_defaults.yaml) · [后端配置](03-场景配置与运行.md#选择轨迹估计后端) |
+| `collection.yaml` 的完整字段与默认策略 | [批次模板](../tasks/example_task/collection.example.yaml) · [项目默认值](../config/collection_defaults.yaml) · [后端配置](03-场景配置与运行.md#选择轨迹估计后端) |
 | 参数文件分工、覆盖优先级、单位与数值默认值 | [配置参考](../config/README.md) |
 
 ## 原理与约定

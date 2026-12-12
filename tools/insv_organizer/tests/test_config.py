@@ -29,9 +29,8 @@ class OrganizerConfigTest(unittest.TestCase):
         poster = root / "hardware/environment_poster/environment_poster.json"
         poster.parent.mkdir(parents=True, exist_ok=True)
         poster.write_text("{}", encoding="utf-8")
-        source = root / "app.yaml"
+        source = root / "organize.yaml"
         document = {
-            "schema_version": 1,
             "paths": {"inbox": "inbox", "output_root": "output", "workspace": "workspace",
                       "kit_yaml": "hardware/kits/kit_001/kit.yaml", **(paths or {})},
             **sections,
@@ -40,42 +39,44 @@ class OrganizerConfigTest(unittest.TestCase):
             YAML().dump(document, stream)
         return source
 
-    def test_single_scene_is_resolved_from_yaml(self):
+    def test_single_task_is_resolved_from_yaml(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            config = load_config(self.write_config(root, scene={"id": "kitchen", "name": "厨房"}))
-            self.assertEqual(config.resolved_document()["scene"], {"id": "kitchen", "name": "厨房"})
+            config = load_config(self.write_config(root, task={"id": "kitchen", "name": "厨房"}))
+            self.assertEqual(config.resolved_document()["task"], {"id": "kitchen", "name": "厨房"})
             self.assertEqual(config.inbox, root / "inbox")
             self.assertEqual(config.kit_yaml, root / "hardware/kits/kit_001/kit.yaml")
 
-    def test_external_scene_catalog_and_missing_scene_are_rejected(self):
+    def test_external_catalog_and_missing_task_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with self.assertRaisesRegex(ValueError, "paths 含未知字段.*scene_catalog"):
-                load_config(self.write_config(root, scene={"id": "shelf"}, paths={"scene_catalog": "scenes.yaml"}))
-            with self.assertRaisesRegex(ValueError, "scene.id"):
+                load_config(self.write_config(root, task={"id": "shelf"}, paths={"scene_catalog": "scenes.yaml"}))
+            with self.assertRaisesRegex(ValueError, "task.id"):
                 load_config(self.write_config(root))
 
     def test_kit_is_required_and_validated_at_startup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with self.assertRaisesRegex(ValueError, "kit_yaml 必须填写"):
-                load_config(self.write_config(root, scene={"id": "shelf"}, paths={"kit_yaml": ""}))
+                load_config(self.write_config(root, task={"id": "shelf"}, paths={"kit_yaml": ""}))
             with self.assertRaisesRegex(FileNotFoundError, "kit.yaml 不存在"):
-                load_config(self.write_config(root, scene={"id": "shelf"}, paths={"kit_yaml": "hardware/kits/absent/kit.yaml"}))
+                load_config(self.write_config(root, task={"id": "shelf"}, paths={"kit_yaml": "hardware/kits/absent/kit.yaml"}))
 
     def test_kit_without_umi_poster_layout_can_organize(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = self.write_config(root, scene={"id": "shelf"})
+            source = self.write_config(root, task={"id": "shelf"})
             (root / "hardware/environment_poster/environment_poster.json").unlink()
             self.assertEqual(load_config(source).kit_yaml.parent.name, "kit_001")
 
     def test_legacy_config_fields_are_rejected(self):
         cases = [
+            ({"schema_version": 2}, "配置文件顶层.*schema_version"),
             ({"auto": {"scene": "kitchen", "enabled": True}}, "配置文件顶层.*auto"),
             ({"server": {"port": 9000}}, "配置文件顶层.*server"),
             ({"logging": {"file_enabled": False}}, "logging.*file_enabled"),
+            ({"scene": {"id": "kitchen"}}, "配置文件顶层.*scene"),
             ({"scenes": [{"id": "kitchen"}]}, "配置文件顶层.*scenes"),
         ]
         cases.extend(({"run": {key: value}}, f"run 含未知字段.*{key}") for key, value in (
@@ -88,12 +89,12 @@ class OrganizerConfigTest(unittest.TestCase):
         ))
         for sections, message in cases:
             with self.subTest(sections=sections), tempfile.TemporaryDirectory() as directory:
-                source = self.write_config(Path(directory), scene={"id": "kitchen"}, **sections)
+                source = self.write_config(Path(directory), task={"id": "kitchen"}, **sections)
                 with self.assertRaisesRegex(ValueError, message):
                     load_config(source)
 
     def test_suggestions_and_auto_sections_are_validated_at_startup(self):
-        scene = {"id": "kitchen", "name": "厨房"}
+        task = {"id": "kitchen", "name": "厨房"}
         cases = [
             ({"suggestions": {"pairing": {"offset_spread_seconds": 0}}}, "必须是正数"),
             ({"suggestions": {"typo_seconds": 1}}, "未知字段"),
@@ -117,23 +118,23 @@ class OrganizerConfigTest(unittest.TestCase):
             ({"suggestions": None}, "suggestions.*null"),
             ({"suggestions": {"mapping": {"duration_threshold_seconds": 0}}}, "必须是正数"),
             ({"logging": {"file_path": None}}, "logging.file_path.*null"),
-            ({"archive": {"dedup_scope": "unknown"}}, "archive.dedup_scope.*all 或 scene"),
+            ({"archive": {"dedup_scope": "unknown"}}, "archive.dedup_scope.*all 或 task"),
         ]
         for sections, message in cases:
             with self.subTest(sections=sections), tempfile.TemporaryDirectory() as directory:
-                source = self.write_config(Path(directory), scene=scene, **sections)
+                source = self.write_config(Path(directory), task=task, **sections)
                 with self.assertRaisesRegex(ValueError, message):
                     load_config(source)
 
     def test_options_resolve_defaults_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = self.write_config(root, scene={"id": "shelf"},
+            source = self.write_config(root, task={"id": "shelf"},
                                        run={"web": {"port": 9091, "open_browser": False},
                                             "auto": {"confirm": False}})
             config = load_config(source)
             document = config.resolved_document()
-            self.assertEqual(document["run"]["web"], {"enabled": True, "host": "127.0.0.1",
+            self.assertEqual(document["run"]["web"], {"enabled": False, "host": "127.0.0.1",
                                                      "port": 9091, "open_browser": False})
             self.assertEqual(document["run"]["auto"], {"enabled": True, "confirm": False})
             self.assertEqual(document["logging"]["file_path"], str(config.workspace / "logs/organizer.log"))
@@ -150,16 +151,14 @@ class OrganizerConfigTest(unittest.TestCase):
             (root / "inbox").mkdir(exist_ok=True)
             source = root / "short.yaml"
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {"inbox": "inbox", "output_root": "output", "kit": "single_right_844t"},
             }, source)
             config = load_config(source)
             self.assertEqual(config.kit_yaml, kit.resolve())
 
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {
                     "inbox": "inbox",
                     "output_root": "output",
@@ -171,8 +170,7 @@ class OrganizerConfigTest(unittest.TestCase):
                 load_config(source)
 
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {"inbox": "inbox", "output_root": "output", "kit": "../escape"},
             }, source)
             with self.assertRaisesRegex(ValueError, "paths.kit"):
@@ -196,8 +194,7 @@ class OrganizerConfigTest(unittest.TestCase):
             source = root / "multi.yaml"
             # 允许不同手数配置混用（单手 + 双手），只要序列号不冲突
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {
                     "inbox": "inbox",
                     "output_root": "output",
@@ -210,8 +207,7 @@ class OrganizerConfigTest(unittest.TestCase):
 
             # 跨 kit 出现重复相机序列号必须启动报错
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {
                     "inbox": "inbox",
                     "output_root": "output",
@@ -223,8 +219,7 @@ class OrganizerConfigTest(unittest.TestCase):
 
             # 空列表拒绝
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {"inbox": "inbox", "output_root": "output", "kit": []},
             }, source)
             with self.assertRaisesRegex(ValueError, "paths.kit"):
@@ -242,10 +237,9 @@ class OrganizerConfigTest(unittest.TestCase):
 
             config_dir = root / "insv_organizer/config"
             config_dir.mkdir(parents=True)
-            source = config_dir / "app.yaml"
+            source = config_dir / "organize.yaml"
             YAML().dump({
-                "schema_version": 1,
-                "scene": {"id": "shelf"},
+                "task": {"id": "shelf"},
                 "paths": {
                     "inbox": str(root / "inbox"),
                     "output_root": str(external_out),
@@ -259,7 +253,7 @@ class OrganizerConfigTest(unittest.TestCase):
     def test_suggestion_switches_apply_to_inbox_and_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = self.write_config(root, scene={"id": "shelf"}, suggestions={
+            source = self.write_config(root, task={"id": "shelf"}, suggestions={
                 "mapping": {"enabled": False, "duration_threshold_seconds": 60},
                 "pairing": {"enabled": False, "offset_spread_seconds": 5},
             })
@@ -279,7 +273,7 @@ class OrganizerConfigTest(unittest.TestCase):
                 rows = store.list_recordings("all")
                 self.assertEqual([row["duration_seconds"] for row in rows if row["suggestion_role"] == "mapping"], [70])
             for row, arm in zip(rows, ("left", "right"), strict=True):
-                store.update_recording(row["id"], {"arm": arm, "role": "work", "scene_id": "shelf", "batch_id": "batch"})
+                store.update_recording(row["id"], {"arm": arm, "role": "work", "task_id": "shelf", "batch_id": "batch"})
             organize(store, document)
             self.assertTrue(all(row["take_id"] is None for row in store.list_recordings("all")))
             self.assertFalse(build_plan(store, document)["ready"])
@@ -290,7 +284,7 @@ class OrganizerConfigTest(unittest.TestCase):
     def test_web_switches_disable_media_and_file_logging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = self.write_config(root, scene={"id": "shelf"}, preview={"enabled": False},
+            source = self.write_config(root, task={"id": "shelf"}, preview={"enabled": False},
                                        logging={"enabled": False, "file_path": "run.log"})
             config = load_config(source)
             store = RecordingStore(config.workspace / "index.sqlite")
@@ -307,14 +301,50 @@ class OrganizerConfigTest(unittest.TestCase):
                 terminal.assert_called_once_with("test", flush=True)
             self.assertFalse((root / "run.log").exists())
 
-    def test_invalid_scene_is_rejected(self):
-        for scene in (None, [], {}, {"id": ""}, {"id": "../shelf"}, {"id": "mapping"},
-                      {"id": "shelf", "instruction": None}, {"id": "shelf", "name": 1},
-                      {"id": "shelf", "enabled": False}):
-            with self.subTest(scene=scene), tempfile.TemporaryDirectory() as directory:
-                source = self.write_config(Path(directory), scene=scene)
-                with self.assertRaisesRegex(ValueError, "scene"):
+    def test_invalid_task_is_rejected(self):
+        for task in (None, [], {}, {"id": ""}, {"id": "../shelf"}, {"id": "mapping"},
+                     {"id": "shelf", "instruction": None}, {"id": "shelf", "name": 1},
+                     {"id": "shelf", "enabled": False}):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as directory:
+                source = self.write_config(Path(directory), task=task)
+                with self.assertRaisesRegex(ValueError, "task"):
                     load_config(source)
+
+    def test_storage_defaults_and_inbox_mismatch_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data_root = root / "umi_data"
+            (data_root / "raw/task_a").mkdir(parents=True)
+            (data_root / "raw/task_b").mkdir(parents=True)
+            kit = data_root / "hardware/kits/single_right_844t/kit.yaml"
+            kit.parent.mkdir(parents=True)
+            kit.write_text("arms:\n  right:\n    serial: S_844T\n", encoding="utf-8")
+
+            source = root / "organize.yaml"
+            YAML().dump({
+                "task": {"id": "task_a", "instruction": "Pick A"},
+                "paths": {"kit": "single_right_844t"},
+            }, source)
+            with mock.patch.dict("os.environ", {"UMI_DATA_ROOT": str(data_root)}):
+                config = load_config(source)
+                self.assertEqual(config.output_root, data_root.resolve())
+                self.assertEqual(config.inbox, (data_root / "raw/task_a").resolve())
+
+                # 仅覆写扫描目录指向 task_b 而未给新指令时，防串台立即报错拦截
+                with self.assertRaisesRegex(ValueError, "防止原片与任务指令串台"):
+                    load_config(source, overrides={"paths": {"inbox": str(data_root / "raw/task_b")}})
+
+                # 仅切换任务名为 task_b 而未给新指令时，同样防串台报错拦截
+                with self.assertRaisesRegex(ValueError, "防止旧任务指令串台"):
+                    load_config(source, overrides={"task": {"id": "task_b"}})
+
+                # 同步传入新指令后允许通过
+                overridden = load_config(source, overrides={
+                    "task": {"id": "task_b", "instruction": "Pick B"},
+                    "paths": {"inbox": str(data_root / "raw/task_b")},
+                })
+                self.assertEqual(overridden.task_id, "task_b")
+                self.assertEqual(overridden.inbox, (data_root / "raw/task_b").resolve())
 
 
 class SessionStateTest(unittest.TestCase):

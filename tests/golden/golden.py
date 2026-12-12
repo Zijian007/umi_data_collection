@@ -1,12 +1,12 @@
 """Golden regression harness for the umi/ refactor.
 
-Runs the retained batch ``scenes/test_shelf/20261120_002`` through every
+Runs the retained batch ``tasks/test_shelf/20261120_002`` through every
 trajectory backend and compares published trajectories between two code
 versions.  Raw recordings are hard-linked (not symlinked) so ingest path
 checks see each variant as an independent batch.
 
     python tests/golden/golden.py prepare
-    python tests/golden/golden.py run      [--backend B ...]   # uses ./umi-scene.sh
+    python tests/golden/golden.py run      [--backend B ...]   # uses ./umi-solve.sh
     python tests/golden/golden.py snapshot OUT [--backend B ...]
     python tests/golden/golden.py compare  BASE NEW [--position-tol M] [--rotation-tol DEG] [--exact]
 
@@ -27,14 +27,14 @@ import tempfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]
-SOURCE = PROJECT / 'scenes/test_shelf/20261120_002'
+SOURCE = PROJECT / 'tasks/test_shelf/20261120_002'
 BACKENDS = ('poster_vio', 'poster_independent', 'scene_map')
 SNAPSHOT_FILES = ('episode.json', 'bimanual.csv', 'poster_vio/quality.json', 'reconstruction.json')
 ARMS = ('left', 'right')
 
 
 def variant(backend: str) -> Path:
-    return PROJECT / f'scenes/golden_{backend}/{SOURCE.name}'
+    return PROJECT / f'tasks/golden_{backend}/{SOURCE.name}'
 
 
 def _collection_for(backend: str) -> str:
@@ -76,7 +76,7 @@ def run(backends: list[str], extra: list[str], *, cpu_only: bool = False) -> int
         extra_args = ['--expert-config', str(cfg_path), *extra_args]
     try:
         for backend in backends:
-            command = [str(PROJECT / 'umi-scene.sh'), 'run', str(variant(backend)), '--force', *extra_args]
+            command = [str(PROJECT / 'umi-solve.sh'), str(variant(backend)), '--force', *extra_args]
             print('$', ' '.join(command), flush=True)
             failures += subprocess.call(command, cwd=PROJECT, env=env) != 0
     finally:

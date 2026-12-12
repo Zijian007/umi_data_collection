@@ -39,7 +39,7 @@ import io
 import os
 from contextlib import redirect_stdout
 from threading import Event
-from umi.apps import scene as cli
+from umi.apps import solve as cli
 from umi.config import audio_sync as sync_config
 from umi.devices import registry
 from umi.perception.audio import kiwi as landmark_audio
@@ -805,12 +805,12 @@ class AutoExportCliTests(unittest.TestCase):
             root = Path(temporary)
             existing = root / 'existing_export'
             existing.mkdir()
-            target = str(root / 'scenes/batch_001')
+            (existing / 'unrelated.txt').write_text('keep', encoding='utf-8')
+            target = str(root / 'tasks/batch_001')
             with patch.object(cli.scene_run, 'run') as run_mock, \
                  patch.object(cli.scene_run.console, 'write') as messages:
                 for argv in (
                     [target, '--export-fps', '15'],
-                    [target, '--export-repo-id', 'local/demo'],
                     [target, '--export-lerobot-version', 'v3.0'],
                     [target, '--export', '--status'],
                     [target, '--export-output', str(root / 'out'), '--status'],
@@ -853,18 +853,18 @@ class AutoExportCliTests(unittest.TestCase):
             sub_mock.assert_not_called()
             self.assertTrue(any(call.kwargs.get('state') == '导出' and '预览' in call.args[0] for call in messages.call_args_list))
 
-    def test_flag_export_uses_export_yaml_and_derives_scene_batch_output(self):
+    def test_flag_export_uses_export_yaml_and_derives_task_dataset_output(self):
         from umi.config import operational_settings as settings
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            batch = root / 'scenes/test_shelf/20261109_002'
+            batch = root / 'tasks/test_shelf/20261109_002'
             batch.mkdir(parents=True)
             (batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
-            export_root = root / 'exports'
+            datasets_root = root / 'datasets'
             res_a = batch / 'take_001/results'
             results = [self._dual_result(res_a, status='ok')]
-            with patch.object(settings, 'resolve_export_output_root', return_value=export_root), \
+            with patch.object(settings, 'resolve_datasets_root', return_value=datasets_root), \
                  patch.dict(os.environ, {'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'}), \
                  patch.object(cli, '_preflight_export_environment') as preflight_mock, \
                  patch.object(cli.scene_run, 'run', return_value=results), \
@@ -878,21 +878,43 @@ class AutoExportCliTests(unittest.TestCase):
             self.assertEqual(
                 sub_mock.call_args.args[0],
                 [
-                    str(cli.EXPORT_SCRIPT), str(res_a),
-                    '--output', str(export_root / 'test_shelf_20261109_002'),
-                    '--repo-id', 'local/test_shelf_20261109_002',
+                    str(cli.EXPORT_SCRIPT), str(batch),
                     '--fps', '30',
                     '--lerobot-version', 'v2.1',
                 ],
             )
             self.assertEqual(sub_mock.call_args.kwargs['env']['UMI_EXPORT_PYTHON'], '/opt/lerobot/bin/python')
 
+            # 多任务 --export 同样支持自动推导各自默认导出目录并透传给 umi-export.sh
+            batch_b = root / 'tasks/other_shelf/20261110_001'
+            batch_b.mkdir(parents=True)
+            (batch_b / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
+            results_ab = [self._dual_result(res_a, status='ok'), self._dual_result(batch_b / 'take_001/results', status='ok')]
+            with patch.object(settings, 'resolve_datasets_root', return_value=datasets_root), \
+                 patch.dict(os.environ, {'UMI_EXPORT_PYTHON': '/opt/lerobot/bin/python'}), \
+                 patch.object(cli, '_preflight_export_environment'), \
+                 patch.object(cli.scene_run, 'run', return_value=results_ab), \
+                 patch.object(cli.scene_run, 'discover_batch_summary_paths', return_value=()), \
+                 patch.object(cli.scene_run, 'format_batch_summary', return_value='summary'), \
+                 patch.object(cli.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as multi_sub_mock, \
+                 patch.object(cli.scene_run.console, 'write'), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([str(batch), str(batch_b), '--export']), 0)
+            self.assertEqual(
+                multi_sub_mock.call_args.args[0],
+                [
+                    str(cli.EXPORT_SCRIPT), str(batch), str(batch_b),
+                    '--fps', '30',
+                    '--lerobot-version', 'v2.1',
+                ],
+            )
+
     def test_successful_run_invokes_umi_export_with_defaults_and_custom_flags(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            target = str(root / 'scenes/batch_001')
-            out1 = root / 'exports/shelf_v21'
-            out2 = root / 'exports/shelf_v30'
+            target = str(root / 'tasks/batch_001')
+            out1 = root / 'datasets/shelf_v21'
+            out2 = root / 'datasets/shelf_v30'
             res_a = root / 'take_001/results'
             res_b = root / 'take_002/results'
             results = [self._dual_result(res_a, status='ok'), self._dual_result(res_b, status='skipped')]
@@ -911,7 +933,6 @@ class AutoExportCliTests(unittest.TestCase):
                     [
                         str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
                         '--output', str(out1.resolve()),
-                        '--repo-id', 'local/shelf_v21',
                         '--fps', '30',
                         '--lerobot-version', 'v2.1',
                     ],
@@ -924,7 +945,6 @@ class AutoExportCliTests(unittest.TestCase):
                     cli.main([
                         target,
                         '--export-output', str(out2),
-                        '--export-repo-id', 'team/shelf',
                         '--export-fps', '15',
                         '--export-lerobot-version', 'v3.0',
                     ]),
@@ -936,13 +956,12 @@ class AutoExportCliTests(unittest.TestCase):
                     [
                         str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
                         '--output', str(out2.resolve()),
-                        '--repo-id', 'team/shelf',
                         '--fps', '15',
                         '--lerobot-version', 'v3.0',
                     ],
                 )
 
-                # --force 允许覆盖已存在的导出数据集目录，并向 umi-export.sh 透传 --force。
+                # 已存在的合法导出数据集默认允许增量更新；单条/批次 --force 重算后由 manifest_digest 自动失效变更项，不盲目传 --full 丢弃其余已编码缓存。
                 (out1 / 'meta').mkdir(parents=True)
                 (out1 / 'meta/info.json').write_text('{}')
                 preflight_mock.reset_mock()
@@ -953,10 +972,8 @@ class AutoExportCliTests(unittest.TestCase):
                     [
                         str(cli.EXPORT_SCRIPT), str(res_a), str(res_b),
                         '--output', str(out1.resolve()),
-                        '--repo-id', 'local/shelf_v21',
                         '--fps', '30',
                         '--lerobot-version', 'v2.1',
-                        '--force',
                     ],
                 )
 
@@ -989,7 +1006,7 @@ class AutoExportCliTests(unittest.TestCase):
                 sub_mock.call_args.args[0][:4],
                 [str(cli.EXPORT_SCRIPT), str(dual_ok), str(single_ok), '--output'],
             )
-            self.assertTrue(any('策略 B' in call.args[0] for call in messages.call_args_list))
+            self.assertTrue(any('仅导出成功的已发布任务' in call.args[0] for call in messages.call_args_list))
 
     def test_zero_exportable_takes_skips_export_subprocess_and_returns_nonzero(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from tests.fakes.registry import write_task_configuration
-from umi.apps.scene import build_parser
+from umi.apps.solve import build_parser
 from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
 from umi.infra.files import read_yaml, write_json, write_yaml
@@ -39,7 +39,7 @@ ROOT = PROJECT_ROOT
 
 
 CURRENT_DOCS = (
-    'README.md', 'config/README.md', 'hardware/kits/README.md', 'scenes/README.md',
+    'README.md', 'config/README.md', 'hardware/kits/README.md', 'tasks/README.md',
     'hardware/calibration_targets/README.md', 'hardware/environment_poster/README.md',
     *(str(path.relative_to(ROOT)) for path in sorted((ROOT / 'docs').rglob('*.md'))),
     'umi/calibration/README.md', 'umi/viewer/README.md', 'umi/export/README.md',
@@ -49,6 +49,8 @@ CURRENT_DOCS = (
     'umi/reconstruction/backends/scene_map/README.md',
     'umi/reconstruction/estimation/README.md',
     'umi/perception/README.md', 'umi/perception/gripper/README.md',
+    'tools/insv_organizer/README.md',
+    *(str(path.relative_to(ROOT)) for path in sorted((ROOT / 'tools/insv_organizer/docs').glob('*.md'))),
 )
 
 
@@ -65,7 +67,7 @@ class DocumentationContractsTests(unittest.TestCase):
 
     def test_marked_examples_use_production_config_and_cli_parsers(self):
         from ruamel.yaml import YAML
-        counts = dict.fromkeys(('scene-expert', 'scene-run', 'collection'), 0)
+        counts = dict.fromkeys(('scene-expert', 'solve-run', 'collection'), 0)
         for name in CURRENT_DOCS:
             for kind, language, source in re.findall(
                     r'<!-- check: ([\w-]+) -->\s*```(\w+)\n(.*?)```', (ROOT / name).read_text(), re.S):
@@ -86,7 +88,7 @@ class DocumentationContractsTests(unittest.TestCase):
                         normalize_collection(YAML(typ='safe').load(source))
                     else:
                         command = shlex.split(source.replace('\\\n', ' '))
-                        self.assertEqual(command.pop(0), './umi-scene.sh')
+                        self.assertEqual(command.pop(0), './umi-solve.sh')
                         parsed = build_parser().parse_args(command)
                         self.assertTrue(parsed.paths)
                         self.assertTrue(parsed.json)
@@ -97,18 +99,18 @@ class DocumentationContractsTests(unittest.TestCase):
         from umi.config.collection_schema import normalize_collection
         from umi.scene.collection import kit as kit_inputs
         from umi.store import layout as batch_processing_layout
-        normalize_collection(read_yaml(ROOT / 'scenes/example_scene/collection.example.yaml'))
+        normalize_collection(read_yaml(ROOT / 'tasks/example_task/collection.example.yaml'))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            scenes = root / 'scenes'
-            shutil.copytree(ROOT / 'scenes/example_scene', scenes / 'example_scene')
+            tasks_dir = root / 'tasks'
+            shutil.copytree(ROOT / 'tasks/example_task', tasks_dir / 'example_task')
             write_yaml(root / 'kits/example_kit/kit.example.yaml',
                        dict(arms=dict(right=dict(serial='EXAMPLE', gripper=dict(flange_camera='flange_camera.json')))))
             with patch.object(kit_inputs, 'KITS', root / 'kits'), self.assertRaises(OSError):
                 kit_inputs.read_kit('example_kit')
-            self.assertEqual(batch_processing_layout.configured_batches([scenes / 'example_scene']), [])
-            self.assertEqual(discover_episode_paths([scenes]), [])
-            self.assertEqual(RecordingCatalog(scenes).scan()['recordings'], [])
+            self.assertEqual(batch_processing_layout.configured_batches([tasks_dir / 'example_task']), [])
+            self.assertEqual(discover_episode_paths([tasks_dir]), [])
+            self.assertEqual(RecordingCatalog(tasks_dir).scan()['recordings'], [])
 
     def test_yaml_scalar_keys_have_user_facing_comments(self):
         # YAML defaults and examples are user-facing; every scalar declaration
@@ -116,7 +118,7 @@ class DocumentationContractsTests(unittest.TestCase):
         import re
         paths = [* (ROOT / 'config').rglob('*.yaml'),
                  * KITS_ROOT.glob('*/kit.yaml'),
-                 * (ROOT / 'scenes/example_scene').rglob('collection*.yaml')]
+                 * (ROOT / 'tasks/example_task').rglob('collection*.yaml')]
         for path in paths:
             if '.pipeline' in path.parts:
                 continue
@@ -146,7 +148,10 @@ class DocumentationContractsTests(unittest.TestCase):
                     self.assertIn(function, guide)
 
     def test_current_documents_exclude_machine_local_paths(self):
-        forbidden = ('/mnt/sda/', 'zijianwang', 'umi_traj_out/', 'umi_calib_out/')
+        forbidden = (
+            '/mnt/sda/', 'zijianwang', 'umi_traj_out/', 'umi_calib_out/',
+            'umi-scene.sh', 'umi/apps/scene.py', 'scenes_root', 'scene_jobs', 'repo_id_namespace',
+        )
         for name in CURRENT_DOCS:
             text = (ROOT / name).read_text(encoding='utf-8')
             for token in forbidden:

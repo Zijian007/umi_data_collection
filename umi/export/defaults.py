@@ -1,4 +1,4 @@
-"""导出默认输出目录（exports/<场景>_<批次>）与 repo_id 推导。"""
+"""导出默认输出目录（datasets/<任务名>）、全批次聚合与目标校验。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _is_take_directory(path: Path) -> bool:
     )
 
 
-def _scene_batch_pairs(raw: Path) -> list[tuple[str, str]]:
+def _task_directory_for(raw: Path) -> Path | None:
     path = raw.expanduser().resolve()
     if path.is_file():
         if path.name == 'collection.yaml':
@@ -45,68 +45,85 @@ def _scene_batch_pairs(raw: Path) -> list[tuple[str, str]]:
         elif path.name == 'episode.json':
             path = path.parent
         else:
-            return []
+            return None
 
     if (path / 'episode.json').is_file() or path.name == 'results':
         if path.name == 'results' and len(path.parents) >= 3 and path.parent.parent.parent.name:
-            return [(path.parent.parent.parent.name, path.parent.parent.name)]
+            return path.parent.parent.parent
         if path.name == 'published' and path.parent.parent.name == 'runs':
             for ancestor in path.parents:
                 if ancestor.name == '.pipeline' and ancestor.parent.parent.name:
-                    return [(ancestor.parent.parent.name, ancestor.parent.name)]
-        return []
+                    return ancestor.parent.parent
+        return None
 
     if is_batch_directory(path):
-        return [(path.parent.name, path.name)] if path.parent.name else []
+        return path.parent if path.parent.name else None
 
     if _is_take_directory(path):
         if len(path.parents) >= 2 and path.parent.parent.name:
-            return [(path.parent.parent.name, path.parent.name)]
-        return []
+            return path.parent.parent
+        return None
 
     if path.is_dir():
         try:
-            child_batches = sorted(
-                (child for child in path.iterdir() if is_batch_directory(child)),
-                key=lambda item: item.name,
-            )
+            has_batches = any(is_batch_directory(child) for child in path.iterdir())
         except OSError:
-            return []
-        if child_batches:
-            return [(path.name, child.name) for child in child_batches]
-    return []
+            return None
+        if has_batches and path.name:
+            return path
+    return None
 
 
-def default_export_output(inputs: Sequence[Path], output_root: Path) -> Path:
-    """Derive default output directory (``<output_root>/<scene>_<batch>``) from scene/batch/take inputs."""
+def resolve_default_export_targets(inputs: Sequence[Path], datasets_root: Path) -> list[tuple[Path, list[Path]]]:
+    """Resolve task/batch/take inputs to ordered per-task default targets ``(datasets/<task>, [task_dir])``."""
     for raw in inputs:
         if not raw.expanduser().absolute().exists():
             raise ValueError(f'输入路径不存在：{raw}')
-    pairs = list(dict.fromkeys(pair for raw in inputs for pair in _scene_batch_pairs(raw)))
-    if not pairs:
-        raise ValueError('无法从输入路径推导默认导出目录（exports/<场景>_<批次>），请显式指定导出目录')
-    if len(pairs) == 1:
-        scene_name, batch_name = pairs[0]
-        return output_root / f'{scene_name}_{batch_name}'
-    scenes = {scene_name for scene_name, _ in pairs}
-    if len(scenes) == 1:
-        return output_root / next(iter(scenes))
-    raise ValueError('输入包含多个场景，无法自动推导默认导出目录，请显式指定导出目录')
+    by_name: dict[str, Path] = {}
+    for raw in inputs:
+        task_dir = _task_directory_for(raw)
+        if task_dir is None:
+            raise ValueError(f'无法从输入路径推导默认导出目录（datasets/<任务名>）：{raw}，请显式指定 --output')
+        resolved = task_dir.resolve()
+        existing = by_name.get(task_dir.name)
+        if existing is not None and existing != resolved:
+            raise ValueError(f'输入包含同名但路径不同的任务目录：{existing} 与 {resolved}，请显式指定 --output')
+        by_name[task_dir.name] = resolved
+    if not by_name:
+        raise ValueError('无法从输入路径推导默认导出目录（datasets/<任务名>），请显式指定 --output')
+    return [(datasets_root / name, [task_dir]) for name, task_dir in by_name.items()]
 
 
-def default_repo_id(output: Path, namespace: str) -> str:
-    """Build default LeRobot ``repo_id`` from namespace and normalized output directory name."""
+def default_export_output(inputs: Sequence[Path], datasets_root: Path) -> Path:
+    """Derive single-task default output directory (``<datasets_root>/<task_name>``) from task/batch/take inputs."""
+    targets = resolve_default_export_targets(inputs, datasets_root)
+    if len(targets) > 1:
+        raise ValueError('输入包含多个任务，无法自动推导默认导出目录，请显式指定 --output')
+    return targets[0][0]
+
+
+def expand_task_inputs(inputs: Sequence[Path]) -> list[Path]:
+    """Expand batch/take inputs to their enclosing task directories so default exports aggregate all batches."""
+    expanded: list[Path] = []
+    for raw in inputs:
+        task_dir = _task_directory_for(raw)
+        target = task_dir if task_dir is not None else raw.expanduser().resolve()
+        if target not in expanded:
+            expanded.append(target)
+    return expanded
+
+
+def internal_repo_id(output: Path) -> str:
+    """Build internal LeRobot ``repo_id`` (`local/<dir_name>`) without exposing HF namespace concepts."""
     if not output.name:
-        raise ValueError('无法从导出目录名推导默认 repo_id，请显式传入 --repo-id')
-    return f'{namespace}/{output.name}'
+        raise ValueError(f'导出目录名无效：{output}')
+    return f'local/{output.name}'
 
 
-def validate_export_target(output: Path, *, force: bool = False) -> None:
-    """校验导出目标目录：默认拒绝已存在路径；force=True 时仅允许安全覆盖空目录或已有导出数据集。"""
+def validate_export_target(output: Path) -> None:
+    """校验导出目标目录：允许新建、覆盖空目录或增量更新已有导出数据集；拒绝符号链接与非数据集非空目录。"""
     if not output.exists() and not output.is_symlink():
         return
-    if not force:
-        raise ValueError(f'目标目录已存在：{output}（如需覆盖旧数据集，请加 --force）')
     if output.is_symlink() or not output.is_dir():
         raise ValueError(f'拒绝覆盖非目录或符号链接路径：{output}')
     resolved = output.resolve()
@@ -116,5 +133,5 @@ def validate_export_target(output: Path, *, force: bool = False) -> None:
     is_dataset = (output / 'meta' / 'info.json').is_file() or (output / 'meta' / 'umi_export.json').is_file()
     if has_entries and not is_dataset:
         raise ValueError(
-            f'目标目录非空且不含导出元数据（meta/info.json 或 meta/umi_export.json），--force 拒绝覆盖：{output}'
+            f'目标目录非空且不含导出元数据（meta/info.json 或 meta/umi_export.json），拒绝覆盖：{output}'
         )

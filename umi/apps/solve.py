@@ -1,10 +1,11 @@
-"""umi-scene：读取批次配置和原片，自动同步、按需建图、生成轨迹结果。"""
+"""umi-solve：读取任务/批次配置和原片，自动同步、按需建图、生成轨迹结果。"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -15,8 +16,8 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import LEROBOT_VERSIONS, default_export_output, default_repo_id, validate_export_target
-from umi.infra.terminal import display_path, use_color
+from umi.export import LEROBOT_VERSIONS, resolve_default_export_targets, validate_export_target
+from umi.infra.terminal import display_path, style, use_color
 from umi.scene import schedule as scene_run
 from umi.scene import status as scene_status
 from umi.scene.collection.resolve import SceneOverrides
@@ -26,56 +27,18 @@ from umi.scene.models import SceneExecutionOptions
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORT_SCRIPT = PROJECT_ROOT / 'umi-export.sh'
 
-_RETIRED_SCENE_COMMANDS = frozenset({
-    'build', 'status', 'review', 'export', 'clean', 'check', 'detect-tags', 'evaluate-relative',
-    'init', 'session', 'kit', 'kits', 'batch', 'episode', 'ingest', 'task',
-})
-_VALUE_OPTIONS = frozenset({
-    '--jobs', '--cores', '--backend', '--expert-config',
-    '--export-output', '--export-repo-id', '--export-fps',
-    '--export-lerobot-version', '--export-pose-target',
-})
-
-
-class SceneArgumentParser(argparse.ArgumentParser):
-    """直接接收 <路径...>，同时兼容 `umi-scene.sh run <路径...>` 并拦截已移除的旧子命令。"""
-
-    def parse_args(self, args=None, namespace=None):
-        argv = list(sys.argv[1:] if args is None else args)
-        if argv and argv[0] == 'run':
-            argv = argv[1:]
-        index = 0
-        while index < len(argv):
-            token = argv[index]
-            if token == '--':
-                if index + 1 < len(argv):
-                    candidate = argv[index + 1]
-                    if candidate in _RETIRED_SCENE_COMMANDS and not Path(candidate).exists():
-                        self.error(f'子命令 {candidate!r} 已移除；请直接传路径，例如：./umi-scene.sh <路径> [--status|--show-config|--dry-run]')
-                break
-            if token.startswith('-'):
-                if token in _VALUE_OPTIONS:
-                    index += 2
-                    continue
-                index += 1
-                continue
-            if token in _RETIRED_SCENE_COMMANDS and not Path(token).exists():
-                self.error(f'子命令 {token!r} 已移除；请直接传路径，例如：./umi-scene.sh <路径> [--status|--show-config|--dry-run]')
-            break
-        return super().parse_args(argv, namespace)
-
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = SceneArgumentParser(
-        prog='umi-scene.sh',
+    parser = argparse.ArgumentParser(
+        prog='umi-solve.sh',
         allow_abbrev=False,
         description=__doc__,
-        epilog='向下兼容 `./umi-scene.sh run <路径...>`；`--status`、`--show-config`、`--dry-run` 互斥。',
+        epilog='支持直接传 <任务名>（自动解析至 <data_root>/tasks/<任务名>）或路径；`--status`、`--show-config`、`--dry-run` 互斥。',
     )
-    parser.add_argument('paths', nargs='+', type=Path, metavar='路径', help='一个或多个场景、批次或任务路径')
+    parser.add_argument('paths', nargs='+', type=Path, metavar='路径', help='一个或多个任务名、批次或 take 路径')
     parser.add_argument('--force', action='store_true', help='沿实际执行路径重新计算同步、地图和轨迹')
     parser.add_argument('--jobs', type=int, default=None,
-                        help='同时处理的任务数（默认读 config/operations/runtime.yaml 的 scene_jobs）')
+                        help='同时处理的任务数（默认读 config/operations/runtime.yaml 的 solve_jobs）')
     parser.add_argument('--cores', default='', help='限制算法子进程可用 CPU，例如 0-3,8')
     parser.add_argument('--backend', choices=MODES, help='单次覆盖批次与任务后端（auto / scene_map / poster_vio / poster_independent）')
     parser.add_argument('--expert-config', type=Path, help='本次专家算法配置覆盖')
@@ -83,11 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='展开终端任务阶段日志和全部总结明细。批量运行默认显示进度与异常，完整日志保存在各任务 run.log')
     parser.add_argument('--export', action='store_true',
-                        help='运行完成后按 config/operations/export.yaml 自动导出（默认导到 exports/<场景>_<批次>）')
+                        help='运行完成后按 config/operations/export.yaml 自动增量导出至 datasets/<任务名>')
     parser.add_argument('--export-output', type=Path, default=None, metavar='目录',
-                        help='指定自动导出的 LeRobot 数据集新目录（指定后自动开启导出，默认按 exports/<场景>_<批次> 推导）')
-    parser.add_argument('--export-repo-id', default=None, metavar='命名空间/名称',
-                        help='自动导出的数据集标识，默认 <repo_id_namespace>/<目录名>（需配合 --export 或 --export-output）')
+                        help='指定自动导出的 LeRobot 数据集目录（指定后自动开启导出，且仅导出本次传入路径内的结果）')
     parser.add_argument('--export-fps', type=int, default=None, metavar='整数',
                         help='自动导出帧率，正整数（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
     parser.add_argument('--export-lerobot-version', choices=LEROBOT_VERSIONS, default=None,
@@ -101,12 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 @dataclass(frozen=True)
 class _AutoExportConfig:
-    output: Path
-    repo_id: str
+    outputs: tuple[Path, ...]
+    explicit_output: bool
+    requested_paths: tuple[Path, ...]
     fps: int
     lerobot_version: str
     python_bin: str
-    force: bool = False
 
 
 def _default_export_python() -> str:
@@ -147,14 +108,13 @@ def _preflight_export_environment(lerobot_version: str, *, python_bin: str | Non
 
 def _resolve_export_request(args) -> _AutoExportConfig | None:
     secondary = (
-        args.export_repo_id,
         args.export_fps,
         args.export_lerobot_version,
     )
     triggered = args.export or args.export_output is not None
     if not triggered:
         if any(value is not None for value in secondary):
-            raise ValueError('使用 --export-repo-id / --export-fps / --export-lerobot-version 时必须同时指定 --export 或 --export-output')
+            raise ValueError('使用 --export-fps / --export-lerobot-version 时必须同时指定 --export 或 --export-output')
         return None
     if args.status or args.show_config:
         raise ValueError('--export / --export-output 不能与 --status 或 --show-config 同时使用')
@@ -168,20 +128,18 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         explicit['lerobot_version'] = args.export_lerobot_version
     export_settings = settings.load('export', overrides=explicit)
 
-    if args.export_output is not None:
+    explicit_output = args.export_output is not None
+    if explicit_output:
         raw_output = args.export_output.expanduser().absolute()
-        output = raw_output.parent.resolve() / raw_output.name
+        outputs = (raw_output.parent.resolve() / raw_output.name,)
     else:
-        output_root = settings.resolve_export_output_root(export_settings.values['output_root'])
-        output = default_export_output(args.paths, output_root)
-    validate_export_target(output, force=bool(args.force))
-
-    if args.export_repo_id is not None:
-        repo_id = args.export_repo_id.strip()
-        if not repo_id:
-            raise ValueError('--export-repo-id 不能为空')
-    else:
-        repo_id = default_repo_id(output, export_settings.values['repo_id_namespace'])
+        datasets_root = settings.resolve_datasets_root()
+        outputs = tuple(
+            out.expanduser().absolute().parent.resolve() / out.expanduser().absolute().name
+            for out, _ in resolve_default_export_targets(args.paths, datasets_root)
+        )
+    for out in outputs:
+        validate_export_target(out)
 
     fps = export_settings.values['fps']
     lerobot_version = export_settings.values['lerobot_version']
@@ -194,12 +152,12 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
             raise ValueError(f'未找到导出脚本：{EXPORT_SCRIPT}')
         _preflight_export_environment(lerobot_version, python_bin=python_bin)
     return _AutoExportConfig(
-        output=output,
-        repo_id=repo_id,
+        outputs=outputs,
+        explicit_output=explicit_output,
+        requested_paths=tuple(args.paths),
         fps=fps,
         lerobot_version=lerobot_version,
         python_bin=python_bin,
-        force=bool(args.force),
     )
 
 
@@ -241,11 +199,12 @@ def _collect_exportable_results(result: list[dict]) -> tuple[list[Path], int, in
 
 
 def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dry_run: bool, json_mode: bool) -> int:
+    rendered_outputs = '、'.join(display_path(path) for path in export_config.outputs)
     if dry_run:
         scene_run.console.write(
-            f'预览：运行完成后将导出 LeRobot {export_config.lerobot_version}'
-            f'（flange，{export_config.fps} fps，repo_id={export_config.repo_id}）'
-            f' → {display_path(export_config.output)}',
+            f'预览：运行完成后将增量导出 LeRobot {export_config.lerobot_version}'
+            f'（flange，{export_config.fps} fps）'
+            f' → {rendered_outputs}',
             state='导出',
         )
         return 0
@@ -255,25 +214,26 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         return 1
     if failed_count:
         scene_run.console.write(
-            f'本批有 {failed_count} 个任务失败，按策略 B 仅导出成功的 {len(export_inputs)} 个已发布任务。',
+            f'本批有 {failed_count} 个任务失败，仅导出成功的已发布任务。',
             state='提醒',
         )
     if skipped_local:
         scene_run.console.write(
-            f'已跳过 {skipped_local} 个局部回退任务，仅导出 {len(export_inputs)} 个非局部任务。',
+            f'已跳过 {skipped_local} 个局部回退任务，仅导出非局部任务。',
             state='提醒',
         )
+    if export_config.explicit_output:
+        cmd_inputs = [*(str(path) for path in export_inputs), '--output', str(export_config.outputs[0])]
+    else:
+        cmd_inputs = [str(path) for path in export_config.requested_paths]
     cmd = [
         str(EXPORT_SCRIPT),
-        *(str(path) for path in export_inputs),
-        '--output', str(export_config.output),
-        '--repo-id', export_config.repo_id,
+        *cmd_inputs,
         '--fps', str(export_config.fps),
         '--lerobot-version', export_config.lerobot_version,
-        *(['--force'] if export_config.force else []),
     ]
     scene_run.console.write(
-        f'开始自动导出 {len(export_inputs)} 个已发布任务 → {display_path(export_config.output)}',
+        f'开始自动导出 → {rendered_outputs}',
         state='导出',
     )
     env = dict(os.environ, UMI_EXPORT_PYTHON=export_config.python_bin)
@@ -285,6 +245,41 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         )
         return completed.returncode
     return 0
+
+
+def _format_suspicious_triage(summary_paths: list[Path], *, color: bool) -> str:
+    entries: list[tuple[str, list[str]]] = []
+    task_dirs: list[Path] = []
+    for summary_txt in summary_paths:
+        batch_dir = summary_txt.parent
+        summary_json = batch_dir / '.pipeline/summary.json'
+        if not summary_json.is_file():
+            continue
+        try:
+            payload = json.loads(summary_json.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        task_dir = batch_dir.parent.resolve()
+        if task_dir not in task_dirs:
+            task_dirs.append(task_dir)
+        batch_name = payload.get('batch') or batch_dir.name
+        for item in payload.get('suspicious_takes') or ():
+            entries.append((f'{batch_name}/{item["name"]}', list(item.get('reasons') or ())))
+    if not entries:
+        return ''
+    header = style(f'  ⚠ 建议人工抽检（{len(entries)} 条）：', '33;1', enabled=color)
+    lines = ['', header]
+    for label, reasons in entries:
+        lines.append(f'    - {label}：{"；".join(reasons)}')
+    tasks_root = settings.resolve_tasks_root()
+    if len(task_dirs) == 1 and task_dirs[0].parent == tasks_root:
+        view_arg = task_dirs[0].name
+    elif len(task_dirs) == 1:
+        view_arg = display_path(task_dirs[0])
+    else:
+        view_arg = display_path(summary_paths[0].parent.parent)
+    lines.append(f'  抽检与排除命令：{shlex.join(["./umi-view.sh", view_arg])}')
+    return '\n'.join(lines)
 
 
 _LAYOUTS = {'auto': 'auto', 'shared_front': 'shared', 'dual': 'per_arm'}
@@ -371,7 +366,7 @@ def _target_lines(target: dict) -> list[str]:
     return lines
 
 
-def _format_scene_summary(report: dict) -> str:
+def _format_solve_summary(report: dict) -> str:
     lines = ['配置摘要：只读取声明，不检查原片和缓存；要检查能否运行，用 --dry-run',
              '生效顺序：config/collection_defaults.yaml → 批次 collection.yaml → 任务 tasks.<take> → --expert-config / --backend',
              '']
@@ -390,18 +385,19 @@ def _format_scene_summary(report: dict) -> str:
 def _show_config(args, overrides, *, jobs: int):
     from umi.scene.collection.config_report import effective_report
 
-    report = dict(program='umi-scene', operation='run', scope='configuration_only',
+    report = dict(program='umi-solve', operation='solve', scope='configuration_only',
         precedence=['project_defaults', 'config/collection_defaults.yaml', 'collection.yaml', '--expert-config'],
         execution=dict(cores=args.cores, jobs=jobs, force=args.force),
         configuration=effective_report(args.paths, overrides=overrides),
         collection_defaults=collection_schema.current_defaults().report(),
         operational=settings.execution_report(cores=args.cores, jobs=jobs))
-    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _format_scene_summary(report))
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _format_solve_summary(report))
     return 0
 
 
 def _run(args):
-    jobs = settings.values('runtime')['scene_jobs'] if args.jobs is None else args.jobs
+    args.paths = [settings.resolve_task_input(path) for path in args.paths]
+    jobs = settings.values('runtime')['solve_jobs'] if args.jobs is None else args.jobs
     if jobs < 1:
         raise ValueError('--jobs 必须至少为 1')
     export_config = _resolve_export_request(args)
@@ -429,10 +425,15 @@ def _run(args):
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
+        color = use_color(sys.stdout)
         summary_paths = () if args.dry_run else scene_run.discover_batch_summary_paths(result)
         print(scene_run.format_batch_summary(result, elapsed_s=time.monotonic() - started,
-                                            color=use_color(sys.stdout), verbose=args.verbose or args.dry_run,
+                                            color=color, verbose=args.verbose or args.dry_run,
                                             summary_paths=summary_paths))
+        if summary_paths:
+            triage = _format_suspicious_triage(list(summary_paths), color=color)
+            if triage:
+                print(triage)
     run_code = int(any(item['status'] not in ('ok', 'skipped', 'local_ok', 'local_skipped', 'planned', 'excluded') for item in result))
     if export_config is None:
         return run_code
@@ -460,10 +461,6 @@ def main(argv: list[str] | None = None) -> int:
         scene_run.console.write(str(error), state='失败')
         return 2
     except KeyboardInterrupt:
-        # A poster-VIO worker may still be inside native GTSAM code after the
-        # workflow has recorded the interrupted run.  Returning normally would
-        # enter interpreter teardown while that daemon thread still owns a
-        # Python callback and can abort with ``thread state must be current``.
         os._exit(130)
 
 

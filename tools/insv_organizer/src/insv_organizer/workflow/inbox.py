@@ -14,10 +14,10 @@ from insv_organizer.recordings.store import RecordingStore
 from insv_organizer.workflow.history import archived_recordings
 
 
-def _archived_recordings(output_root: Path, scene_id: str | None) -> dict[int, list[tuple[Path, str]]]:
-    scenes = output_root / "scenes"
-    collections = ((scenes / scene_id).glob("*/collection.yaml") if scene_id is not None
-                   else scenes.glob("*/*/collection.yaml"))
+def _archived_recordings(output_root: Path, task_id: str | None) -> dict[int, list[tuple[Path, str]]]:
+    tasks = output_root / "tasks"
+    collections = ((tasks / task_id).glob("*/collection.yaml") if task_id is not None
+                   else tasks.glob("*/*/collection.yaml"))
     recordings: dict[int, list[tuple[Path, str]]] = defaultdict(list)
     for collection in collections:
         batch = collection.parent.resolve()
@@ -38,8 +38,8 @@ def _archived_recordings(output_root: Path, scene_id: str | None) -> dict[int, l
 
 def scan_inbox(store: RecordingStore, config: dict[str, Any], kit: KitDefinition | KitCatalog | None,
                progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
-    scene_id = config["scene"]["id"] if config["archive"]["dedup_scope"] == "scene" else None
-    archive = _archived_recordings(Path(config["paths"]["output_root"]), scene_id)
+    task_id = config["task"]["id"] if config["archive"]["dedup_scope"] == "task" else None
+    archive = _archived_recordings(Path(config["paths"]["output_root"]), task_id)
     workspace_raw = config.get("paths", {}).get("workspace")
     hash_cache = FileHashCache(Path(workspace_raw) / "hash_cache.json") if workspace_raw else None
     hasher = hash_cache.hash_file if hash_cache is not None else file_hash

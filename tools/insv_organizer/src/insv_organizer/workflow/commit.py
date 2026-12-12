@@ -17,6 +17,7 @@ from typing import Any
 
 from ruamel.yaml import YAML
 
+from insv_organizer.configuration.app import default_data_root
 from insv_organizer.configuration.kit import (
     KitCatalog,
     KitDefinition,
@@ -24,9 +25,9 @@ from insv_organizer.configuration.kit import (
     load_kit,
     load_kits,
 )
-from insv_organizer.configuration.scenes import validate_batch_id
+from insv_organizer.configuration.names import validate_batch_id
 from insv_organizer.recordings.clock import batch_aligner, batch_offsets, take_offsets
-from insv_organizer.recordings.content import CHUNK_SIZE, file_hash
+from insv_organizer.recordings.content import CHUNK_SIZE, FileHashCache, file_hash
 from insv_organizer.recordings.store import RecordingStore
 from insv_organizer.workflow.pairing import pair_in_order, pairing_limits, pending_work
 
@@ -59,7 +60,7 @@ def timeline_sequence(captured_at: str | None) -> int | None:
         return None
 
 
-def recording_issues(recording: dict[str, Any], scene_id: str,
+def recording_issues(recording: dict[str, Any], task_id: str,
                      take_problem: str | None = None,
                      kit: KitDefinition | KitCatalog | None = None) -> list[dict[str, str]]:
     """单段视频自身的阻塞问题；批次级问题（建图结构、地图轮次、目标路径）在 build_plan 中检查。"""
@@ -69,15 +70,15 @@ def recording_issues(recording: dict[str, Any], scene_id: str,
         issues.append({"code": code, "message": message})
 
     role = recording.get("role")
-    scene = recording.get("scene_id")
+    task = recording.get("task_id")
     if recording.get("status") == "missing":
         add("missing", "源文件不在 inbox；找回文件后重新扫描")
     if role not in {"mapping", "work", "ignore"}:
         add("role", "必须选择视频用途")
-    if not scene:
-        add("scene", "必须填写场景")
-    elif scene != scene_id:
-        add("scene", f"录像场景 {scene} 与配置的 scene.id {scene_id} 不一致")
+    if not task:
+        add("task", "必须填写任务")
+    elif task != task_id:
+        add("task", f"录像任务 {task} 与配置的 task.id {task_id} 不一致")
     if not recording.get("batch_id"):
         add("batch", "录像尚未编入批次")
     else:
@@ -129,11 +130,11 @@ def recording_issues(recording: dict[str, Any], scene_id: str,
 
 
 def target_path(recording: dict[str, Any], output_root: Path, *, mapping_dual: bool = False) -> Path:
-    scene = safe_name(recording["scene_id"], "scene")
+    task = safe_name(recording["task_id"], "task")
     batch = safe_name(recording.get("batch_id") or "batch", "batch")
     source_name = safe_name(Path(recording["source_name"]).stem, "recording") + ".insv"
     if recording["role"] == "mapping":
-        mapping_root = output_root / "scenes" / scene / batch / "mapping"
+        mapping_root = output_root / "tasks" / task / batch / "mapping"
         epoch = safe_name(recording.get("mapping_epoch") or "epoch_001", "epoch_001")
         if mapping_dual:
             arm = recording.get("arm") or "unknown"
@@ -142,7 +143,7 @@ def target_path(recording: dict[str, Any], output_root: Path, *, mapping_dual: b
     arm = recording.get("arm") or "unknown"
     take = safe_name(recording.get("take_id") or "take_001", "take_001")
     # UMI's current batch contract keeps takes directly under the batch root.
-    return output_root / "scenes" / scene / batch / take / arm / source_name
+    return output_root / "tasks" / task / batch / take / arm / source_name
 
 
 def _batch_maps(records: list[dict[str, Any]], aligned) -> dict[tuple[str, str], dict[str, float]]:
@@ -150,7 +151,7 @@ def _batch_maps(records: list[dict[str, Any]], aligned) -> dict[tuple[str, str],
     maps: dict[tuple[str, str], dict[str, float]] = {}
     for record in records:
         if record.get("role") == "mapping" and record.get("mapping_epoch") and record.get("status") != "ignored":
-            key = (str(record.get("scene_id")), str(record.get("batch_id")))
+            key = (str(record.get("task_id")), str(record.get("batch_id")))
             epochs = maps.setdefault(key, {})
             started = aligned(record)
             if started is not None:
@@ -162,8 +163,8 @@ def _batch_maps(records: list[dict[str, Any]], aligned) -> dict[tuple[str, str],
 def _take_problems(records: list[dict[str, Any]], limits: dict[str, float | bool]) -> dict[tuple[str, str], str]:
     scoped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for record in records:
-        if record.get("scene_id") and record.get("batch_id"):
-            scoped.setdefault((record["scene_id"], record["batch_id"]), []).append(record)
+        if record.get("task_id") and record.get("batch_id"):
+            scoped.setdefault((record["task_id"], record["batch_id"]), []).append(record)
     problems = {}
     for key, members in scoped.items():
         result = pair_in_order(pending_work(members), **limits, reference_offsets=take_offsets(members))
@@ -186,10 +187,10 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
     errors: dict[int, dict[str, Any]] = {}
     entries: list[dict[str, Any]] = []
     output_root = Path(config["paths"]["output_root"]).expanduser().resolve()
-    scene = config["scene"]
+    task = config["task"]
     records = store.list_recordings("all")
     if scope is not None:
-        records = [row for row in records if (row.get("scene_id"), row.get("batch_id")) == scope]
+        records = [row for row in records if (row.get("task_id"), row.get("batch_id")) == scope]
     offsets = batch_offsets(records)
     aligned = batch_aligner(offsets)
     batch_maps = _batch_maps(records, aligned)
@@ -207,8 +208,8 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
     for recording in records:
         if recording.get("status") in {"committed", "ignored"}:
             continue
-        issues = recording_issues(recording, scene["id"],
-                                  take_problems.get((str(recording.get("scene_id")), str(recording.get("batch_id")))),
+        issues = recording_issues(recording, task["id"],
+                                  take_problems.get((str(recording.get("task_id")), str(recording.get("batch_id")))),
                                   kit=kits)
         for issue in issues:
             reject(recording, issue["code"], issue["message"])
@@ -216,12 +217,12 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
             candidates.append(recording)
     scoped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for recording in candidates:
-        scoped.setdefault((recording["scene_id"], recording["batch_id"]), []).append(recording)
+        scoped.setdefault((recording["task_id"], recording["batch_id"]), []).append(recording)
     dual_mapping_ids: set[int] = set()
     decisions: dict[str, dict[str, Any]] = {}
     for key, members in scoped.items():
-        scene_id, batch = key
-        batch_root = output_root / "scenes" / scene_id / safe_name(batch, "batch")
+        task_id, batch = key
+        batch_root = output_root / "tasks" / task_id / safe_name(batch, "batch")
         maps = _group_by([row for row in members if row["role"] == "mapping"], "mapping_epoch")
         takes = _group_by([row for row in members if row["role"] == "work"], "take_id")
         epochs = batch_maps.get(key, {})
@@ -232,12 +233,12 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
         mixed_kits = len(matched_kits) > 1
         batch_kit = kit_override or (matched_kits[0] if len(matched_kits) == 1 else kits.kits[0])
         conflict = batch_root.exists() or batch_root.is_symlink()
-        decisions[f"{scene_id}/{batch}"] = {
+        decisions[f"{task_id}/{batch}"] = {
             "path": str(batch_root),
             "kit": None if mixed_kits else batch_kit.name,
             "kit_yaml": None if mixed_kits else str(batch_kit.source),
             "batch_conflict": conflict,
-            "instruction": scene.get("instruction"),
+            "instruction": task.get("instruction"),
         }
         if mixed_kits:
             names = "、".join(item.name for item in matched_kits)
@@ -282,10 +283,11 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
             continue
         entries.append({
             "id": recording["id"], "source": recording["source_path"], "target": str(target),
-            "role": recording["role"], "scene": recording["scene_id"], "batch": recording.get("batch_id"),
+            "role": recording["role"], "task": recording["task_id"], "batch": recording.get("batch_id"),
             "mapping_epoch": recording.get("mapping_epoch"),
             "take": recording.get("take_id"),
             "arm": recording.get("arm"),
+            "duration_seconds": recording.get("duration_seconds"),
             "serial": recording.get("camera_serial"), "captured_at": recording.get("captured_at"),
             "aligned_at": aligned(recording),
         })
@@ -307,7 +309,7 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
         "errors": list(errors.values()),
         "issue_counts": issue_counts,
         "batches": decisions,
-        "clock_offsets": {f"{scene}/{batch}": offset for (scene, batch), offset in offsets.items()},
+        "clock_offsets": {f"{task_id}/{batch}": offset for (task_id, batch), offset in offsets.items()},
     }
 
 
@@ -321,11 +323,11 @@ def commit(store: RecordingStore, config: dict[str, Any],
     entries = sorted(plan["entries"], key=lambda entry: entry["role"] != "mapping")
     if not entries:
         raise ValueError("没有可提交的视频")
-    batches = {(entry["scene"], entry["batch"]) for entry in entries}
+    batches = {(entry["task"], entry["batch"]) for entry in entries}
     if len(batches) != 1:
         raise ValueError("请一次提交一个批次")
-    scene, batch = batches.pop()
-    decision = plan["batches"][f"{scene}/{batch}"]
+    task_id, batch = batches.pop()
+    decision = plan["batches"][f"{task_id}/{batch}"]
     batch_root = Path(decision["path"])
     batch_kit_path = Path(decision["kit_yaml"] or config["paths"]["kit_yaml"])
     for entry in entries:
@@ -362,14 +364,30 @@ def commit(store: RecordingStore, config: dict[str, Any],
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(journal_path, lambda stream: json.dump(
         {"commit_id": commit_id, "entries": journal}, stream, ensure_ascii=False, indent=2))
+    workspace_raw = config.get("paths", {}).get("workspace")
+    if workspace_raw:
+        hash_cache = FileHashCache(Path(workspace_raw) / "hash_cache.json")
+        for entry in journal:
+            for candidate in (Path(entry["source"]), Path(entry["target"])):
+                try:
+                    hash_cache.record(candidate, entry["sha256"])
+                except OSError:
+                    continue
+        hash_cache.save()
     for entry in journal:
         store.update_artifact(entry["id"], committed_path=entry["target"], commit_id=commit_id, status="committed")
     umi_root = batch_kit_path.resolve().parents[3]
-    argument = batch_root.relative_to(umi_root) if batch_root.is_relative_to(umi_root) else batch_root
-    result = {"scene": scene, "batch": batch, "kit": batch_kit_path.parent.name, "path": str(batch_root),
+    configured_data_root = default_data_root()
+    if configured_data_root is not None and batch_root.resolve().is_relative_to(configured_data_root / "tasks"):
+        argument: Path | str = f"{task_id}/{batch}"
+    elif batch_root.is_relative_to(umi_root):
+        argument = batch_root.relative_to(umi_root)
+    else:
+        argument = batch_root
+    result = {"task": task_id, "batch": batch, "kit": batch_kit_path.parent.name, "path": str(batch_root),
               "working_directory": str(umi_root),
               "takes": len(_group_by(entries, "take")), "recordings": len(entries),
-              "command": shlex.join(["./umi-scene.sh", "run", str(argument)])}
+              "command": shlex.join(["./umi-solve.sh", str(argument)])}
     if progress:
         progress(len(entries), len(entries), "提交完成")
     return {"commit_id": commit_id, "committed": len(entries), "journal": str(journal_path), "batches": [result]}
@@ -396,10 +414,10 @@ def _write_collection(staged: Path, entries: list[dict[str, Any]], config: dict[
     resolved_kit_path = kit_path or Path(config["paths"]["kit_yaml"])
     kit = load_kit(resolved_kit_path)
     assert kit is not None
-    scene = {}
+    task_meta = {}
     for key, field in (("name", "description"), ("instruction", "instruction")):
-        if value := config["scene"].get(key):
-            scene[field] = value
+        if value := config["task"].get(key):
+            task_meta[field] = value
     mapping_entries = [entry for entry in entries if entry["role"] == "mapping"]
     work_entries = [entry for entry in entries if entry["role"] == "work"]
     mapping = {
@@ -409,7 +427,7 @@ def _write_collection(staged: Path, entries: list[dict[str, Any]], config: dict[
     capture = {
         "kit": resolved_kit_path.parent.name,
         "arms": sorted(set(kit.serial_to_arm.values())),
-        **scene,
+        **task_meta,
         "mapping": mapping,
         "tasks": {take: _collection_recordings(group, batch_root)
                   for take, group in sorted(_group_by(work_entries, "take").items())},

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -18,6 +19,7 @@ import numpy as np
 from umi.config import operational_settings as settings
 from umi.export import (
     LEROBOT_VERSIONS,
+    internal_repo_id,
     validate_export_target,
 )
 from umi.export.episode import (
@@ -48,6 +50,8 @@ class ExportResult:
     instructions: tuple[str, ...] = ()
     gripper_summary: dict[str, dict] = field(default_factory=dict)
     excluded: tuple[Path, ...] = ()
+    arms: tuple[str, ...] = ()
+    reused_episodes: int = 0
 
 
 def _episode_label(publication: Path) -> str:
@@ -122,7 +126,6 @@ def _validate_export_options(
     workers: int | None,
     max_linear_speed_m_s: float | None,
     max_angular_speed_deg_s: float | None,
-    force: bool = False,
 ) -> tuple[Path, list[tuple[Path, object]], tuple[Path, ...], tuple[Path, ...]]:
     if type(fps) is not int or fps <= 0:
         raise ValueError('帧率必须是正整数')
@@ -138,7 +141,7 @@ def _validate_export_options(
         raise ValueError('并行进程数必须是正整数')
     resolved_output = output.expanduser().absolute()
     resolved_output = resolved_output.parent.resolve() / resolved_output.name
-    validate_export_target(resolved_output, force=force)
+    validate_export_target(resolved_output)
     sources, skipped, excluded = discover_results_detailed(inputs)
     if any(
         resolved_output.is_relative_to(paths.run) or paths.run.is_relative_to(resolved_output)
@@ -212,10 +215,11 @@ def _preflight_v21_sources(
     action_shift_frames: int = 1,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
-) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]]]:
+) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], list]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
     dataset_coords: tuple[str, str] = ('', '')
+    loaded_episodes = []
     for index, (publication, paths) in enumerate(sources):
         try:
             episode = load_episode(
@@ -234,16 +238,109 @@ def _preflight_v21_sources(
                 _check_episode_compatibility(
                     active_arms, shapes, coord_spec, dataset_arms, camera_shapes, dataset_coords
                 )
+            loaded_episodes.append(episode)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, ffmpeg_error) as error:
             raise ValueError(f'{publication} 导出失败：{error or type(error).__name__}') from error
-    return dataset_arms, camera_shapes
+    return dataset_arms, camera_shapes, loaded_episodes
+
+
+def _video_cache_key(manifest_digest: str, rows_by_arm: dict, dataset_arms: tuple[str, ...]) -> tuple:
+    return (
+        manifest_digest,
+        tuple((arm, tuple(int(r) for r in rows_by_arm.get(arm, ()))) for arm in dataset_arms),
+    )
+
+
+def _load_reusable_v21_videos(
+    existing_output: Path,
+    dataset_meta,
+    *,
+    fps: int,
+    image_size: int | None,
+    dataset_arms: tuple[str, ...],
+) -> dict[tuple, tuple[dict[str, Path], dict[str, dict[str, np.ndarray]]]]:
+    export_meta_path = existing_output / 'meta/umi_export.json'
+    stats_path = existing_output / 'meta/episodes_stats.jsonl'
+    if not export_meta_path.is_file() or not stats_path.is_file():
+        return {}
+    try:
+        prev_meta = json.loads(export_meta_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if (
+        prev_meta.get('fps') != fps
+        or prev_meta.get('image_size_px') != image_size
+        or prev_meta.get('video_codec') != 'h264'
+        or tuple(prev_meta.get('arms') or ()) != dataset_arms
+    ):
+        return {}
+    stats_by_index: dict[int, dict] = {}
+    try:
+        with stats_path.open(encoding='utf-8') as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                ep_idx = row.get('episode_index')
+                ep_stats = row.get('stats')
+                if type(ep_idx) is int and isinstance(ep_stats, dict):
+                    stats_by_index[ep_idx] = ep_stats
+    except (OSError, ValueError):
+        return {}
+
+    stat_fields = ('min', 'max', 'mean', 'std', 'count')
+    reusable: dict[tuple, tuple[dict[str, Path], dict[str, dict[str, np.ndarray]]]] = {}
+    for record in prev_meta.get('episodes') or ():
+        if not isinstance(record, dict):
+            continue
+        old_index = record.get('episode_index')
+        digest = record.get('manifest_digest')
+        video_rows = record.get('video_rows')
+        if type(old_index) is not int or not isinstance(digest, str) or not isinstance(video_rows, dict):
+            continue
+        saved_ep_stats = stats_by_index.get(old_index)
+        if saved_ep_stats is None:
+            continue
+        mp4_paths: dict[str, Path] = {}
+        cam_stats: dict[str, dict[str, np.ndarray]] = {}
+        valid = True
+        for arm in dataset_arms:
+            cam_key = CAMERAS[arm]
+            mp4_file = existing_output / dataset_meta.get_video_file_path(old_index, cam_key)
+            raw_stats = saved_ep_stats.get(cam_key)
+            if not mp4_file.is_file() or not isinstance(raw_stats, dict) or not set(stat_fields).issubset(raw_stats):
+                valid = False
+                break
+            mp4_paths[arm] = mp4_file
+            cam_stats[cam_key] = {
+                field_name: np.asarray(
+                    raw_stats[field_name],
+                    dtype=np.int64 if field_name == 'count' else np.float64,
+                )
+                for field_name in stat_fields
+            }
+        if valid:
+            reusable[_video_cache_key(digest, video_rows, dataset_arms)] = (mp4_paths, cam_stats)
+    return reusable
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def _prepare_v21_episodes(
     sources: list[tuple[Path, object]],
+    loaded_episodes: list,
     video_targets_list: list[dict[str, Path]],
     camera_keys: dict[str, str],
     *,
+    dataset_arms: tuple[str, ...],
+    reusable_videos: dict[tuple, tuple[dict[str, Path], dict[str, dict[str, np.ndarray]]]],
     fps: int,
     gripper_action_close_threshold: float,
     action_shift_frames: int,
@@ -252,17 +349,51 @@ def _prepare_v21_episodes(
     output: Path,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
-) -> list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]]:
-    cpus = available_cpu_count(default=4)
-    worker_count = min(len(sources), workers if workers is not None else max(1, min(16, cpus // 2)))
-    encoder_threads = 2 if worker_count > 1 else min(4, cpus)
+) -> tuple[list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]]], int]:
     total = len(sources)
     prepared: list[tuple[int, str, str, np.ndarray, np.ndarray, dict, dict[str, dict[str, np.ndarray]]] | None] = [
         None
     ] * total
+    to_encode: list[int] = []
+    reused_count = 0
+
+    for index, ((publication, _paths), episode) in enumerate(zip(sources, loaded_episodes, strict=True)):
+        key = _video_cache_key(episode.provenance['manifest_digest'], episode.rows, dataset_arms)
+        cached = reusable_videos.get(key)
+        if cached is not None:
+            cached_mp4s, cached_stats = cached
+            for arm in dataset_arms:
+                _link_or_copy(cached_mp4s[arm], video_targets_list[index][arm])
+            prepared[index] = (
+                index,
+                str(publication),
+                episode.task,
+                episode.state,
+                episode.action,
+                episode.provenance,
+                cached_stats,
+            )
+            reused_count += 1
+        else:
+            to_encode.append(index)
+
+    if reused_count > 0:
+        print(
+            f'增量导出：复用已编码视频 {reused_count} 条，需新编码 {len(to_encode)} 条 → {output}',
+            file=sys.stderr,
+        )
+
+    if not to_encode:
+        return [item for item in prepared if item is not None], reused_count
+
+    cpus = available_cpu_count(default=4)
+    worker_count = min(len(to_encode), workers if workers is not None else max(1, min(16, cpus // 2)))
+    encoder_threads = 2 if worker_count > 1 else min(4, cpus)
+    encode_total = len(to_encode)
 
     if worker_count == 1:
-        for index, (publication, paths) in enumerate(sources):
+        for done_idx, index in enumerate(to_encode, start=1):
+            publication, paths = sources[index]
             started = time.monotonic()
             item = prepare_v21_episode(
                 index, publication, paths, fps,
@@ -272,23 +403,23 @@ def _prepare_v21_episodes(
             )
             prepared[index] = item
             print(
-                f'[{index + 1}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
+                f'[{done_idx}/{encode_total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
                 file=sys.stderr,
             )
     else:
-        print(f'并行导出 {total} 条 episode（{worker_count} 进程 · H.264）→ {output}', file=sys.stderr)
+        print(f'并行编码 {encode_total} 条新增/变更 episode（{worker_count} 进程 · H.264）→ {output}', file=sys.stderr)
         mp_context = multiprocessing.get_context('spawn')
         with nvenc_worker_pool_kwargs(worker_count, mp_context) as pool_kwargs:
             executor = ProcessPoolExecutor(max_workers=worker_count, mp_context=mp_context, **pool_kwargs)
             try:
                 futures = {
                     executor.submit(
-                        prepare_v21_episode, index, publication, paths, fps,
+                        prepare_v21_episode, index, sources[index][0], sources[index][1], fps,
                         video_targets_list[index], camera_keys, encoder_threads, image_size,
                         gripper_action_close_threshold,
                         max_linear_speed_m_s, max_angular_speed_deg_s, action_shift_frames,
-                    ): (index, publication, time.monotonic())
-                    for index, (publication, paths) in enumerate(sources)
+                    ): (index, sources[index][0], time.monotonic())
+                    for index in to_encode
                 }
                 completed_count = 0
                 for future in as_completed(futures):
@@ -297,7 +428,7 @@ def _prepare_v21_episodes(
                     prepared[index] = item
                     completed_count += 1
                     print(
-                        f'[{completed_count}/{total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
+                        f'[{completed_count}/{encode_total}] {_episode_label(publication)} · {len(item[3])} 帧 · {time.monotonic() - started:.1f}s',
                         file=sys.stderr,
                     )
             except BaseException:
@@ -306,12 +437,13 @@ def _prepare_v21_episodes(
             else:
                 executor.shutdown(wait=True)
 
-    return [item for item in prepared if item is not None]
+    return [item for item in prepared if item is not None], reused_count
 
 
 def _export_v21_episodes(
     dataset_class,
     sources: list[tuple[Path, object]],
+    loaded_episodes: list,
     staged: Path,
     output: Path,
     *,
@@ -326,7 +458,8 @@ def _export_v21_episodes(
     ffmpeg_error: type[Exception],
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
-) -> tuple[list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int]:
+    full: bool = False,
+) -> tuple[list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int, int]:
     dataset = dataset_class.create(
         repo_id=repo_id,
         fps=fps,
@@ -339,8 +472,17 @@ def _export_v21_episodes(
         {arm: staged / dataset.meta.get_video_file_path(index, CAMERAS[arm]) for arm in dataset_arms}
         for index in range(len(sources))
     ]
-    prepared = _prepare_v21_episodes(
-        sources, video_targets_list, camera_keys,
+    reusable_videos = (
+        {}
+        if full or not output.is_dir()
+        else _load_reusable_v21_videos(
+            output, dataset.meta, fps=fps, image_size=image_size, dataset_arms=dataset_arms,
+        )
+    )
+    prepared, reused_count = _prepare_v21_episodes(
+        sources, loaded_episodes, video_targets_list, camera_keys,
+        dataset_arms=dataset_arms,
+        reusable_videos=reusable_videos,
         fps=fps,
         gripper_action_close_threshold=gripper_action_close_threshold,
         action_shift_frames=action_shift_frames,
@@ -357,7 +499,7 @@ def _export_v21_episodes(
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError, ffmpeg_error) as error:
             raise ValueError(f'{publication_str} 导出失败：{error or type(error).__name__}') from error
         frame_count = _record_episode(episode_records, endpoints, frame_count, index, task, state, action, provenance)
-    return episode_records, endpoints, frame_count
+    return episode_records, endpoints, frame_count, reused_count
 
 
 def _export_v30_episodes(
@@ -577,7 +719,7 @@ def _warn_gripper_clipping(episode_records: list[dict]) -> None:
             print(
                 f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["saturated"]}/{stats["total"]} 条 episode '
                 f'超过 95% 帧被截断为单一端值（归一化闭合度范围 {low:.3f}~{high:.3f}{mm_hint}）；'
-                '如非刻意保持单态，请检查 hardware/grippers/gripper.yaml 的 closed_mm / open_mm 后重新运行 umi-scene.sh',
+                '如非刻意保持单态，请检查 hardware/grippers/gripper.yaml 的 closed_mm / open_mm 后重新运行 umi-solve.sh',
                 file=sys.stderr,
             )
         if stats['both_ends'] > 0:
@@ -595,7 +737,6 @@ def export_dataset(
     inputs: list[Path],
     output: Path,
     *,
-    repo_id: str,
     fps: int | None = None,
     lerobot_version: str | None = None,
     gripper_action_close_threshold: float | None = None,
@@ -604,7 +745,7 @@ def export_dataset(
     workers: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
-    force: bool = False,
+    full: bool = False,
 ) -> ExportResult:
     export_defaults = settings.values('export')
     if fps is None:
@@ -622,16 +763,17 @@ def export_dataset(
         image_size=image_size, workers=workers,
         max_linear_speed_m_s=max_linear_speed_m_s,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
-        force=force,
     )
+    repo_id = internal_repo_id(output)
     os.environ.setdefault('SVT_LOG', '1')
     from av.error import FFmpegError
 
     dataset_class = _load_lerobot(lerobot_version)
     uses_v3 = lerobot_version == 'v3.0'
+    reused_episodes = 0
     if not uses_v3:
         # Fail fast across all episodes before allocating worker processes or encoding videos.
-        dataset_arms, camera_shapes = _preflight_v21_sources(
+        dataset_arms, camera_shapes, loaded_episodes = _preflight_v21_sources(
             sources, fps, gripper_action_close_threshold, FFmpegError,
             action_shift_frames=action_shift_frames,
             max_linear_speed_m_s=max_linear_speed_m_s,
@@ -643,8 +785,8 @@ def export_dataset(
     with TemporaryDirectory(prefix=f'.{output.name}.', dir=output.parent) as scratch, ExitStack() as writer:
         staged = Path(scratch) / 'dataset'
         if not uses_v3:
-            episode_records, endpoints, frame_count = _export_v21_episodes(
-                dataset_class, sources, staged, output,
+            episode_records, endpoints, frame_count, reused_episodes = _export_v21_episodes(
+                dataset_class, sources, loaded_episodes, staged, output,
                 repo_id=repo_id, fps=fps,
                 gripper_action_close_threshold=gripper_action_close_threshold,
                 action_shift_frames=action_shift_frames,
@@ -652,6 +794,7 @@ def export_dataset(
                 dataset_arms=dataset_arms, output_shapes=output_shapes, ffmpeg_error=FFmpegError,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
+                full=full,
             )
         else:
             dataset_arms, output_shapes, episode_records, endpoints, frame_count = _export_v30_episodes(
@@ -695,7 +838,7 @@ def export_dataset(
         if not uses_v3:
             export_meta['video_codec'] = 'h264'
         if image_size is not None:
-            export_meta['image_size'] = image_size
+            export_meta['image_size_px'] = image_size
         if len(dataset_arms) < len(ARMS):
             export_meta['inactive_arm_fill'] = 'identity_pose'
         staged.joinpath('meta/umi_export.json').write_text(
@@ -709,7 +852,7 @@ def export_dataset(
             episode_records=episode_records, endpoints=endpoints, frame_count=frame_count,
         )
         if output.exists() or output.is_symlink():
-            validate_export_target(output, force=force)
+            validate_export_target(output)
             backup = Path(scratch) / 'previous'
             output.rename(backup)
             try:
@@ -728,6 +871,8 @@ def export_dataset(
         instructions=instructions,
         gripper_summary=gripper_summary,
         excluded=excluded,
+        arms=dataset_arms,
+        reused_episodes=reused_episodes,
     )
 
 

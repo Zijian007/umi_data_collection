@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# umi-export.sh：将已发布的双手轨迹和视频导出到本地 LeRobot 数据集。
+# umi-export.sh：将已发布的轨迹和视频增量导出到本地 LeRobot 数据集。
 #
 # 常用命令（完整参数运行 ./umi-export.sh --help）：
-#   ./umi-export.sh scenes/<场景>/<批次> [--output DIR] [--repo-id ID]
+#   ./umi-export.sh <任务名或路径> [--output DIR] [--full]
 #   ./umi-export.sh --show-config
 #
-# 环境变量：UMI_EXPORT_PYTHON（覆盖 config/operations/export.yaml 的解释器）；详见 docs/04-结果查看与导出.md。
+# 环境变量：UMI_DATA_ROOT、UMI_EXPORT_PYTHON（覆盖 config/operations/export.yaml 的解释器）；详见 docs/04-结果查看与导出.md。
 set -euo pipefail
 
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")

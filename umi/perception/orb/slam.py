@@ -74,7 +74,7 @@ def validate_engines(environment: dict[str, str]) -> OrbEngine:
     except ValueError as error:
         raise ProcessingError('准备运行环境', str(error)) from error
     if not environment.get('ORB3_DIR'):
-        raise ProcessingError('准备运行环境', '缺少环境变量 ORB3_DIR；请通过 ./umi-scene.sh 启动')
+        raise ProcessingError('准备运行环境', '缺少环境变量 ORB3_DIR；请通过 ./umi-solve.sh 启动')
     orb = orb_directory(environment).resolve()
     vocabulary = orb_vocabulary(orb, environment).resolve()
     for path in (orb_executable(orb), vocabulary):

@@ -426,7 +426,7 @@ class OperationalSettingsTests(unittest.TestCase):
         environment = patch.dict(os.environ, dict(os.environ))
         environment.start()
         self.addCleanup(environment.stop)
-        for name in (settings.SNAPSHOT_ENV, 'UMI_OPENCV_THREADS', 'UMI_EXPORT_PYTHON', '_UMI_CALLER_PYTHON3'):
+        for name in (settings.SNAPSHOT_ENV, 'UMI_DATA_ROOT', 'UMI_OPENCV_THREADS', 'UMI_EXPORT_PYTHON', '_UMI_CALLER_PYTHON3'):
             os.environ.pop(name, None)
         settings.current.cache_clear()
         self.addCleanup(settings.current.cache_clear)
@@ -448,7 +448,7 @@ class OperationalSettingsTests(unittest.TestCase):
         configured = settings.load('runtime', environment={'UMI_OPENCV_THREADS': '6'})
         self.assertEqual(configured.values['opencv_threads'], 6)
         self.assertEqual(configured.values['decode_threads'], 2)
-        self.assertEqual(configured.values['scene_jobs'], 4)
+        self.assertEqual(configured.values['solve_jobs'], 4)
         self.assertEqual(configured.origins['opencv_threads'], 'environment:UMI_OPENCV_THREADS')
         self.assertTrue(configured.origins['decode_threads'].endswith('runtime.yaml'))
         with self.assertRaises(TypeError):
@@ -460,11 +460,27 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(self.defaults['viewer']['port'], 9092)
         self.assertEqual(self.defaults['viewer']['preview_workers'], 2)
         self.assertEqual(self.defaults['viewer']['preview_pending'], 4)
+        storage_defaults = settings.load('storage', environment={})
+        self.assertTrue(storage_defaults.values['data_root'].strip())
+        custom_data_root = self.root / 'umi_data'
+        (custom_data_root / 'tasks/demo_task/20261210_001').mkdir(parents=True)
+        self.overlay('storage', data_root=str(custom_data_root))
+        self.assertEqual(settings.resolve_raw_root(), (custom_data_root / 'raw').resolve())
+        self.assertEqual(settings.resolve_tasks_root(), (custom_data_root / 'tasks').resolve())
+        self.assertEqual(settings.resolve_datasets_root(), (custom_data_root / 'datasets').resolve())
+        self.assertEqual(
+            settings.resolve_task_input('demo_task'),
+            (custom_data_root / 'tasks/demo_task').resolve(),
+        )
+        self.assertEqual(
+            settings.resolve_task_input('demo_task/20261210_001'),
+            (custom_data_root / 'tasks/demo_task/20261210_001').resolve(),
+        )
+        self.assertEqual(settings.resolve_task_input('./relative_local'), Path('./relative_local'))
+        overridden_storage = settings.load('storage', environment={'UMI_DATA_ROOT': '/mnt/nvme/umi_data'})
+        self.assertEqual(overridden_storage.values['data_root'], '/mnt/nvme/umi_data')
+        self.assertEqual(overridden_storage.origins['data_root'], 'environment:UMI_DATA_ROOT')
         export_defaults = settings.load('export', environment={})
-        self.assertTrue(export_defaults.values['output_root'].strip())
-        self.assertEqual(settings.resolve_export_output_root('exports'), (settings.PROJECT_ROOT / 'exports').resolve())
-        self.assertEqual(settings.resolve_viewer_scenes_root('scenes'), (settings.PROJECT_ROOT / 'scenes').resolve())
-        self.assertEqual(export_defaults.values['repo_id_namespace'], 'local')
         self.assertEqual(export_defaults.values['fps'], 30)
         self.assertEqual(export_defaults.values['lerobot_version'], 'v2.1')
         self.assertEqual(export_defaults.values['gripper_action_close_threshold'], 0.25)
@@ -493,7 +509,8 @@ class OperationalSettingsTests(unittest.TestCase):
     def test_invalid_fields_types_ranges_duplicates_and_relations(self):
         cases = [('runtime', {'decode_threads': True}), ('runtime', {'decode_threads': 0}),
                  ('runtime', {'decode_threads': 1.5}), ('runtime', {'decode_threads': None}),
-                 ('runtime', {'scene_jobs': 0}), ('runtime', {'scene_jobs': True}),
+                 ('storage', {'data_root': ''}), ('storage', {'data_root': '   '}),
+                 ('runtime', {'solve_jobs': 0}), ('runtime', {'solve_jobs': True}),
                  ('runtime', {'unknown': 2}), ('viewer', {'port': 65536}),
                  ('viewer', {'preview_workers': 3, 'preview_pending': 2}),
                  ('viewer', {'preview_width_px': 721}), ('viewer', {'map_max_points': 50001}),
@@ -505,8 +522,7 @@ class OperationalSettingsTests(unittest.TestCase):
                  ('export', {'action_shift_frames': -1}),
                  ('export', {'action_shift_frames': 1.5}),
                  ('export', {'action_shift_frames': True}),
-                 ('export', {'output_root': ''}),
-                 ('export', {'repo_id_namespace': 'a/b'}), ('export', {'python': '   '}),
+                 ('export', {'python': '   '}),
                  ('export', {'image_size_px': 0}), ('export', {'image_size_px': 225}), ('export', {'image_size_px': True}),
                  ('export', {'max_linear_speed_m_s': 0.0}), ('export', {'max_linear_speed_m_s': -0.1}),
                  ('export', {'max_linear_speed_m_s': True}), ('export', {'max_angular_speed_deg_s': 0.0}),
@@ -656,12 +672,13 @@ class OperationalSettingsTests(unittest.TestCase):
         self.assertEqual(len(document['maps'][0]['points']), 5)
 
     def test_viewer_show_config_uses_yaml_and_cli_without_resources(self):
-        self.overlay('viewer', port=8000, preview_workers=2, preview_pending=3, scenes_root='/mnt/sda/custom_scenes')
+        self.overlay('storage', data_root='/mnt/sda/custom_umi_data')
+        self.overlay('viewer', port=8000, preview_workers=2, preview_pending=3)
         with patch.object(server, 'RecordingCatalog') as catalog, redirect_stdout(io.StringIO()) as output:
             self.assertEqual(server.main(['--show-config', '--port', '0']), 0)
         report = json.loads(output.getvalue())
         self.assertEqual(report['effective']['port'], 0)
-        self.assertEqual(report['effective']['root'], '/mnt/sda/custom_scenes')
+        self.assertEqual(report['effective']['root'], '/mnt/sda/custom_umi_data/tasks')
         self.assertEqual(report['effective']['preview_workers'], 2)
         self.assertEqual(report['map_export']['timeout_s'], 180)
         self.assertEqual(report['configuration']['origins']['port'], 'command_line:--port')

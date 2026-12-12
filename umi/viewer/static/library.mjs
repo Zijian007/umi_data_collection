@@ -53,7 +53,7 @@ export function createLibrary({search, count, list, root, refreshButton, filters
           ? '当前没有已排除的录像。'
           : statusFilter === 'active' && catalog.length
             ? '当前所有录像均已标记排除，可切换到「已排除」查看或恢复。'
-            : '还没有可查看的轨迹。先运行 ./umi-scene.sh run 处理任务，再刷新此列表。';
+            : '还没有可查看的轨迹。先运行 ./umi-solve.sh 处理任务，再刷新此列表。';
       list.append(empty); return;
     }
     for (const [index, entry] of entries.entries()) {

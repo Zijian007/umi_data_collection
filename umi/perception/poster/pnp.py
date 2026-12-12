@@ -11,10 +11,25 @@ _EYE3 = np.eye(3, dtype=float)
 
 def solve_frame_candidates(points, pixels, model, *, rays=None, max_angle_deg=85.0):
     """Return valid IPPE candidates for one planar frame."""
-    if rays is None:
-        rays = model.unproject(np.asarray(pixels, dtype=float))
-    if not np.isfinite(rays).all() or np.any(rays[:, 2] <= np.cos(np.deg2rad(max_angle_deg))):
-        raise ValueError('poster_vio 海报观测不在相机前向有效视野内')
+    points = np.asarray(points, dtype=float)
+    pixels = np.asarray(pixels, dtype=float)
+    rays = model.unproject(pixels) if rays is None else np.asarray(rays, dtype=float)
+    cos_limit = float(np.cos(np.deg2rad(max_angle_deg)))
+    valid_mask = np.isfinite(rays).all(axis=1) & (rays[:, 2] > cos_limit)
+    if not valid_mask.all():
+        # 单标签（4 角点）要求全部角点在视野内；多标签平面自动过滤超视野极边缘标签，避免边缘单标签牵连整帧。
+        if len(points) <= 4:
+            raise ValueError('poster_vio 海报观测不在相机前向有效视野内')
+        if len(points) % 4 == 0:
+            tag_valid = valid_mask.reshape(-1, 4).all(axis=1)
+            if int(np.count_nonzero(tag_valid)) < 2:
+                raise ValueError('poster_vio 海报观测不在相机前向有效视野内')
+            keep = np.repeat(tag_valid, 4)
+        else:
+            if int(np.count_nonzero(valid_mask)) < 4:
+                raise ValueError('poster_vio 海报观测不在相机前向有效视野内')
+            keep = valid_mask
+        points, pixels, rays = points[keep], pixels[keep], rays[keep]
     camera_from_view = _EYE3
     if np.min(rays[:, 2]) < .35:
         # IPPE assumes a normalized pinhole view. Near the fisheye edge,

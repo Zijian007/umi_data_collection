@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from tests.fakes.registry import write_batch, write_task_configuration
-from umi.apps import scene as cli
+from umi.apps import solve as cli
 from umi.viewer.recordings import RecordingCatalog
 from umi.viewer.recordings import capture_status
 from umi.infra.files import read_yaml, write_json, write_yaml
@@ -319,7 +319,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
         bad=self.f.batch_root/'.pipeline/tasks/bad/episode.yaml'
         bad.parent.mkdir(parents=True);bad.write_text('recordings: [unterminated')
         with redirect_stdout(io.StringIO()) as stdout:
-            code=cli.main(['run',str(self.f.session_path),'--jobs','2','--dry-run','--json'])
+            code=cli.main([str(self.f.session_path),'--jobs','2','--dry-run','--json'])
         result=json.loads(stdout.getvalue())
         self.assertEqual(code,1)
         self.assertEqual({item['status'] for item in result},{'failed'})
@@ -348,7 +348,7 @@ class EpisodeLifecycleTests(unittest.TestCase):
 
         # 整批运行自动跳过 take_002，不报错、不浪费重建算力
         with redirect_stdout(io.StringIO()) as stdout:
-            code = cli.main(['run', str(self.f.batch_root), '--json'])
+            code = cli.main([str(self.f.batch_root), '--json'])
         self.assertEqual(code, 0, stdout.getvalue())
         by_name = {item['name']: item for item in json.loads(stdout.getvalue())}
         self.assertEqual(by_name['take_001']['status'], 'ok')
@@ -372,13 +372,13 @@ class EpisodeLifecycleTests(unittest.TestCase):
         # 全部排除时整批运行仍正常返回 0
         set_take_excluded(self.f.batch_root, 'take_001', excluded=True)
         with redirect_stdout(io.StringIO()) as stdout:
-            code = cli.main(['run', str(self.f.batch_root), '--json'])
+            code = cli.main([str(self.f.batch_root), '--json'])
         self.assertEqual(code, 0, stdout.getvalue())
         self.assertEqual({item['status'] for item in json.loads(stdout.getvalue())}, {'excluded'})
 
         # 显式指定单个被排除的 take 时仍允许运行
         with redirect_stdout(io.StringIO()) as stdout:
-            code = cli.main(['run', str(other_manifest), '--json'])
+            code = cli.main([str(other_manifest), '--json'])
         self.assertEqual(code, 0, stdout.getvalue())
         self.assertEqual(json.loads(stdout.getvalue())[0]['status'], 'ok')
         self.assertTrue((other_root / 'results').exists())
@@ -568,4 +568,47 @@ class TaskCleanupTests(unittest.TestCase):
         }
         self.assertNotEqual(legacy, current)
         self.assertEqual(_normalize_stored_reuse_identity(legacy, local_episode), current)
+
+    def test_collect_suspicious_takes_flags_fallback_duration_gap_and_static_gripper(self):
+        from umi.scene.summary import acceptance_limits, collect_suspicious_takes
+
+        limits = acceptance_limits()
+
+        def make_task(name: str, *, duration: float = 20.0, fallback: bool = False,
+                      gap: float = 0.2, rms: float = 0.8, span: float = 0.7, excluded: bool = False) -> dict:
+            return dict(
+                name=name,
+                status='ok',
+                excluded=excluded,
+                backend='poster_independent' if fallback else 'poster_vio',
+                fallback=fallback,
+                local_fallback=False,
+                duration_s=duration,
+                quality=dict(
+                    arms=dict(
+                        right=dict(
+                            longest_position_support_gap_s=gap,
+                            poster_rms_px=rms,
+                            tag_distance_passed=True,
+                            gripper_closure_span=span,
+                        )
+                    )
+                ),
+            )
+
+        tasks = [
+            make_task('take_001'),
+            make_task('take_002'),
+            make_task('take_003', duration=2.8),
+            make_task('take_004', fallback=True),
+            make_task('take_005', gap=limits['poster_gap_s'] + 0.5, span=0.05),
+            make_task('take_006', duration=1.5, excluded=True),
+        ]
+        suspicious = {item['name']: '；'.join(item['reasons']) for item in collect_suspicious_takes(tasks)}
+        self.assertEqual(set(suspicious), {'take_003', 'take_004', 'take_005'})
+        self.assertIn('时长偏短', suspicious['take_003'])
+        self.assertIn('后端降级', suspicious['take_004'])
+        self.assertIn('定位缺口超限', suspicious['take_005'])
+        self.assertIn('夹爪无明显开合', suspicious['take_005'])
+
 

@@ -292,7 +292,7 @@ def format_batch_summary(
         totals.append(f'已排除 {counts["excluded"]}')
     if elapsed_s is not None:
         totals.append(f'总耗时 {format_duration(elapsed_s)}')
-    lines = ['', style('场景处理结果', '1', enabled=color), '  ' + ' · '.join(totals)]
+    lines = ['', style('轨迹求解结果', '1', enabled=color), '  ' + ' · '.join(totals)]
 
     names = [item.get('name') or Path(item.get('path') or '.').parent.name or '任务' for item in summaries]
     name_counts = Counter(names)

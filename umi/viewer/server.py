@@ -20,10 +20,10 @@ from umi.viewer.video import preview_file
 from umi.viewer.video import preview_status
 from umi.viewer.video import video_version
 from umi.config import operational_settings as settings
-from umi.infra.paths import SCENES_ROOT
+from umi.infra.paths import TASKS_ROOT
 
 STATIC = Path(__file__).resolve().parent / 'static'
-DEFAULT_ROOT = SCENES_ROOT
+DEFAULT_ROOT = TASKS_ROOT
 
 
 def byte_range(header: str, size: int) -> tuple[int, int]:
@@ -264,11 +264,11 @@ def parse_port(value: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='umi-view.sh', description='本地 UMI 三维轨迹、姿态和视频同步查看器',
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog='示例：\n  ./umi-view.sh\n  ./umi-view.sh scenes/test_shelf --port 9092\n'
+        epilog='示例：\n  ./umi-view.sh\n  ./umi-view.sh <任务名> --port 9092\n'
                '  ./umi-view.sh /path/to/take_001/results\n启动后按终端地址访问网页，Ctrl+C 停止。\n'
                '完整参数参考：docs/命令行参数.md。')
-    parser.add_argument('root', nargs='?', type=Path, default=None, metavar='数据目录',
-                        help='场景/批次/任务目录或单个结果目录；默认读 config/operations/viewer.yaml 的 scenes_root')
+    parser.add_argument('root', nargs='?', type=Path, default=None, metavar='任务名或目录',
+                        help='任务名、批次/take 目录或单个结果目录；省略时默认打开 config/operations/storage.yaml 的 <data_root>/tasks')
     parser.add_argument('--host', default=None, help='监听地址，默认 viewer.yaml 的 host（127.0.0.1）；远程访问可指定 0.0.0.0')
     parser.add_argument('--port', type=parse_port, default=None,
                         help='监听端口，默认 viewer.yaml 的 port（9092）；范围 0–65535，0 自动选择空闲端口')
@@ -286,11 +286,11 @@ def main(argv: list[str] | None = None) -> int:
         configured = settings.load('viewer', environment={settings.SNAPSHOT_ENV: json.dumps({'viewer': defaults.report()})},
                                    overrides=explicit)
         args.host, args.port = configured.values['host'], configured.values['port']
-        default_root = settings.resolve_viewer_scenes_root(defaults.values['scenes_root'])
+        default_root = settings.resolve_tasks_root()
         effective_root = (
-            args.root.expanduser().resolve()
+            settings.resolve_task_input(args.root, tasks_root=default_root).expanduser().resolve()
             if args.root is not None
-            else settings.resolve_viewer_scenes_root(configured.values['scenes_root'])
+            else default_root
         )
         if args.show_config:
             configuration = configured.report()

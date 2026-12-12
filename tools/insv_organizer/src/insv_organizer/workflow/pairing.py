@@ -103,23 +103,23 @@ def pending_work(scoped: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and record.get("status") not in {"committed", "ignored"}]
 
 
-def batch_pairing(store: RecordingStore, scene_id: str, batch_id: str, *, spread_seconds: float,
+def batch_pairing(store: RecordingStore, task_id: str, batch_id: str, *, spread_seconds: float,
                   max_offset_seconds: float, enabled: bool = True) -> OrderedPairing:
     scoped = [record for record in store.list_recordings("all")
-              if record.get("scene_id") == scene_id and record.get("batch_id") == batch_id]
+              if record.get("task_id") == task_id and record.get("batch_id") == batch_id]
     reference = take_offsets(scoped)
     return pair_in_order(pending_work(scoped), spread_seconds=spread_seconds, max_offset_seconds=max_offset_seconds,
                          enabled=enabled, reference_offsets=reference)
 
 
-def assign_takes(store: RecordingStore, scene_id: str, batch_id: str, *, spread_seconds: float,
+def assign_takes(store: RecordingStore, task_id: str, batch_id: str, *, spread_seconds: float,
                  max_offset_seconds: float, enabled: bool = True) -> OrderedPairing:
     """为本批次还没有 take 的任务视频编号；配对检查不通过时不编号，返回原因。
 
     保留本批已分配的编号，待编号的任务按对齐后的时间继续编号。
     """
     scoped = [record for record in store.list_recordings("all")
-              if record.get("scene_id") == scene_id and record.get("batch_id") == batch_id]
+              if record.get("task_id") == task_id and record.get("batch_id") == batch_id]
     pending = pending_work(scoped)
     reference = take_offsets(scoped)
     result = pair_in_order(pending, spread_seconds=spread_seconds, max_offset_seconds=max_offset_seconds,

@@ -18,7 +18,7 @@ from insv_organizer.configuration.kit import (
     as_kit_catalog,
     load_kits,
 )
-from insv_organizer.configuration.scenes import validate_batch_id
+from insv_organizer.configuration.names import validate_batch_id
 from insv_organizer.recordings.preview import (
     Prewarmer,
     ensure_preview,
@@ -287,7 +287,7 @@ class OrganizerApplication:
     def public_config(self) -> dict[str, Any]:
         return {
             "preview": self.config["preview"],
-            "scene": self.config["scene"],
+            "task": self.config["task"],
             "kit": {
                 "enabled": self.kit is not None,
                 "path": str(self.kit.source) if self.kit else None,
@@ -297,15 +297,15 @@ class OrganizerApplication:
         }
 
     def batch_key(self, payload: dict[str, Any]) -> tuple[str, str]:
-        scene = self.config["scene"]["id"]
+        task_id = self.config["task"]["id"]
         batch = payload.get("batch_id")
         if not isinstance(batch, str):
             raise ValueError("请选择待提交批次")
         validate_batch_id(batch)
-        if not any(row["scene_id"] == scene and row["batch_id"] == batch and row["status"] in {"reviewed", "missing"}
+        if not any(row["task_id"] == task_id and row["batch_id"] == batch and row["status"] in {"reviewed", "missing"}
                    for row in self.store.list_recordings("all")):
             raise ValueError("该批次没有待提交的录像")
-        return scene, batch
+        return task_id, batch
 
     def timeline(self) -> dict[str, Any]:
         with self._mutation_lock:
@@ -334,15 +334,15 @@ class OrganizerApplication:
                 self.store, self.config, self.kit, progress=progress)))
 
     def _draft_key(self, records: list[dict[str, Any]]) -> tuple[str, str]:
-        scene = self.config["scene"]["id"]
+        task_id = self.config["task"]["id"]
         for row in self.store.list_recordings("all"):
-            if row["scene_id"] == scene and row["batch_id"] and row["status"] in {"reviewed", "missing"}:
-                return scene, row["batch_id"]
-        return scene, new_batch_id(self.config, self.store, records)
+            if row["task_id"] == task_id and row["batch_id"] and row["status"] in {"reviewed", "missing"}:
+                return task_id, row["batch_id"]
+        return task_id, new_batch_id(self.config, self.store, records)
 
     def stage(self, payload: dict[str, Any]) -> dict[str, Any]:
         if payload:
-            raise ValueError("请直接编排收件箱，场景和批次由配置及录像日期确定")
+            raise ValueError("请直接编排收件箱，任务和批次由配置及录像日期确定")
         first_key: tuple[str, str] | None = None
 
         def change() -> None:
@@ -355,19 +355,19 @@ class OrganizerApplication:
                 first_key = self._draft_key(records)
                 stage_recordings(self.store, records, *first_key)
                 return
-            scene = self.config["scene"]["id"]
+            task_id = self.config["task"]["id"]
             allocated: set[str] = set()
             for _, group_records in groups:
                 batch_id = new_batch_id(self.config, self.store, group_records, extra_reserved=allocated)
                 allocated.add(batch_id)
-                key = (scene, batch_id)
+                key = (task_id, batch_id)
                 if first_key is None:
                     first_key = key
                 stage_recordings(self.store, group_records, *key)
 
         self.mutate("编排收件箱", change)
         assert first_key is not None
-        return {"scene_id": first_key[0], "batch_id": first_key[1]}
+        return {"task_id": first_key[0], "batch_id": first_key[1]}
 
     def renumber(self, scope: tuple[str, str]) -> dict[str, str]:
         batch = ""
@@ -375,12 +375,12 @@ class OrganizerApplication:
         def change() -> None:
             nonlocal batch
             records = [row for row in self.store.list_recordings("all")
-                       if (row["scene_id"], row["batch_id"]) == scope and row["status"] in {"reviewed", "missing"}]
+                       if (row["task_id"], row["batch_id"]) == scope and row["status"] in {"reviewed", "missing"}]
             batch = new_batch_id(self.config, self.store, records)
             self.store.update_recordings([row["id"] for row in records], {"batch_id": batch})
 
         self.mutate("重新生成批次编号", change)
-        return {"scene_id": scope[0], "batch_id": batch}
+        return {"task_id": scope[0], "batch_id": batch}
 
     def edit_recordings(self, items) -> None:
         rows = []
@@ -410,9 +410,9 @@ class OrganizerApplication:
         for row, updates in rows:
             updates = dict(updates)
             if updates.get("role") in {"", "ignore"}:
-                updates.update(scene_id=None, batch_id=None, mapping_epoch=None, take_id=None)
+                updates.update(task_id=None, batch_id=None, mapping_epoch=None, take_id=None)
             elif key and not row["batch_id"] and updates.get("role") in {"work", "mapping"}:
-                updates.update(scene_id=key[0], batch_id=key[1])
+                updates.update(task_id=key[0], batch_id=key[1])
             self.store.update_recording(row["id"], updates)
 
     def validate_update(self, updates: dict[str, Any]) -> None:

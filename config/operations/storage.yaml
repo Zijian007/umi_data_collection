@@ -1,0 +1,3 @@
+# UMI 数据存储根目录；单次运行可用环境变量 UMI_DATA_ROOT 覆盖。
+# 自动派生子目录：raw/（SD 卡原始 INSV）、tasks/（归档批次与轨迹结果）、datasets/（导出的 LeRobot 数据集）。
+data_root: /mnt/sda/zijianwang/umi_data  # 本地或挂载盘数据根目录（相对路径相对项目根目录）。

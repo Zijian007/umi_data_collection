@@ -37,8 +37,8 @@ def batch_offsets(records: Iterable[dict[str, Any]]) -> dict[tuple[str, str], fl
     """每个有双手 take 的批次对应的相机时钟偏差。"""
     scoped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for record in records:
-        if record.get("scene_id") and record.get("batch_id"):
-            scoped.setdefault((str(record["scene_id"]), str(record["batch_id"])), []).append(record)
+        if record.get("task_id") and record.get("batch_id"):
+            scoped.setdefault((str(record["task_id"]), str(record["batch_id"])), []).append(record)
     offsets = {}
     for key, members in scoped.items():
         values = take_offsets(members)
@@ -59,6 +59,6 @@ def batch_aligner(offsets: dict[tuple[str, str], float]):
     """返回 record → 对齐后秒数 的函数，每条记录按自己所在批次的偏差换算。"""
 
     def aligned(record: dict[str, Any]) -> float | None:
-        return aligned_seconds(record, offsets.get((str(record.get("scene_id")), str(record.get("batch_id")))))
+        return aligned_seconds(record, offsets.get((str(record.get("task_id")), str(record.get("batch_id")))))
 
     return aligned

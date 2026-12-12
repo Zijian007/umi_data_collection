@@ -442,7 +442,7 @@ def read_recording(directory: Path, data_root: Path) -> ArmRecording:
         if not set(('row', *POSE_COLUMNS)).issubset(fieldnames) or 'tag_distance_valid' not in fieldnames:
             raise ValueError(f'{trajectory} 缺少帧序号、轨迹或夹爪测距列')
         if 'gripper_closure' not in fieldnames:
-            raise ValueError(f'{trajectory} 缺少归一化夹爪列 gripper_closure，请重新运行 umi-scene.sh 发布该任务')
+            raise ValueError(f'{trajectory} 缺少归一化夹爪列 gripper_closure，请重新运行 umi-solve.sh 发布该任务')
         values = []
         closures = []
         distances_mm = []

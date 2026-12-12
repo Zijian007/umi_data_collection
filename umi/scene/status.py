@@ -34,7 +34,7 @@ def inspect(paths: list[Path]) -> dict:
 def batch_maps(batch: Path) -> dict:
     """批次当前绑定的默认地图和各 epoch 地图的构建状态。"""
     if not layout.metadata(batch, 'manifest.yaml').is_file():
-        return dict(directory=None, version=None, maps=[], map_status='批次尚未登记；运行 ./umi-scene.sh run 后生成')
+        return dict(directory=None, version=None, maps=[], map_status='批次尚未登记；运行 ./umi-solve.sh 后生成')
     session = read_batch(layout.manifest(batch, 'manifest.yaml'))
     scene = session.scene
     try:

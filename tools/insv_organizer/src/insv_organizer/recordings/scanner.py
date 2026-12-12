@@ -175,10 +175,10 @@ def scan(
 
     inspected: list[tuple[str, Path, Any] | None] = [None] * len(files)
     if worker_count <= 1:
-        for index, path in enumerate(files):
+        for index, path in enumerate(files, start=1):
+            inspected[index - 1] = _inspect_file(path, kits=kits, is_archived=is_archived)
             if progress:
                 progress(index, len(files), f"扫描 {path.name}")
-            inspected[index] = _inspect_file(path, kits=kits, is_archived=is_archived)
     else:
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = {
@@ -189,9 +189,9 @@ def scan(
             for future in as_completed(futures):
                 index, path = futures[future]
                 inspected[index] = future.result()
+                done_count += 1
                 if progress:
                     progress(done_count, len(files), f"扫描 {path.name}")
-                done_count += 1
 
     scanned_paths: set[str] = set()
     archived = 0

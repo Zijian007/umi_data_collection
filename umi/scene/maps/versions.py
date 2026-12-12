@@ -91,7 +91,7 @@ def _load_published(scene, *, version, manifest_sha256, check_definition, allow_
         if not isinstance(bound, dict):
             raise MapUnavailableError('地图绑定必须为配置表')
         if not bound.get('version'):
-            raise MapUnavailableError('本批次尚未绑定地图，请先运行 ./umi-scene.sh run <采集批次> 或 build <采集批次>')
+            raise MapUnavailableError('本批次尚未绑定地图，请先运行 ./umi-solve.sh <采集批次>')
         if not isinstance(bound.get('manifest_sha256'), str):
             raise MapUnavailableError('地图绑定缺少 manifest_sha256')
         version, manifest_sha256 = bound['version'], bound['manifest_sha256']
@@ -124,7 +124,7 @@ def _load_published(scene, *, version, manifest_sha256, check_definition, allow_
     map_manifest = json.loads(manifest_bytes.decode('utf-8'))
     validate_manifest(map_manifest, version=version)
     if check_definition and _comparable_definition(map_manifest['inputs']['definition']) != _comparable_definition(definition(scene)):
-        raise MapCompatibilityError('场景建图配置已变化；请准备建图原片并运行 ./umi-scene.sh run --force')
+        raise MapCompatibilityError('场景建图配置已变化；请准备建图原片并运行 ./umi-solve.sh --force')
     if map_manifest['name'] != scene.name:
         raise MapCompatibilityError('固定地图的场景或镜头模式与当前配置不一致')
     try:

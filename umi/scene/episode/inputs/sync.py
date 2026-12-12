@@ -41,7 +41,7 @@ def format_audio_evidence(record: dict) -> str:
 def resolve_audio_sync(recordings: dict[str, Path], path: Path, *,
                        algorithm: str | None = None, force: bool = False,
                        dry_run: bool = False, on_estimate: Callable[[], None] | None = None) -> tuple[dict, bool]:
-    """Resolve one pair for the trajectory workflow (``umi-scene run``)."""
+    """Resolve one pair for the trajectory workflow (``umi-solve``)."""
     algorithm = collection_schema.audio_sync_algorithm() if algorithm is None else algorithm
     parameters = sync_config.load(algorithm)
     if not force:

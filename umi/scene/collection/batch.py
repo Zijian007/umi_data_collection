@@ -61,7 +61,7 @@ def batch_from_record(path: Path, manifest_record: dict, *, verify_mapping=False
     require_keys(manifest_record, {'schema_version', 'scene', 'resolved_mode', 'map_policy', 'map', 'mapping', 'mapping_reference_arm', 'kit', 'expected_arms', 'description', 'intrinsics_source'},
                  {'schema_version', 'kit'}, 'session')
     if type(manifest_record['schema_version']) is not int or manifest_record['schema_version'] != 5:
-        raise ValueError('采集批次需要 schema_version: 5；旧批次请重新运行 ./umi-scene.sh run 登记')
+        raise ValueError('采集批次需要 schema_version: 5；旧批次请重新运行 ./umi-solve.sh 登记')
     if manifest_record.get('map_policy', 'latest_prior') != 'latest_prior':
         raise ValueError('批次 map_policy 目前只能是 latest_prior')
     scene_path = (root / 'collection.yaml').resolve()

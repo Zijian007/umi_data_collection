@@ -49,8 +49,11 @@ EXPORT_LEROBOT_VERSIONS = ('v2.1', 'v3.0')
 RUNTIME_VIDEO_HWACCELS = ('auto', 'cuda', 'cpu')
 # Schema only: defaults live exclusively in config/operations/*.yaml.
 SCHEMA = {
+    'storage': {
+        'data_root': (str, None, None),
+    },
     'runtime': {
-        **{k: (int, 1, None) for k in ('decode_threads', 'opencv_threads', 'scene_jobs',
+        **{k: (int, 1, None) for k in ('decode_threads', 'opencv_threads', 'solve_jobs',
             'calibration_opencv_threads', 'calibration_max_workers',
             'calibration_bag_threads', 'arm_min_cpus', 'slam_timeout_base_s',
             'slam_timeout_per_30_frames_s', 'map_export_timeout_s')},
@@ -63,15 +66,12 @@ SCHEMA = {
             'preview_encode_threads', 'preview_decode_threads', 'decode_wait_s',
             'frame_timeout_s', 'preview_timeout_s')},
         'frame_cache_entries': (int, 0, None),
-        'scenes_root': (str, None, None),
         'host': (str, None, None), 'port': (int, 0, 65535),
         'frame_quality': (int, 2, 31), 'preview_crf': (int, 0, 63),
         'map_max_points': (int, 1, 50000),
     },
     'export': {
         'python': (str, None, None),
-        'output_root': (str, None, None),
-        'repo_id_namespace': (str, None, None),
         'fps': (int, 1, None),
         'lerobot_version': (str, None, None),
         'gripper_action_close_threshold': (float, 0.0, 1.0),
@@ -113,10 +113,6 @@ def _validate(kind: str, values: dict, *, complete: bool = False) -> None:
             raise ValueError(f'export.lerobot_version 无效：{values["lerobot_version"]!r}；可选 {EXPORT_LEROBOT_VERSIONS}')
         if 'gripper_action_close_threshold' in values and not (0.0 < values['gripper_action_close_threshold'] < 1.0):
             raise ValueError('export.gripper_action_close_threshold 必须在 (0, 1) 内')
-        if 'repo_id_namespace' in values:
-            namespace = values['repo_id_namespace']
-            if '/' in namespace or any(ch.isspace() for ch in namespace):
-                raise ValueError(f'export.repo_id_namespace 不能包含斜杠或空白字符：{namespace!r}')
         if 'image_size_px' in values and values['image_size_px'] is not None and values['image_size_px'] % 2:
             raise ValueError('export.image_size_px 必须是偶数（YUV420 编码要求）')
         if 'max_linear_speed_m_s' in values and values['max_linear_speed_m_s'] is not None and values['max_linear_speed_m_s'] <= 0.0:
@@ -157,6 +153,9 @@ def load(kind: str, *, directory: Path | None = None, environment=None, override
             raise ValueError(f'无法加载配置 {path}：{error}') from error
         origins = {key: str(path) for key in values}
         sources = [str(path)]
+        if kind == 'storage' and environment.get('UMI_DATA_ROOT'):
+            values['data_root'] = environment['UMI_DATA_ROOT'].strip()
+            origins['data_root'] = 'environment:UMI_DATA_ROOT'
         if kind == 'runtime' and 'UMI_OPENCV_THREADS' in environment:
             try:
                 values['opencv_threads'] = int(environment['UMI_OPENCV_THREADS'])
@@ -193,18 +192,39 @@ def resolve_export_python(configured_python: str, *, fallback_python: str | None
     return raw
 
 
-def resolve_export_output_root(output_root: str) -> Path:
-    root = Path(output_root).expanduser()
+def resolve_data_root(data_root: str | None = None) -> Path:
+    raw = values('storage')['data_root'] if data_root is None else data_root
+    root = Path(raw).expanduser()
     if not root.is_absolute():
         root = PROJECT_ROOT / root
     return root.resolve()
 
 
-def resolve_viewer_scenes_root(scenes_root: str) -> Path:
-    root = Path(scenes_root).expanduser()
-    if not root.is_absolute():
-        root = PROJECT_ROOT / root
-    return root.resolve()
+def resolve_raw_root(data_root: str | None = None) -> Path:
+    return resolve_data_root(data_root) / 'raw'
+
+
+def resolve_tasks_root(data_root: str | None = None) -> Path:
+    return resolve_data_root(data_root) / 'tasks'
+
+
+def resolve_datasets_root(data_root: str | None = None) -> Path:
+    return resolve_data_root(data_root) / 'datasets'
+
+
+def resolve_task_input(raw: str | Path, *, tasks_root: Path | None = None) -> Path:
+    """Resolve either an explicit filesystem path or a `<task>[/<batch>[/<take>]]` shorthand under `tasks_root`."""
+    text = str(raw)
+    candidate = Path(text).expanduser()
+    if candidate.is_absolute() or candidate.exists():
+        return candidate
+    if text.startswith(('./', '../')) or text in ('.', '..'):
+        return candidate
+    root = resolve_tasks_root() if tasks_root is None else tasks_root
+    under_tasks = root / candidate
+    if under_tasks.exists() or root.exists():
+        return under_tasks
+    return candidate
 
 
 @lru_cache(maxsize=None)
@@ -264,7 +284,7 @@ def calibration_workers(requested=None, cores: str = '') -> int:
 
 def execution_report(*, cores: str = '', workers=None, jobs: int | None = None, calibration: bool = False) -> dict:
     config = values('runtime')
-    resolved_jobs = config['scene_jobs'] if jobs is None else jobs
+    resolved_jobs = config['solve_jobs'] if jobs is None else jobs
     cpus = available_cpus(cores)
     return dict(runtime=current('runtime').report(),
         resources=dict(available_cpus=cpus, cpu_count=len(cpus), jobs=resolved_jobs,

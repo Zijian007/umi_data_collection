@@ -92,7 +92,7 @@ kit 使用 `intrinsics.front/rear` 选择参数来源，运行时读取各镜头
 ./umi-calib.sh devices
 ./umi-calib.sh devices --kit dual_844t_m6t5
 ./umi-calib.sh devices --kit single_right_844t --json
-./umi-scene.sh run scenes/test_shelf/20261120_002 --show-config
+./umi-solve.sh test_shelf/20261120_002 --show-config
 ```
 
 `devices` 默认展示每个镜头、每种来源的当前参数，不展开历史版本。按 `kit.yaml` 中配置的镜头来源核对绑定（`rear: measured` 缺少已独立验收资产时直接失败；`rear: factory` 未独立标定时标明“需原片推导、未独立验收”）。JSON 保留实际参数身份供排障。检查只覆盖相机参数和选择，不代表夹爪安装资产或双镜头组合实测已验收。

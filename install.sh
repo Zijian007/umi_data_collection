@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh -- 一次性安装 X3 场景轨迹工具（umi-scene.sh）的全部依赖。
+# install.sh -- 一次性安装 X3 轨迹求解工具（umi-solve.sh）的全部依赖。
 #
 #   bash install.sh                        # 装到 ./.deps（约 5 GB，首次 15-40 分钟；检测到 NVIDIA GPU 自动加装 PyTorch CUDA）
 #   bash install.sh --no-cuda              # 跳过可选的 PyTorch CUDA 安装，保持纯 CPU 依赖
@@ -123,7 +123,7 @@ step "5/5 自检并发布环境文件"
 staging=$(mktemp -d "$DEPS/.install-XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 cat > "$staging/env.sh" <<EOF
-# 由 install.sh 生成；umi-scene.sh 会自动 source。
+# 由 install.sh 生成；umi-solve.sh 会自动 source。
 export UMI_DEPS="$DEPS"
 export PATH="$ENV/bin:\$PATH"
 export UMI_PY="\${UMI_PY:-$ENV/bin/python}"
@@ -148,4 +148,4 @@ mv -fT -- "$staging/BUILD_INFO.txt" "$DEPS/BUILD_INFO.txt"
 mv -fT -- "$staging/env.sh" "$DEPS/env.sh"
 echo
 echo "安装完成。用法："
-echo "  $ROOT/umi-scene.sh scenes/<场景>/<批次>"
+echo "  $ROOT/umi-solve.sh <任务名>"

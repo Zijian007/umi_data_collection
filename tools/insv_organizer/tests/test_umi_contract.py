@@ -111,7 +111,7 @@ class UmiHandoffContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = helper.make_config(root)  # kit 序列号与 SERIALS 一致
-            batch = root / "output/scenes/scene/batch"
+            batch = root / "output/tasks/demo_task/batch"
 
             self.commit_recordings(helper, root, config, {
                 "VID_20261115_095500_00_006.insv": {"role": "work", "take_id": "take_003", "arm": "right"},
@@ -134,7 +134,7 @@ class UmiHandoffContractTest(unittest.TestCase):
             self.assertTrue(all(set(task) == {"sequence", "recordings"} for task in document["capture"]["tasks"].values()))
             declaration = normalize_collection(document)
             self.assertEqual((declaration.kit, list(declaration.arms)), ("kit_001", ["left", "right"]))
-            self.assertEqual(declaration.description, "Scene")
+            self.assertEqual(declaration.description, "Demo Task")
             self.assertEqual(declaration.backend.mode, "auto")
             document["processing"] = {"backend": {"auto_order": ["scene_map", "poster_vio", "poster_independent"]}}
             declaration = normalize_collection(document)
@@ -178,10 +178,10 @@ class UmiHandoffContractTest(unittest.TestCase):
                     "role": "work", "take_id": "take_001", "arm": "left"},
             })
             document = config.resolved_document()
-            document["scene"]["instruction"] = "Pick up the cup"
+            document["task"]["instruction"] = "Pick up the cup"
             app = OrganizerApplication(document, config.workspace, store, None)
             self.assertTrue(app.timeline()["plan"]["ready"])
-            app.start_commit(("scene", "batch"))
+            app.start_commit(("demo_task", "batch"))
             deadline = monotonic() + 10
             while app.jobs.running() and monotonic() < deadline:
                 sleep(0.01)

@@ -2,10 +2,10 @@
 # umi-view.sh：本地 UMI 三维轨迹、姿态和视频同步查看器。
 #
 # 常用命令（完整参数运行 ./umi-view.sh --help）：
-#   ./umi-view.sh [scenes/<场景>] [--host 0.0.0.0] [--port 9092]
+#   ./umi-view.sh [<任务名或目录>] [--host 0.0.0.0] [--port 9092]
 #   ./umi-view.sh --show-config
 #
-# 环境变量：UMI_VIEW_PYTHON、UMI_DEPS；默认配置见 config/operations/viewer.yaml。
+# 环境变量：UMI_DATA_ROOT、UMI_VIEW_PYTHON、UMI_DEPS；默认配置见 config/operations/viewer.yaml。
 set -euo pipefail
 
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")

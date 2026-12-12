@@ -31,15 +31,14 @@ class OrganizerCoreTest(unittest.TestCase):
         kit_yaml.write_text("arms:\n  left:\n    serial: LEFT_SERIAL\n  right:\n    serial: RIGHT_SERIAL\n",
                             encoding="utf-8")
         (root / "config.yaml").write_text(
-            f"""schema_version: 1
-paths:
+            f"""paths:
   inbox: {root / 'inbox'}
   output_root: {root / 'output'}
   workspace: {root / 'workspace'}
   kit_yaml: {kit_yaml}
-scene:
-  id: scene
-  name: Scene
+task:
+  id: demo_task
+  name: Demo Task
 """,
             encoding="utf-8",
         )
@@ -55,8 +54,8 @@ scene:
             store = RecordingStore(config.workspace / "index.sqlite")
             self.assertEqual(scan(store, config.inbox)["indexed"], 2)
             mapping, recording = store.list_recordings("all")
-            store.update_recording(mapping["id"], {"role": "mapping", "scene_id": "scene", "batch_id": "batch_001", "mapping_epoch": "epoch_001"})
-            store.update_recording(recording["id"], {"role": "work", "scene_id": "scene", "batch_id": "batch_001", "take_id": "take_001", "arm": "left"})
+            store.update_recording(mapping["id"], {"role": "mapping", "task_id": "demo_task", "batch_id": "batch_001", "mapping_epoch": "epoch_001"})
+            store.update_recording(recording["id"], {"role": "work", "task_id": "demo_task", "batch_id": "batch_001", "take_id": "take_001", "arm": "left"})
             reviewed = store.get_recording(recording["id"])
             self.assertEqual(reviewed["role"], "work")
             self.assertEqual(reviewed["status"], "reviewed")
@@ -64,8 +63,8 @@ scene:
             self.assertTrue(build_plan(store, document)["ready"])
             self.assertEqual(commit(store, document)["committed"], 2)
             self.assertTrue(source.is_file())
-            self.assertTrue((root / "output/scenes/scene/batch_001/take_001/left/VID_20261115_120000_00_001.insv").is_file())
-            batch = root / "output/scenes/scene/batch_001"
+            self.assertTrue((root / "output/tasks/demo_task/batch_001/take_001/left/VID_20261115_120000_00_001.insv").is_file())
+            batch = root / "output/tasks/demo_task/batch_001"
             collection = YAML(typ="safe").load(batch / "collection.yaml")
             self.assertEqual(set(item.name for item in batch.iterdir()), {"collection.yaml", "mapping", "take_001"})
             self.assertEqual(collection["schema_version"], 2)
@@ -85,14 +84,14 @@ scene:
             store = RecordingStore(config.workspace / "index.sqlite")
             scan(store, config.inbox)
             recording = store.list_recordings("all")[0]
-            store.update_recording(recording["id"], {"role": "work", "scene_id": "scene"})
+            store.update_recording(recording["id"], {"role": "work", "task_id": "demo_task"})
             plan = build_plan(store, config.resolved_document())
             self.assertFalse(plan["ready"])
             self.assertTrue(any("批次" in error for error in plan["errors"][0]["errors"]))
             self.assertIn("batch", plan["errors"][0]["issues"])
             self.assertGreaterEqual(plan["issue_counts"]["batch"], 1)
 
-    def test_other_scene_is_rejected_by_plan(self):
+    def test_other_task_is_rejected_by_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = self.make_config(root)
@@ -102,18 +101,18 @@ scene:
             scan(store, config.inbox)
             recording = store.list_recordings("all")[0]
             store.update_recording(recording["id"], {
-                "role": "work", "scene_id": "not_in_catalog", "batch_id": "batch_001",
+                "role": "work", "task_id": "not_in_catalog", "batch_id": "batch_001",
                 "take_id": "take_001", "arm": "left",
             })
             plan = build_plan(store, config.resolved_document())
             self.assertFalse(plan["ready"])
-            self.assertTrue(any("与配置的 scene.id" in error for error in plan["errors"][0]["errors"]))
+            self.assertTrue(any("与配置的 task.id" in error for error in plan["errors"][0]["errors"]))
 
     def test_existing_batch_is_blocked_and_can_be_renumbered_in_web(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = self.make_config(root)
-            output = config.output_root / "scenes/scene/20261115_001"
+            output = config.output_root / "tasks/demo_task/20261115_001"
             output.mkdir(parents=True)
             collection = output / "collection.yaml"
             collection.write_text("# 已归档的批次\n")
@@ -123,8 +122,8 @@ scene:
             })
             document = config.resolved_document()
             app = OrganizerApplication(document, config.workspace, store, None)
-            scope = ("scene", output.name)
-            self.assertTrue(app.timeline()["plan"]["batches"]["scene/20261115_001"]["batch_conflict"])
+            scope = ("demo_task", output.name)
+            self.assertTrue(app.timeline()["plan"]["batches"]["demo_task/20261115_001"]["batch_conflict"])
             with self.assertRaisesRegex(ValueError, "批次目录已存在"):
                 app.start_commit(scope)
             new = app.renumber(scope)
@@ -141,7 +140,7 @@ scene:
         scan(store, config.inbox)
         rows = {row["source_name"]: row for row in store.list_recordings("all")}
         for name, labels in recordings.items():
-            store.update_recording(rows[name]["id"], {"scene_id": "scene", "batch_id": "batch", **labels})
+            store.update_recording(rows[name]["id"], {"task_id": "demo_task", "batch_id": "batch", **labels})
         return store
 
     def test_handoff_maps_and_tasks_share_one_capture_timeline(self):
@@ -156,7 +155,7 @@ scene:
                 "VID_20261115_120500_00_004.insv": {"role": "work", "take_id": "take_002", "arm": "left"},
             })
             commit(store, config.resolved_document())
-            collection = YAML(typ="safe").load(root / "output/scenes/scene/batch/collection.yaml")
+            collection = YAML(typ="safe").load(root / "output/tasks/demo_task/batch/collection.yaml")
             events = sorted((item["sequence"], name) for section in ("mapping", "tasks")
                             for name, item in collection["capture"][section].items())
             self.assertEqual([name for _, name in events], ["epoch_001", "take_001", "epoch_002", "take_002"])
@@ -216,7 +215,7 @@ scene:
             (root / "inbox" / later).write_bytes(b"later")
             scan(store, config.inbox)
             store.update_recording(next(row["id"] for row in store.list_recordings("all") if row["source_name"] == later),
-                                   {"role": "mapping", "scene_id": "scene", "batch_id": "batch"})
+                                   {"role": "mapping", "task_id": "demo_task", "batch_id": "batch"})
             store.infer_mapping_epochs()
             epochs = {row["source_name"]: row["mapping_epoch"] for row in store.list_recordings("all")}
             self.assertEqual(epochs, {"VID_20261115_100000_00_001.insv": "epoch_001", later: "epoch_002"})
@@ -232,7 +231,7 @@ scene:
             (root / "inbox" / "VID_20261115_110000_00_002.insv").unlink()  # 未重新扫描，索引仍认为它在
             with self.assertRaisesRegex(ValueError, "原片不存在"):
                 commit(store, config.resolved_document())
-            self.assertFalse((root / "output/scenes").exists())
+            self.assertFalse((root / "output/tasks").exists())
             self.assertTrue(all(row["status"] != "committed" for row in store.list_recordings("all")))
 
     def test_failure_midway_publishes_no_batch_and_allows_retry(self):
@@ -255,7 +254,7 @@ scene:
                     commit(store, config.resolved_document())
             finally:
                 commit_module.copy_with_hash = real_copy
-            self.assertEqual(list((root / "output/scenes/scene").iterdir()), [])
+            self.assertEqual(list((root / "output/tasks/demo_task").iterdir()), [])
             self.assertTrue(all(row["status"] == "reviewed" for row in store.list_recordings("all")))
             self.assertEqual(commit(store, config.resolved_document())["committed"], 2)
 
@@ -266,7 +265,7 @@ scene:
             store = self.label_timeline(root, config, {
                 "VID_20261115_100000_00_001.insv": {"role": "mapping", "mapping_epoch": "epoch_001"},
             })
-            batch = config.output_root / "scenes/scene/batch"
+            batch = config.output_root / "tasks/demo_task/batch"
             marker = batch / "collection.yaml"
 
             def competing_publish(done, total, message):
@@ -323,7 +322,7 @@ scene:
                     "duration_seconds": 180, "arm": arm,
                 })
                 store.update_recording(record_id, {
-                    "role": "mapping", "scene_id": "scene", "batch_id": "batch",
+                    "role": "mapping", "task_id": "demo_task", "batch_id": "batch",
                 })
                 ids.append(record_id)
             result = store.infer_mapping_epochs()
@@ -350,7 +349,7 @@ scene:
             self.assertEqual(takes, {"110000": "take_001", "110033": "take_001", "111500": "take_002", "111531": "take_002"})
             plan = build_plan(store, config.resolved_document())
             self.assertTrue(plan["ready"], plan["errors"])
-            self.assertEqual(plan["clock_offsets"], {"scene/batch": 32.0})
+            self.assertEqual(plan["clock_offsets"], {"demo_task/batch": 32.0})
 
     def test_ordered_pairing_refuses_unequal_counts_or_shifted_sequences(self):
         cases = {
@@ -423,7 +422,7 @@ scene:
             self.assertEqual(epochs, {"100000": "epoch_001", "100032": "epoch_001", "110020": "epoch_002"})
             document = config.resolved_document()
             commit(store, document)
-            collection = YAML(typ="safe").load(root / "output/scenes/scene/batch/collection.yaml")
+            collection = YAML(typ="safe").load(root / "output/tasks/demo_task/batch/collection.yaml")
             sequence = {name: item["sequence"] for section in ("mapping", "tasks")
                         for name, item in collection["capture"][section].items()}
             self.assertLess(sequence["epoch_001"], sequence["take_001"])
@@ -439,12 +438,13 @@ scene:
                 "VID_20261115_120000_00_003.insv": {"role": "work", "arm": "left"},
             })
             organize(store, config.resolved_document())
-            takes = lambda: [row["take_id"] for row in store.list_recordings("all") if row["role"] == "work"]  # noqa: E731
+            def takes():
+                return [row["take_id"] for row in store.list_recordings("all") if row["role"] == "work"]
             self.assertEqual(takes(), ["take_009", "take_010"])
-            organize(store, config.resolved_document(), reset_batch=("scene", "batch"))
+            organize(store, config.resolved_document(), reset_batch=("demo_task", "batch"))
             self.assertEqual(takes(), ["take_001", "take_002"])
 
-    def test_pairing_never_crosses_scene_or_batch(self):
+    def test_pairing_never_crosses_task_or_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = self.make_config(root)
@@ -512,11 +512,11 @@ scene:
                 application.undo()
 
     def test_batch_names_follow_umi_rules(self):
-        from insv_organizer.configuration.scenes import validate_batch_id
+        from insv_organizer.configuration.names import validate_batch_id
 
         validate_batch_id("20261115_001")
-        for name in ("2026 11 15", "../escape", "mapping"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "批次名"):
+        for name in ("2026 11 15", "../escape", "mapping", "tasks", "raw", "datasets"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "内部目录名|名称"):
                 validate_batch_id(name)
 
     def test_kit_serial_validation_blocks_mismatch_and_clears_stale_arm_on_rescan(self):
@@ -545,7 +545,7 @@ scene:
                 self.assertEqual(rows["RIGHT_SERIAL"]["arm"], "right")
                 for row in rows.values():
                     store.update_recording(row["id"], {
-                        "role": "work", "scene_id": "scene", "batch_id": "20261115_001", "take_id": "take_001",
+                        "role": "work", "task_id": "demo_task", "batch_id": "20261115_001", "take_id": "take_001",
                     })
                 self.assertTrue(build_plan(store, config.resolved_document())["ready"])
 
@@ -633,6 +633,98 @@ scene:
             # 损坏缓存文件自动忽略，不影响计算
             cache_path.write_text("{corrupt", encoding="utf-8")
             self.assertEqual(FileHashCache(cache_path).hash_file(sample), file_hash(sample))
+
+    def test_file_hash_cache_incremental_flush_and_rotational_serialization(self):
+        import concurrent.futures
+        import os
+        import threading
+        from insv_organizer.recordings import content as content_module
+        from insv_organizer.recordings.content import FileHashCache, file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache_path = root / "workspace/hash_cache.json"
+            old = time.time() - 10
+            files = []
+            for idx in range(4):
+                item = root / f"clip_{idx}.insv"
+                item.write_bytes(f"payload-{idx}".encode())
+                os.utime(item, (old, old))
+                files.append(item)
+
+            # 1. flush_every=2：算满 2 个稳定文件即自动落盘，无需等到显式 save()
+            cache = FileHashCache(cache_path, flush_every=2)
+            cache.hash_file(files[0])
+            self.assertFalse(cache_path.exists())
+            cache.hash_file(files[1])
+            self.assertTrue(cache_path.is_file())
+
+            # 2. 机械盘（rotational=True）下多线程未命中哈希按块设备串行执行，禁止并发抢磁头
+            active = 0
+            max_active = 0
+            counter_lock = threading.Lock()
+            real_hash = file_hash
+
+            def tracked_hash(path: Path) -> str:
+                nonlocal active, max_active
+                with counter_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    time.sleep(0.01)
+                    return real_hash(path)
+                finally:
+                    with counter_lock:
+                        active -= 1
+
+            rotational_cache = FileHashCache(root / "workspace/rot.json", flush_every=10)
+            with (
+                mock.patch.object(content_module, "_is_rotational_device", return_value=True),
+                mock.patch.object(content_module, "file_hash", side_effect=tracked_hash),
+                concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool,
+            ):
+                results = list(pool.map(rotational_cache.hash_file, files))
+            self.assertEqual(results, [real_hash(item) for item in files])
+            self.assertEqual(max_active, 1)
+
+    def test_commit_populates_hash_cache_for_zero_read_rescan(self):
+        import os
+        from insv_organizer.configuration.kit import load_kit
+        from insv_organizer.workflow.inbox import scan_inbox
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.make_config(root)
+            config.kit_yaml.write_text("arms:\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
+            document = config.resolved_document()
+            clip = config.inbox / "VID_20261115_100000_00_001.insv"
+            clip.write_bytes(b"stable-camera-payload")
+            old = time.time() - 30
+            os.utime(clip, (old, old))
+
+            store = RecordingStore(config.workspace / "index.sqlite")
+            kit = load_kit(config.kit_yaml)
+            with (
+                mock.patch("insv_organizer.recordings.scanner.probe_video", return_value=(12.0, None)),
+                mock.patch("insv_organizer.recordings.scanner.read_camera_serial", return_value="RIGHT_SERIAL"),
+            ):
+                scan_inbox(store, document, kit)
+                row = store.list_recordings("all")[0]
+                store.update_recording(
+                    row["id"],
+                    {"role": "work", "task_id": "demo_task", "batch_id": "20261115_001", "take_id": "take_001"},
+                )
+                commit(store, document)
+
+                # 提交已将 source 与归档 target 写入 hash_cache.json，后续重扫零次触发 file_hash 读盘
+                fresh_store = RecordingStore(root / "rescan.sqlite")
+                with mock.patch(
+                    "insv_organizer.recordings.content.file_hash",
+                    side_effect=AssertionError("rescan should hit hash_cache without reading disk"),
+                ):
+                    rescan = scan_inbox(fresh_store, document, kit)
+                self.assertEqual(rescan["archived"], 1)
+                self.assertEqual(rescan["indexed"], 0)
 
 
 if __name__ == "__main__":

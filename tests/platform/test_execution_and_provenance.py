@@ -14,7 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from umi.apps import calib as calibration_cli
-from umi.apps import scene as scene_cli
+from umi.apps import solve as solve_cli
 from umi.viewer import server as viewer_server
 from umi.calibration.pipeline import runtime as calibration_runtime
 from umi.infra import provenance
@@ -32,7 +32,7 @@ class EntrypointPathTests(unittest.TestCase):
         environment.pop('PYTHONPATH', None)
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            for command in ('umi-view.sh', 'umi-scene.sh', 'umi-calib.sh', 'umi-export.sh', 'umi-eval.sh'):
+            for command in ('umi-view.sh', 'umi-solve.sh', 'umi-organize.sh', 'umi-calib.sh', 'umi-export.sh', 'umi-eval.sh'):
                 with self.subTest(command=command):
                     shortcut = directory / command
                     shortcut.symlink_to(project / command)
@@ -44,7 +44,7 @@ class EntrypointPathTests(unittest.TestCase):
     def test_scripts_forward_terminal_arguments_verbatim(self):
         cases = (
             ('umi-view.sh', 'umi.viewer', ['scene with spaces', '--port', '0', '--host', '127.0.0.1']),
-            ('umi-scene.sh', 'umi.apps.scene', ['first scene', 'second scene', '--jobs', '2', '--dry-run']),
+            ('umi-solve.sh', 'umi.apps.solve', ['first task', 'second task', '--jobs', '2', '--dry-run']),
             ('umi-eval.sh', 'umi.apps.eval', ['test recording.insv', '--backend', 'poster_vio', 'poster_independent']),
             ('umi-export.sh', 'umi.apps.export', ['first task', '--output', 'my output', '--fps', '20']),
             ('umi-calib.sh', 'umi.apps.calib', ['run', 'my camera/front', '--tag-size-mm', '24.5', '--dry-run']),
@@ -65,10 +65,6 @@ class EntrypointPathTests(unittest.TestCase):
                     result = subprocess.run([PROJECT_ROOT / command, *terminal], cwd=folder, env=environment,
                         check=True, capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.stdout.split('\0')[:-1], ['-m', module, *terminal])
-                    if command == 'umi-scene.sh':
-                        legacy = subprocess.run([PROJECT_ROOT / command, 'run', *terminal], cwd=folder, env=environment,
-                            check=True, capture_output=True, text=True, timeout=20)
-                        self.assertEqual(legacy.stdout.split('\0')[:-1], ['-m', module, 'run', *terminal])
 
 
 class CalibrationStartupTests(unittest.TestCase):
@@ -172,36 +168,32 @@ class TerminalReportingTests(unittest.TestCase):
 
 class CommandHelpTests(unittest.TestCase):
     def test_scene_parser_accepts_direct_paths_and_run_alias(self):
-        parser = scene_cli.build_parser()
-        direct = parser.parse_args(['scenes/test_shelf', '--jobs', '2', '--force'])
-        legacy = parser.parse_args(['run', 'scenes/test_shelf', '--jobs', '2', '--force'])
-        self.assertEqual(direct, legacy)
+        parser = solve_cli.build_parser()
+        direct = parser.parse_args(['tasks/test_shelf', '--jobs', '2', '--force'])
         self.assertFalse(direct.verbose)
         for flag in ('-v', '--verbose'):
-            self.assertTrue(parser.parse_args(['scenes/test_shelf', flag]).verbose)
+            self.assertTrue(parser.parse_args(['tasks/test_shelf', flag]).verbose)
         parsed_export = parser.parse_args([
-            '--export', '--export-output', 'exports/demo', '--export-repo-id', 'local/demo',
+            '--export', '--export-output', 'datasets/demo',
             '--export-fps', '15', '--export-lerobot-version', 'v3.0',
-            'scenes/test_shelf',
+            'tasks/test_shelf',
         ])
         self.assertTrue(parsed_export.export)
-        self.assertEqual(parsed_export.export_output, Path('exports/demo'))
-        self.assertEqual(parsed_export.export_repo_id, 'local/demo')
+        self.assertEqual(parsed_export.export_output, Path('datasets/demo'))
         self.assertEqual(parsed_export.export_fps, 15)
         self.assertEqual(parsed_export.export_lerobot_version, 'v3.0')
-        for help_argv in (['--help'], ['run', '--help']):
-            with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
-                parser.parse_args(help_argv)
-            self.assertEqual(error.exception.code, 0)
-            for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config',
-                           '--export', '--export-output', '--export-repo-id', '--export-fps',
-                           '--export-lerobot-version',
-                           '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
-                self.assertIn(option, output.getvalue())
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
+            parser.parse_args(['--help'])
+        self.assertEqual(error.exception.code, 0)
+        for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config',
+                       '--export', '--export-output', '--export-fps',
+                       '--export-lerobot-version',
+                       '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
+            self.assertIn(option, output.getvalue())
 
     def test_shell_launchers_are_thin_documented_wrappers(self):
         root = PROJECT_ROOT
-        for script_name in ('umi-scene.sh', 'umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-view.sh'):
+        for script_name in ('umi-solve.sh', 'umi-organize.sh', 'umi-calib.sh', 'umi-eval.sh', 'umi-export.sh', 'umi-view.sh'):
             lines = (root / script_name).read_text(encoding='utf-8').splitlines()
             header_comments = [line for line in lines[1:] if line.startswith('#')]
             code_lines = [line for line in lines if line.strip() and not line.lstrip().startswith('#')]
@@ -219,21 +211,13 @@ class CommandHelpTests(unittest.TestCase):
         self.assertCountEqual(tuple(line.split()[0] for line in maintenance_help.split('\n\n', 1)[0].splitlines()),
                               tools)
 
-    def test_removed_scene_commands_and_mapping_options_are_rejected(self):
-        parser = scene_cli.build_parser()
+    def test_removed_solve_options_are_rejected(self):
+        parser = solve_cli.build_parser()
         for command in (
-            *([removed, 'batch'] for removed in ('build', 'status', 'review', 'export', 'clean',
-                                                   'check', 'detect-tags', 'evaluate-relative')),
-            *(['run', 'batch', option] for option in ('--recompute', '--rebuild-map', '--review', '--out',
-                                                      '--full', '--skip-preflight', '-j')),
-            ['run', 'batch', '--show-config', '--dry-run'],
-            ['init', 'scene'], ['session', 'scene', '--name', 'morning', '--kit', 'rig'],
-            ['kit', 'rig', '--left', 'SERIAL'], ['kits'],
-            ['batch', 'scene', '--name', 'morning', '--kit', 'rig'],
-            ['episode', 'batch', '--name', 'take_001'],
-            ['build', 'batch', '--mapping', 'one.insv'], ['build', 'batch', '--mode', 'dual'],
-            ['ingest', 'sd', '--session', 'batch'], ['ingest', 'sd', '--batch', 'batch'],
-            ['task', 'batch', '--name', 'take_001'],
+            *(['batch', option] for option in ('--recompute', '--rebuild-map', '--review', '--out',
+                                               '--full', '--skip-preflight', '-j')),
+            ['batch', '--export-repo-id', 'local/demo'],
+            ['batch', '--show-config', '--dry-run'],
         ):
             with self.subTest(command=command), redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as error:
@@ -247,7 +231,7 @@ class CommandHelpTests(unittest.TestCase):
                     for command in action.choices.values(): check_parser(command)
                 else:
                     self.assertTrue(action.help, (parser.prog, action.dest))
-        for builder in (calibration_cli.build_parser, scene_cli.build_parser, viewer_server.build_parser):
+        for builder in (calibration_cli.build_parser, solve_cli.build_parser, viewer_server.build_parser):
             check_parser(builder())
 
     def test_viewer_port_bounds_are_checked_before_server_start(self):

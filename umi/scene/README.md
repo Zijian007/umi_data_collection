@@ -1,6 +1,6 @@
 # 场景代码阅读指南
 
-`umi-scene.sh run <路径>` 是场景处理入口。`umi/apps/scene.py` 解析参数，`schedule.py` 调度任务，`maps/binding.py` 按后端需要绑定或构建地图。用户操作见[场景配置与运行](../../docs/03-场景配置与运行.md)，配置与快照的归属见[SSOT 与权威来源](../../docs/dev/SSOT与权威来源.md)，求解和坐标约定见[算法实现约定](../../docs/dev/算法实现约定.md)。
+`umi-solve.sh <路径>` 是轨迹求解入口。`umi/apps/solve.py` 解析参数，`schedule.py` 调度任务，`maps/binding.py` 按后端需要绑定或构建地图。用户操作见[场景配置与运行](../../docs/03-场景配置与运行.md)，配置与快照的归属见[SSOT 与权威来源](../../docs/dev/SSOT与权威来源.md)，求解和坐标约定见[算法实现约定](../../docs/dev/算法实现约定.md)。
 
 ## 文件职责
 
@@ -44,7 +44,7 @@ umi/scene/
 
 批次和显式任务共用 `collection/batch.py` 的 `prepare_for_run()`。`resolve.resolve_task_configuration()` 解析使用手、后端、同步和地图请求。批次准备通过 `read_inputs()`、`make_record()` 和 `save_record()` 冻结套件及批次快照，再由 `ingest.register_recordings()` 发现和登记原片。预览使用同一套规划并在内存里构造快照。错误、待补齐和忽略的原片会进入批次失败摘要，其他批次可继续处理。
 
-各批次独立持有 `.pipeline/maps/` 及当前地图指针，任务内部数据集中在同一批次 `.pipeline/tasks/<任务>/`。目录层次为 `hardware/kits/<套件>/kit.yaml` 与 `scenes/<场景>/<批次>/.pipeline/manifest.yaml`，任务位于批次目录下。输入读取校验目录与清单身份一致；查看器从批次清单读取套件身份。
+各批次独立持有 `.pipeline/maps/` 及当前地图指针，take 内部数据集中在同一批次 `.pipeline/tasks/<take>/`。目录层次为 `hardware/kits/<套件>/kit.yaml` 与 `tasks/<任务>/<批次>/.pipeline/manifest.yaml`，各 take 位于批次目录下。输入读取校验目录与清单身份一致；查看器从批次清单读取套件身份。
 
 每个套件只有一个 `hardware/kits/<套件>/kit.yaml`；`collection.kit.read_kit()` 读取当前配置，`validate_kit()` 校验当前配置与批次快照的共同结构。处理批次时核对实际测量并把配置保存到 `.pipeline/manifest.yaml`（schema 5），run 每次读取当前配置，记录不反向覆盖 kit.yaml。套件没有独立版本目录或指针文件，相机按前后镜头来源选择当前参数，内部历史身份与地图版本保留用于追溯。夹爪配置包含必填的 `gripper.flange_camera`（优先按相机序列号从 `hardware/.registry` 自动解析，未登记时回退到 `hardware/grippers/gripper.yaml`）、可选的 `gripper.tag_distance`、`gripper.mask` 和 `gripper.base_tag`，路径相对 kit.yaml；输入入口统一解析测量，计算前复制到运行目录 evidence/devices/<序列号>/，后续直接使用解析值与副本。
 
@@ -61,7 +61,7 @@ umi/scene/
 ## 算法执行
 
 ```text
-umi-scene.sh run → schedule.run()
+umi-solve.sh → schedule.run()
     batch.prepare_for_run()             准备批次与登记原片
     collection.task.read_episode()     读取已登记任务与原片引用
     schedule.run_episodes()                  按并发上限调度任务
@@ -97,7 +97,7 @@ umi-scene.sh run → schedule.run()
 
 场景写入锁内，`StageCache.stage()` 先验证缓存清单和资产哈希，再将产物复制到本次工作目录；读写不会共享可修改文件。准备缓存只保存数据集和镜头视频，当前相机设置、遮手图、时间偏移与算法上下文重新生成；视觉缓存使用实际镜头视频、相机设置、ORB 参数与遮手图（仅建图）；定位另包含地图内容和子地图索引。尺度与放置每次重新验收，不缓存最终数值解。
 
-阶段正常完成后才发布 `ready.json`；缓存损坏重算。`umi-scene.sh run --force` 重算本次需要的地图和定位，验收失败后的重试也刷新视觉建图和定位，避免重复读取同一失败候选。成功阶段缓存独立于版本 `work/`，后续阶段失败或清理工作目录不会丢失它。`manifest.json` / `error.json` 中的 `timings` 记录实际耗时与缓存状态。
+阶段正常完成后才发布 `ready.json`；缓存损坏重算。`umi-solve.sh --force` 重算本次需要的地图和定位，验收失败后的重试也刷新视觉建图和定位，避免重复读取同一失败候选。成功阶段缓存独立于版本 `work/`，后续阶段失败或清理工作目录不会丢失它。`manifest.json` / `error.json` 中的 `timings` 记录实际耗时与缓存状态。
 
 `retry.max_tries` 是最大尝试次数。连续两轮若同一相机/镜头的全部被拒子地图，其帧索引、IMU 时间、位姿以及拒绝原因都相同，建图会提前停止，避免继续重建同一失败结果。轨迹变化、拒绝原因变化、没有候选轨迹证据或引擎暂时退出时不按重复轨迹提前停止，仍保留配置的重试次数。尺度门限保持原值；失败现场和已有成功地图均保留。
 
@@ -183,7 +183,7 @@ KIWI 方法来源和许可证见 [第三方来源](../../docs/dev/PROVENANCE.md#
 
 ## 原片位置
 
-建图原片位于 `scenes/<场景>/<批次>/mapping/`，任务原片直接位于 `scenes/<场景>/<批次>/<任务>/left/`、`right/`。`collection.batch.task_video_sources()` 与 `batch_task_directories()` 统一发现任务原片目录，`batch_video_sources()` 再加入批次 `pending/`；不递归扫描任务的 `results/` 和 `.pipeline/`。配对依据序列号，预分组任务的左右手共用同一任务身份。
+建图原片位于 `tasks/<任务>/<批次>/mapping/`，操作原片直接位于 `tasks/<任务>/<批次>/<take>/left/`、`right/`。`collection.batch.task_video_sources()` 与 `batch_task_directories()` 统一发现任务原片目录，`batch_video_sources()` 再加入批次 `pending/`；不递归扫描任务的 `results/` 和 `.pipeline/`。配对依据序列号，预分组任务的左右手共用同一任务身份。
 
 `import_video()` 直接引用本任务内已有原片，外部文件复制或显式硬链接到 `<任务>/<手>/`；没有全局场景原片根目录，其他目录布局明确拒绝。同一侧出现多个不同原片仍按歧义处理。先准备左右手目录，再用 `run` 登记并处理批次。
 

@@ -1,1 +1,1 @@
-"""Application settings, scene vocabulary, and kit bindings."""
+"""Application settings, directory naming rules, and kit bindings."""

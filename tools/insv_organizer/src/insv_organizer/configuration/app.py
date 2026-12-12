@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,10 +12,28 @@ from typing import Any
 from ruamel.yaml import YAML
 
 from insv_organizer.configuration.kit import load_kits
-from insv_organizer.configuration.scenes import validate_batch_id
+from insv_organizer.configuration.names import validate_batch_id
 
 AUTO_OPTIONS = {"confirm"}
 WEB_OPTIONS = {"host", "port", "open_browser"}
+REPO_ROOT = Path(__file__).resolve().parents[5]
+DEFAULT_CONFIG = REPO_ROOT / "organize.yaml"
+DEFAULT_WORKSPACE = REPO_ROOT / "tools/insv_organizer/.workspace"
+STORAGE_YAML = REPO_ROOT / "config/operations/storage.yaml"
+
+
+def default_data_root() -> Path | None:
+    env_root = os.environ.get("UMI_DATA_ROOT", "").strip()
+    if env_root:
+        path = Path(env_root).expanduser()
+        return (path if path.is_absolute() else (REPO_ROOT / path)).resolve()
+    if STORAGE_YAML.is_file():
+        with STORAGE_YAML.open("r", encoding="utf-8") as stream:
+            doc = YAML(typ="safe").load(stream)
+        if isinstance(doc, dict) and isinstance(doc.get("data_root"), str) and doc["data_root"].strip():
+            path = Path(doc["data_root"].strip()).expanduser()
+            return (path if path.is_absolute() else (REPO_ROOT / path)).resolve()
+    return None
 
 
 @dataclass(frozen=True)
@@ -23,16 +42,34 @@ class OrganizerConfig:
     document: dict[str, Any]
 
     @property
+    def task_id(self) -> str:
+        return str(self.document["task"]["id"])
+
+    @property
     def inbox(self) -> Path:
-        return self._path("paths", "inbox", required=True)
+        configured = self.document.get("paths", {}).get("inbox")
+        if configured not in (None, ""):
+            return self._path("paths", "inbox", required=True)
+        return self.output_root / "raw" / self.task_id
 
     @property
     def output_root(self) -> Path:
-        return self._path("paths", "output_root", required=True)
+        configured = self.document.get("paths", {}).get("output_root")
+        if configured not in (None, ""):
+            return self._path("paths", "output_root", required=True)
+        root = default_data_root()
+        if root is None:
+            raise ValueError("配置项 paths.output_root 未填写，且未找到 config/operations/storage.yaml 的 data_root")
+        return root
 
     @property
     def workspace(self) -> Path:
-        return self._path("paths", "workspace", default=".workspace")
+        configured = self.document.get("paths", {}).get("workspace")
+        if configured not in (None, ""):
+            return self._path("paths", "workspace", required=True)
+        if self.source == DEFAULT_CONFIG.resolve():
+            return DEFAULT_WORKSPACE.resolve()
+        return (self.source.parent / ".workspace").resolve()
 
     @property
     def kit_yamls(self) -> tuple[Path, ...]:
@@ -67,7 +104,7 @@ class OrganizerConfig:
             (self.source.parent / "../.." / relative).resolve(),
             (self.source.parent / "../../../" / relative).resolve(),
             (self.source.parent / "../../umi_data_collection" / relative).resolve(),
-            (Path(__file__).resolve().parents[5] / relative).resolve(),
+            (REPO_ROOT / relative).resolve(),
         )
         for candidate in fallbacks:
             if candidate.is_file():
@@ -82,7 +119,7 @@ class OrganizerConfig:
     def run(self) -> dict[str, Any]:
         settings = self.document.get("run", {})
         return {
-            "web": {"enabled": True, "host": "127.0.0.1", "port": 9088, "open_browser": True,
+            "web": {"enabled": False, "host": "127.0.0.1", "port": 9088, "open_browser": True,
                     **settings.get("web", {})},
             "auto": {"enabled": True, "confirm": True, **settings.get("auto", {})},
         }
@@ -124,7 +161,10 @@ class OrganizerConfig:
 
 
 def _apply_overrides(document: dict[str, Any], overrides: dict[str, Any]) -> None:
-    for section in ("scene", "paths"):
+    if "task" in overrides and "id" in overrides["task"] and "inbox" not in (overrides.get("paths") or {}):
+        if isinstance(document.get("paths"), dict):
+            document["paths"].pop("inbox", None)
+    for section in ("task", "paths"):
         values = overrides.get(section)
         if not values:
             continue
@@ -147,30 +187,31 @@ def load_config(path: str | Path, *, overrides: dict[str, Any] | None = None) ->
         document = YAML(typ="safe").load(stream)
     if not isinstance(document, dict):
         raise ValueError("配置文件顶层必须是 YAML 对象")
+    original_task_id = document.get("task", {}).get("id") if isinstance(document.get("task"), dict) else None
+    cli_inbox_overridden = bool((overrides or {}).get("paths", {}).get("inbox"))
+    cli_task_overridden = bool((overrides or {}).get("task", {}).get("id"))
+    cli_instruction_overridden = bool((overrides or {}).get("task", {}).get("instruction"))
     if overrides:
         _apply_overrides(document, overrides)
-    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
-        raise ValueError("配置项 schema_version 必须为整数 1")
-    _validate_fields(document, "", {"schema_version", "run", "paths", "scene", "archive", "suggestions",
-                                    "preview", "logging"})
-    scene = document.get("scene", {})
-    _validate_fields(scene, "scene", {"id", "name", "instruction"})
-    _text(scene.get("id"), "scene.id")
+    _validate_fields(document, "", {"run", "paths", "task", "archive", "suggestions", "preview", "logging"})
+    task = document.get("task", {})
+    _validate_fields(task, "task", {"id", "name", "instruction"})
+    _text(task.get("id"), "task.id")
     try:
-        validate_batch_id(scene["id"])
+        validate_batch_id(task["id"])
     except ValueError as error:
-        raise ValueError(f"配置项 scene.id 无效，须为可用的目录名：{scene['id']}") from error
+        raise ValueError(f"配置项 task.id 无效，须为可用的目录名：{task['id']}") from error
     for key in ("name", "instruction"):
-        if key in scene:
-            _text(scene[key], f"scene.{key}")
+        if key in task:
+            _text(task[key], f"task.{key}")
     paths_cfg = document.get("paths", {})
     _validate_fields(paths_cfg, "paths", {"inbox", "output_root", "workspace", "kit", "kit_yaml"})
     if "kit" in paths_cfg and "kit_yaml" in paths_cfg:
         raise ValueError("配置项 paths.kit 与 paths.kit_yaml 不能同时填写，请二选一")
     archive = document.get("archive", {})
     _validate_fields(archive, "archive", {"dedup_scope"})
-    if archive.get("dedup_scope", "all") not in ("all", "scene"):
-        raise ValueError("配置项 archive.dedup_scope 必须是 all 或 scene")
+    if archive.get("dedup_scope", "all") not in ("all", "task"):
+        raise ValueError("配置项 archive.dedup_scope 必须是 all 或 task")
     _validate_suggestions(document.get("suggestions", {}))
     _validate_run(document.get("run", {}))
     preview = document.get("preview", {})
@@ -182,6 +223,19 @@ def load_config(path: str | Path, *, overrides: dict[str, Any] | None = None) ->
     _number(preview.get("quick_duration_seconds", 12), "preview.quick_duration_seconds")
 
     config = OrganizerConfig(source, document)
+    if cli_task_overridden and original_task_id and config.task_id != original_task_id and not cli_instruction_overridden:
+        raise ValueError(
+            f"目标任务 {config.task_id!r} 与配置文件的 task.id {original_task_id!r} 不一致"
+            "（防止旧任务指令串台）；请更新根目录 organize.yaml 的 task.id 与 task.instruction，"
+            "或在命令行补充 --instruction"
+        )
+    if not cli_task_overridden and config.inbox.name != config.task_id:
+        if cli_inbox_overridden or config.inbox.parent.name == "raw":
+            raise ValueError(
+                f"扫描目录名 {config.inbox.name!r} 与当前配置的 task.id {config.task_id!r} 不一致"
+                "（防止原片与任务指令串台）；请同步更新根目录 organize.yaml 的 task.id 与 task.instruction，"
+                "或在命令行补充 --instruction"
+            )
     if not config.inbox.exists() or not config.inbox.is_dir():
         raise ValueError(f"paths.inbox 不是可读目录：{config.inbox}")
     load_kits(config.kit_yamls)  # UMI 的 collection.yaml 要求 kit；左右手也只以 kit 为准

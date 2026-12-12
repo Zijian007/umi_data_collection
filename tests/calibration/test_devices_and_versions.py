@@ -31,7 +31,7 @@ from argparse import Namespace
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from tests.fakes.registry import SAMPLE_CAMERA_JSON
-from umi.apps import scene as scene_cli
+from umi.apps import solve as solve_cli
 from umi.calibration.models import RunPaths
 from umi.devices import calibration_assets as calibration_source
 from umi.devices import calibration_assets as origin
@@ -443,9 +443,8 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             parser.parse_args(['run', 'front', '--intrinsics', 'bogus'])
         self.assertIsNone(parser.parse_args(['devices']).__dict__.get('intrinsics_source'))
-        for command in ('run', 'build'):
-            with self.assertRaises(SystemExit):
-                scene_cli.build_parser().parse_args([command, 'batch', '--intrinsics-source', 'factory'])
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            solve_cli.build_parser().parse_args(['batch', '--intrinsics-source', 'factory'])
         with self.assertRaisesRegex(ValueError, '未知项'):
             batches_kit.select_kit(dict(kit='rig', intrinsics_source='factory'))
 
