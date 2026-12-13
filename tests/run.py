@@ -351,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--unit', nargs='*', help='运行 Python 单元测试（可选模块、模块.类或方法）')
     mode.add_argument('--quick', action='store_true', help='运行快速数值/配置/契约内循环测试')
-    mode.add_argument('--js', action='store_true', help='仅运行三维查看器 JS 测试')
+    mode.add_argument('--js', action='store_true', help='仅运行前端 JS 测试（查看器与工作台）')
     mode.add_argument('--checks', action='store_true', help='运行 CLI 环境自检、KB4 C++ 与架构契约检查')
     mode.add_argument('--all', action='store_true', help='运行全部单元测试、JS 测试与环境/架构检查')
     parser.add_argument('--jobs', type=int, default=default_jobs, help='并行测试 worker 数，默认 UMI_TEST_JOBS 或 8')
@@ -374,24 +374,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print('✓ 快速测试通过')
     elif args.js:
-        print('\n[前端] 运行三维查看器 JS 测试...')
+        print('\n[前端] 运行前端 JS 测试（查看器与工作台）...')
         if _run_js_tests():
             return 1
-        print('✓ 查看器前端测试通过')
+        print('✓ 前端 JS 测试通过')
     elif args.checks:
         print('\n[自检] 运行 CLI 与架构分层检查...')
         if _run_checks():
             return 1
         print('✓ 检查通过')
     else:
-        print(f'\n[单元] 运行主单元测试套件 (tests/)，并行 worker={args.jobs}...')
+        print(f'\n[单元] 运行主单元测试套件 (tests/ 与 tools/)，并行 worker={args.jobs}...')
         if _run_unit_tests([], args.jobs):
             return 1
         print('✓ 主单元测试通过')
-        print('\n[前端] 运行三维查看器 JS 测试...')
+        print('\n[前端] 运行前端 JS 测试（查看器与工作台）...')
         if _run_js_tests():
             return 1
-        print('✓ 查看器前端测试通过')
+        print('✓ 前端 JS 测试通过')
         if args.all:
             print('\n[自检] 运行 CLI 运行时自检与架构检查...')
             if _run_checks():

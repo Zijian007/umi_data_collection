@@ -17,13 +17,13 @@ jobs:
           python-version: '3.11'
 
       - name: Install quality tools
-        run: python -m pip install --disable-pip-version-check ruff==0.15.0 import-linter==2.15
+        run: python -m pip install --disable-pip-version-check ruff==0.17.3 import-linter==2.15
 
       - name: Compile Python sources
-        run: python -m compileall -q umi tests
+        run: python -m compileall -q umi tools tests
 
-      - name: Lint the umi package
-        run: ruff check umi
+      - name: Lint umi, tools, and tests
+        run: ruff check umi tools tests
 
       - name: Check package layering
         run: PYTHONPATH=. lint-imports --config .importlinter

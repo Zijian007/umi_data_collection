@@ -105,7 +105,7 @@
 
 ```bash
 PYTHONPATH=. .deps/calib_env/bin/python -m unittest discover -s tests -q
-node --test tests/js/viewer.test.mjs
+node --test tests/js/viewer.test.mjs tests/js/umi_app.test.mjs
 ./test.sh --checks
 ```
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ruamel.yaml import YAML
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -306,7 +306,7 @@ class MigrateV3Tests(unittest.TestCase):
         import subprocess
         import sys
 
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = REPO_ROOT
         env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
         env['PYTHONPATH'] = ''
         result = subprocess.run(
