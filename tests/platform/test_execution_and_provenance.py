@@ -173,23 +173,16 @@ class CommandHelpTests(unittest.TestCase):
         self.assertFalse(direct.verbose)
         for flag in ('-v', '--verbose'):
             self.assertTrue(parser.parse_args(['tasks/test_shelf', flag]).verbose)
-        parsed_export = parser.parse_args([
-            '--export', '--export-output', 'datasets/demo',
-            '--export-fps', '15', '--export-lerobot-version', 'v3.0',
-            'tasks/test_shelf',
-        ])
+        parsed_export = parser.parse_args(['--export', 'tasks/test_shelf'])
         self.assertTrue(parsed_export.export)
-        self.assertEqual(parsed_export.export_output, Path('datasets/demo'))
-        self.assertEqual(parsed_export.export_fps, 15)
-        self.assertEqual(parsed_export.export_lerobot_version, 'v3.0')
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
             parser.parse_args(['--help'])
         self.assertEqual(error.exception.code, 0)
         for option in ('--force', '--jobs', '--cores', '--backend', '--expert-config',
-                       '--export', '--export-output', '--export-fps',
-                       '--export-lerobot-version',
-                       '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
+                       '--export', '--status', '--show-config', '--dry-run', '--json', '-v, --verbose'):
             self.assertIn(option, output.getvalue())
+        for removed in ('--export-output', '--export-fps', '--export-lerobot-version'):
+            self.assertNotIn(removed, output.getvalue())
 
     def test_shell_launchers_are_thin_documented_wrappers(self):
         root = PROJECT_ROOT
@@ -217,6 +210,9 @@ class CommandHelpTests(unittest.TestCase):
             *(['batch', option] for option in ('--recompute', '--rebuild-map', '--review', '--out',
                                                '--full', '--skip-preflight', '-j')),
             ['batch', '--export-repo-id', 'local/demo'],
+            ['batch', '--export-output', 'out'],
+            ['batch', '--export-fps', '15'],
+            ['batch', '--export-lerobot-version', 'v3.0'],
             ['batch', '--show-config', '--dry-run'],
         ):
             with self.subTest(command=command), redirect_stderr(io.StringIO()), \
@@ -296,7 +292,7 @@ class InterpreterSelectionTests(unittest.TestCase):
 import sys
 import umi.viewer.server
 
-unexpected = {'numpy', 'scipy', 'cv2', 'av', 'gtsam', 'umi.scene.schedule'} & sys.modules.keys()
+unexpected = {'numpy', 'scipy', 'cv2', 'av', 'gtsam', 'umi.solve.schedule'} & sys.modules.keys()
 unexpected.update(module for module in sys.modules if module.startswith('umi.reconstruction'))
 assert not unexpected, unexpected
 """

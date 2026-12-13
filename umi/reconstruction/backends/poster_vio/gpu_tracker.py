@@ -30,9 +30,11 @@ from umi.reconstruction.backends.poster_vio.constants import (
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 from umi.reconstruction.backends.poster_vio.track import (
     _ActiveTrack,
+    _count_valid_grid_cells,
     _valid_fisheye_disc_mask,
     bearing_inliers,
     describe,
+    select_spatial_grid_corners,
     subsample_observations,
 )
 
@@ -168,6 +170,8 @@ class GpuFeatureTracker:
         self.crop = crop_xywh(LENS_HALF[camera_input.camera])
         self.camera_from_imu_inverse = np.linalg.inv(camera_input.camera_from_imu)
         self.max_features = int(max_features)
+        self.spatial_grid_size = int(getattr(parameters.frontend, 'spatial_grid_size', 0))
+        self._valid_grid_cells = _count_valid_grid_cells(self.mask, self.spatial_grid_size)
 
         effective_min_len = (
             camera_input.minimum_track_length
@@ -195,6 +199,7 @@ class GpuFeatureTracker:
         self.stats = dict(
             created_tracks=0,
             reassociations=0,
+            reassociation_rollbacks=0,
             geometric_rejections=0,
             triangulation_batches=0,
         )
@@ -438,16 +443,33 @@ class GpuFeatureTracker:
             mask_gpu = self._pinned_mask_u8.to(self.device, non_blocking=True) > 0
 
         budget = self.max_features - len(self.active)
+        if budget <= 0:
+            return
+        candidate_limit = max(budget * 4, self.max_features * 4) if self.spatial_grid_size > 0 else budget
         points = gpu_dis.detect_shi_tomasi_gpu(
             full_frame_t,
             mask_gpu=mask_gpu,
-            max_corners=budget,
+            max_corners=candidate_limit,
             quality_level=0.01,
             min_distance=10,
             block_size=7,
         )
         if len(points) == 0:
             return
+        if self.spatial_grid_size > 0:
+            active_pts = (
+                np.asarray([track.point for track in self.active.values()], dtype=np.float32)
+                if self.active
+                else np.empty((0, 2), dtype=np.float32)
+            )
+            points = select_spatial_grid_corners(
+                points,
+                active_pts,
+                need=budget,
+                max_features=self.max_features,
+                grid_size=self.spatial_grid_size,
+                active_cell_count=self._valid_grid_cells,
+            )
 
         # Subpixel corner polish bounded near integer peak
         sub = points.reshape(-1, 1, 2).copy()
@@ -493,8 +515,6 @@ class GpuFeatureTracker:
                 retired = self.bank.pop(track_id)
                 track.history = list(zip(retired['node_indices'].tolist(), retired['pixels'].copy()))
                 track.revisit_count = retired.get('revisit_count', 0) + 1
-                for bucket in self.retained.values():
-                    bucket[:] = [record for record in bucket if record['track_id'] != track_id]
                 self.stats['reassociations'] += 1
             else:
                 if self.next_id >= 1_000_000:
@@ -534,6 +554,8 @@ class GpuFeatureTracker:
                 else np.zeros(len(track['pixels']), dtype=bool)
             )
             if np.count_nonzero(~held) < self.minimum_track_length:
+                if track.get('revisit_count', 0) > 0:
+                    self.stats['reassociation_rollbacks'] += 1
                 continue
             track['holdout_mask'] = held
             candidates.append(track)
@@ -552,8 +574,13 @@ class GpuFeatureTracker:
         self.stats['triangulation_batches'] += 1
         for track, point in zip(candidates, points):
             if not np.isfinite(point).all():
+                if track.get('revisit_count', 0) > 0:
+                    self.stats['reassociation_rollbacks'] += 1
                 continue
             track['initial_point_m'] = point
+            # 仅在重关联后的合并轨迹通过三角化后才替换旧轨迹，避免失败重关联丢弃历史有效轨迹。
+            for existing_bucket in self.retained.values():
+                existing_bucket[:] = [record for record in existing_bucket if record['track_id'] != track['track_id']]
             start = int(np.searchsorted(self.nodes, track['node_indices'][0]))
             end = int(np.searchsorted(self.nodes, track['node_indices'][-1]))
             track['last_time_s'] = float(self.times[end])

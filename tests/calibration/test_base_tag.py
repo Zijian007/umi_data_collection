@@ -362,7 +362,7 @@ class BaseTagCalibrationTests(unittest.TestCase):
     def test_workflow_run_with_segment_e_auto_registers_and_binds_in_kit(self):
         from umi.calibration import base_tag as bt
         from umi.devices import gripper_assets
-        from umi.scene.collection import kit as scene_kit
+        from umi.solve.collection import kit as scene_kit
 
         observations, kb4, T_true, _ = self._synthetic_observations(n_frames=24, span_deg=35.0, noise_px=0.1, add_outlier=False)
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,7 +401,10 @@ class BaseTagCalibrationTests(unittest.TestCase):
             flange_json = kit_dir / 'flange_camera.json'
             flange_json.write_text(json.dumps({
                 'units': 'metres',
+                'camera_serial': 'CAM_TARGET',
+                'camera_lens': 'front',
                 'T_camera_flange': {'R_rows': np.eye(3).tolist(), 't_m': [0.0, 0.0, 0.1]},
+                'T_flange_camera': {'R_rows': np.eye(3).tolist(), 't_m': [0.0, 0.0, -0.1]},
             }), encoding='utf-8')
             tags_json = kit_dir / 'tags.json'
             tags_json.write_text(json.dumps({
@@ -925,5 +928,111 @@ class BaseTagCalibrationTests(unittest.TestCase):
             ):
                 with self.subTest(bad_args=bad_args):
                     self.assertEqual(calib_cli.main(bad_args), 2)
+
+    def test_dynamic_mode_rejects_audio_sync_failure_and_records_sync_and_toff_provenance(self):
+        from types import SimpleNamespace
+        from scipy.spatial.transform import Rotation
+        from umi.calibration import base_tag as bt
+        from umi.perception.audio.media import AudioSyncError
+
+        kb4 = bt.board_pnp.read_kb4(SAMPLE_CAMERA_JSON)
+        T_true = np.eye(4)
+        T_true[:3, 3] = np.array([0.0, -0.05, 0.08])
+        tag_size_mm = 13.0
+        half = (tag_size_mm / 1000.0) / 2.0
+        tag_pts = np.array([[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]], dtype=float)
+        grid_pts = np.array([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.0, 0.05, 0.0], [0.05, 0.05, 0.0]], dtype=float)
+
+        # Two cameras co-moving uniformly at 0.1 m/s along +X, true offset 200 ms.
+        other_started_later_s = 0.20
+        target_times = np.linspace(0.0, 5.0, 201)
+        target_poses = []
+        for t in target_times:
+            T_bg = np.eye(4)
+            T_bg[:3, 3] = np.array([-0.1 * t, 0.0, 0.45])
+            target_poses.append(T_bg)
+
+        obs_times = np.linspace(0.4, 3.6, 32)
+        obs_frames = []
+        for idx, t_obs in enumerate(obs_times):
+            t_tgt = t_obs - other_started_later_s
+            T_grid_tgt = np.eye(4)
+            T_grid_tgt[:3, 3] = np.array([-0.1 * t_tgt, 0.0, 0.45])
+            tilt = Rotation.from_euler('xy', [10.0 * np.sin(0.5 * idx), 12.0 * np.cos(0.4 * idx)], degrees=True).as_matrix()
+            T_grid_obs = np.eye(4)
+            T_grid_obs[:3, :3] = tilt
+            T_grid_obs[:3, 3] = np.array([-0.1 * t_tgt + 0.03 * np.sin(idx), 0.03 * np.cos(idx), 0.30])
+            T_obs_cam = np.linalg.inv(T_grid_obs) @ T_grid_tgt
+            pts_obs = ((T_obs_cam @ T_true)[:3, :3] @ tag_pts.T).T + (T_obs_cam @ T_true)[:3, 3]
+            corners_px = kb4.project(pts_obs)
+            obs_frames.append((t_obs, T_grid_obs, corners_px))
+        _ = grid_pts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_video = root / 'target.insv'
+            observer_video = root / 'observer.insv'
+            target_video.write_bytes(b'target')
+            observer_video.write_bytes(b'observer')
+
+            def run_with_toff(target_toff_ns: int, obs_toff_ns: int, *, fail_audio: bool, suffix: str):
+                base_doc = json.loads(SAMPLE_CAMERA_JSON.read_text(encoding='utf-8'))
+                tgt_doc = json.loads(json.dumps(base_doc))
+                tgt_doc['value0']['cam_time_offset_ns'] = target_toff_ns
+                obs_doc = json.loads(json.dumps(base_doc))
+                obs_doc['value0']['cam_time_offset_ns'] = obs_toff_ns
+                tgt_json = root / f'cal_t_{suffix}.json'
+                obs_json = root / f'cal_o_{suffix}.json'
+                tgt_json.write_text(json.dumps(tgt_doc), encoding='utf-8')
+                obs_json.write_text(json.dumps(obs_doc), encoding='utf-8')
+                rec_t = dict(json=str(tgt_json), calibration_version='f1', intrinsics_source='measured', measurement=calibration_assets.read_basalt(tgt_json))
+                rec_o = dict(json=str(obs_json), calibration_version='f2', intrinsics_source='measured', measurement=calibration_assets.read_basalt(obs_json))
+                out_json = root / f'dyn_{suffix}.json'
+                sync_ctx = (
+                    patch.object(bt.kiwi.RecordingPair, 'read', side_effect=AudioSyncError('no audio peak'))
+                    if fail_audio
+                    else patch.object(
+                        bt.kiwi.RecordingPair, 'read',
+                        return_value=SimpleNamespace(estimate=lambda: SimpleNamespace(other_started_later_s=other_started_later_s, method='kiwi', peak_ratio=9.5)),
+                    )
+                )
+                with patch.object(bt.registry, 'read_insv_serial', side_effect=['CAM_TARGET', 'CAM_OBS']), \
+                     patch.object(bt.registry, 'get', side_effect=[rec_t, rec_o]), \
+                     patch.object(bt.board_pnp, 'read_kb4', return_value=kb4), \
+                     patch.object(bt, '_extract_target_poses', return_value=(target_times, target_poses)), \
+                     patch.object(bt, '_read_imu_gyro_deg_s', return_value=(target_times, np.full(len(target_times), 5.0), 5.0)), \
+                     patch.object(bt, '_extract_observer_frames', return_value=obs_frames), \
+                     sync_ctx:
+                    return bt.calibrate_from_paths(
+                        target_video=target_video,
+                        observer_video=observer_video,
+                        tag_id=3,
+                        base_tag_size_mm=tag_size_mm,
+                        grid_tag_size_mm=24.0,
+                        target_calib_path=tgt_json,
+                        observer_calib_path=obs_json,
+                        output_path=out_json,
+                    )
+
+            # 1. Uniform co-moving target with audio sync failure MUST raise instead of falling back to offset=0!
+            with self.assertRaisesRegex(ValueError, '拒绝回退|音频时间同步失败'):
+                run_with_toff(4_000_000, 4_000_000, fail_audio=True, suffix='fail')
+            self.assertFalse((root / 'dyn_fail.json').exists())
+
+            # 2. Equal offsets (4ms / 4ms) succeed with zero cam_toff_diff_s and full provenance.
+            doc_eq, rep_eq = run_with_toff(4_000_000, 4_000_000, fail_audio=False, suffix='44')
+            prov_eq = doc_eq['provenance']
+            self.assertEqual(prov_eq['sync_mode'], 'kiwi')
+            self.assertFalse(prov_eq['sync_degraded'])
+            self.assertFalse(prov_eq['target_static'])
+            self.assertAlmostEqual(prov_eq['sync_offset_s'], -other_started_later_s)
+            self.assertAlmostEqual(prov_eq['cam_toff_diff_s'], 0.0)
+            self.assertAlmostEqual(prov_eq['sync_quality']['peak_ratio'], 9.5)
+            np.testing.assert_allclose(np.asarray(doc_eq['T_camera_base_tag']['t_m']), T_true[:3, 3], atol=1e-4)
+
+            # 3. Different camera IMU offsets (4ms vs 7ms) record exact cam_toff_diff_s (+3 ms).
+            doc_diff, _ = run_with_toff(4_000_000, 7_000_000, fail_audio=False, suffix='47')
+            self.assertAlmostEqual(doc_diff['provenance']['cam_toff_diff_s'], 0.003)
+
 
 

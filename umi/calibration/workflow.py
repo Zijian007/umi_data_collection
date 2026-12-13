@@ -780,6 +780,34 @@ class _CalibrationStages:
                   generator=generator, **options)
 
 
+def _validate_distinct_recordings(recordings_info: dict[str, dict], base_tag_info: dict | None = None) -> None:
+    seen: dict[str, tuple[str, str]] = {}
+    for role, item in recordings_info.items():
+        digest = str(item.get('sha256') or '')
+        if not digest:
+            continue
+        if digest in seen:
+            prev_role, prev_path = seen[digest]
+            raise ValueError(
+                f'标定片段角色 {prev_role} 与 {role} 内容完全一致（SHA-256 相同）：'
+                f'{prev_path} 与 {item.get("path")}；训练片段与验证片段不能复用同一段录像'
+            )
+        seen[digest] = (role, str(item.get('path') or ''))
+    if isinstance(base_tag_info, dict):
+        c_digest = str((recordings_info.get('C') or {}).get('sha256') or '')
+        c_path = str((recordings_info.get('C') or {}).get('path') or '')
+        for key in ('target_video', 'observer_video'):
+            entry = base_tag_info.get(key)
+            if not isinstance(entry, dict):
+                continue
+            digest = str(entry.get('sha256') or '')
+            if c_digest and digest == c_digest:
+                raise ValueError(
+                    f'验证片段 C 与 E 段 {key} 内容完全一致（SHA-256 相同）：'
+                    f'{c_path} 与 {entry.get("path")}；训练/外参片段与验证片段不能复用'
+                )
+
+
 def run(request: CalibrationRequest, *, trajectory_generator=None, defer_install: bool = False) -> int:
     resources = ExitStack()
     try:
@@ -794,7 +822,18 @@ def run(request: CalibrationRequest, *, trajectory_generator=None, defer_install
             from umi.perception.orb.install import require_forward_kb4
             require_forward_kb4()
         trajectory_configuration = configuration.load_trajectory_validation(tag_size_m=source.grid['tagSize'])
-        paths = RunPaths(request.output_directory)
+        protected_paths = [p for p in (request.folder, *(path for _, path in source.recordings.items())) if p is not None]
+        if source.base_tag is not None:
+            bt = source.base_tag
+            protected_paths.extend([bt['target_video'], bt['observer_video']])
+        raw_output = request.raw_output_path
+        validated_output = versions.validate_output_target(
+            request.output_directory,
+            raw_path=raw_output,
+            protected_paths=protected_paths,
+            label='标定结果目录',
+        )
+        paths = RunPaths(validated_output)
         provenance = parameter_record(configuration, trajectory_configuration)
         provenance['intrinsics_source'] = request.intrinsics_source
         generator, backend_identity = trajectory.prepare_backend(
@@ -816,6 +855,7 @@ def run(request: CalibrationRequest, *, trajectory_generator=None, defer_install
                 observer_calibration_path=str(Path(bt['observer_calibration']).resolve()),
                 observer_calibration_sha256=artifact_identity.file_hash(Path(bt['observer_calibration'])),
             )
+        _validate_distinct_recordings(sources['recordings'], sources.get('base_tag'))
         subject = dict(serial=source.camera_serial, lens=request.lens, parameter_file='calibration.json',
                        intrinsics_source=request.intrinsics_source)
         identity = dict(operation='calibrate', subject=subject.copy(), inputs=sources, computation=provenance)
@@ -830,7 +870,13 @@ def run(request: CalibrationRequest, *, trajectory_generator=None, defer_install
         if not runtime.prepare(request.cores, solve=True):
             return 2
         workers = recordings.n_workers(request.workers)
-        paths, previous = resources.enter_context(versions.open_run(paths.output, identity, recompute=request.force))
+        paths, previous = resources.enter_context(versions.open_run(
+            paths.output,
+            identity,
+            recompute=request.force,
+            raw_path=raw_output,
+            protected_paths=protected_paths,
+        ))
         completed = _reuse_completed(
             paths,
             previous,
@@ -879,7 +925,15 @@ def verify(request: VerificationRequest) -> int:
         configuration = config.load('calibration', request.config)
         source = inputs.prepare_verification(request)
         trajectory_configuration = configuration.load_trajectory_validation(tag_size_m=source.grid['tagSize'])
-        paths = RunPaths((request.output or source.video.parent/(source.video.stem+'_calibration_verification')).expanduser().resolve())
+        raw_output = (request.output or source.video.parent / (source.video.stem + '_calibration_verification')).expanduser()
+        protected_paths = (source.video, Path(source.calibration['json']))
+        validated_output = versions.validate_output_target(
+            raw_output,
+            raw_path=raw_output,
+            protected_paths=protected_paths,
+            label='验证结果目录',
+        )
+        paths = RunPaths(validated_output)
         parameter_file = Path(source.calibration['json']).resolve()
         subject = dict(serial=source.camera_serial, lens='front', parameter_file=str(parameter_file),
                        parameter_sha256=artifact_identity.file_hash(parameter_file), name=source.calibration_name)
@@ -898,7 +952,13 @@ def verify(request: VerificationRequest) -> int:
         if not runtime.prepare(request.cores, solve=False):
             return 2
         workers = recordings.n_workers(request.workers)
-        paths, previous = resources.enter_context(versions.open_run(paths.output, identity, recompute=request.force))
+        paths, previous = resources.enter_context(versions.open_run(
+            paths.output,
+            identity,
+            recompute=request.force,
+            raw_path=raw_output,
+            protected_paths=protected_paths,
+        ))
         completed = _reuse_completed(paths, previous, resources)
         if completed is not None:
             return completed

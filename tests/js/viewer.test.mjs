@@ -5,7 +5,7 @@ import {TrajectoryScene} from '../../umi/viewer/static/scene.mjs';
 import {CompanionVideo} from '../../umi/viewer/static/paired.mjs';
 import {createPlayback} from '../../umi/viewer/static/playback.mjs';
 import {tagDistanceReadout} from '../../umi/viewer/static/measurements.mjs';
-import {frameQuality, qualitySegments} from '../../umi/viewer/static/quality.mjs';
+import {formatFrameDiagnostics, frameQuality, qualitySegments} from '../../umi/viewer/static/quality.mjs';
 import {seriesBounds, validSegments} from '../../umi/viewer/static/chart.mjs';
 
 test('tag distances retain missing values and follow each arm clock', () => {
@@ -718,4 +718,31 @@ test('createLibrary filters all/active/excluded entries and updates exclusion st
   // 切换到「已排除」显示全部 2 条
   filters._buttons[2].dispatchEvent(new Event('click'));
   assert.equal(list.children.length, 2);
+});
+
+test('viewer quality helpers preserve all cross_arm position sources and diagnostic readouts', () => {
+  const summary = {mode: 'poster', reconstruction_backend: 'poster_vio'};
+  assert.equal(frameQuality({constraint: 'imu', position_source: 'cross_arm'}, summary), 'cross_arm');
+  assert.equal(frameQuality({constraint: 'full', position_source: 'visual_and_cross_arm'}, summary), 'visual_and_cross_arm');
+  assert.equal(frameQuality({constraint: 'imu', position_source: 'poster_and_cross_arm'}, summary), 'poster_and_cross_arm');
+  assert.equal(
+    frameQuality({constraint: 'full', position_source: 'visual_and_poster_and_cross_arm'}, summary),
+    'visual_and_poster_and_cross_arm',
+  );
+  const readout = formatFrameDiagnostics({
+    constraint: 'imu',
+    position_source: 'cross_arm',
+    quality_tier: 'medium',
+    natural_front_count: 0,
+    natural_rear_count: 14,
+    natural_spatial_spread: 0.43,
+    position_support_gap_s: 0.35,
+  }, summary);
+  assert.ok(readout.includes('跨手支持'));
+  assert.ok(readout.includes('置信 中'));
+  assert.ok(readout.includes('自然点 后14'));
+  assert.ok(readout.includes('分布 0.43'));
+  assert.ok(readout.includes('间隔 0.35s'));
+  // Legacy frame without diagnostic columns degrades cleanly.
+  assert.equal(formatFrameDiagnostics({constraint: 'imu', position_source: 'poster'}, summary), '海报');
 });

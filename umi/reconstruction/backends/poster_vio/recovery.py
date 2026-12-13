@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable
@@ -77,10 +78,147 @@ def windowed_front_track_budget(
     t_min: float,
     t_max: float,
 ) -> int:
+    limit = max(0, int(maximum_tracks))
+    if limit <= 0:
+        return 0
     total_span = max(float(t_max - t_min), 1e-6)
     covered = sum(max(0.0, b - a) for a, b in windows)
     fraction = min(1.0, covered / total_span)
-    return max(32, min(int(maximum_tracks), int(round(maximum_tracks * max(0.25, fraction)))))
+    return min(limit, max(32, int(round(limit * max(0.25, fraction)))))
+
+
+def _allocate_window_budgets(windows: list[tuple[float, float]], total_budget: int) -> list[int]:
+    """按窗口时长用最大余数法分配整数轨迹预算，保证总和严格不超过 total_budget。"""
+    n = len(windows)
+    budget = max(0, int(total_budget))
+    if n == 0 or budget == 0:
+        return [0] * n
+    spans = [max(0.0, float(b - a)) for a, b in windows]
+    total_span = sum(spans)
+    weights = [1.0 / n] * n if total_span <= 1e-9 else [s / total_span for s in spans]
+    if budget < n:
+        alloc = [0] * n
+        for idx in sorted(range(n), key=lambda i: (-weights[i], i))[:budget]:
+            alloc[idx] = 1
+        return alloc
+    # 每个有效窗口至少保留 1 条基础配额，其余按时长比例用最大余数法分配。
+    alloc = [1] * n
+    rem_budget = budget - n
+    exact = [rem_budget * w for w in weights]
+    floors = [int(math.floor(x)) for x in exact]
+    for i, f in enumerate(floors):
+        alloc[i] += f
+    leftover = rem_budget - sum(floors)
+    if leftover > 0:
+        order = sorted(range(n), key=lambda i: (-(exact[i] - floors[i]), -weights[i], i))
+        for i in order[:leftover]:
+            alloc[i] += 1
+    return alloc
+
+
+def _merge_front_diagnostics(target: dict[str, Any], segment_diag: dict[str, Any]) -> None:
+    """累计多段前视桥接窗口的诊断计数，避免后一段覆盖前一段。"""
+    for camera, payload in segment_diag.items():
+        if not isinstance(payload, dict):
+            target[camera] = payload
+            continue
+        existing = target.get(camera)
+        if not isinstance(existing, dict):
+            entry = dict(payload)
+            entry['window_segments'] = [dict(payload)]
+            target[camera] = entry
+            continue
+        segments = list(existing.get('window_segments') or [dict(existing)])
+        segments.append(dict(payload))
+        merged = dict(existing)
+        for key, value in payload.items():
+            if key == 'window_segments':
+                continue
+            if isinstance(value, bool):
+                merged[key] = bool(existing.get(key, False) or value)
+            elif isinstance(value, (int, float)) and isinstance(existing.get(key), (int, float)) and not isinstance(existing.get(key), bool):
+                merged[key] = existing[key] + value
+            else:
+                merged[key] = value
+        merged['window_segments'] = segments
+        target[camera] = merged
+
+
+def _track_front_windows(
+    inputs: VioTaskInput,
+    arm: str,
+    arm_index: int,
+    recording,
+    output_times: np.ndarray,
+    node_times: np.ndarray,
+    seed: np.ndarray,
+    front: NaturalCamera,
+    base_polygons: dict,
+    windows: list[tuple[float, float]],
+    *,
+    arm_options,
+    eff_max_features: int,
+    budget: int,
+    mask_path,
+    diagnostics: dict[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    """对互不相交的桥接窗口分段跟踪前镜头自然特征，避免把相隔数秒的两帧作为连续光流输入。"""
+    frontend = inputs.options.frontend
+    if not windows or budget <= 0:
+        return ()
+    valid_segments: list[tuple[tuple[float, float], FeatureCameraInput]] = []
+    for w0, w1 in windows:
+        front_stream = build_front_stream(
+            inputs,
+            arm,
+            inputs.frame_step,
+            recording,
+            output_times,
+            node_times,
+            seed,
+            front,
+            base_polygons,
+            inputs.parameters,
+            imu_windows=[(w0, w1)],
+        )
+        if front_stream is not None:
+            valid_segments.append(((w0, w1), front_stream))
+    if not valid_segments:
+        return ()
+    seg_budgets = _allocate_window_budgets([seg[0] for seg in valid_segments], budget)
+    combined: list[dict[str, Any]] = []
+    next_track_id = 0
+    for (_, front_stream), seg_budget in zip(valid_segments, seg_budgets):
+        if seg_budget <= 0:
+            continue
+        seg_diag: dict[str, Any] = {}
+        seg_tracks = assets.track_cameras(
+            inputs.videos[arm],
+            (front_stream,),
+            masks={'front': mask_path},
+            max_features=eff_max_features,
+            maximum_tracks=seg_budget,
+            minimum_track_length=frontend.minimum_track_length,
+            maximum_track_length=frontend.maximum_track_length,
+            maximum_observations_per_track=frontend.maximum_observations_per_track,
+            parameters=arm_options,
+            diagnostics=seg_diag,
+            device_index=arm_gpu_slot(arm, arm_index),
+        ).get('front', ())
+        if len(valid_segments) == 1:
+            diagnostics.update(seg_diag)
+        else:
+            _merge_front_diagnostics(diagnostics, seg_diag)
+        if not seg_tracks:
+            continue
+        if len(valid_segments) == 1:
+            combined.extend(seg_tracks)
+        else:
+            for track in seg_tracks:
+                reassigned = dict(track, track_id=next_track_id)
+                next_track_id += 1
+                combined.append(reassigned)
+    return tuple(combined)
 
 
 def build_front_stream(
@@ -469,21 +607,6 @@ def bridge_pre_solve_front_gaps(
             continue
         front_offset_ns = arm_input.recording.camera.measurements['front']['cam_time_offset_ns']
         output_times = video_to_imu_seconds(arm_input.recording.video_times_s, front_offset_ns)
-        front_stream = build_front_stream(
-            inputs,
-            arm_input.arm,
-            inputs.frame_step,
-            arm_input.recording,
-            output_times,
-            arm_input.initial.node_times,
-            arm_input.initial.poses,
-            arm_input.natural_cameras['front'],
-            arm_input.base.frame_polygons,
-            inputs.parameters,
-            imu_windows=windows,
-        )
-        if front_stream is None:
-            continue
         inputs.console.write(
             f'{arm_label(arm_input.arm)} 环境镜头存在 {float(diffs[bad_idx].max()):.2f}s 盲区，启用工作镜头局部桥接（{len(windows)} 段）',
             recording=inputs.name,
@@ -497,19 +620,23 @@ def bridge_pre_solve_front_gaps(
         )
         _, eff_max_features = effective_max_features(arm_tracking.frontend)
         budget = windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
-        raw_front = assets.track_cameras(
-            inputs.videos[arm_input.arm],
-            (front_stream,),
-            masks={'front': camera_files['mask']},
-            max_features=eff_max_features,
-            maximum_tracks=budget,
-            minimum_track_length=frontend.minimum_track_length,
-            maximum_track_length=frontend.maximum_track_length,
-            maximum_observations_per_track=frontend.maximum_observations_per_track,
-            parameters=arm_tracking,
+        raw_front = _track_front_windows(
+            inputs,
+            arm_input.arm,
+            index,
+            arm_input.recording,
+            output_times,
+            arm_input.initial.node_times,
+            arm_input.initial.poses,
+            arm_input.natural_cameras['front'],
+            arm_input.base.frame_polygons,
+            windows,
+            arm_options=arm_tracking,
+            eff_max_features=eff_max_features,
+            budget=budget,
+            mask_path=camera_files['mask'],
             diagnostics=front_diag,
-            device_index=arm_gpu_slot(arm_input.arm, index),
-        ).get('front', ())
+        )
         if not raw_front:
             continue
         merged_tracks = dict(tracks_by_camera, front=raw_front)
@@ -518,6 +645,7 @@ def bridge_pre_solve_front_gaps(
         arm_records[arm_input.arm] = dict(
             trigger='pre_solve_gap',
             max_gap_s=float(diffs[bad_idx].max()),
+            raw_intervals_s=[[round(a, 4), round(b, 4)] for a, b in raw_gaps],
             imu_windows_s=[[round(a, 4), round(b, 4)] for a, b in windows],
             retained_tracks=len(raw_front),
         )
@@ -526,20 +654,74 @@ def bridge_pre_solve_front_gaps(
     return dict(selected='window_bridge', stage='pre_solve', arms=arm_records)
 
 
-def arm_bridge_windows(
+def _localized_holdout_anomaly_times(arm_input: ArmSolveInput, holdout_q: dict[str, Any]) -> list[float]:
+    """仅根据逐帧异常证据定位标签留出失败时刻，不把全部正常留出帧铺满窗口。"""
+    times_s = np.asarray(arm_input.times_s, dtype=float)
+    anomaly_times: list[float] = []
+    for detail in holdout_q.get('invalid_depth_details') or ():
+        t_val = detail.get('imu_time_s')
+        if t_val is not None and np.isfinite(float(t_val)):
+            anomaly_times.append(float(t_val))
+    max_rms = float(holdout_q.get('maximum_rms_px') or 5.0)
+    frame_peaks = holdout_q.get('frame_peak_whitened_px') or {}
+    for node_key, peak_px in frame_peaks.items():
+        node = int(node_key)
+        if 0 <= node < len(times_s) and (not np.isfinite(float(peak_px)) or float(peak_px) > max_rms):
+            anomaly_times.append(float(times_s[node]))
+    for row in holdout_q.get('blur_cull_evidence') or ():
+        if row.get('whole_frame_shift') or not row.get('corroborated', True):
+            t_val = row.get('imu_time_s')
+            if t_val is not None and np.isfinite(float(t_val)):
+                anomaly_times.append(float(t_val))
+            elif row.get('node') is not None:
+                node = int(row['node'])
+                if 0 <= node < len(times_s):
+                    anomaly_times.append(float(times_s[node]))
+    return anomaly_times
+
+
+def _localized_natural_holdout_anomaly_times(
+    arm_input: ArmSolveInput,
+    natural_q: dict[str, Any],
+    *,
+    default_threshold_px: float = 5.0,
+) -> list[float]:
+    """从被拒的自然点留出观测中提取异常节点对应的 IMU 时刻。"""
+    times_s = np.asarray(arm_input.times_s, dtype=float)
+    threshold_px = float(natural_q.get('maximum_rms_px') or default_threshold_px)
+    anomaly_times: list[float] = []
+    for row in natural_q.get('observations') or ():
+        err = row.get('error_px')
+        is_bad = bool(row.get('invalid')) or err is None or not np.isfinite(float(err)) or float(err) > threshold_px
+        if not is_bad:
+            continue
+        node = row.get('node')
+        if node is None:
+            continue
+        node_idx = int(node)
+        if 0 <= node_idx < len(times_s):
+            anomaly_times.append(float(times_s[node_idx]))
+    return anomaly_times
+
+
+def _arm_raw_bridge_intervals(
     arm_input: ArmSolveInput,
     front_offset: float,
     arm_q: dict[str, Any] | None,
-    prev_record: dict[str, Any] | None,
     *,
     min_gap_s: float,
-    margin_s: float,
 ) -> list[tuple[float, float]]:
     t_min, t_max = float(arm_input.times_s[0]), float(arm_input.times_s[-1])
     raw_intervals: list[tuple[float, float]] = []
     if arm_q is not None:
         pos_frames = (arm_q.get('position_support') or {}).get('frames') or []
-        shift = front_offset if 'maximum_position_support_gap_s' in arm_q else 0.0
+        time_ref = arm_q.get('position_support_time_reference')
+        if time_ref == 'video_time_s':
+            shift = front_offset
+        elif time_ref == 'imu_time_s':
+            shift = 0.0
+        else:
+            shift = front_offset if 'maximum_position_support_gap_s' in arm_q else 0.0
         poster_sup = np.array(
             [float(f['video_time_s']) + shift for f in pos_frames if f.get('position_supported')],
             dtype=float,
@@ -560,7 +742,15 @@ def arm_bridge_windows(
                 raw_intervals.append((float(events[gap_i]), float(events[gap_i + 1])))
         holdout_q = arm_q.get('holdout') or {}
         if holdout_q.get('status') == 'rejected':
-            raw_intervals.extend((float(t_ho), float(t_ho)) for t_ho in (holdout_q.get('imu_times_s') or ()))
+            for t_ho in _localized_holdout_anomaly_times(arm_input, holdout_q):
+                raw_intervals.append((t_ho, t_ho))
+        natural_q = arm_q.get('natural_holdout') or {}
+        if natural_q.get('status') == 'rejected':
+            default_thresh = float(holdout_q.get('maximum_rms_px') or 5.0)
+            for t_nat in _localized_natural_holdout_anomaly_times(
+                arm_input, natural_q, default_threshold_px=default_thresh,
+            ):
+                raw_intervals.append((t_nat, t_nat))
     else:
         held = (
             np.zeros(len(arm_input.pixels), dtype=bool)
@@ -580,15 +770,86 @@ def arm_bridge_windows(
         if len(events) >= 2:
             for gap_i in np.flatnonzero(np.diff(events) >= min_gap_s):
                 raw_intervals.append((float(events[gap_i]), float(events[gap_i + 1])))
+    return raw_intervals
 
-    if prev_record and prev_record.get('imu_windows_s'):
-        raw_intervals.extend((float(w0), float(w1)) for w0, w1 in prev_record['imu_windows_s'])
-    windows = merge_imu_windows(raw_intervals, t_min, t_max, margin_s)
+
+def arm_bridge_windows(
+    arm_input: ArmSolveInput,
+    front_offset: float,
+    arm_q: dict[str, Any] | None,
+    prev_record: dict[str, Any] | None,
+    *,
+    min_gap_s: float,
+    margin_s: float,
+) -> list[tuple[float, float]]:
+    t_min, t_max = float(arm_input.times_s[0]), float(arm_input.times_s[-1])
+    raw_intervals = _arm_raw_bridge_intervals(arm_input, front_offset, arm_q, min_gap_s=min_gap_s)
+    new_expanded = merge_imu_windows(raw_intervals, t_min, t_max, margin_s)
+    if not new_expanded:
+        return []
+    prev_windows = [
+        (float(w0), float(w1))
+        for w0, w1 in ((prev_record or {}).get('imu_windows_s') or ())
+    ]
+    # 仅对本轮新增的原始异常区间外扩，再与上轮已外扩窗口取零边距并集，避免重复外扩。
+    windows = merge_imu_windows(new_expanded + prev_windows, t_min, t_max, 0.0)
     if not windows:
         return []
-    if prev_record and prev_record.get('imu_windows_s') == [[round(a, 4), round(b, 4)] for a, b in windows]:
-        return []
+    if prev_windows:
+        prev_merged = merge_imu_windows(prev_windows, t_min, t_max, 0.0)
+        if [[round(a, 4), round(b, 4)] for a, b in prev_merged] == [
+            [round(a, 4), round(b, 4)] for a, b in windows
+        ]:
+            return []
     return windows
+
+
+def _front_track_support_nodes(tracks: tuple[dict[str, Any], ...]) -> set[int]:
+    if not tracks:
+        return set()
+    nodes = np.concatenate([np.asarray(t['node_indices'])[natural_training(t)] for t in tracks])
+    return {int(n) for n in natural_support_nodes(nodes)}
+
+
+def _front_candidate_improves(
+    arm_input: ArmSolveInput,
+    existing_rear: tuple[dict[str, Any], ...],
+    existing_front: tuple[dict[str, Any], ...],
+    candidate_front: tuple[dict[str, Any], ...],
+) -> bool:
+    """按字典序比较候选前视轨迹：先比最大位置支持缺口，再比有效支持节点数，最后比轨迹条数。"""
+    if not candidate_front:
+        return False
+    if not existing_front:
+        return True
+    old_nodes = _front_track_support_nodes(existing_front)
+    new_nodes = _front_track_support_nodes(candidate_front)
+    t_min, t_max = float(arm_input.times_s[0]), float(arm_input.times_s[-1])
+    held = (
+        np.zeros(len(arm_input.pixels), dtype=bool)
+        if arm_input.tag_holdout_mask is None
+        else np.asarray(arm_input.tag_holdout_mask, dtype=bool)
+    )
+    tag_sup = arm_input.times_s[arm_input.tag_indices[~held]]
+    rear_nodes = _front_track_support_nodes(existing_rear)
+    base_times = np.r_[t_min, t_max, tag_sup, arm_input.times_s[sorted(rear_nodes)]]
+
+    def max_gap(extra_nodes: set[int]) -> float:
+        extra_t = arm_input.times_s[sorted(extra_nodes)] if extra_nodes else np.empty(0, dtype=float)
+        events = np.unique(np.clip(np.r_[base_times, extra_t], t_min, t_max))
+        return float(np.max(np.diff(events))) if len(events) >= 2 else 0.0
+
+    old_gap = max_gap(old_nodes)
+    new_gap = max_gap(new_nodes)
+    if new_gap > old_gap + 1e-3:
+        return False
+    if new_gap < old_gap - 1e-3:
+        return True
+    if len(new_nodes) < len(old_nodes):
+        return False
+    if len(new_nodes) > len(old_nodes):
+        return True
+    return len(candidate_front) > len(existing_front)
 
 
 def _persist_front_bridge_selection(
@@ -653,11 +914,14 @@ def augment_front_bridge(
             continue
         t_min, t_max = float(arm_input.times_s[0]), float(arm_input.times_s[-1])
         front_offset = float(recording.camera.measurements['front']['cam_time_offset_ns']) * 1e-9
+        arm_q = (rejection_quality or {}).get('arms', {}).get(arm_input.arm)
+        prev_record = arm_records.get(arm_input.arm)
+        raw_intervals = _arm_raw_bridge_intervals(arm_input, front_offset, arm_q, min_gap_s=min_gap_s)
         windows = arm_bridge_windows(
             arm_input,
             front_offset,
-            (rejection_quality or {}).get('arms', {}).get(arm_input.arm),
-            arm_records.get(arm_input.arm),
+            arm_q,
+            prev_record,
             min_gap_s=min_gap_s,
             margin_s=margin_s,
         )
@@ -666,21 +930,6 @@ def augment_front_bridge(
         output_times = video_to_imu_seconds(
             recording.video_times_s, recording.camera.measurements['front']['cam_time_offset_ns']
         )
-        front_stream = build_front_stream(
-            inputs,
-            arm_input.arm,
-            inputs.frame_step,
-            recording,
-            output_times,
-            arm_input.times_s,
-            arm_input.seed_poses,
-            arm_input.natural_cameras['front'],
-            request.base_tag_polygons.get(arm_input.arm, {}),
-            inputs.parameters,
-            imu_windows=windows,
-        )
-        if front_stream is None:
-            continue
         inputs.console.write(
             f'{arm_label(arm_input.arm)} 纯环境镜头未通过验收，启用工作镜头局部桥接重算（{len(windows)} 段）',
             recording=inputs.name,
@@ -693,28 +942,34 @@ def augment_front_bridge(
         )
         _, eff_max_features = effective_max_features(arm_options.frontend)
         budget = windowed_front_track_budget(frontend.maximum_tracks, windows, t_min, t_max)
-        raw_front = assets.track_cameras(
-            inputs.videos[arm_input.arm],
-            (front_stream,),
-            masks={'front': camera_files['mask']},
-            max_features=eff_max_features,
-            maximum_tracks=budget,
-            minimum_track_length=frontend.minimum_track_length,
-            maximum_track_length=frontend.maximum_track_length,
-            maximum_observations_per_track=frontend.maximum_observations_per_track,
-            parameters=arm_options,
+        raw_front = _track_front_windows(
+            inputs,
+            arm_input.arm,
+            index,
+            recording,
+            output_times,
+            arm_input.times_s,
+            arm_input.seed_poses,
+            arm_input.natural_cameras['front'],
+            request.base_tag_polygons.get(arm_input.arm, {}),
+            windows,
+            arm_options=arm_options,
+            eff_max_features=eff_max_features,
+            budget=budget,
+            mask_path=camera_files['mask'],
             diagnostics={},
-            device_index=arm_gpu_slot(arm_input.arm, index),
-        ).get('front', ())
+        )
         existing_rear = tuple(t for t in arm_input.natural_tracks if t.get('camera', 'rear') == 'rear')
         existing_front = tuple(t for t in arm_input.natural_tracks if t.get('camera', 'rear') == 'front')
-        if not raw_front or len(raw_front) <= len(existing_front):
+        if not _front_candidate_improves(arm_input, existing_rear, existing_front, raw_front):
             continue
         updated_arms[index] = replace(
             arm_input, observation=replace(arm_input.observation, natural_tracks=tuple(raw_front) + existing_rear)
         )
+        prev_raw = list((prev_record or {}).get('raw_intervals_s') or ())
         arm_records[arm_input.arm] = dict(
             trigger='post_solve_fallback',
+            raw_intervals_s=prev_raw + [[round(a, 4), round(b, 4)] for a, b in raw_intervals],
             imu_windows_s=[[round(a, 4), round(b, 4)] for a, b in windows],
             retained_tracks=len(raw_front),
         )

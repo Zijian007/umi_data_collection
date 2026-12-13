@@ -52,7 +52,7 @@ from umi.reconstruction.backends.poster_vio.models import (
 )
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_track
 from umi.reconstruction.backends.poster_vio.observations.selection import select_tag_observations
-from umi.scene.episode import run as publication
+from umi.solve.take import run as publication
 from umi.config.reconstruction import load_reconstruction
 
 
@@ -1543,5 +1543,221 @@ class PosterVioNumericalParityTests(unittest.TestCase):
                 slam.build_and_localize_maps((video,), ctx, root / 'fb_cap', front_information_stride=5)
                 build_m.assert_called_once()
                 reloc_m.assert_called_once()
+
+
+class PosterVioReviewHardeningTests(unittest.TestCase):
+    """Regressions for review items 08, 10, and 11."""
+
+    def test_tag_holdout_culls_corroborated_pixel_blur_but_rejects_trajectory_node_jump(self):
+        with PosterVioWorkspace() as ws:
+            ws.inputs.episode.scene.parameters = ws.inputs.episode.scene.parameters.with_overrides(
+                {'poster_vio.holdout.stride': 2}
+            )
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(ws.inputs))
+            solved = solve_joint_poster_imu(request.problem(), arms, seed)
+            left = arms[0]
+            held_rows = np.flatnonzero(left.tag_holdout_mask)
+            target_node = int(left.tag_indices[held_rows[0]])
+            node_rows = held_rows[left.tag_indices[held_rows] == target_node]
+
+            # Case 1: Genuine pixel blur outlier (trajectory continuous) -> culled with full raw audit saved.
+            blur_pixels = left.pixels.copy()
+            blur_pixels[node_rows] += [35.0, -25.0]
+            blurred = replace(left, observation=replace(left.observation, tag_corners_px=blur_pixels))
+            ho_blur, failed_blur, _ = observation_quality.evaluate_tag_holdout(blurred, solved)
+            self.assertFalse(failed_blur)
+            self.assertEqual(ho_blur['status'], 'passed')
+            self.assertEqual(ho_blur['motion_blur_outliers_removed'], len(node_rows))
+            self.assertGreater(ho_blur['raw_whitened_rms_px'], ho_blur['maximum_rms_px'])
+            self.assertLessEqual(ho_blur['whitened_rms_px'], ho_blur['maximum_rms_px'])
+            self.assertEqual(ho_blur['motion_blur_culled_nodes'], [target_node])
+            self.assertIn(target_node, ho_blur['frame_peak_whitened_px'])
+            self.assertGreater(ho_blur['motion_blur_culled_fraction'], 0.0)
+
+            # Case 2: Raw pixels intact, solved trajectory node shifted +100 mm along X -> MUST NOT cull as blur!
+            bad_traj = solved.trajectories[left.arm].copy()
+            bad_traj[target_node, 0, 3] += 0.100
+            shifted_solved = replace(solved, trajectories={**solved.trajectories, left.arm: bad_traj})
+            ho_shift, failed_shift, _ = observation_quality.evaluate_tag_holdout(left, shifted_solved)
+            self.assertTrue(failed_shift)
+            self.assertEqual(ho_shift['status'], 'rejected')
+            self.assertEqual(ho_shift['motion_blur_outliers_removed'], 0)
+            self.assertEqual(ho_shift['blur_cull_blocked_reason'], 'trajectory_discontinuity_detected')
+            self.assertTrue(ho_shift['needs_review'])
+
+    def test_cross_arm_support_is_published_in_direct_cross_and_combined_columns(self):
+        import csv
+        from umi.reconstruction.estimation.constraint_quality import maximum_support_gap, position_support
+        from umi.solve.take import publish
+
+        times = np.arange(5, dtype=float)  # 0, 1, 2, 3, 4 s
+        visual = np.array([True, False, False, False, True])
+        poster = dict(
+            status='fused',
+            observation_video_times_s=[0.0, 4.0],
+            position_support_video_times_s=[0.0, 4.0],
+            cross_position_support_video_times_s=[2.0],
+        )
+        sup = position_support(times, visual, poster)
+        np.testing.assert_array_equal(sup['direct_position_supported'], [True, False, False, False, True])
+        np.testing.assert_array_equal(sup['cross_position_supported'], [False, False, True, False, False])
+        np.testing.assert_array_equal(sup['position_supported'], [True, False, True, False, True])
+
+        gap = maximum_support_gap(times, visual, np.array([0.0, 2.0, 4.0]))
+        self.assertAlmostEqual(gap, 2.0)
+
+        with PosterVioWorkspace() as ws:
+            video_t = ws.inputs.recordings['left'].video_times_s
+            rec = SimpleNamespace(
+                parameters=SimpleNamespace(video=SimpleNamespace(frame_step=2)),
+                source_frame_start=0,
+                video_times_s=video_t,
+            )
+            n_frames = len(video_t)
+            direct_t = [float(video_t[0]), float(video_t[-1])]
+            cross_t = [float(video_t[n_frames // 2])]
+            env_poster = dict(
+                status='fused',
+                observation_video_times_s=direct_t,
+                position_support_video_times_s=direct_t,
+                cross_position_support_video_times_s=cross_t,
+            )
+            fake_result = SimpleNamespace(
+                tracked=np.zeros(n_frames, dtype=bool),
+                front_tracked=np.zeros(n_frames, dtype=bool),
+                evidence=dict(environment_poster=env_poster, frame_provenance=[]),
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                out_csv = Path(tmp) / 'frames.csv'
+                publish._write_frame_provenance(out_csv, rec, fake_result, video_t, position_support(video_t, fake_result.tracked, env_poster))
+                with out_csv.open(encoding='utf-8', newline='') as fh:
+                    rows = list(csv.DictReader(fh))
+                self.assertIn('direct_position_supported', rows[0])
+                self.assertIn('cross_position_supported', rows[0])
+                self.assertIn('position_supported', rows[0])
+                mid = rows[n_frames // 2]
+                self.assertEqual(mid['direct_position_supported'], '0')
+                self.assertEqual(mid['cross_position_supported'], '1')
+                self.assertEqual(mid['position_supported'], '1')
+                self.assertEqual(mid['position_source'], 'cross_arm')
+
+    def test_execute_task_raises_latest_error_across_no_upgrade_upgrade_and_bridge_paths(self):
+        from umi.reconstruction.backends import PosterVioQualityError
+
+        with PosterVioWorkspace() as ws:
+            fake_inputs = vio_input(ws.inputs)
+            req, arms, seed = poster_vio_inputs.prepare_task_inputs(fake_inputs)
+            err_one = PosterVioQualityError('one', rejection_quality={'step': 1})
+            err_two = PosterVioQualityError('two', rejection_quality={'step': 2})
+            err_three = PosterVioQualityError('three', rejection_quality={'step': 3})
+
+            # Path 1: no upgrade, no bridge -> raises err_one
+            with patch.object(poster_vio, 'prepare_task_inputs', return_value=(req, arms, seed)), \
+                 patch.object(poster_vio, '_solve_task', side_effect=[err_one]), \
+                 patch.object(poster_vio, 'upgrade_flow_backend_on_rejection', return_value=None), \
+                 patch.object(poster_vio, 'augment_front_bridge', return_value=None), \
+                 self.assertRaises(PosterVioQualityError) as ctx1:
+                poster_vio.execute_task(fake_inputs)
+            self.assertIs(ctx1.exception, err_one)
+            self.assertEqual([f['stage'] for f in ctx1.exception.attempt_failures], ['initial'])
+
+            # Path 2: upgrade fails with err_two, no bridge -> raises err_two (NOT err_one!)
+            with patch.object(poster_vio, 'prepare_task_inputs', return_value=(req, arms, seed)), \
+                 patch.object(poster_vio, '_solve_task', side_effect=[err_one, err_two]), \
+                 patch.object(poster_vio, 'upgrade_flow_backend_on_rejection', return_value=(req, arms)), \
+                 patch.object(poster_vio, 'augment_front_bridge', return_value=None) as bridge_mock, \
+                 self.assertRaises(PosterVioQualityError) as ctx2:
+                poster_vio.execute_task(fake_inputs)
+            self.assertEqual(bridge_mock.call_args.kwargs['initial_error'], 'two')
+            self.assertIs(ctx2.exception, err_two)
+            self.assertEqual([f['error'] for f in ctx2.exception.attempt_failures], ['one', 'two'])
+
+            # Path 3: upgrade fails with err_two AND bridge fails with err_three -> raises err_three
+            err_two_fresh = PosterVioQualityError('two', rejection_quality={'step': 2})
+            with patch.object(poster_vio, 'prepare_task_inputs', return_value=(req, arms, seed)), \
+                 patch.object(poster_vio, '_solve_task', side_effect=[err_one, err_two_fresh, err_three]), \
+                 patch.object(poster_vio, 'upgrade_flow_backend_on_rejection', return_value=(req, arms)), \
+                 patch.object(poster_vio, 'augment_front_bridge', return_value=(req, arms)), \
+                 self.assertRaises(PosterVioQualityError) as ctx3:
+                poster_vio.execute_task(fake_inputs)
+            self.assertIs(ctx3.exception, err_three)
+            self.assertEqual([f['error'] for f in ctx3.exception.attempt_failures], ['one', 'two', 'three'])
+
+    def test_position_support_rejection_attaches_evidence_and_marks_quality_rejected(self):
+        from umi.reconstruction.backends.poster_vio import recovery, task as vio_task
+
+        with PosterVioWorkspace() as ws:
+            inputs = vio_input(ws.inputs)
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(inputs)
+            arm = arms[0]
+            solved = solve_joint_poster_imu(request.problem(), arms, seed)
+            evidence = solved.arm_evidence[arm.arm]
+            support = evidence['position_support']
+            for frame in support['frames']:
+                if 0.5 < frame['video_time_s'] < 1.55:
+                    frame['position_supported'] = False
+            support['supported_frames'] = sum(f['position_supported'] for f in support['frames'])
+            strict_params = inputs.parameters.with_overrides({'poster_vio.maximum_position_support_gap_s': 0.9})
+            strict_inputs = replace(inputs, parameters=strict_params)
+            offset = inputs.recordings[arm.arm].camera.measurements['front']['cam_time_offset_ns'] * 1e-9
+
+            with self.assertRaises(vio_task.PosterVioQualityError) as ctx:
+                vio_task._arm_trajectory(strict_inputs, arm, solved, request, np.eye(4), np.array([]))
+            rejection = ctx.exception.rejection_quality
+            self.assertIsNotNone(rejection)
+            self.assertEqual(rejection['graph_status'], 'solved')
+            self.assertEqual(rejection['acceptance_status'], 'rejected')
+            self.assertEqual(rejection['quality']['status'], 'rejected')
+            arm_record = rejection['arms'][arm.arm]
+            self.assertEqual(arm_record['position_support_time_reference'], 'video_time_s')
+            self.assertEqual(arm_record['acceptance_status'], 'rejected')
+            self.assertGreater(arm_record['maximum_position_support_gap_s'], 0.9)
+            self.assertEqual(len(arm_record['longest_gap_imu_interval_s']), 2)
+            windows_from_err = recovery.arm_bridge_windows(
+                arm, offset, arm_record, None, min_gap_s=0.8, margin_s=1.5,
+            )
+            windows_from_direct = recovery.arm_bridge_windows(
+                arm, offset, evidence, None, min_gap_s=0.8, margin_s=1.5,
+            )
+            self.assertTrue(windows_from_err)
+            self.assertEqual(windows_from_err, windows_from_direct)
+
+            # _validated_solution must also persist rejected acceptance_status into quality.json.
+            quality_path = strict_inputs.directory / 'poster_vio' / 'quality.json'
+            with patch.object(vio_task, '_run_solver', return_value=solved), \
+                 self.assertRaises(vio_task.PosterVioQualityError) as ctx_sol:
+                vio_task._validated_solution(
+                    strict_inputs, request, request.problem(), arms, seed, quality_path,
+                    sheet_size_m=vio_task.load_board(strict_inputs.tag_layout).sheet_size_m,
+                )
+            persisted = json.loads(quality_path.read_text(encoding='utf-8'))
+            self.assertEqual(persisted['graph_status'], 'solved')
+            self.assertEqual(persisted['acceptance_status'], 'rejected')
+            self.assertEqual(persisted['quality']['status'], 'rejected')
+            self.assertEqual(ctx_sol.exception.rejection_quality['acceptance_status'], 'rejected')
+
+    def test_sampled_holdout_selection_avoids_phase_collision_across_sampling_matrix(self):
+        from umi.reconstruction.backends.poster_vio import initialize, task as vio_task
+
+        params = load_reconstruction()
+        for fps, interval in ((30, 0.10), (30, 0.15), (50, 0.10), (60, 0.10)):
+            times = np.repeat(np.round(np.arange(10 * fps) / fps, 9), 3)
+            sampled, held = initialize.select_sampled_holdout_frames(times, params, interval)
+            held_frames = int(np.count_nonzero(held & sampled) // 3)
+            with self.subTest(fps=fps, interval=interval):
+                self.assertGreaterEqual(held_frames, 10)
+                self.assertTrue(np.all(sampled[held]))
+
+        # Verify holdout validation summary accurately tracks enabled vs active/insufficient arms.
+        summary = vio_task._holdout_validation_summary({
+            'left': {'holdout': {'enabled': True, 'active': True, 'status': 'passed'}},
+            'right': {'holdout': {'enabled': True, 'active': False, 'status': 'insufficient_evidence'}},
+        })
+        self.assertEqual(summary['enabled_arms'], ['left', 'right'])
+        self.assertEqual(summary['active_arms'], ['left'])
+        self.assertEqual(summary['insufficient_arms'], ['right'])
+        self.assertAlmostEqual(summary['active_rate'], 0.5)
+
+
 
 

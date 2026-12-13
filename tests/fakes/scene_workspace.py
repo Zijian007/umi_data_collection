@@ -40,12 +40,12 @@ from umi.reconstruction.estimation.fixed_map import fusion, geometry, poster as 
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.local_orb import attempts as local_runtime
 from umi.reconstruction.prepare_recording import PreparedRecording
-from umi.scene import schedule as workflow
-from umi.scene.collection import batch as batch_inputs, ingest, kit as kit_inputs, resolve as scene_inputs
-from umi.scene.episode import backend_inputs
-from umi.scene.episode.inputs import detections as measurements, preflight as recording_checks
-from umi.scene.episode.inputs.prepare import EpisodeInputs
-from umi.scene.maps import build as map_build
+from umi.solve import schedule as workflow
+from umi.solve.collection import batch as batch_inputs, ingest, kit as kit_inputs, resolve as scene_inputs
+from umi.solve.take import backend_inputs
+from umi.solve.take.inputs import detections as measurements, preflight as recording_checks
+from umi.solve.take.inputs.prepare import EpisodeInputs
+from umi.solve.maps import build as map_build
 from umi.store import layout
 
 
@@ -93,7 +93,7 @@ class SceneWorkflowWorkspace:
             serial=serial, **{k: v for k, v in self.device_pins.get(serial, {'calibration': 'test'}).items() if k != 'gripper'}
         )))
         write_yaml(self.scene_path, dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
             capture=dict(kit='test_kit', arms=['left', 'right'], description='test'),
         ))
@@ -101,21 +101,21 @@ class SceneWorkflowWorkspace:
         kit = self.write_kit('test_kit', {arm: dict(serial='SERIAL_' + arm, **self.device_pins['SERIAL_' + arm]) for arm in ARMS})
         self.batch_root = self.scene.root / '20261025_001'
         write_yaml(self.batch_root / 'collection.yaml', dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
             capture=dict(description='test', kit='test_kit', arms=['left', 'right']),
         ))
         self.session_path = self.batch_root / '.pipeline/manifest.yaml'
         mapping_reference = dict(self.ref('left'), **{k: v for k, v in kit['arms']['left'].items() if k != 'serial'})
         write_yaml(self.session_path, dict(
-            schema_version=5, scene='collection.yaml',
+            schema_version=6, collection='collection.yaml',
             mapping=dict(left=mapping_reference),
             map=dict(version='pending', manifest_sha256='0' * 64), kit=kit,
         ))
         self.scene = batch_inputs.read_batch(self.session_path).scene
         self.task_root = self.batch_root / 'take_001'
         self.task_root.mkdir()
-        self.episode_path = self.batch_root / '.pipeline/tasks/take_001/episode.yaml'
+        self.episode_path = self.batch_root / '.pipeline/takes/take_001/take.yaml'
         write_yaml(self.episode_path, dict(schema_version=5, recordings={arm: self.ref(arm) for arm in self.recording_paths}))
         self.rear_files: dict = {}
         self.cameras: dict = {}
@@ -131,7 +131,12 @@ class SceneWorkflowWorkspace:
             data['cam_time_offset_ns'] = 0
             write_json(asset_dir / 'front.json', front)
             write_json(asset_dir / 'flange_camera.json', dict(
-                units='metres', T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]), status='test'
+                units='metres',
+                camera_serial='SERIAL_' + arm,
+                camera_lens='front',
+                T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]),
+                T_flange_camera=dict(R_rows=np.eye(3).tolist(), t_m=[0., 0., 0.]),
+                status='test',
             ))
             (asset_dir / 'mask.png').write_bytes(b'mask')
             assets = selection.CalibrationAssets(asset_dir / 'front.json', asset_dir / 'flange_camera.json', asset_dir / 'mask.png')
@@ -162,12 +167,12 @@ class SceneWorkflowWorkspace:
         for p in (
             patch('umi.devices.registry.rear_path', side_effect=lambda serial, version: self.rear_files[serial]),
             patch('umi.devices.registry.pin', side_effect=lambda serial: dict(calibration='test')),
-            patch('umi.scene.episode.inputs.preflight.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
-            patch('umi.scene.episode.inputs.prepare.select_camera', side_effect=self.select_camera),
-            patch('umi.scene.episode.run.validate_engines', return_value=OrbEngine(self.root, self.root)),
-            patch('umi.scene.episode.routing.validate_engines', return_value=OrbEngine(self.root, self.root)),
-            patch('umi.scene.maps.build.validate_engines', return_value=OrbEngine(self.root, self.root)),
-            patch('umi.scene.episode.inputs.prepare.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
+            patch('umi.solve.take.inputs.preflight.check_episode', return_value=recording_checks.EpisodeCheckReport(passed=True)),
+            patch('umi.solve.take.inputs.prepare.select_camera', side_effect=self.select_camera),
+            patch('umi.solve.take.run.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.solve.take.routing.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.solve.maps.build.validate_engines', return_value=OrbEngine(self.root, self.root)),
+            patch('umi.solve.take.inputs.prepare.prepare_recording', side_effect=lambda video, camera, *args, **kwargs: replace(self.prepared_recordings[video], camera=camera)),
             patch('umi.reconstruction.orb_mapping.build', side_effect=self.build),
             patch('umi.reconstruction.orb_mapping.atlas_candidates', side_effect=lambda rec, lens, *args, **kwargs: iter([(0, self.observations(rec, lens))])),
             patch('umi.reconstruction.orb_mapping.localize', side_effect=lambda rec, lens, *args, **kwargs: self.observations(rec, lens)),
@@ -245,7 +250,7 @@ class SceneWorkflowWorkspace:
         document = read_yaml(self.episode_path)
         document['recordings'] = {'right': self.ref('right')}
         collection = read_yaml(self.batch_root / 'collection.yaml')
-        collection.setdefault('processing', {}).setdefault('tasks', {})['take_001'] = dict(arms=['right'])
+        collection.setdefault('processing', {}).setdefault('takes', {})['take_001'] = dict(arms=['right'])
         write_yaml(self.batch_root / 'collection.yaml', collection)
         write_yaml(self.episode_path, document)
 
@@ -274,7 +279,7 @@ class ProcessingWorkspace:
         })
         self.batch = self.f.scene.root / 'prepared'
         write_yaml(self.batch / 'collection.yaml', dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
             capture=dict(description='test', kit='rig', arms=['left', 'right']),
         ))
@@ -536,7 +541,7 @@ class PosterIndependentWorkspace:
         if mode == 'auto':
             processing['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
         processing['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
-        processing['tasks'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
+        processing['takes'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
             mode='manual', offsets_s=dict(left=0., right=0.), confirmed=confirmed,
             note='fixture common clock' if confirmed else '')))
         write_yaml(collection, doc)

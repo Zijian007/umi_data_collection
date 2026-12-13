@@ -61,7 +61,9 @@ export function createLibrary({search, count, list, root, refreshButton, filters
       button.className = `recording-item${active === entry.id ? ' active' : ''}${entry.excluded ? ' excluded' : ''}`;
       button.setAttribute('aria-current', active === entry.id ? 'true' : 'false'); button.title = entry.reason || entry.path; button.disabled = entry.available === false;
       const top = list.ownerDocument.createElement('span'); top.className = 'record-index';
-      const title = list.ownerDocument.createElement('span'); title.textContent = `TAKE ${String(index + 1).padStart(2, '0')}`;
+      const parts = String(entry.name || '').split('/').filter(Boolean);
+      const title = list.ownerDocument.createElement('span');
+      title.textContent = parts.length > 1 ? parts[parts.length - 1] : `#${String(index + 1).padStart(2, '0')}`;
       const rightMeta = list.ownerDocument.createElement('span'); rightMeta.className = 'record-index-meta';
       if (entry.excluded) {
         const tag = list.ownerDocument.createElement('em'); tag.className = 'excluded-tag'; tag.textContent = '已排除';
@@ -71,8 +73,8 @@ export function createLibrary({search, count, list, root, refreshButton, filters
       rightMeta.append(status);
       top.append(title, rightMeta);
       const name = list.ownerDocument.createElement('strong'); name.textContent = recordingLabel(entry.name);
-      const labels = {pending:'待处理', incomplete:'待补齐', failed:'处理失败', rejected_preflight:'原片检查未通过', ok:'已完成', skipped:'已完成', local_ok:'独立局部轨迹', local_skipped:'独立局部轨迹（复用）'};
-      const sub = list.ownerDocument.createElement('small'); sub.textContent = `${entry.serial?.slice(-4) || '设备未知'}  /  ${Number.isFinite(entry.duration) ? entry.duration.toFixed(1) + ' s' : '时长未知'}  /  ${entry.rows ?? '—'} 帧 / ${labels[entry.status] || entry.status}`;
+      const labels = {pending:'待处理', incomplete:'待补齐', failed:'求解失败', rejected_preflight:'原片检查未通过', ok:'已完成', skipped:'已完成', local_ok:'仅局部排障（不导出）', local_skipped:'仅局部排障（不导出）'};
+      const sub = list.ownerDocument.createElement('small'); sub.textContent = `${entry.serial || '类型未知'}  /  ${Number.isFinite(entry.duration) ? entry.duration.toFixed(1) + ' s' : '时长未知'}  /  ${entry.rows ?? '—'} 帧 / ${labels[entry.status] || entry.status}`;
       if (entry.published && !entry.current) {
         const run = entry.published.run.split('/').pop();
         sub.textContent += ` · 显示上次发布 ${run}`;
@@ -91,8 +93,13 @@ export function createLibrary({search, count, list, root, refreshButton, filters
       render();
       if (initial && catalog.length) {
         const requested = new URL(location.href).searchParams.get('recording');
+        const query = search.value.trim().toLowerCase();
         const available = catalog.filter(item => item.available !== false);
+        // 预填了搜索词（如工作台 ?task=）时，默认选中搜索结果里的第一条，而不是全库第一条。
+        const visible = query ? available.filter(item => `${item.name} ${item.serial || ''} ${item.path}`.toLowerCase().includes(query)) : available;
         const entry = available.find(item => item.id === requested)
+          || visible.find(item => !item.excluded)
+          || visible[0]
           || available.find(item => !item.excluded)
           || available[0];
         if (entry) await onSelect(entry.id);

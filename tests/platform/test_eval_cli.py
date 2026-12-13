@@ -18,7 +18,7 @@ from umi.apps import eval as eval_cli
 from umi.core.geometry import poster_plane_frame_transform
 from umi.infra import provenance
 from umi.infra.files import read_yaml, write_json, write_yaml
-from umi.store.task_results import SCENE_RESULT_VERSION
+from umi.store.task_results import TAKE_RESULT_VERSION
 
 
 def _se3_series(times: np.ndarray, *, radius: float = 0.25) -> np.ndarray:
@@ -134,7 +134,7 @@ class OpticalCenterScoringTests(unittest.TestCase):
         flange_poses = cam_poses @ t_cam_flange
 
         with tempfile.TemporaryDirectory() as folder:
-            run = Path(folder) / '.pipeline/tasks/take_001/runs/r1'
+            run = Path(folder) / '.pipeline/takes/take_001/runs/r1'
             published = run / 'published'
             data_dir = published / 'left'
             evidence = run / 'evidence'
@@ -153,10 +153,10 @@ class OpticalCenterScoringTests(unittest.TestCase):
                                      quat[0], quat[1], quat[2], quat[3], 42.0])
 
             manifest = dict(
-                kind='umi_scene_episode',
-                schema_version=SCENE_RESULT_VERSION,
+                kind='umi_take',
+                schema_version=TAKE_RESULT_VERSION,
                 status='ok',
-                scene_name='eval_scene',
+                task_name='eval_scene',
                 kit=dict(arms=dict(left=dict(serial='CAM1'))),
                 arms=dict(left='left'),
                 coordinates=dict(
@@ -185,7 +185,7 @@ class OpticalCenterScoringTests(unittest.TestCase):
                 assets={'left/trajectory.csv': provenance.file_hash(csv_path)},
                 evidence_assets={'devices/CAM1/front.json': provenance.file_hash(front_json)},
             )
-            write_json(published / 'episode.json', manifest)
+            write_json(published / 'take.json', manifest)
 
             loaded_t, loaded_cam, meta = evaluation.load_published_camera_trajectory(published, 'left')
             np.testing.assert_allclose(loaded_t, times, atol=1e-6)
@@ -269,7 +269,7 @@ class EvalCliTests(unittest.TestCase):
             layout = root / 'poster.json'
             layout.write_text('{}', encoding='utf-8')
 
-            with patch.object(eval_cli.SceneOverrides, 'load', side_effect=lambda p: p) as load_mock:
+            with patch.object(eval_cli.SolveOverrides, 'load', side_effect=lambda p: p) as load_mock:
                 batch_dir, overrides = eval_cli._prepare_variant_batch(
                     'poster_vio',
                     video,

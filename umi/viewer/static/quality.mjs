@@ -1,8 +1,18 @@
 import {clamp} from './math.mjs';
 
 export const qualityLabels = {
-  visual: '视觉定位', map: '地图定位', natural: '自然特征', visual_and_poster: '视觉＋海报',
-  poster: '海报', rot: '仅朝向', imu: '仅 IMU', unknown: '未知',
+  visual: '视觉定位', map: '地图定位', natural: '自然特征',
+  visual_and_poster: '视觉＋海报',
+  visual_and_poster_and_cross_arm: '视觉＋海报＋跨手',
+  visual_and_cross_arm: '视觉＋跨手',
+  poster_and_cross_arm: '海报＋跨手',
+  poster: '海报',
+  cross_arm: '跨手支持',
+  rot: '仅朝向', imu: '仅 IMU', unknown: '未知',
+};
+
+export const qualityTierLabels = {
+  high: '高', medium: '中', low: '低', unknown: '未知',
 };
 
 export function frameQuality(frame, summary = {}) {
@@ -10,10 +20,41 @@ export function frameQuality(frame, summary = {}) {
     : summary.mode === 'scene' ? 'map' : 'visual';
   const source = frame?.position_source;
   if (source === 'visual') return visual;
-  if (source === 'poster' || source === 'visual_and_poster') return source;
+  if (
+    source === 'poster'
+    || source === 'visual_and_poster'
+    || source === 'cross_arm'
+    || source === 'visual_and_cross_arm'
+    || source === 'poster_and_cross_arm'
+    || source === 'visual_and_poster_and_cross_arm'
+  ) {
+    return source;
+  }
   if (frame?.constraint === 'rot') return 'rot';
   if (source === 'imu' || frame?.constraint === 'imu') return 'imu';
   return frame?.constraint === 'full' ? visual : 'unknown';
+}
+
+export function formatFrameDiagnostics(frame, summary = {}) {
+  const parts = [qualityLabels[frameQuality(frame, summary)] || qualityLabels.unknown];
+  if (!frame) return parts[0];
+  if (frame.quality_tier && qualityTierLabels[frame.quality_tier]) {
+    parts.push(`置信 ${qualityTierLabels[frame.quality_tier]}`);
+  }
+  const hasNat = frame.natural_front_count != null || frame.natural_rear_count != null;
+  if (hasNat) {
+    const nf = frame.natural_front_count ?? 0;
+    const nr = frame.natural_rear_count ?? 0;
+    const natDetail = nf > 0 ? `前${nf}/后${nr}` : `后${nr}`;
+    parts.push(`自然点 ${natDetail}`);
+  }
+  if (Number.isFinite(frame.natural_spatial_spread) && (frame.natural_front_count || frame.natural_rear_count)) {
+    parts.push(`分布 ${frame.natural_spatial_spread.toFixed(2)}`);
+  }
+  if (Number.isFinite(frame.position_support_gap_s) && frame.position_support_gap_s > 0.001) {
+    parts.push(`间隔 ${frame.position_support_gap_s.toFixed(2)}s`);
+  }
+  return parts.join(' · ');
 }
 
 export function qualitySegments(times, frames, summary, start, end) {

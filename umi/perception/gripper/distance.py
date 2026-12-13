@@ -532,3 +532,53 @@ def _merge_symmetry_reports(first: dict | None, second: dict | None) -> dict | N
         filled_rows=by_tag['0'] + by_tag['1'],
         filled_by_tag=by_tag,
     )
+
+
+DEFAULT_CROSSING_GAP_MIN_FRAMES = 10
+
+
+def detect_gripper_crossing_gaps(
+    times: np.ndarray,
+    closures: np.ndarray,
+    valid: np.ndarray,
+    *,
+    close_threshold: float = 0.25,
+    min_missing_frames: int = DEFAULT_CROSSING_GAP_MIN_FRAMES,
+) -> list[dict[str, float | int]]:
+    """识别跨越夹爪开闭阈值的连续缺失区间（两端观测分居阈值两侧，插值切变时刻不确定）。"""
+    times_arr = np.asarray(times, dtype=float)
+    closures_arr = np.asarray(closures, dtype=float)
+    valid_arr = np.asarray(valid, dtype=bool)
+    count = len(valid_arr)
+    if count == 0 or not np.any(valid_arr):
+        return []
+    gaps: list[dict[str, float | int]] = []
+    idx = 0
+    while idx < count:
+        if valid_arr[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < count and not valid_arr[idx]:
+            idx += 1
+        end = idx
+        if start > 0 and end < count:
+            missing_frames = int(end - start)
+            if missing_frames >= min_missing_frames:
+                c0 = float(closures_arr[start - 1])
+                c1 = float(closures_arr[end])
+                if np.isfinite(c0) and np.isfinite(c1):
+                    if (c0 < close_threshold <= c1) or (c1 < close_threshold <= c0):
+                        t0 = float(times_arr[start - 1])
+                        t1 = float(times_arr[end])
+                        gaps.append({
+                            'start_row': int(start),
+                            'end_row': int(end - 1),
+                            'missing_frames': missing_frames,
+                            'start_s': round(t0, 4),
+                            'end_s': round(t1, 4),
+                            'duration_s': round(t1 - t0, 4),
+                            'start_closure': round(c0, 4),
+                            'end_closure': round(c1, 4),
+                        })
+    return gaps

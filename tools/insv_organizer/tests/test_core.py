@@ -35,10 +35,9 @@ class OrganizerCoreTest(unittest.TestCase):
   inbox: {root / 'inbox'}
   output_root: {root / 'output'}
   workspace: {root / 'workspace'}
-  kit_yaml: {kit_yaml}
+  kit: {kit_yaml}
 task:
   id: demo_task
-  name: Demo Task
 """,
             encoding="utf-8",
         )
@@ -67,9 +66,9 @@ task:
             batch = root / "output/tasks/demo_task/batch_001"
             collection = YAML(typ="safe").load(batch / "collection.yaml")
             self.assertEqual(set(item.name for item in batch.iterdir()), {"collection.yaml", "mapping", "take_001"})
-            self.assertEqual(collection["schema_version"], 2)
+            self.assertEqual(collection["schema_version"], 3)
             self.assertNotIn("processing", collection)
-            take = collection["capture"]["tasks"]["take_001"]["recordings"]["left"]
+            take = collection["capture"]["takes"]["take_001"]["recordings"]["left"]
             mapping = collection["capture"]["mapping"]["epoch_001"]["recordings"]["shared"]
             self.assertEqual(take["sha256"], hashlib.sha256(b"clip").hexdigest())
             self.assertEqual(mapping["path"], "mapping/epoch_001/VID_20261115_110000_00_000.insv")
@@ -156,7 +155,7 @@ task:
             })
             commit(store, config.resolved_document())
             collection = YAML(typ="safe").load(root / "output/tasks/demo_task/batch/collection.yaml")
-            events = sorted((item["sequence"], name) for section in ("mapping", "tasks")
+            events = sorted((item["sequence"], name) for section in ("mapping", "takes")
                             for name, item in collection["capture"][section].items())
             self.assertEqual([name for _, name in events], ["epoch_001", "take_001", "epoch_002", "take_002"])
             self.assertEqual(events[1][0] - events[0][0], 300)
@@ -423,7 +422,7 @@ task:
             document = config.resolved_document()
             commit(store, document)
             collection = YAML(typ="safe").load(root / "output/tasks/demo_task/batch/collection.yaml")
-            sequence = {name: item["sequence"] for section in ("mapping", "tasks")
+            sequence = {name: item["sequence"] for section in ("mapping", "takes")
                         for name, item in collection["capture"][section].items()}
             self.assertLess(sequence["epoch_001"], sequence["take_001"])
             self.assertLess(sequence["take_001"], sequence["epoch_002"])
@@ -467,7 +466,7 @@ task:
             result = commit(store, config.resolved_document())
             batch = Path(result["batches"][0]["path"])
             collection = YAML(typ="safe").load(batch / "collection.yaml")
-            task = collection["capture"]["tasks"]["take_001"]
+            task = collection["capture"]["takes"]["take_001"]
             self.assertLess(task["sequence"], collection["capture"]["mapping"]["epoch_001"]["sequence"])
             self.assertEqual(set(task), {"sequence", "recordings"})
 
@@ -725,6 +724,34 @@ task:
                     rescan = scan_inbox(fresh_store, document, kit)
                 self.assertEqual(rescan["archived"], 1)
                 self.assertEqual(rescan["indexed"], 0)
+
+    def test_commit_rejects_source_modified_after_scan(self):
+        from insv_organizer.configuration.kit import load_kit
+        from insv_organizer.workflow.inbox import scan_inbox
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.make_config(root)
+            config.kit_yaml.write_text("arms:\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
+            document = config.resolved_document()
+            clip = config.inbox / "VID_20261115_100000_00_001.insv"
+            clip.write_bytes(b"original-payload-0001")
+            store = RecordingStore(config.workspace / "index.sqlite")
+            kit = load_kit(config.kit_yaml)
+            with (
+                mock.patch("insv_organizer.recordings.scanner.probe_video", return_value=(12.0, None)),
+                mock.patch("insv_organizer.recordings.scanner.read_camera_serial", return_value="RIGHT_SERIAL"),
+            ):
+                scan_inbox(store, document, kit)
+            row = store.list_recordings("all")[0]
+            store.update_recording(
+                row["id"],
+                {"role": "work", "task_id": "demo_task", "batch_id": "20261115_001", "take_id": "take_001"},
+            )
+            clip.write_bytes(b"swapped-payload-999999")
+            with self.assertRaisesRegex(ValueError, "原片在扫描后发生变化"):
+                commit(store, document)
+            self.assertFalse((config.output_root / "tasks/demo_task/20261115_001").exists())
 
 
 if __name__ == "__main__":

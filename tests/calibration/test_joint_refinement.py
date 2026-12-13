@@ -1066,3 +1066,166 @@ class JointSessionWorkflowAndInstallTests(unittest.TestCase):
             self.assertFalse(bt.reprojection_rms_accepted(2.05, 0.45))
 
 
+class JointReviewHardeningTests(unittest.TestCase):
+    """Regressions for review items 01 (joint), 02, and 07."""
+
+    def test_clean_stale_outputs_and_refine_session_refuse_session_dir_and_raw_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = _create_monocular_session(root, serial='CAM_PROTECT')
+            dual_dir = session / 'dual'
+            dual_dir.mkdir(exist_ok=True)
+            dual_vid = dual_dir / 'VID_dual.insv'
+            dual_vid.write_bytes(b'dual-raw-video')
+            front_raw = (session / 'front' / 'B' / 'front_B.insv').read_bytes()
+            rear_raw = (session / 'rear' / 'B' / 'rear_B.insv').read_bytes()
+
+            with self.assertRaisesRegex(ValueError, '未识别内容|原始录像|输出标记|包含关系'):
+                joint._clean_stale_outputs(session)
+            self.assertTrue((session / 'front' / 'B' / 'front_B.insv').is_file())
+            self.assertEqual((session / 'front' / 'B' / 'front_B.insv').read_bytes(), front_raw)
+            self.assertEqual((session / 'rear' / 'B' / 'rear_B.insv').read_bytes(), rear_raw)
+
+            for bad_out in (session, dual_dir, session / 'front'):
+                with self.assertRaisesRegex(ValueError, '重合|包含关系|输出标记|未识别内容|原始录像'):
+                    joint.refine_session(session, dual_vid, output=bad_out)
+            self.assertEqual((session / 'front' / 'B' / 'front_B.insv').read_bytes(), front_raw)
+            self.assertEqual((session / 'rear' / 'B' / 'rear_B.insv').read_bytes(), rear_raw)
+
+    def test_cache_recheck_and_inspect_enforce_new_thresholds_and_c_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Time offset diff = 2.5 ms: passes <= 3.0 ms default, fails <= 2.0 ms tightened rule.
+            session = _create_monocular_session(
+                root,
+                serial='CAM_THRESH',
+                front_p=(0.0, 0.0, 0.014),
+                rear_p=(0.0, 0.0, -0.015),
+                front_toff_ns=4000000,
+                rear_toff_ns=6500000,
+            )
+            dual_dir = session / 'dual'
+            dual_dir.mkdir(exist_ok=True)
+            dual_vid = dual_dir / 'VID_dual.insv'
+            dual_vid.write_bytes(b'dual-video-bytes')
+            out_dir = dual_dir / 'calibration_result'
+            (out_dir / 'observations').mkdir(parents=True, exist_ok=True)
+            shutil.copytree(session / 'front/calibration_result', out_dir / 'front')
+            shutil.copytree(session / 'rear/calibration_result', out_dir / 'rear')
+
+            cfg3 = root / 'cfg_3ms.yaml'
+            cfg3.write_text('checks:\n  cross_lens_time_offset_diff_fail_ms: 3.0\n', encoding='utf-8')
+            cfg2 = root / 'cfg_2ms.yaml'
+            cfg2.write_text('checks:\n  cross_lens_time_offset_diff_fail_ms: 2.0\n', encoding='utf-8')
+
+            c3 = loader.load('calibration', cfg3)
+            grid = inputs.load_board(c3.values.board.tag_size_mm)
+            traj3 = c3.load_trajectory_validation(tag_size_m=grid['tagSize'])
+            paths = {lens: session / lens / 'calibration_result/calibration.json' for lens in ('front', 'rear')}
+            sigs = {
+                'dual': dict(serial='CAM_THRESH', sha256=file_hash(dual_vid), path=str(dual_vid)),
+                'front_B': dict(serial='CAM_THRESH', sha256=file_hash(session / 'front/B/front_B.insv')),
+                'rear_B': dict(serial='CAM_THRESH', sha256=file_hash(session / 'rear/B/rear_B.insv')),
+                'front_C': dict(serial='CAM_THRESH', sha256=file_hash(session / 'front/C/front_C.insv')),
+                'rear_C': dict(serial='CAM_THRESH', sha256=file_hash(session / 'rear/C/rear_C.insv')),
+            }
+            ident = joint._input_identity(
+                paths, sigs, dual_target='aprilgrid', grid=grid, rear_grid=grid,
+                poster_layout_sha256=None, config=c3, trajectory=traj3,
+            )
+            front_c_cand = dict(
+                status='ok', ate_se3_rmse_mm=3.9, scale_board_over_trajectory=1.002,
+                board_frames=180, n=180, coverage_fraction=1.0, board_extent_m=0.45, chord_1s_rmse_mm=2.1,
+            )
+            rear_c_cand = dict(front_c_cand)
+            cand_front = out_dir / 'front_candidate.json'
+            cand_rear = out_dir / 'rear_candidate.json'
+            shutil.copyfile(paths['front'], cand_front)
+            shutil.copyfile(paths['rear'], cand_rear)
+            front_p = calibration_assets.read_basalt(paths['front'])
+            rear_p = calibration_assets.read_basalt(paths['rear'])
+            cross_before = joint._cross_lens_snapshot(front_p, rear_p, c3.values.checks)
+            cross_after = joint._cross_lens_snapshot(front_p, rear_p, c3.values.checks)
+            report = dict(
+                schema_version=3, status='passed', serial='CAM_THRESH', dual_target='aprilgrid',
+                extrinsics_source='dual_aprilgrid_joint', input_identity=ident, sources=sigs,
+                grid=grid, rear_grid=grid, poster_layout_sha256=None,
+                calibrations={
+                    'front': dict(candidate_sha256=file_hash(cand_front)),
+                    'rear': dict(candidate_sha256=file_hash(cand_rear)),
+                },
+                cross_lens=dict(before=cross_before, after=cross_after),
+                B_motion_noise={},
+                optical=dict(
+                    cross_pixel_rmse=dict(measured=dict(front=1.1, rear=1.2), candidate=dict(front=0.9, rear=1.0)),
+                    cross_front_center_rmse_mm=dict(measured=1.3, candidate=0.8),
+                ),
+                C={
+                    'front': dict(measured=front_c_cand, candidate=front_c_cand),
+                    'rear': dict(measured=rear_c_cand, candidate=rear_c_cand),
+                },
+                failures=[],
+            )
+            write_json(out_dir / 'joint_report.json', report)
+
+            with patch.object(joint, 'inspect', side_effect=lambda p: sigs['dual'] if p == dual_vid else sigs[f'{p.parent.parent.name}_{p.parent.name}']), \
+                 patch.object(joint.workflow, 'evaluate_pair', return_value=0):
+                self.assertEqual(joint.inspect_session_refinement(session, config_path=cfg3)['state'], 'valid')
+                cached_ok = joint.refine_session(session, dual_vid, config_path=cfg3, force=False)
+                self.assertEqual(cached_ok['status'], 'passed')
+                self.assertTrue(cached_ok['reused'])
+
+                # Tightening threshold to 2 ms rejects BOTH inspect_session_refinement and refine_session(force=False)!
+                insp_2 = joint.inspect_session_refinement(session, config_path=cfg2)
+                self.assertEqual(insp_2['state'], 'rejected')
+                res_2 = joint.refine_session(session, dual_vid, config_path=cfg2, force=False)
+                self.assertEqual(res_2['status'], 'rejected')
+                self.assertFalse(res_2['reused'])
+                self.assertIn('2.500 ms > 2 ms', res_2['report']['failures'][0])
+
+                # Restore cfg3 and mutate front/C video -> inspect reports stale without changing calibration.json!
+                write_json(out_dir / 'joint_report.json', report)
+                shutil.copytree(session / 'front/calibration_result', out_dir / 'front', dirs_exist_ok=True)
+                shutil.copytree(session / 'rear/calibration_result', out_dir / 'rear', dirs_exist_ok=True)
+                (session / 'front/C/front_C.insv').write_bytes(b'new-front-C-clip')
+                sigs['front_C'] = dict(serial='CAM_THRESH', sha256=file_hash(session / 'front/C/front_C.insv'))
+                stale_c = joint.inspect_session_refinement(session, config_path=cfg3)
+                self.assertEqual(stale_c['state'], 'stale')
+                self.assertIn('C', stale_c['reason'])
+
+    def test_install_pair_rolls_back_atomically_when_registry_write_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_root = root / 'registry'
+            write_json(reg_root / 'index.json', dict(kind='umi_device_registry', version=3, devices={}))
+            session = _create_monocular_session(root / 'sess', serial='CAM_ATOMIC', with_base_tag=True)
+            for patch_ctx in (
+                patch.object(registry, 'ROOT', reg_root),
+                patch.object(registry, 'INDEX', reg_root / 'index.json'),
+                patch.object(registry, 'CAMERAS', reg_root / 'cameras'),
+            ):
+                patch_ctx.start()
+                self.addCleanup(patch_ctx.stop)
+
+            front_out = session / 'front/calibration_result'
+            rear_out = session / 'rear/calibration_result'
+            # Initial clean pair install succeeds.
+            self.assertEqual(devices.install_pair(front_out, rear_out), 0)
+            idx_before = json.loads((reg_root / 'index.json').read_text(encoding='utf-8'))
+
+            # Corrupt rear calibration output and verify install_pair leaves front & base_tag untouched.
+            bad_rear = session / 'rear_bad'
+            shutil.copytree(rear_out, bad_rear)
+            (bad_rear / 'rear_calibration.json').write_text('{"corrupt": true}', encoding='utf-8')
+            self.assertNotEqual(devices.install_pair(front_out, bad_rear), 0)
+            idx_after_bad = json.loads((reg_root / 'index.json').read_text(encoding='utf-8'))
+            self.assertEqual(idx_after_bad, idx_before)
+
+            # Inject failure inside registry transaction before save_index -> index stays atomic.
+            with patch.object(registry, 'store_version', side_effect=[None, None, OSError('disk full')]):
+                self.assertEqual(devices.install_pair(front_out, rear_out), 2)
+            idx_after_io = json.loads((reg_root / 'index.json').read_text(encoding='utf-8'))
+            self.assertEqual(idx_after_io, idx_before)
+
+
+

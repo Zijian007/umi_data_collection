@@ -20,7 +20,7 @@ from umi.infra.files import write_json
 from umi.infra.terminal import Console
 
 
-console = Console('场景')
+console = Console('求解')
 
 
 def ready_assets(directory: Path, *, identity: dict | None = None) -> dict | None:

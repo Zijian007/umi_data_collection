@@ -13,8 +13,8 @@ from umi.config import audio_sync as sync_config
 from umi.infra import provenance
 from umi.perception.audio import kiwi as landmark_audio
 from umi.perception.audio.specialist import AudioSyncError, AudioSyncEstimate, estimate_offset
-from umi.scene.episode.inputs.sync import estimate_audio_sync
-from umi.scene.episode.inputs.sync import load_ready_audio_sync
+from umi.solve.take.inputs.sync import estimate_audio_sync
+from umi.solve.take.inputs.sync import load_ready_audio_sync
 
 
 def _bursts(rate: int, duration_s: float, onsets: list[float], seed: int) -> np.ndarray:
@@ -125,7 +125,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.25, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files', return_value=fake) as estimate:
+            with patch('umi.solve.take.inputs.sync.estimate_offset_from_files', return_value=fake) as estimate:
                 first = estimate_audio_sync(recordings, algorithm='specialist', output=output)
                 second = estimate_audio_sync(recordings, algorithm='specialist', output=output)
 
@@ -147,7 +147,7 @@ class AudioSyncTests(unittest.TestCase):
             fake = AudioSyncEstimate(other_started_later_s=0.12, peak_ratio=2.0, peak_value=3.0,
                                      sample_rate_hz=16000, max_offset_s=30.0)
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files', return_value=fake):
+            with patch('umi.solve.take.inputs.sync.estimate_offset_from_files', return_value=fake):
                 estimate_audio_sync(recordings, algorithm='specialist', output=output)
             result = load_ready_audio_sync(output, recordings, algorithm='specialist')
             self.assertEqual(result['offsets_s'], {'left': 0., 'right': -.12})
@@ -165,7 +165,7 @@ class AudioSyncTests(unittest.TestCase):
             reference.write_bytes(b'left')
             other.write_bytes(b'right')
             recordings = {'left': reference, 'right': other}
-            with patch('umi.scene.episode.inputs.sync.estimate_offset_from_files',
+            with patch('umi.solve.take.inputs.sync.estimate_offset_from_files',
                        side_effect=AudioSyncError('no common event')):
                 with self.assertRaisesRegex(AudioSyncError, '音频同步失败'):
                     estimate_audio_sync(recordings, algorithm='specialist', output=output)

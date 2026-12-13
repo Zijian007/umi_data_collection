@@ -30,17 +30,17 @@ from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityErr
 from umi.reconstruction.estimation.fusion import poster as fusion_poster
 from umi.reconstruction.estimation.fusion import solver as fusion_solver
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import backend_inputs, routing
-from umi.scene import schedule as workflow
-from umi.scene.collection import batch as batches
-from umi.scene.collection import task as episode_inputs
-from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.errors import MapCompatibilityError, MapUnavailableError
-from umi.scene.maps import binding as map_lifecycle_binding
-from umi.scene.maps import binding as map_repository_binding
-from umi.scene.maps import versions as map_repository
-from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.solve.take.inputs import detections as measurements
+from umi.solve.take import backend_inputs, routing
+from umi.solve import schedule as workflow
+from umi.solve.collection import batch as batches
+from umi.solve.collection import task as episode_inputs
+from umi.solve.collection.resolve import SolveOverrides
+from umi.solve.errors import MapCompatibilityError, MapUnavailableError
+from umi.solve.maps import binding as map_lifecycle_binding
+from umi.solve.maps import binding as map_repository_binding
+from umi.solve.maps import versions as map_repository
+from umi.solve.take.inputs.prepare import EpisodeInputs
 from umi.store.task_results import read_arm_summary
 from umi.store.task_results import scene_reference
 
@@ -461,7 +461,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         if mode == 'auto':
             processing['backend']['auto_order'] = ['scene_map', 'poster_vio', 'poster_independent']
         processing['poster'] = dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True)
-        processing['tasks'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
+        processing['takes'] = dict(take_001=dict(instruction='move both grippers', arms=['left', 'right'], sync=dict(
             mode='manual', offsets_s=dict(left=0., right=0.), confirmed=confirmed,
             note='fixture common clock' if confirmed else '')))
         write_yaml(collection, doc)
@@ -492,9 +492,9 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         with patch.object(map_lifecycle_binding, 'bind_map', side_effect=AssertionError('must not bind map')):
             result = self.run_poster()
         self.assertEqual(result['status'], 'ok')
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
-        self.assertEqual(manifest['kind'], 'umi_scene_episode')
-        self.assertEqual(manifest['schema_version'], 9)
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
+        self.assertEqual(manifest['kind'], 'umi_take')
+        self.assertEqual(manifest['schema_version'], 10)
         self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertEqual(scene_reference(manifest)['scope'], 'task_poster')
@@ -506,7 +506,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         from umi.viewer.recordings import RecordingCatalog
         catalog = RecordingCatalog(h.root)
         entries = catalog.scan()['recordings']
-        entry = next(item for item in entries if item.get('available') and item['serial'] == '任务海报轨迹')
+        entry = next(item for item in entries if item.get('available') and item['serial'] == '海报轨迹')
         loaded = catalog.load(entry['id'])
         self.assertEqual(loaded['summary']['mode'], 'poster')
         self.assertIsNotNone(loaded['companion'])
@@ -521,9 +521,9 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         write_yaml(expert, {'poster_vio': {'culling': {'precull_iterations': 4}}})
         with patch.object(independent_reconstruction, 'reconstruct_with_poster',
                           side_effect=AssertionError('inactive VIO edit must reuse')):
-            effective = SceneOverrides.load(expert)
+            effective = SolveOverrides.load(expert)
             self.assertEqual(workflow.run_episode(h.episode_path, overrides=effective)['status'], 'skipped')
-        path = h.task_root / 'results/episode.json'
+        path = h.task_root / 'results/take.json'
         old = json.loads(path.read_text())
         del old['inputs']['reuse_identity']
         path.write_text(json.dumps(old))
@@ -536,7 +536,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         with patch.object(map_lifecycle_binding, 'build_scene', side_effect=AssertionError('must not build')):
             result = self.run_poster()
         self.assertEqual(result['status'], 'ok')
-        manifest = json.loads((self.helper.task_root / 'results/episode.json').read_text())
+        manifest = json.loads((self.helper.task_root / 'results/take.json').read_text())
         scene = scene_reference(manifest)
         self.assertEqual(scene['reconstruction_backend'], 'poster_independent')
         self.assertIn('地图不可用', scene['fallback']['reason'])
@@ -563,7 +563,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         solve.assert_called_once()
         bind.assert_not_called()
         load.assert_not_called()
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
         self.assertEqual(manifest['coordinates']['backend'], 'poster_vio')
         self.assertNotIn('auto_map_attempted', manifest['inputs'])
         h.build_scene()
@@ -574,7 +574,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         expert_path = h.root / 'independent-only.yaml'
         write_yaml(expert_path, dict(poster_independent=dict(maximum_position_support_gap_s=3.0)))
         with patch.object(poster_vio, 'execute_task', side_effect=AssertionError('inactive settings must reuse')):
-            self.assertEqual(workflow.run_episode(h.episode_path, overrides=SceneOverrides.load(expert_path))['status'],
+            self.assertEqual(workflow.run_episode(h.episode_path, overrides=SolveOverrides.load(expert_path))['status'],
                              'skipped')
         for override in (dict(imu=dict(noise=dict(acc_noise=.003))),
                          dict(visual=dict(map_pose=dict(rear_position_sigma_m=.025)))):
@@ -582,14 +582,14 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
                 write_yaml(expert_path, override)
                 with patch.object(poster_vio, 'execute_task', side_effect=RuntimeError('must recompute')), \
                         self.assertRaisesRegex(RuntimeError, 'must recompute'):
-                    workflow.run_episode(h.episode_path, overrides=SceneOverrides.load(expert_path))
+                    workflow.run_episode(h.episode_path, overrides=SolveOverrides.load(expert_path))
 
         doc['processing']['backend']['auto_order'] = ['poster_independent', 'poster_vio', 'scene_map']
         write_yaml(collection, doc)
         with patch.object(map_repository, 'load_published') as load:
             self.assertEqual(self.run_poster()['status'], 'ok')
         load.assert_not_called()
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
         self.assertEqual([item['backend'] for item in manifest['routing']['attempts']], ['poster_independent'])
 
     def test_auto_poster_input_error_does_not_build_map(self):
@@ -610,7 +610,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
     def test_unexpected_map_reader_errors_do_not_trigger_fallback(self):
         self.configure('auto')
         episode = episode_inputs.read_episode(self.helper.episode_path)
-        from umi.scene.maps import binding
+        from umi.solve.maps import binding
         for error in (ValueError('program error'), KeyError('program key'), RuntimeError('engine crash')):
             with self.subTest(error=error), patch.object(map_repository, 'load_published', side_effect=error):
                 with self.assertRaises(type(error)):
@@ -619,7 +619,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
     def test_map_compatibility_failure_preserves_category_and_error_type(self):
         self.configure('auto')
         episode = episode_inputs.read_episode(self.helper.episode_path)
-        from umi.scene.maps import binding
+        from umi.solve.maps import binding
         with patch.object(map_repository, 'load_published', side_effect=MapCompatibilityError('engine changed')):
             _, selection = binding.select_map(episode, None)
         self.assertEqual(selection.failure['category'], 'map_incompatible')
@@ -634,7 +634,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         with patch.object(scene_reconstruction, 'reconstruct_arm_in_scene', side_effect=AssertionError('no scene poses')):
             result = self.run_poster()
         self.assertEqual(result['status'], 'ok')
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertIsNone(manifest['coordinates']['source_map'])
 
@@ -651,7 +651,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         batches.save_record(batch)
         episode = episode_inputs.read_episode(h.episode_path)
         self.assertEqual(episode.map_version, doc['processing']['map']['version'])
-        from umi.scene.maps import binding
+        from umi.solve.maps import binding
         with patch.object(map_repository, 'load_published', side_effect=MapUnavailableError('missing')) as load:
             _, selected = binding.select_map(episode, None)
         self.assertEqual(load.call_args.kwargs['version'],
@@ -680,7 +680,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
             result = workflow.run_episode(h.episode_path)
         self.assertEqual(result['status'], 'ok')
         self.assertEqual({call.args[1] for call in solve.call_args_list}, {'left', 'right'})
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
         self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNotNone(manifest['inputs']['scene_map_sha256'])
         self.assertEqual(manifest['routing']['fallback']['category'], 'scene_quality')
@@ -712,8 +712,8 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
             result = workflow.run_episode(h.episode_path)
         solve.assert_not_called()
         self.assertEqual(result['status'], 'ok')
-        manifest = json.loads((h.task_root / 'results/episode.json').read_text())
-        self.assertEqual(manifest['kind'], 'umi_scene_episode')
+        manifest = json.loads((h.task_root / 'results/take.json').read_text())
+        self.assertEqual(manifest['kind'], 'umi_take')
         self.assertIsNotNone(manifest['coordinates']['source_map'])
         self.assertEqual(scene_reference(manifest)['scope'], 'task_poster')
         self.assertEqual(manifest['coordinates']['backend'], 'scene_map')
@@ -834,7 +834,7 @@ class PosterIndependentWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs.mapping_records, {})
         self.assertEqual(inputs.scene.mode, 'shared_front')
         doc['processing']['backend'] = dict(mode='scene_map')
-        doc['processing']['tasks']['take_001']['backend'] = dict(mode='poster_independent')
+        doc['processing']['takes']['take_001']['backend'] = dict(mode='poster_independent')
         write_yaml(collection, doc)
         episode = episode_inputs.read_episode(h.episode_path)
         self.assertEqual(episode.scene.reconstruction_mode, 'poster_independent')

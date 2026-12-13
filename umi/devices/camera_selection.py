@@ -104,11 +104,20 @@ class SelectedCalibration:
 def _from_registry(record: dict, assets: CalibrationAssets, *, calibration_id: str,
                    selection: str, status: str) -> SelectedCalibration:
     flange = assets.flange_camera
+    serial = record.get('serial')
     return SelectedCalibration(
         assets=assets, directory=Path(record['dir']), calibration_id=calibration_id,
-        camera_serial=record.get('serial'), source=record['source'], selection=selection,
+        camera_serial=serial, source=record['source'], selection=selection,
         status=status, time_offset_ns=int(record['cam_time_offset_ns']),
-        geometry=read_flange_camera_geometry(flange) if flange is not None else None,
+        geometry=(
+            read_flange_camera_geometry(
+                flange,
+                expected_serial=serial,
+                expected_lens='front',
+                require_identity=(selection == 'scene_registry'),
+            )
+            if flange is not None else None
+        ),
         intrinsics_source=record.get('intrinsics_source', 'measured'),
     )
 

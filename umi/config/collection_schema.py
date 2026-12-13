@@ -15,7 +15,7 @@ from umi.infra.files import read_yaml
 from umi.infra.paths import CONFIG_ROOT, ENVIRONMENT_POSTER_LAYOUT, PROJECT_ROOT
 
 DEFAULT_COLLECTION_PATH = CONFIG_ROOT / 'collection_defaults.yaml'
-COLLECTION_SCHEMA_VERSION = 2
+COLLECTION_SCHEMA_VERSION = 3
 
 SYNC_MODES = ('audio_auto', 'assumed_simultaneous', 'manual')
 BATCH_SYNC_MODES = ('audio_auto', 'assumed_simultaneous')
@@ -26,10 +26,10 @@ BACKENDS = ('scene_map', *POSTER_BACKENDS)
 MODES = (*BACKENDS, 'auto')
 
 _DOCUMENT_FIELDS = {'schema_version', 'capture', 'processing'}
-_CAPTURE_FIELDS = {'kit', 'arms', 'description', 'instruction', 'mapping', 'tasks'}
-_CAPTURE_TASK_FIELDS = {'sequence', 'recordings'}
-_PROCESSING_FIELDS = {'sync', 'poster', 'map', 'edge_trim', 'backend', 'tasks'}
-_PROCESSING_TASK_FIELDS = {'instruction', 'arms', 'sync', 'map', 'edge_trim', 'backend'}
+_CAPTURE_FIELDS = {'kit', 'arms', 'description', 'instruction', 'mapping', 'takes'}
+_CAPTURE_TAKE_FIELDS = {'sequence', 'recordings'}
+_PROCESSING_FIELDS = {'sync', 'poster', 'map', 'edge_trim', 'backend', 'takes'}
+_PROCESSING_TAKE_FIELDS = {'instruction', 'arms', 'sync', 'map', 'edge_trim', 'backend'}
 
 
 @dataclass(frozen=True)
@@ -173,8 +173,8 @@ class BackendPolicy:
 
 
 @dataclass(frozen=True)
-class TaskPolicy:
-    """Per-task overrides resolved against batch defaults."""
+class TakePolicy:
+    """Per-take overrides resolved against batch defaults."""
 
     arms: tuple[str, ...] | None = None
     instruction: str | None = None
@@ -232,7 +232,7 @@ class CollectionDefaults:
 
 @dataclass(frozen=True)
 class CollectionSpec:
-    """Validated, typed representation of a schema_version 2 collection.yaml."""
+    """Validated, typed representation of a schema_version 3 collection.yaml."""
 
     kit: str
     arms: tuple[str, ...]
@@ -243,7 +243,7 @@ class CollectionSpec:
     poster: PosterPolicy
     edge_trim: EdgeTrimPolicy
     backend: BackendPolicy
-    tasks: Mapping[str, TaskPolicy]
+    takes: Mapping[str, TakePolicy]
     disabled_poster_switches: tuple[str, ...]
     capture: Mapping[str, object]
 
@@ -259,7 +259,7 @@ class CollectionSpec:
             'poster': self.poster.to_dict(),
             'edge_trim': self.edge_trim.to_dict(),
             'backend': self.backend.to_dict(),
-            'tasks': {name: task.to_fingerprint_dict() for name, task in self.tasks.items()},
+            'takes': {name: take.to_fingerprint_dict() for name, take in self.takes.items()},
             'disabled_poster_switches': list(self.disabled_poster_switches),
         }
 
@@ -368,7 +368,7 @@ def _parse_sync_policy(record, label: str, *, require_all: bool = False) -> tupl
     mode = None
     if 'mode' in record:
         if record['mode'] not in BATCH_SYNC_MODES:
-            raise ValueError(f'{label}.mode 必须为 audio_auto 或 assumed_simultaneous；manual 偏移写在 tasks.<take>.sync')
+            raise ValueError(f'{label}.mode 必须为 audio_auto 或 assumed_simultaneous；manual 偏移写在 takes.<take>.sync')
         mode = record['mode']
     algorithm = validate_algorithm(record['algorithm'], f'{label}.algorithm') if 'algorithm' in record else None
     return mode, algorithm
@@ -434,53 +434,53 @@ def _parse_task_sync(record, arms: tuple[str, ...], label: str):
     return record
 
 
-def _parse_task(name: str, capture_task: dict, processing_task: dict, arms: tuple[str, ...],
-                batch_instruction: str) -> TaskPolicy:
+def _parse_take(name: str, capture_take: dict, processing_take: dict, arms: tuple[str, ...],
+                batch_instruction: str) -> TakePolicy:
     instruction: str | None = None
-    if 'instruction' in processing_task:
-        if not isinstance(processing_task['instruction'], str):
-            raise ValueError(f'tasks.{name}.instruction 必须为文本')
-        instruction = processing_task['instruction']
+    if 'instruction' in processing_take:
+        if not isinstance(processing_take['instruction'], str):
+            raise ValueError(f'takes.{name}.instruction 必须为文本')
+        instruction = processing_take['instruction']
     elif batch_instruction:
         instruction = batch_instruction
 
     expected_arms: tuple[str, ...] | None = None
-    if 'recordings' in capture_task:
-        recordings = _mapping(capture_task['recordings'], f'tasks.{name}.recordings')
-        expected_arms = _arms(list(recordings), f'tasks.{name}.recordings', arms)
-        if 'arms' in processing_task and set(_arms(processing_task['arms'], f'tasks.{name}.arms', arms)) != set(expected_arms):
-            raise ValueError(f'tasks.{name}.arms 与 recordings 的侧别不一致')
-    elif 'arms' in processing_task:
-        expected_arms = _arms(processing_task['arms'], f'tasks.{name}.arms', arms)
+    if 'recordings' in capture_take:
+        recordings = _mapping(capture_take['recordings'], f'takes.{name}.recordings')
+        expected_arms = _arms(list(recordings), f'takes.{name}.recordings', arms)
+        if 'arms' in processing_take and set(_arms(processing_take['arms'], f'takes.{name}.arms', arms)) != set(expected_arms):
+            raise ValueError(f'takes.{name}.arms 与 recordings 的侧别不一致')
+    elif 'arms' in processing_take:
+        expected_arms = _arms(processing_take['arms'], f'takes.{name}.arms', arms)
 
     synchronization = None
-    if 'sync' in processing_task:
+    if 'sync' in processing_take:
         synchronization = _parse_task_sync(
-            processing_task['sync'],
+            processing_take['sync'],
             expected_arms if expected_arms is not None else arms,
-            f'tasks.{name}.sync',
+            f'takes.{name}.sync',
         )
 
-    task_map = _mapping(processing_task.get('map', {}), f'tasks.{name}.map')
-    if set(task_map) - {'epoch', 'version'}:
-        raise ValueError(f'tasks.{name}.map 只允许 epoch、version')
-    map_epoch = task_map.get('epoch')
-    map_version = task_map.get('version')
+    take_map = _mapping(processing_take.get('map', {}), f'takes.{name}.map')
+    if set(take_map) - {'epoch', 'version'}:
+        raise ValueError(f'takes.{name}.map 只允许 epoch、version')
+    map_epoch = take_map.get('epoch')
+    map_version = take_map.get('version')
     for key, value in (('epoch', map_epoch), ('version', map_version)):
         if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise ValueError(f'tasks.{name}.map.{key} 必须为非空字符串')
+            raise ValueError(f'takes.{name}.map.{key} 必须为非空字符串')
     if map_epoch is not None and map_version is not None:
-        raise ValueError(f'tasks.{name}.map.epoch 与 map.version 不能同时填写')
+        raise ValueError(f'takes.{name}.map.epoch 与 map.version 不能同时填写')
 
     edge_trim = (
-        _parse_edge_trim(processing_task['edge_trim'], f'tasks.{name}.edge_trim')
-        if 'edge_trim' in processing_task else None
+        _parse_edge_trim(processing_take['edge_trim'], f'takes.{name}.edge_trim')
+        if 'edge_trim' in processing_take else None
     )
     backend = (
-        _parse_backend(processing_task['backend'], f'tasks.{name}.backend')
-        if 'backend' in processing_task else None
+        _parse_backend(processing_take['backend'], f'takes.{name}.backend')
+        if 'backend' in processing_take else None
     )
-    return TaskPolicy(
+    return TakePolicy(
         arms=expected_arms,
         instruction=instruction,
         synchronization=synchronization,
@@ -491,9 +491,9 @@ def _parse_task(name: str, capture_task: dict, processing_task: dict, arms: tupl
     )
 
 
-def _uses_default_poster(batch_backend: BackendPolicy, tasks: Mapping[str, TaskPolicy],
+def _uses_default_poster(batch_backend: BackendPolicy, takes: Mapping[str, TakePolicy],
                          default_order: tuple[str, ...]) -> bool:
-    policies = [batch_backend, *(task.backend for task in tasks.values() if task.backend is not None)]
+    policies = [batch_backend, *(take.backend for take in takes.values() if take.backend is not None)]
     for policy in policies:
         mode = policy.mode or batch_backend.mode
         order = policy.auto_order or batch_backend.auto_order or default_order
@@ -589,43 +589,46 @@ def default_poster_layout() -> Path:
     return (candidate if candidate.is_absolute() else PROJECT_ROOT / candidate).resolve()
 
 
-def validate_v2_document(document) -> tuple[dict, dict]:
-    """Validate strict schema_version: 2 collection.yaml layout and return (capture, processing)."""
+def validate_v3_document(document) -> tuple[dict, dict]:
+    """Validate strict schema_version: 3 collection.yaml layout and return (capture, processing)."""
     document = _mapping(document, 'collection.yaml')
     if 'schema_version' not in document:
         raise ValueError(
-            'collection.yaml 必须声明 schema_version: 2，并将采集字段放在 capture: 下'
+            'collection.yaml 必须声明 schema_version: 3，并将采集字段放在 capture: 下'
         )
     _fields(document, 'collection.yaml', _DOCUMENT_FIELDS)
     if type(document['schema_version']) is not int or document['schema_version'] != COLLECTION_SCHEMA_VERSION:
-        raise ValueError(f"collection.yaml 不支持 schema_version={document['schema_version']}，仅支持 {COLLECTION_SCHEMA_VERSION}")
+        raise ValueError(
+            f"collection.yaml 不支持 schema_version={document['schema_version']}，"
+            f"仅支持 {COLLECTION_SCHEMA_VERSION}；旧批次请运行 python tools/migrate_v3.py 迁移"
+        )
     if 'capture' not in document:
         raise ValueError('collection.yaml 需要 capture')
     capture = _fields(document.get('capture'), 'capture', _CAPTURE_FIELDS)
     processing_raw = document['processing'] if 'processing' in document else {}
     processing = _fields(processing_raw, 'processing', _PROCESSING_FIELDS)
-    captured_tasks = _mapping(capture.get('tasks', {}), 'capture.tasks')
-    for name, task in captured_tasks.items():
-        fields = _fields(task, f'capture.tasks.{name}', _CAPTURE_TASK_FIELDS)
-        if fields.keys() != _CAPTURE_TASK_FIELDS:
-            raise ValueError(f'capture.tasks.{name} 需要 sequence 和 recordings')
-    task_policies = _mapping(processing.get('tasks', {}), 'processing.tasks')
-    for name, task in task_policies.items():
-        _fields(task, f'processing.tasks.{name}', _PROCESSING_TASK_FIELDS)
-        if 'mapping' in capture and name not in captured_tasks:
-            raise ValueError(f'processing.tasks.{name} 缺少对应的 capture.tasks 条目')
+    captured_takes = _mapping(capture.get('takes', {}), 'capture.takes')
+    for name, take in captured_takes.items():
+        fields = _fields(take, f'capture.takes.{name}', _CAPTURE_TAKE_FIELDS)
+        if fields.keys() != _CAPTURE_TAKE_FIELDS:
+            raise ValueError(f'capture.takes.{name} 需要 sequence 和 recordings')
+    take_policies = _mapping(processing.get('takes', {}), 'processing.takes')
+    for name, take in take_policies.items():
+        _fields(take, f'processing.takes.{name}', _PROCESSING_TAKE_FIELDS)
+        if 'mapping' in capture and name not in captured_takes:
+            raise ValueError(f'processing.takes.{name} 缺少对应的 capture.takes 条目')
     return capture, processing
 
 
 def collection_capture(document: dict) -> dict:
-    """Validate v2 collection.yaml and return the capture mapping."""
-    capture, _ = validate_v2_document(document)
+    """Validate v3 collection.yaml and return the capture mapping."""
+    capture, _ = validate_v3_document(document)
     return capture
 
 
 def normalize_collection(document: dict) -> CollectionSpec:
-    """Validate schema_version 2 collection.yaml and return typed CollectionSpec."""
-    capture, processing = validate_v2_document(document)
+    """Validate schema_version 3 collection.yaml and return typed CollectionSpec."""
+    capture, processing = validate_v3_document(document)
     for key in ('kit', 'arms'):
         if key not in capture:
             raise ValueError(f'capture 需要 {key}')
@@ -636,10 +639,10 @@ def normalize_collection(document: dict) -> CollectionSpec:
 
     if 'mapping' in capture:
         _mapping(capture['mapping'], 'mapping')
-    captured_tasks = _mapping(capture.get('tasks', {}), 'capture.tasks')
-    if 'mapping' not in capture and captured_tasks:
-        raise ValueError('任务提供 sequence 或 recordings 时，capture 需要 mapping（无建图时填 {}）')
-    task_policies = _mapping(processing.get('tasks', {}), 'processing.tasks')
+    captured_takes = _mapping(capture.get('takes', {}), 'capture.takes')
+    if 'mapping' not in capture and captured_takes:
+        raise ValueError('take 提供 sequence 或 recordings 时，capture 需要 mapping（无建图时填 {}）')
+    take_policies = _mapping(processing.get('takes', {}), 'processing.takes')
 
     sync_mode, sync_algorithm = _parse_sync_policy(processing.get('sync', {}), 'sync')
     sync = SyncPolicy(
@@ -659,22 +662,22 @@ def normalize_collection(document: dict) -> CollectionSpec:
     default_base_tag = bool(defaults.backend.poster_vio_base_tag) and len(arms) > 1
     base_tag = default_base_tag if parsed_backend.poster_vio_base_tag is None else parsed_backend.poster_vio_base_tag
 
-    task_names = tuple(dict.fromkeys([*captured_tasks, *task_policies]))
-    normalized_tasks = {
-        name: _parse_task(
+    take_names = tuple(dict.fromkeys([*captured_takes, *take_policies]))
+    normalized_takes = {
+        name: _parse_take(
             name,
-            captured_tasks.get(name, {}),
-            task_policies.get(name, {}),
+            captured_takes.get(name, {}),
+            take_policies.get(name, {}),
             arms,
             instruction,
         )
-        for name in task_names
+        for name in take_names
     }
 
     batch_backend = replace(parsed_backend, poster_vio_base_tag=base_tag)
     if 'poster' in processing:
         poster_raw = processing['poster']
-    elif _uses_default_poster(batch_backend, normalized_tasks, defaults.backend.auto_order or ()):
+    elif _uses_default_poster(batch_backend, normalized_takes, defaults.backend.auto_order or ()):
         poster_raw = {'layout': str(default_poster_layout())}
     else:
         poster_raw = None
@@ -695,7 +698,7 @@ def normalize_collection(document: dict) -> CollectionSpec:
         poster=poster,
         edge_trim=batch_edge_trim,
         backend=batch_backend,
-        tasks=normalized_tasks,
+        takes=normalized_takes,
         disabled_poster_switches=disabled_switches,
         capture=capture,
     )
@@ -787,7 +790,7 @@ def task_modes(collection: CollectionSpec) -> tuple[str, dict[str, str]]:
     default = collection.backend.mode
     assert default is not None
     modes = {
-        name: (task.backend.mode if task.backend is not None and task.backend.mode is not None else default)
-        for name, task in collection.tasks.items()
+        name: (take.backend.mode if take.backend is not None and take.backend.mode is not None else default)
+        for name, take in collection.takes.items()
     }
     return default, modes

@@ -25,14 +25,14 @@ from umi.core.timing import (
 )
 from umi.reconstruction.estimation.fixed_map import fusion, geometry
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.scene.episode import publish as trajectory_writers
-from umi.scene.episode.publish import ArmTrajectory
+from umi.solve.take import publish as trajectory_writers
+from umi.solve.take.publish import ArmTrajectory
 from umi.store.coordinates import task_poster_frame
 from umi.viewer.recordings import RecordingCatalog
 from umi.infra.cache import mark_used
 from umi.infra.files import write_json
 from umi.store import retention as cleanup
-from umi.scene import schedule as workflow
+from umi.solve import schedule as workflow
 from umi.store.task_results import result_paths
 import shutil
 from umi.infra.files import publish_link
@@ -197,7 +197,7 @@ class CompactResultTests(unittest.TestCase):
         fixture.build_scene()
         workflow.run_episode(fixture.episode_path)
         output = fixture.task_root / 'results'
-        metadata = json.loads((output / 'episode.json').read_text())
+        metadata = json.loads((output / 'take.json').read_text())
         self.assertNotIn('frame_id', metadata)
         self.assertNotIn('session', metadata['coordinates'])
         self.assertNotIn('scene', metadata)
@@ -233,7 +233,7 @@ class CompactResultTests(unittest.TestCase):
         write_json(paths.manifest, manifest)
         self.assertEqual(RecordingCatalog(output).scan()['recordings'], [])
 
-        write_json(paths.run / 'episode.json', manifest)
+        write_json(paths.run / 'take.json', manifest)
         (paths.run / 'left').mkdir()
         (paths.run / 'left/traj_tcp.txt').write_text('0 0 0 0 0 0 0 1\n')
         shutil.rmtree(paths.published)
@@ -249,6 +249,6 @@ class CompactResultTests(unittest.TestCase):
         self.assertIn('camera', catalog.load(entry['id'])['tracks'])
         self.assertEqual(catalog.load_map_points(entry['id'])['kind'], 'umi_map_view')
         self.assertNotEqual(result_paths(output).run, paths.run)
-        self.assertEqual(json.loads(result_paths(output).manifest.read_text())['schema_version'], 9)
+        self.assertEqual(json.loads(result_paths(output).manifest.read_text())['schema_version'], 10)
 
 

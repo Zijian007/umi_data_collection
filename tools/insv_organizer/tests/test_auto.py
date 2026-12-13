@@ -42,7 +42,7 @@ class AutoModeTest(unittest.TestCase):
         test_core.OrganizerCoreTest("run").make_config(self.root)
         self.config = str(self.root / "config.yaml")
         # 该组用例的 CLIPS 包含 300s 共享建图视频，因此显式开启建图建议；默认值关闭另由专项用例验证
-        self.configure_auto("suggestions:\n  mapping:\n    enabled: true\n")
+        self.configure_auto("archive:\n  mapping:\n    enabled: true\n")
         self.clips = dict(CLIPS)
         for name in self.clips:
             (self.root / "inbox" / name).write_bytes(name.encode())
@@ -73,6 +73,17 @@ class AutoModeTest(unittest.TestCase):
     def batch(self, name: str) -> Path:
         return self.root / "output/tasks/demo_task" / name
 
+    def test_plain_progress_lines_when_requested_outside_a_terminal(self):
+        code, quiet = self.run_cli("--yes")
+        self.assertEqual(code, 0, quiet)
+        self.assertNotIn("[5/5]", quiet)  # 默认非终端不打印进度行
+        for name in self.clips:
+            (self.root / "inbox" / name).write_bytes(name.encode() + b"-v2")  # 新内容，避免被判为已归档
+        with mock.patch.dict("os.environ", {"UMI_PLAIN_PROGRESS": "1"}):
+            code, output = self.run_cli("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertRegex(output, r"\[5/5\] 扫描完成")
+
     def test_accepts_suggestions_and_commits_after_confirmation(self):
         code, output = self.run_cli(answer="y")
         self.assertEqual(code, 0, output)
@@ -83,7 +94,7 @@ class AutoModeTest(unittest.TestCase):
         self.assertTrue((batch / "take_002/left/VID_20261123_101000_00_067.insv").is_file())
         self.assertTrue((batch / "take_002/right/VID_20261123_101033_00_053.insv").is_file())
         self.assertIn("右手相机比左手相机的文件名时间晚 32.5s", output)
-        tasks = YAML(typ="safe").load((batch / "collection.yaml").read_text(encoding="utf-8"))["capture"]["tasks"]
+        tasks = YAML(typ="safe").load((batch / "collection.yaml").read_text(encoding="utf-8"))["capture"]["takes"]
         self.assertEqual({take: set(item["recordings"]) for take, item in tasks.items()},
                          {"take_001": {"left", "right"}, "take_002": {"left", "right"}})
         # SD 卡原文件保留
@@ -106,7 +117,7 @@ class AutoModeTest(unittest.TestCase):
         code, output = self.run_cli("--yes")
         self.assertEqual(code, 1, output)
         self.assertIn("VID_20261123_100500_00_066.insv", output)
-        self.assertIn("run.web.enabled", output)
+        self.assertIn("run.mode", output)
         self.assertFalse((self.root / "output/tasks").exists())
 
     def test_extra_clip_on_one_camera_aborts_with_both_sequences(self):
@@ -124,10 +135,10 @@ class AutoModeTest(unittest.TestCase):
         self.configure_instruction("Pick up the cup")
         code, output = self.run_cli("--yes")
         self.assertEqual(code, 0, output)
-        self.assertIn("./umi-solve.sh output/tasks/demo_task/20261123_001", output)
+        self.assertIn("./umi-solve.sh output/tasks/demo_task", output)
         collection = YAML(typ="safe").load(self.batch("20261123_001") / "collection.yaml")
         self.assertEqual(collection["capture"]["mapping"], {})
-        self.assertTrue(all("instruction" not in task for task in collection["capture"]["tasks"].values()))
+        self.assertTrue(all("instruction" not in task for task in collection["capture"]["takes"].values()))
         self.assertEqual(collection["capture"]["instruction"], "Pick up the cup")
 
     def test_removed_arguments_are_rejected(self):
@@ -151,8 +162,8 @@ class AutoModeTest(unittest.TestCase):
         self.assertIn("跳过已归档原片 5 个", output)
         self.assertEqual((self.batch("20261123_001") / "collection.yaml").read_bytes(), original)
         collection = YAML(typ="safe").load(self.batch("20261123_002") / "collection.yaml")
-        self.assertEqual(list(collection["capture"]["tasks"]), ["take_001"])
-        self.assertEqual(set(collection["capture"]["tasks"]["take_001"]["recordings"]), {"left", "right"})
+        self.assertEqual(list(collection["capture"]["takes"]), ["take_001"])
+        self.assertEqual(set(collection["capture"]["takes"]["take_001"]["recordings"]), {"left", "right"})
         self.assertEqual(collection["capture"]["instruction"], "Second instruction")
 
     def test_legacy_auto_config_is_rejected_before_scanning(self):
@@ -173,22 +184,22 @@ class AutoModeTest(unittest.TestCase):
         effective = json.loads(output)
         self.assertEqual(effective["task"]["id"], "demo_task")
         self.assertEqual(effective["paths"]["workspace"], str(config.workspace))
-        self.assertEqual(effective["run"]["web"]["enabled"], False)
-        self.assertEqual(effective["run"]["web"]["port"], 9088)
+        self.assertEqual(effective["run"]["mode"], "auto")
+        self.assertEqual(effective["web"]["port"], 9088)
         self.assertFalse(config.workspace.exists())
         self.assertFalse(config.output_root.exists())
 
-    def test_two_disabled_entries_stop_before_scanning(self):
-        self.configure_auto("run:\n  web:\n    enabled: false\n  auto:\n    enabled: false\n")
+    def test_invalid_run_mode_stops_before_scanning(self):
+        self.configure_auto("run:\n  mode: invalid\n")
         with mock.patch("insv_organizer.cli.start_session") as start:
             for extra in ((), ("--show-config",)):
                 code, output = self.run_cli(*extra)
                 self.assertEqual(code, 2, output)
-                self.assertIn("两个入口都已关闭", output)
+                self.assertIn("run.mode", output)
             start.assert_not_called()
 
     def test_yaml_web_switch_opens_web_and_rejects_solve_flag(self):
-        self.configure_auto("run:\n  web:\n    enabled: true\n")
+        self.configure_auto("run:\n  mode: web\n")
         with mock.patch("insv_organizer.cli.start_session") as start:
             code, output = self.run_cli("--solve")
             self.assertEqual(code, 2, output)
@@ -200,9 +211,7 @@ class AutoModeTest(unittest.TestCase):
             serve.assert_called_once()
 
     def test_auto_confirm_false_commits_directly_without_web(self):
-        self.configure_auto(
-            "run:\n  web:\n    enabled: false\n"
-            "  auto:\n    enabled: true\n    confirm: false\n")
+        self.configure_auto("run:\n  mode: auto\n  confirm: false\n")
         with mock.patch("insv_organizer.web.server.serve") as serve:
             code, output = self.run_cli()
             self.assertEqual(code, 0, output)
@@ -218,11 +227,11 @@ class AutoModeTest(unittest.TestCase):
             self.assertFalse(self.batch("20261123_001").exists())
 
     def test_default_mapping_suggestion_is_disabled_for_poster_vio(self):
-        # 移除 suggestions 段恢复默认最小配置，且只放单手工作视频（含一段 300s 长任务视频）
+        # 移除 archive 段恢复默认最小配置，且只放单手工作视频（含一段 300s 长任务视频）
         path = Path(self.config)
         yaml = YAML()
         document = yaml.load(path)
-        document.pop("suggestions", None)
+        document.pop("archive", None)
         yaml.dump(document, path)
         kit_path = load_config(self.config).kit_yaml
         kit_path.write_text("arms:\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
@@ -234,7 +243,7 @@ class AutoModeTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         collection = YAML(typ="safe").load(self.batch("20261123_001") / "collection.yaml")
         self.assertEqual(collection["capture"]["mapping"], {})
-        self.assertEqual(list(collection["capture"]["tasks"]), ["take_001"])
+        self.assertEqual(list(collection["capture"]["takes"]), ["take_001"])
 
     def test_web_uses_one_task_and_instruction_and_publishes_new_batch(self):
         self.configure_instruction("把盒子放到货架上")
@@ -289,7 +298,7 @@ class AutoModeTest(unittest.TestCase):
         new_task = self.root / "output/tasks/another_task"
         self.assertFalse(new_task.exists())
 
-        document["archive"] = {"dedup_scope": "task"}
+        document["archive"] = {"dedup_scope": "task", "mapping": {"enabled": True}}
         yaml.dump(document, path)
         code, output = self.run_cli("--yes")
         self.assertEqual(code, 0, output)
@@ -335,7 +344,7 @@ class AutoModeTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("跳过非当前 kit 原片 2 个（LEFT_SERIAL: 2）", output)
         collection = YAML(typ="safe").load(self.batch("20261123_001") / "collection.yaml")
-        self.assertEqual({take: set(item["recordings"]) for take, item in collection["capture"]["tasks"].items()},
+        self.assertEqual({take: set(item["recordings"]) for take, item in collection["capture"]["takes"].items()},
                          {"take_001": {"right"}, "take_002": {"right"}})
         # 被跳过的左手原片仍留在 inbox，不会被删除
         self.assertTrue((self.root / "inbox/VID_20261123_100500_00_066.insv").is_file())
@@ -375,8 +384,8 @@ class AutoModeTest(unittest.TestCase):
         self.assertIn("跳过已归档原片 6 个", output)
         self.assertIn("跳过同批重复副本 1 个", output)
         collection = YAML(typ="safe").load(self.batch("20261124_001") / "collection.yaml")
-        self.assertEqual(list(collection["capture"]["tasks"]), ["take_001"])
-        self.assertEqual(set(collection["capture"]["tasks"]["take_001"]["recordings"]), {"left", "right"})
+        self.assertEqual(list(collection["capture"]["takes"]), ["take_001"])
+        self.assertEqual(set(collection["capture"]["takes"]["take_001"]["recordings"]), {"left", "right"})
 
     def test_invalid_format_is_auto_skipped_with_warning_and_dual_arm_mismatch_still_blocks(self):
         # 单手 kit 下：220 号（5.7K 30fps 主文件 + 无序列号副镜头文件）被自动跳过并告警，其余正常视频照常归档
@@ -409,12 +418,14 @@ class AutoModeTest(unittest.TestCase):
         self.assertIn(bad_main, output)
         self.assertIn(bad_sub, output)
         collection = YAML(typ="safe").load(self.batch("20261209_001") / "collection.yaml")
-        self.assertEqual(list(collection["capture"]["tasks"]), ["take_001"])
+        self.assertEqual(list(collection["capture"]["takes"]), ["take_001"])
         # 跳过的文件仍保留在 inbox
         self.assertTrue((inbox / bad_main).is_file())
         self.assertTrue((inbox / bad_sub).is_file())
 
-        # 双手 kit 下：若因跳过坏原片导致左右手数量不等，既有配对保护仍中止提交
+        # 双手 kit 下：若因跳过坏原片导致左右手数量不等，既有配对保护仍中止提交（切回干净的双手任务目录以隔离单手历史批次）
+        import shutil
+        shutil.rmtree(self.root / "output/tasks/demo_task")
         kit_path.write_text("arms:\n  left:\n    serial: LEFT_SERIAL\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
         for p in list(inbox.glob("*.insv")):
             p.unlink()
@@ -473,9 +484,9 @@ class AutoModeTest(unittest.TestCase):
         c1 = YAML(typ="safe").load(self.batch("20261209_001") / "collection.yaml")
         c2 = YAML(typ="safe").load(self.batch("20261209_002") / "collection.yaml")
         self.assertEqual(c1["capture"]["kit"], "single_right_844t")
-        self.assertEqual(list(c1["capture"]["tasks"]), ["take_001", "take_002"])
+        self.assertEqual(list(c1["capture"]["takes"]), ["take_001", "take_002"])
         self.assertEqual(c2["capture"]["kit"], "single_right_m6t5")
-        self.assertEqual(list(c2["capture"]["tasks"]), ["take_001", "take_002"])
+        self.assertEqual(list(c2["capture"]["takes"]), ["take_001", "take_002"])
         self.assertEqual(c2["capture"]["instruction"], "Pick up the drill")
 
         # 网页端「按建议编排收件箱」在多候选 kit 下同样自动按 kit 拆批
@@ -508,7 +519,7 @@ class AutoModeTest(unittest.TestCase):
             kit_dir = alt_output / "hardware/kits" / name
             kit_dir.mkdir(parents=True, exist_ok=True)
             YAML().dump({
-                "schema_version": 2,
+                "schema_version": 3,
                 "arms": {"right": {"serial": serial}},
             }, kit_dir / "kit.yaml")
 
@@ -536,15 +547,15 @@ class AutoModeTest(unittest.TestCase):
         self.assertEqual(doc["paths"]["output_root"], str(alt_output.resolve()))
         self.assertEqual(len(doc["paths"]["kit_yamls"]), 2)
 
-        # 1b. 传新任务目录但未提供 --instruction 时，防串台立即报错（退出码 2）
+        # 1b. 传新任务目录但未提供 --arm / --instruction 时，防串台立即报错（退出码 2）
         code, output = self.run_cli(str(alt_inbox))
         self.assertEqual(code, 2, output)
-        self.assertIn("防止原片与任务指令串台", output)
+        self.assertIn("防止旧任务手别/指令串台", output)
 
-        # 1c. 传新任务名简写但未提供 --instruction 时，同样防串台拦截（退出码 2）
+        # 1c. 传新任务名简写但未提供 --arm / --instruction 时，同样防串台拦截（退出码 2）
         code, output = self.run_cli("2026_right_DiLu", "--output-root", str(alt_output))
         self.assertEqual(code, 2, output)
-        self.assertIn("防止旧任务指令串台", output)
+        self.assertIn("防止旧任务手别/指令串台", output)
 
         # 1d. 传与配置同名的任务目录（不传 --instruction）直接放行
         same_inbox = alt_output / "raw/demo_task"
@@ -595,7 +606,7 @@ class AutoModeTest(unittest.TestCase):
         run_proc.assert_called_once()
         called_cmd = run_proc.call_args.args[0]
         self.assertEqual(called_cmd[0], str(fake_solve))
-        self.assertIn(str(self.batch("20261123_001")), called_cmd)
+        self.assertIn(str(self.root / "output/tasks/demo_task"), called_cmd)
         self.assertEqual(called_cmd[-1], "--export")
         self.assertEqual(run_proc.call_args.kwargs["env"]["UMI_DATA_ROOT"], str((self.root / "output").resolve()))
 
@@ -606,15 +617,122 @@ class AutoModeTest(unittest.TestCase):
         self.assertNotIn("工作目录：", dual_output)
         self.assertIn("发现 5 个，待归档 5 个", dual_output)
         self.assertIn("核验 SHA-256 后归档至新批次，源文件保留不修改。", dual_output)
-        self.assertIn("[任务] take_001（双手）  left=VID_20261123_100500_00_066.insv (27.0s)  right=VID_20261123_100532_00_052.insv (33.0s)", dual_output)
+        self.assertIn("[录制] take_001（双手）  left=VID_20261123_100500_00_066.insv (27.0s)  right=VID_20261123_100532_00_052.insv (33.0s)", dual_output)
 
         # 单手 kit：省略每行重复的（单手）标签，保留时长
         kit_path = load_config(self.config).kit_yaml
         kit_path.write_text("arms:\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
         code, single_output = self.run_cli(answer="n")
         self.assertEqual(code, 1, single_output)
-        self.assertIn("[任务] take_001  right=VID_20261123_100532_00_052.insv (33.0s)", single_output)
+        self.assertIn("[录制] take_001  right=VID_20261123_100532_00_052.insv (33.0s)", single_output)
         self.assertNotIn("take_001（单手）", single_output)
+
+    def test_unlisted_camera_warns_with_matching_kit_suggestion(self):
+        kits_root = self.root / "output/hardware/kits"
+        for name, serial in (("single_right_844t", "S_844T"), ("single_right_par3", "S_PAR3")):
+            p = kits_root / name / "kit.yaml"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"arms:\n  right:\n    serial: {serial}\n", encoding="utf-8")
+        YAML().dump({
+            "task": {"id": "demo_task", "instruction": "Pick"},
+            "paths": {
+                "inbox": str(self.root / "inbox"),
+                "output_root": str(self.root / "output"),
+                "workspace": str(self.root / "workspace"),
+                "kit": ["single_right_844t"],
+            },
+        }, Path(self.config))
+        for p in list((self.root / "inbox").glob("*.insv")):
+            p.unlink()
+        self.clips = {
+            "VID_20261211_100000_00_001.insv": ("S_844T", 20.0),
+            "VID_20261211_100100_00_002.insv": ("S_PAR3", 20.0),
+        }
+        for name in self.clips:
+            (self.root / "inbox" / name).write_bytes(name.encode())
+        code, output = self.run_cli(answer="n")
+        self.assertEqual(code, 1, output)
+        self.assertIn("⚠ 警告：检测到 1 个非当前套件相机原片", output)
+        self.assertIn("S_PAR3（1 段） → 可用套件：single_right_par3", output)
+
+    def test_cross_day_auto_splits_by_date_with_midnight_continuity_guard(self):
+        kit_path = load_config(self.config).kit_yaml
+        kit_path.write_text("arms:\n  left:\n    serial: LEFT_SERIAL\n  right:\n    serial: RIGHT_SERIAL\n", encoding="utf-8")
+        # 去掉建图建议以便专测日期拆批
+        yaml = YAML()
+        doc = yaml.load(Path(self.config))
+        doc.pop("archive", None)
+        yaml.dump(doc, Path(self.config))
+        inbox = self.root / "inbox"
+        for p in list(inbox.glob("*.insv")):
+            p.unlink()
+        # 12/09 晚上 23:59:55 左手 + 12/10 00:00:05 右手（跨午夜 10 秒，不应拆开）
+        # + 12/10 上午 09:00:00 与 09:00:10（隔 9 小时，应拆到 20261210_001）
+        self.clips = {
+            "VID_20261209_235955_00_001.insv": ("LEFT_SERIAL", 20.0),
+            "VID_20261210_000005_00_101.insv": ("RIGHT_SERIAL", 20.0),
+            "VID_20261210_090000_00_002.insv": ("LEFT_SERIAL", 20.0),
+            "VID_20261210_090010_00_102.insv": ("RIGHT_SERIAL", 20.0),
+        }
+        for name in self.clips:
+            (inbox / name).write_bytes(name.encode())
+        code, output = self.run_cli("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertIn("跨午夜连续录制", output)
+        self.assertIn("共 2 个批次", output)
+        self.assertTrue((self.batch("20261209_001") / "collection.yaml").is_file())
+        self.assertTrue((self.batch("20261210_001") / "collection.yaml").is_file())
+
+    def test_multi_task_top_up_inherits_history_and_confirms_once(self):
+        alt_output = self.root / "multi_out"
+        for name, serial in (("single_right_844t", "S_844T"), ("single_left_m6t5", "S_M6T5")):
+            arm = "right" if "right" in name else "left"
+            p = alt_output / "hardware/kits" / name / "kit.yaml"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"arms:\n  {arm}:\n    serial: {serial}\n", encoding="utf-8")
+
+        for task_id, kit_name, arm, instr in (
+            ("task_r", "single_right_844t", "right", "Pick right drink"),
+            ("task_l", "single_left_m6t5", "left", "Pick left box"),
+        ):
+            (alt_output / "raw" / task_id).mkdir(parents=True)
+            hist = alt_output / "tasks" / task_id / "20261209_001"
+            hist.mkdir(parents=True)
+            YAML().dump({
+                "schema_version": 3,
+                "capture": {
+                    "kit": kit_name,
+                    "arms": [arm],
+                    "instruction": instr,
+                    "mapping": {},
+                    "takes": {},
+                },
+            }, hist / "collection.yaml")
+
+        self.clips = {
+            "VID_20261212_100000_00_001.insv": ("S_844T", 20.0),
+            "VID_20261212_100500_00_002.insv": ("S_M6T5", 22.0),
+        }
+        (alt_output / "raw/task_r/VID_20261212_100000_00_001.insv").write_bytes(b"r1")
+        (alt_output / "raw/task_l/VID_20261212_100500_00_002.insv").write_bytes(b"l1")
+
+        # 确认 input 只被调用一次（合并所有任务计划后一次 y/N）
+        prompts: list[str] = []
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), \
+                mock.patch("builtins.input", side_effect=lambda p: (prompts.append(p), "y")[1]):
+            code = main(["--config", self.config, "task_r", "task_l", "--output-root", str(alt_output)])
+        rendered = output.getvalue()
+        self.assertEqual(code, 0, rendered)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("继承自历史批次 20261209_001", rendered)
+        self.assertIn("2 个任务，共 2 个批次", rendered)
+        c_r = YAML(typ="safe").load(alt_output / "tasks/task_r/20261212_001/collection.yaml")
+        c_l = YAML(typ="safe").load(alt_output / "tasks/task_l/20261212_001/collection.yaml")
+        self.assertEqual(c_r["capture"]["instruction"], "Pick right drink")
+        self.assertEqual(c_r["capture"]["arms"], ["right"])
+        self.assertEqual(c_l["capture"]["instruction"], "Pick left box")
+        self.assertEqual(c_l["capture"]["arms"], ["left"])
 
 
 if __name__ == "__main__":

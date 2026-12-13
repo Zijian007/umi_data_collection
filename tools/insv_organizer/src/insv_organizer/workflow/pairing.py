@@ -21,7 +21,7 @@ from insv_organizer.recordings.clock import aligned_seconds, capture_seconds, ta
 from insv_organizer.recordings.store import RecordingStore
 
 def pairing_limits(config: dict[str, Any]) -> dict[str, float | bool]:
-    pairing = config["suggestions"]["pairing"]
+    pairing = config["archive"]["pairing"]
     return {
         "spread_seconds": pairing["offset_spread_seconds"],
         "max_offset_seconds": pairing["max_clock_offset_seconds"],
@@ -84,7 +84,7 @@ def pair_in_order(records: list[dict[str, Any]], *, spread_seconds: float, max_o
     if max(abs(value) for value in offsets) > max_offset_seconds:
         result.problem = (f"按顺序配对后，左右手开始时间差达到 {max(offsets, key=abs):+.0f}s，"
                           f"超过 {max_offset_seconds:g}s，可能不是同一次操作；如果两台相机时钟确实差这么多，"
-                          "请先给相机对时，或调大 suggestions.pairing.max_clock_offset_seconds")
+                          "请先给相机对时，或调大 archive.pairing.max_clock_offset_seconds")
         return result
     result.pairs = pairs
     result.offset_seconds = median(offsets)

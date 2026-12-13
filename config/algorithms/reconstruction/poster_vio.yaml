@@ -26,6 +26,7 @@ frontend:
   flow_backend: auto           # auto（默认轻跑 lk_cpu，遇盲区且有 CUDA 自动升级 dis_cuda）/ lk_cpu / dis_cuda
   maximum_features: 200        # lk_cpu 每镜头同时跟踪的特征点上限
   cuda_maximum_features: 1200  # dis_cuda 候选跟踪池上限（越大抗遮挡越强，越吃显存）
+  spatial_grid_size: 0         # 全局统一阈值后的鱼眼网格均匀补点分格数（0=关闭全图贪心，2~16=按 NxN 网格配额均衡选点并全局回补）
 
   # · 盲区前视桥接（后视被挡时自动引入工作镜头自然特征）
   use_front_natural: false        # false=主路径仅用后视；true=全程启用前视特征（更慢，依赖静态桌面纹理）

@@ -20,7 +20,7 @@ from umi.config import operational_settings as settings
 from umi.core.frame import LENS_HALF, PROFILE, SRC_H, SRC_W, crop_xywh, output_frame_rate
 from umi.infra.paths import deps_root
 from umi.infra.provenance import canonical_hash
-from umi.store.task_results import SCENE_RESULT_VERSION
+from umi.store.task_results import TAKE_RESULT_VERSION
 from umi.store.task_results import arm_evidence
 from umi.store.task_results import is_published_arm
 from umi.store.task_results import published_arm_batch
@@ -247,7 +247,7 @@ def preview_file(video: Path, version: str | None, clip: RearClip | None = None)
 @lru_cache(maxsize=64)
 def _clip_inputs(arm: str, manifest_identity: tuple, frames_identity: tuple):
     manifest = json.loads(Path(manifest_identity[0]).read_bytes())
-    if manifest.get('schema_version') != SCENE_RESULT_VERSION:
+    if manifest.get('schema_version') != TAKE_RESULT_VERSION:
         return None
     metadata = manifest['arm_results'][arm]
     identity = manifest['inputs']['recordings'][arm]
@@ -286,7 +286,7 @@ def rear_source(directory: Path, contains, *, contains_raw=None) -> tuple[Path, 
         return saved.resolve(), None
     if not is_published_arm(directory) or directory.name not in ('left', 'right'):
         return None
-    manifest = directory.parent / 'episode.json'
+    manifest = directory.parent / 'take.json'
     frames = arm_evidence(directory, 'frames.csv')
     if not all(contains(path) and path.is_file() for path in (manifest, frames)):
         return None

@@ -153,6 +153,41 @@ def _read_trajectory(path: Path, rows) -> dict:
     return dict(times=times, **trajectory_from_poses(times, positions, quaternions))
 
 
+_VALID_POSITION_SOURCES = frozenset({
+    'visual_and_poster',
+    'visual',
+    'poster',
+    'cross_arm',
+    'visual_and_cross_arm',
+    'poster_and_cross_arm',
+    'visual_and_poster_and_cross_arm',
+    'imu',
+})
+_VALID_QUALITY_TIERS = frozenset({'high', 'medium', 'low', 'unknown'})
+
+
+def _optional_bool(raw: str | None) -> bool | None:
+    if raw in ('0', '1'):
+        return raw == '1'
+    return None
+
+
+def _optional_nonneg_int(raw: str | None) -> int | None:
+    if raw and raw.isdecimal():
+        return int(raw)
+    return None
+
+
+def _optional_finite_float(raw: str | None) -> float | None:
+    if raw is None or raw == '':
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def read_frames(path: Path, times: list[float]) -> tuple[list[dict], list[str]]:
     frames = [dict(constraint='unknown', tracked=None, video_frame=i * 2) for i in range(len(times))]
     if not path.is_file():
@@ -181,9 +216,29 @@ def read_frames(path: Path, times: list[float]) -> tuple[list[dict], list[str]]:
                 source_frame = row.get('source_video_frame') or ''
                 if source_frame.isdecimal():
                     frame['source_video_frame'] = int(source_frame)
-                source = row.get('position_source')
-                if source in ('visual_and_poster', 'visual', 'poster', 'imu'):
-                    frame['position_source'] = source
+                pos_source = row.get('position_source')
+                if pos_source in _VALID_POSITION_SOURCES:
+                    frame['position_source'] = pos_source
+                for flag_key in ('poster_position_supported', 'direct_position_supported', 'cross_position_supported'):
+                    flag_val = _optional_bool(row.get(flag_key))
+                    if flag_val is not None:
+                        frame[flag_key] = flag_val
+                for int_key in ('natural_front_count', 'natural_rear_count'):
+                    int_val = _optional_nonneg_int(row.get(int_key))
+                    if int_val is not None:
+                        frame[int_key] = int_val
+                for float_key in (
+                    'natural_spatial_spread',
+                    'time_since_direct_support_s',
+                    'time_since_position_support_s',
+                    'position_support_gap_s',
+                ):
+                    float_val = _optional_finite_float(row.get(float_key))
+                    if float_val is not None:
+                        frame[float_key] = float_val
+                tier = row.get('quality_tier')
+                if tier in _VALID_QUALITY_TIERS:
+                    frame['quality_tier'] = tier
                 frames[index] = frame
                 seen.add(index)
             except (ValueError, KeyError, TypeError):

@@ -41,8 +41,8 @@ from umi.reconstruction.estimation.models import FusionArtifacts, OrbRecordingPa
 from umi.reconstruction.local_orb import attempts as reconstruction
 from umi.reconstruction.local_orb import attempts as runtime
 from umi.reconstruction.local_orb import fusion_runner
-from umi.scene.models import Scene
-from umi.scene.episode.inputs import prepare as camera_assets
+from umi.solve.models import TaskConfig
+from umi.solve.take.inputs import prepare as camera_assets
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -866,7 +866,7 @@ class RearFallbackTests(unittest.TestCase):
             measurement=front,
             intrinsics_source='measured',
         )
-        scene = Scene(
+        scene = TaskConfig(
             self.root / 'collection.yaml',
             'fallback',
             'shared_front',
@@ -900,7 +900,13 @@ class RearCalibrationTests(unittest.TestCase):
         self.fixture = self.enterContext(SceneWorkflowWorkspace())
         self.video = self.fixture.recording_paths['left']
         self.front = self.fixture.cameras[self.video]
-        recordings = SegmentPaths(self.video, self.video, self.video, self.video)
+        seg_files = {}
+        for stage in 'ABCD':
+            seg_path = self.fixture.root / f'rear_seg_{stage}.insv'
+            seg_path.write_bytes(f'rear-segment-{stage}'.encode())
+            seg_files[stage] = seg_path
+            self.fixture.prepared_recordings[seg_path] = self.fixture.prepared_recordings[self.video]
+        recordings = SegmentPaths(seg_files['A'], seg_files['B'], seg_files['C'], seg_files['D'])
         self.inputs = CalibrationInputs(recordings, self.front.serial, dict(tagCols=6, tagRows=6, tagSize=.024, tagSpacing=.3))
         self.poses = scene_motion()[1]
 

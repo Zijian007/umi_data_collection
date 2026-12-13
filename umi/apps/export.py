@@ -69,6 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
         help='导出自适应限速角速度上限，单位 deg/s（> 0 仅拉慢超速段，0 关闭；默认读 config/operations/export.yaml）',
     )
     parser.add_argument(
+        '--max-gripper-crossing-gap-frames',
+        default=None,
+        type=int,
+        metavar='整数',
+        help='可选阻止导出跨越夹爪开闭阈值的连续缺失帧数上限（如 10 表示缺口超过 10 帧则报错跳过/阻断）',
+    )
+    parser.add_argument(
         '--full',
         action='store_true',
         help='跳过历史 MP4 增量复用，强制全量重新编码所有视频',
@@ -83,14 +90,44 @@ def _normalize_output(path: Path) -> Path:
     return absolute.parent.resolve() / absolute.name
 
 
-def _resolve_export_targets(args: argparse.Namespace, datasets_root: Path) -> list[tuple[Path, list[Path]]]:
+def _resolve_export_targets(
+    args: argparse.Namespace, datasets_root: Path
+) -> tuple[list[tuple[Path, list[Path]]], list[Path]]:
     resolved_inputs = [settings.resolve_task_input(path) for path in args.inputs]
     if args.output is not None:
-        return [(_normalize_output(args.output), resolved_inputs)]
+        return [(_normalize_output(args.output), resolved_inputs)], resolved_inputs
     return [
         (_normalize_output(output), task_inputs)
         for output, task_inputs in resolve_default_export_targets(resolved_inputs, datasets_root)
-    ]
+    ], resolved_inputs
+
+
+def _print_task_aggregation_notices(
+    resolved_inputs: list[Path],
+    targets: list[tuple[Path, list[Path]]],
+) -> None:
+    resolved_raws = [path.expanduser().resolve() for path in resolved_inputs]
+    for normalized_output, task_inputs in targets:
+        task_dir = task_inputs[0].resolve()
+        expanded_subpaths = [
+            raw for raw in resolved_raws if raw != task_dir and raw.is_relative_to(task_dir)
+        ]
+        if expanded_subpaths:
+            print(
+                f'提示：未指定 --output，已自动聚合任务全部批次：{task_dir} → {normalized_output}'
+                '（仅导出单批/单条请显式传 --output）',
+                flush=True,
+            )
+
+
+def _arms_group_label(arms: tuple[str, ...]) -> str:
+    if arms == ('left', 'right'):
+        return '双手'
+    if arms == ('left',):
+        return '左手'
+    if arms == ('right',):
+        return '右手'
+    return '/'.join(arms)
 
 
 def _build_show_config_report(
@@ -107,7 +144,7 @@ def _build_show_config_report(
         resolved_datasets_root=str(datasets_root),
     )
     if args.inputs:
-        targets = _resolve_export_targets(args, datasets_root)
+        targets, _ = _resolve_export_targets(args, datasets_root)
         if len(targets) == 1:
             effective['output'] = str(targets[0][0])
         else:
@@ -219,6 +256,8 @@ def main(argv=None) -> int:
         parser.error('--max-linear-speed 必须大于等于 0（0 表示关闭限速）')
     if args.max_angular_speed is not None and args.max_angular_speed < 0.0:
         parser.error('--max-angular-speed 必须大于等于 0（0 表示关闭限速）')
+    if args.max_gripper_crossing_gap_frames is not None and args.max_gripper_crossing_gap_frames < 0:
+        parser.error('--max-gripper-crossing-gap-frames 必须是非负整数')
 
     lerobot_version = args.lerobot_version or ''
     try:
@@ -259,9 +298,11 @@ def main(argv=None) -> int:
         if not args.inputs:
             parser.error('需要至少一个任务名或输入路径（查看生效配置请使用 --show-config）')
 
-        targets = _resolve_export_targets(args, datasets_root)
+        targets, resolved_inputs = _resolve_export_targets(args, datasets_root)
         for normalized_output, _ in targets:
             validate_export_target(normalized_output)
+        if args.output is None:
+            _print_task_aggregation_notices(resolved_inputs, targets)
 
         close_threshold = configured.values['gripper_action_close_threshold']
         export_kwargs = dict(
@@ -272,6 +313,7 @@ def main(argv=None) -> int:
             image_size=configured.values['image_size_px'],
             max_linear_speed_m_s=configured.values['max_linear_speed_m_s'],
             max_angular_speed_deg_s=configured.values['max_angular_speed_deg_s'],
+            max_gripper_crossing_gap_frames=args.max_gripper_crossing_gap_frames,
             full=bool(args.full),
         )
 
@@ -319,11 +361,21 @@ def main(argv=None) -> int:
             f' · 共 {total_episodes} 个 episode{reuse_part} · {total_frames} 帧'
         )
         if succeeded:
-            arm_sets = {item.arms for item in succeeded if item.arms}
-            if len(arm_sets) == 1:
-                cameras_yaml = ', '.join(f'hand_{arm}_color' for arm in next(iter(arm_sets)))
-                sources_yaml = '\n'.join(f'      - {item.output}' for item in succeeded)
+            by_arms: dict[tuple[str, ...], list] = {}
+            for item in succeeded:
+                if item.arms:
+                    by_arms.setdefault(item.arms, []).append(item)
+            if len(by_arms) == 1:
+                arms, group = next(iter(by_arms.items()))
+                cameras_yaml = ', '.join(f'hand_{arm}_color' for arm in arms)
+                sources_yaml = '\n'.join(f'      - {item.output}' for item in group)
                 print(f'下游训练配置：\n  data:\n    sources:\n{sources_yaml}\n    cameras: [{cameras_yaml}]')
+            elif len(by_arms) > 1:
+                print('注意：本次导出的任务包含不同手别，训练不可跨手别混用；已按手别分组列出配置：')
+                for arms, group in by_arms.items():
+                    cameras_yaml = ', '.join(f'hand_{arm}_color' for arm in arms)
+                    sources_yaml = '\n'.join(f'      - {item.output}' for item in group)
+                    print(f'[{_arms_group_label(arms)}]\n  data:\n    sources:\n{sources_yaml}\n    cameras: [{cameras_yaml}]')
         return 1 if failed else 0
     except KeyboardInterrupt:
         print('umi-export：导出中断', file=sys.stderr)

@@ -33,15 +33,15 @@ from umi.reconstruction import orb_mapping as slam
 from umi.reconstruction.estimation.fixed_map import geometry, poster_scale
 from umi.reconstruction.estimation.fixed_map import geometry as relocalization
 from umi.reconstruction.orb_mapping import correct_poster_placement
-from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import resolve as scene_inputs
+from umi.solve.collection import batch as batch_inputs
+from umi.solve.collection import resolve as scene_inputs
 from umi.config.reconstruction import validate_reconstruction
-from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.errors import fallback_record
-from umi.scene.maps import build as map_build
-from umi.scene.maps import versions as map_repository
-from umi.scene.maps import versions as repository
-from umi.scene.maps.epochs import (
+from umi.solve.collection.resolve import SolveOverrides
+from umi.solve.errors import fallback_record
+from umi.solve.maps import build as map_build
+from umi.solve.maps import versions as map_repository
+from umi.solve.maps import versions as repository
+from umi.solve.maps.epochs import (
     MapEpoch,
     MapEpochError,
     TaskCollection,
@@ -55,11 +55,11 @@ from umi.reconstruction.prepare_recording import preparation_inputs
 from umi.store.cache import StageCache
 from umi.infra.files import read_yaml, write_yaml
 from umi.perception.poster import geometry as poster_pose
-from umi.scene import schedule as workflow
+from umi.solve import schedule as workflow
 from umi.config.reconstruction import load_reconstruction
-from umi.scene.errors import MapUnavailableError
-from umi.scene.maps.binding import MapSelection
-from umi.scene.maps import epochs as map_epoch_selection
+from umi.solve.errors import MapUnavailableError
+from umi.solve.maps.binding import MapSelection
+from umi.solve.maps import epochs as map_epoch_selection
 from umi.store import retention as cleanup
 from umi.store import layout
 
@@ -232,10 +232,10 @@ class MapEpochTests(unittest.TestCase):
     def test_reads_optional_batch_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'map_epochs.yaml'
-            write_yaml(path, dict(schema_version=1,
+            write_yaml(path, dict(schema_version=2,
                 maps=[dict(epoch='epoch_001', map_version='map_a', sequence=0),
                       dict(epoch='epoch_002', map_version='map_b', sequence=3)],
-                tasks=[dict(task='take_001', sequence=1), dict(task='take_002', sequence=4)]))
+                takes=[dict(take='take_001', sequence=1), dict(take='take_002', sequence=4)]))
             plan = read_plan(path)
             self.assertEqual(plan.select('take_002')['map_version'], 'map_b')
 
@@ -247,19 +247,19 @@ class MapEpochTests(unittest.TestCase):
     def test_plan_accepts_pending_map_with_source_recording(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'map_epochs.yaml'
-            write_yaml(path, dict(schema_version=1,
+            write_yaml(path, dict(schema_version=2,
                 maps=[dict(epoch='epoch_001', map_version=None, sequence=0,
-                           recording='mapping/epoch_001/video.insv')], tasks=[]))
+                           recording='mapping/epoch_001/video.insv')], takes=[]))
             plan = read_plan(path)
             self.assertEqual(plan.epochs[0].recording, 'mapping/epoch_001/video.insv')
 
     def test_plan_accepts_dual_epoch_recording(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'map_epochs.yaml'
-            write_yaml(path, dict(schema_version=1,
+            write_yaml(path, dict(schema_version=2,
                 maps=[dict(epoch='epoch_001', map_version=None, sequence=0,
                            recording={'left': 'mapping/left/video.insv',
-                                      'right': 'mapping/right/video.insv'})], tasks=[]))
+                                      'right': 'mapping/right/video.insv'})], takes=[]))
             plan = read_plan(path)
             self.assertEqual(set(plan.epochs[0].recording), {'left', 'right'})
 
@@ -278,7 +278,7 @@ class MapEpochTests(unittest.TestCase):
                                 task_records=tasks)
             self.assertEqual(result['status'], 'ready')
             self.assertEqual(result['plan']['maps'][0]['sequence'], 0)
-            self.assertEqual([item['sequence'] for item in result['plan']['tasks']], [1, 2])
+            self.assertEqual([item['sequence'] for item in result['plan']['takes']], [1, 2])
             self.assertEqual(result['plan']['maps'][0]['recording'], 'mapping/map_001/video.insv')
 
     def test_draft_plan_refuses_missing_or_tied_timestamps(self):
@@ -662,6 +662,7 @@ class MapReuseTests(unittest.TestCase):
         flange = self.fixture.cameras[self.fixture.recording_paths['left']].files['flange_camera']
         measurement = json.loads(flange.read_text())
         measurement['T_camera_flange']['t_m'] = [0.01, 0, 0]
+        measurement['T_flange_camera']['t_m'] = [-0.01, 0, 0]
         flange.write_text(json.dumps(measurement))
         self.assertEqual(self.fixture.build_scene()['version'], first['version'])
         tuned = replace(self.fixture.scene, parameters=self.fixture.scene.parameters.with_overrides({
@@ -1157,7 +1158,7 @@ class PosterScaleIdentityTests(unittest.TestCase):
             board_path = Path(temporary)/'board.json'
             board_path.write_bytes(poster_layout.DEFAULT_LAYOUT.read_bytes())
             write_yaml(path, dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(
                     map=dict(layout='shared', reference_arm='left'),
                     poster=dict(layout=str(board_path), detection=True),
@@ -1210,7 +1211,7 @@ class PosterScaleIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
             write_yaml(path, dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(
                     poster=None,
                     map=dict(layout='shared', reference_arm='left', poster_scale='correct'),
@@ -1235,7 +1236,7 @@ class PosterMappingWorkflowTests(unittest.TestCase):
         write_yaml(declaration_path, declaration)
         expert = helper.root / 'expert.yaml'
         write_yaml(expert, dict(scene_map=dict(mapping_poster_scale=dict(minimum_observation_times=6))))
-        helper.scene_overrides = SceneOverrides.load(expert)
+        helper.scene_overrides = SolveOverrides.load(expert)
         helper.scene = batch_inputs.read_batch(helper.session_path, overrides=helper.scene_overrides).scene
         for video, camera in list(helper.cameras.items()):
             helper.cameras[video] = replace(camera, measurements=dict(camera.measurements, rear=camera.measurements['front']),
@@ -1380,7 +1381,7 @@ class MapCleanupTests(unittest.TestCase):
         task = self.f.task_root
         run = layout.metadata(task, 'runs/retained')
         run.mkdir(parents=True)
-        (run / 'episode.json').write_text('retired manifest')
+        (run / 'take.json').write_text('retired manifest')
         (task / 'results').symlink_to(run, target_is_directory=True)
 
         removal = cleanup.Removal()

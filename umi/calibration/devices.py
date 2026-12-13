@@ -176,58 +176,121 @@ def _base_tag_followup_dir(doc) -> Path | None:
     return Path(target_path).parent if target_path else None
 
 
-def install_bundle(output: Path, camera_serial: str | None = None) -> int:
-    output = Path(output).expanduser().resolve()
-    base_tag_record = None
+def _prepare_front_install(output: Path, *, camera_serial: str | None = None) -> dict:
+    doc = _installable(output, 'front', camera_serial=camera_serial)
+    extrinsic_path: Path | None = None
     has_failed_base_tag = False
     followup_dir: Path | None = None
+    bt_eval = (doc.get('evaluation') or {}).get('base_tag')
+    if bt_eval is not None:
+        if Decision(bt_eval['decision']).installable:
+            candidate = output / 'base_tag_extrinsic.json'
+            if not candidate.is_file():
+                raise ValueError('包含已通过的 E 段验收，但缺少 base_tag_extrinsic.json')
+            extrinsic_path = candidate
+        else:
+            has_failed_base_tag = True
+            followup_dir = _base_tag_followup_dir(doc)
+    summary = _calibration_summary(doc, output=output) or None
+    serial = doc['subject']['serial']
+    front_req = dict(
+        serial=serial,
+        bundle_dir=output,
+        status='active',
+        note=f'umi-calib install from {output}',
+        summary=summary,
+    )
+    bt_req = (
+        dict(
+            source=extrinsic_path,
+            camera_serial=serial,
+            note=f'umi-calib install from {output}',
+        )
+        if extrinsic_path is not None else None
+    )
+    return dict(
+        doc=doc,
+        summary=summary,
+        front_req=front_req,
+        bt_req=bt_req,
+        has_failed_base_tag=has_failed_base_tag,
+        followup_dir=followup_dir,
+    )
+
+
+def _finalize_front_install(output: Path, plan: dict, device: dict) -> None:
+    doc = plan['doc']
+    doc['activation'] = activation_status(doc)
+    result_io.write(output, doc)
+    reports.write_report(output, doc)
+    archived = Path(device['dir']).parent / 'report.txt'
+    if not archived.exists():
+        shutil.copyfile(output / 'report.txt', archived)
+
+
+def _prepare_rear_install(measurement: Path, *, camera_serial: str | None = None) -> dict:
+    output = measurement.parent
+    doc = _installable(output, 'rear', camera_serial=camera_serial)
+    raw = json.loads(measurement.read_text())
+    expected = json.loads(result_io.validate_subject(output, doc).read_text())
+    metadata = raw.pop('validation')
+    if (
+        raw.pop('kind') != 'umi_rear_calibration'
+        or raw.pop('camera_serial') != doc['subject']['serial']
+        or raw.pop('lens') != 'rear'
+        or metadata['evidence_fingerprint'] != result_io.fingerprint(doc)
+    ):
+        raise ValueError('环境镜头文件与当前验收身份不一致')
+    raw.pop('parameters')
+    origin = raw.pop('provenance', {})
+    manifest = json.loads((output / 'manifest.json').read_text())
+    if origin != manifest.get('provenance', {}):
+        raise ValueError('环境镜头来源记录与验收清单不一致')
+    if (
+        raw != expected
+        or metadata['C'] != result_io.measurement(doc, Step.TRAJECTORY)
+        or metadata['D'] != result_io.measurement(doc, Step.GRAVITY)
+    ):
+        raise ValueError('环境镜头文件与当前参数或证据不一致')
+    summary = _calibration_summary(doc, output=output) or None
+    return dict(
+        doc=doc,
+        summary=summary,
+        rear_req=dict(
+            source=measurement,
+            note=f'umi-calib install from {output}',
+            summary=summary,
+        ),
+    )
+
+
+def install_bundle(output: Path, camera_serial: str | None = None) -> int:
+    output = Path(output).expanduser().resolve()
     try:
         with versions.lock_output(output):
-            doc = _installable(output, 'front', camera_serial=camera_serial)
-            extrinsic_path: Path | None = None
-            bt_eval = (doc.get('evaluation') or {}).get('base_tag')
-            if bt_eval is not None:
-                if Decision(bt_eval['decision']).installable:
-                    candidate = output / 'base_tag_extrinsic.json'
-                    if not candidate.is_file():
-                        raise ValueError('包含已通过的 E 段验收，但缺少 base_tag_extrinsic.json')
-                    extrinsic_path = candidate
-                else:
-                    has_failed_base_tag = True
-                    followup_dir = _base_tag_followup_dir(doc)
-            summary = _calibration_summary(doc, output=output) or None
-            device = registry.register(
-                doc['subject']['serial'],
-                output,
-                status='active',
-                note=f'umi-calib install from {output}',
-                summary=summary,
+            plan = _prepare_front_install(output, camera_serial=camera_serial)
+            committed = registry.register_transaction(
+                front=plan['front_req'],
+                base_tag=plan['bt_req'],
             )
-            if extrinsic_path is not None:
-                base_tag_record = registry.register_base_tag(
-                    extrinsic_path,
-                    camera_serial=doc['subject']['serial'],
-                    note=f'umi-calib install from {output}',
-                )
-            doc['activation'] = activation_status(doc)
-            result_io.write(output, doc)
-            reports.write_report(output, doc)
-            archived = Path(device['dir']).parent/'report.txt'
-            if not archived.exists():
-                shutil.copyfile(output/'report.txt', archived)
+            device = committed['front']
+            base_tag_record = committed.get('base_tag')
+            _finalize_front_install(output, plan, device)
     except RejectedResult as error:
         runtime.console.write(str(error), state='失败')
         return 1
-    except (OSError, ValueError, KeyError, RuntimeError, calibration_assets.CalibrationError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, registry.RegistryError, calibration_assets.CalibrationError) as error:
         runtime.console.write(f'不能安装标定：{error}', state='失败')
         return 2
     if base_tag_record is not None:
         suffix = f" + base_tag (id {base_tag_record['tag_id']})"
-    elif has_failed_base_tag:
+    elif plan['has_failed_base_tag']:
+        followup_dir = plan['followup_dir']
         hint = f'；修正后单独补跑：./umi-calib.sh base-tag {followup_dir} --install' if followup_dir else ''
         suffix = f'（E 段 base_tag 未通过，未登记{hint}）'
     else:
         suffix = ''
+    summary = plan['summary']
     joint_tag = '（双板联合精修）' if (summary or {}).get('extrinsics_source') in ('dual_aprilgrid_joint', 'dual_poster_joint') else ''
     runtime.console.write(
         f"已更新当前标定：相机 {device['serial']}；front / {device['intrinsics_source']}{joint_tag}{suffix}",
@@ -289,35 +352,65 @@ def _install_rear_asset(measurement: Path, *, camera_serial: str | None = None) 
     output = measurement.parent
     try:
         with versions.lock_output(output):
-            doc = _installable(output, 'rear', camera_serial=camera_serial)
-            raw = json.loads(measurement.read_text())
-            expected = json.loads(result_io.validate_subject(output, doc).read_text())
-            metadata = raw.pop('validation')
-            if (raw.pop('kind') != 'umi_rear_calibration' or raw.pop('camera_serial') != doc['subject']['serial'] or
-                    raw.pop('lens') != 'rear' or metadata['evidence_fingerprint'] != result_io.fingerprint(doc)):
-                raise ValueError('环境镜头文件与当前验收身份不一致')
-            raw.pop('parameters')
-            origin = raw.pop('provenance', {})
-            manifest = json.loads((output/'manifest.json').read_text())
-            if origin != manifest.get('provenance', {}):
-                raise ValueError('环境镜头来源记录与验收清单不一致')
-            if raw != expected or metadata['C'] != result_io.measurement(doc, Step.TRAJECTORY) or metadata['D'] != result_io.measurement(doc, Step.GRAVITY):
-                raise ValueError('环境镜头文件与当前参数或证据不一致')
-            summary = _calibration_summary(doc, output=output) or None
-            result = registry.register_rear(
-                measurement,
-                note=f'umi-calib install from {output}',
-                summary=summary,
-            )
+            plan = _prepare_rear_install(measurement, camera_serial=camera_serial)
+            result = registry.register_transaction(rear=plan['rear_req'])['rear']
+            summary = plan['summary']
     except RejectedResult as error:
         runtime.console.write(str(error), state='失败')
         return 1
-    except (OSError, ValueError, KeyError, RuntimeError, calibration_assets.CalibrationError) as error:
-        runtime.console.write(str(error), state='失败')
+    except (OSError, ValueError, KeyError, RuntimeError, registry.RegistryError, calibration_assets.CalibrationError) as error:
+        runtime.console.write(f'不能安装标定：{error}', state='失败')
         return 2
     joint_tag = '（双板联合精修）' if (summary or {}).get('extrinsics_source') in ('dual_aprilgrid_joint', 'dual_poster_joint') else ''
     runtime.console.write(
-        f"已更新当前标定：相机 {result['serial']}；rear / {result.get('intrinsics_source', 'measured')}{joint_tag}",
+        f"已更新当前标定：相机 {result['serial']}；rear / {result.get('source') or result.get('intrinsics_source', 'measured')}{joint_tag}",
+        state='完成',
+    )
+    return 0
+
+
+def install_pair(front_output: Path, rear_output: Path, *, camera_serial: str | None = None) -> int:
+    """在单次原子事务中同时校验并安装 front（含可选 base_tag）与 rear 标定产物，避免部分提交。"""
+    front_dir = Path(front_output).expanduser().resolve()
+    rear_dir = Path(rear_output).expanduser().resolve()
+    rear_measurement = rear_dir / 'rear_calibration.json'
+    if not rear_measurement.is_file():
+        runtime.console.write(f'不能安装成对标定：缺少 {rear_measurement}', state='失败')
+        return 2
+    try:
+        with versions.lock_output(front_dir), versions.lock_output(rear_dir):
+            front_plan = _prepare_front_install(front_dir, camera_serial=camera_serial)
+            rear_plan = _prepare_rear_install(rear_measurement, camera_serial=camera_serial)
+            front_serial = front_plan['doc']['subject']['serial']
+            rear_serial = rear_plan['doc']['subject']['serial']
+            if front_serial != rear_serial:
+                raise ValueError(f'双镜头序列号不一致：front={front_serial}, rear={rear_serial}')
+            committed = registry.register_transaction(
+                front=front_plan['front_req'],
+                base_tag=front_plan['bt_req'],
+                rear=rear_plan['rear_req'],
+            )
+            device = committed['front']
+            base_tag_record = committed.get('base_tag')
+            rear_result = committed['rear']
+            _finalize_front_install(front_dir, front_plan, device)
+    except RejectedResult as error:
+        runtime.console.write(str(error), state='失败')
+        return 1
+    except (OSError, ValueError, KeyError, RuntimeError, registry.RegistryError, calibration_assets.CalibrationError) as error:
+        runtime.console.write(f'不能安装双镜头标定：{error}', state='失败')
+        return 2
+
+    front_summary = front_plan['summary']
+    rear_summary = rear_plan['summary']
+    joint_tag = '（双板联合精修）' if (
+        (front_summary or {}).get('extrinsics_source') in ('dual_aprilgrid_joint', 'dual_poster_joint')
+        or (rear_summary or {}).get('extrinsics_source') in ('dual_aprilgrid_joint', 'dual_poster_joint')
+    ) else ''
+    suffix = f" + base_tag (id {base_tag_record['tag_id']})" if base_tag_record is not None else ''
+    runtime.console.write(
+        f"已更新当前标定：相机 {device['serial']}；front / {device['intrinsics_source']}{suffix} + "
+        f"rear / {rear_result.get('source', 'measured')}{joint_tag}",
         state='完成',
     )
     return 0
@@ -402,10 +495,11 @@ def install(asset: Path | str, *, camera_serial: str | None = None) -> int:
                         return 2
                     if refinement['state'] == 'valid':
                         runtime.console.write(f'检测到已通过的双板联合精修结果，优先安装：{resolved / "dual/calibration_result"}')
-                        front_code = install(refinement['front_output'], camera_serial=camera_serial)
-                        if front_code != 0:
-                            return front_code
-                        return install(refinement['rear_output'], camera_serial=camera_serial)
+                        return install_pair(
+                            refinement['front_output'],
+                            refinement['rear_output'],
+                            camera_serial=camera_serial,
+                        )
                     if refinement['state'] != 'absent':
                         runtime.console.write(
                             f"{refinement['reason']}（如需改用单目结果，请先移走或删除 {resolved / 'dual'}）",
@@ -756,7 +850,7 @@ def device_inventory() -> list[DeviceStatus]:
 
 
 def kit_status(name: str, *, intrinsics_source: str | None = None) -> KitStatus:
-    from umi.scene.collection.kit import read_kit
+    from umi.solve.collection.kit import read_kit
 
     kit_report = dict(id=name, arms={}, errors=[],
                   scope='camera_calibration_bindings', combination_validation='not_checked')

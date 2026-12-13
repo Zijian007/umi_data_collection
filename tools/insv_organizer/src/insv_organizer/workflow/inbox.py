@@ -65,7 +65,7 @@ def scan_inbox(store: RecordingStore, config: dict[str, Any], kit: KitDefinition
                     continue
         return False
 
-    mapping = config["suggestions"]["mapping"]
+    mapping = config["archive"]["mapping"]
     threshold = mapping["duration_threshold_seconds"] if mapping["enabled"] else None
     try:
         return scan(store, Path(config["paths"]["inbox"]), kit=kit, mapping_duration_threshold_seconds=threshold,

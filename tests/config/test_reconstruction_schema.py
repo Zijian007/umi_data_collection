@@ -82,7 +82,7 @@ class CollectionDefaultsTests(unittest.TestCase):
                 (('backend', 'edge_trim'), dict(enabled=False)),
                 (('backend', 'scene_map'), {}),
                 (('kit',), 'kit_001'),
-                (('tasks',), {}),
+                (('takes',), {}),
                 (('schema_version',), 2)):
             document = deepcopy(default)
             section = document
@@ -107,7 +107,7 @@ class CollectionDefaultsTests(unittest.TestCase):
 class CollectionSchemaTests(unittest.TestCase):
     def base(self):
         return dict(
-            schema_version=2,
+            schema_version=3,
             capture=dict(kit='kit_001', arms=['left', 'right'], description='shelf'),
             processing=dict(
                 poster=dict(layout='poster.json', detection=True),
@@ -121,7 +121,7 @@ class CollectionSchemaTests(unittest.TestCase):
             options['backend']['mode'] = 'poster_vio'
             options['map'] = dict(layout='per_arm', reference_arm='right')
             with patched_defaults(directory, options):
-                minimal = dict(schema_version=2, capture=dict(kit='kit', arms=['left'], mapping={}))
+                minimal = dict(schema_version=3, capture=dict(kit='kit', arms=['left'], mapping={}))
                 inherited = normalize_collection(minimal)
                 empty_processing = normalize_collection({**minimal, 'processing': {}})
                 overridden = normalize_collection({
@@ -139,13 +139,13 @@ class CollectionSchemaTests(unittest.TestCase):
     def test_edge_trim_inherits_field_by_field_across_default_batch_and_task(self):
         from umi.config.collection_schema import apply_backend_options
         from umi.config.reconstruction import load_reconstruction
-        from umi.scene.models import Scene
+        from umi.solve.models import TaskConfig
 
         with TemporaryDirectory() as directory:
             options = defaults_document()
             options['edge_trim'] = dict(enabled=False, minimum_missing_duration_s=1.0)
             with patched_defaults(directory, options):
-                minimal = dict(schema_version=2, capture=dict(kit='kit', arms=['left']))
+                minimal = dict(schema_version=3, capture=dict(kit='kit', arms=['left']))
                 # 1. Batch partial override: only enabled=true -> inherits minimum_missing_duration_s=1.0
                 batch_enabled = normalize_collection({**minimal, 'processing': {'edge_trim': {'enabled': True}}})
                 self.assertEqual(batch_enabled.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
@@ -155,18 +155,18 @@ class CollectionSchemaTests(unittest.TestCase):
                     **minimal,
                     'processing': {
                         'edge_trim': {'enabled': True, 'minimum_missing_duration_s': 2.0},
-                        'tasks': {
+                        'takes': {
                             'take_001': {'edge_trim': {'minimum_missing_duration_s': 0.5}},
                             'take_002': {'edge_trim': {'enabled': False}},
                         },
                     },
                 })
-                scene = Scene(
+                scene = TaskConfig(
                     Path(directory) / 'collection.yaml', 'batch', 'auto', 'left',
                     {}, {}, load_reconstruction(), edge_trim=spec.edge_trim,
                 )
-                task1 = apply_backend_options(scene, spec.tasks['take_001'].backend, edge_trim=spec.tasks['take_001'].edge_trim)
-                task2 = apply_backend_options(scene, spec.tasks['take_002'].backend, edge_trim=spec.tasks['take_002'].edge_trim)
+                task1 = apply_backend_options(scene, spec.takes['take_001'].backend, edge_trim=spec.takes['take_001'].edge_trim)
+                task2 = apply_backend_options(scene, spec.takes['take_002'].backend, edge_trim=spec.takes['take_002'].edge_trim)
                 self.assertEqual(task1.edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=0.5))
                 self.assertEqual(task2.edge_trim, EdgeTrimPolicy(enabled=False, minimum_missing_duration_s=2.0))
                 self.assertEqual(task2.edge_trim.to_reuse_dict(), {})
@@ -184,7 +184,7 @@ class CollectionSchemaTests(unittest.TestCase):
         document['processing']['backend']['poster_vio'] = dict(base_tag=False)
         document['processing'].update(
             map=dict(layout='per_arm', reference_arm='right', version='map-v1'),
-            tasks=dict(take_001=dict(
+            takes=dict(take_001=dict(
                 arms=['right'], sync='assumed_simultaneous',
                 map=dict(epoch='epoch_001'),
                 backend=dict(mode='poster_vio', poster_vio=dict(base_tag=True)),
@@ -195,34 +195,34 @@ class CollectionSchemaTests(unittest.TestCase):
         self.assertEqual(normalized.map.reference_arm, 'right')
         self.assertEqual(normalized.description, 'shelf')
         self.assertEqual(normalized.map.version, 'map-v1')
-        self.assertEqual(normalized.tasks['take_001'].arms, ('right',))
-        self.assertEqual(normalized.tasks['take_001'].map_epoch, 'epoch_001')
-        self.assertEqual(normalized.tasks['take_001'].synchronization, 'assumed_simultaneous')
-        self.assertEqual(normalized.tasks['take_001'].backend.mode, 'poster_vio')
+        self.assertEqual(normalized.takes['take_001'].arms, ('right',))
+        self.assertEqual(normalized.takes['take_001'].map_epoch, 'epoch_001')
+        self.assertEqual(normalized.takes['take_001'].synchronization, 'assumed_simultaneous')
+        self.assertEqual(normalized.takes['take_001'].backend.mode, 'poster_vio')
         self.assertFalse(normalized.backend.poster_vio_base_tag)
-        self.assertTrue(normalized.tasks['take_001'].backend.poster_vio_base_tag)
+        self.assertTrue(normalized.takes['take_001'].backend.poster_vio_base_tag)
 
     def test_omitted_poster_depends_on_backends_instead_of_organizer_layout(self):
-        document = dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']))
+        document = dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']))
         inherited = normalize_collection(document)
         explicit = {**document, 'processing': {'backend': {'mode': 'auto'}}}
         self.assertEqual(normalize_collection(explicit).backend, inherited.backend)
         self.assertIsNone(normalize_collection({**document, 'processing': {'poster': None}}).poster.layout)
         map_only = {**document, 'processing': {'backend': {'mode': 'auto', 'auto_order': ['scene_map']}}}
         self.assertIsNone(normalize_collection(map_only).poster.layout)
-        map_only['processing']['tasks'] = {'take_001': {'backend': {'mode': 'poster_vio'}}}
+        map_only['processing']['takes'] = {'take_001': {'backend': {'mode': 'poster_vio'}}}
         self.assertIsNotNone(normalize_collection(map_only).poster.layout)
 
     def test_task_keys_mirror_the_batch_keys(self):
         document = self.base()
         document['capture']['instruction'] = 'batch instruction'
-        document['processing']['tasks'] = dict(
+        document['processing']['takes'] = dict(
             take_001={},
             take_002=dict(instruction='own instruction', sync=dict(
                 mode='manual', offsets_s=dict(left=0., right=.1), confirmed=True, note='checked',
             )),
         )
-        tasks = normalize_collection(document).tasks
+        tasks = normalize_collection(document).takes
         self.assertEqual(tasks['take_001'].instruction, 'batch instruction')
         self.assertEqual(tasks['take_002'].instruction, 'own instruction')
         self.assertEqual(tasks['take_002'].synchronization['offsets_s'], dict(left=0., right=.1))
@@ -230,9 +230,9 @@ class CollectionSchemaTests(unittest.TestCase):
     def test_task_base_tag_switch_can_inherit_batch_setting(self):
         document = self.base()
         document['processing']['backend']['poster_vio'] = dict(base_tag=False)
-        document['processing']['tasks'] = dict(take_001=dict(backend=dict(mode='poster_vio')))
+        document['processing']['takes'] = dict(take_001=dict(backend=dict(mode='poster_vio')))
         normalized = normalize_collection(document)
-        self.assertIsNone(normalized.tasks['take_001'].backend.poster_vio_base_tag)
+        self.assertIsNone(normalized.takes['take_001'].backend.poster_vio_base_tag)
 
     def test_arms_are_required_and_tasks_cannot_expand_them(self):
         document = self.base()
@@ -240,11 +240,11 @@ class CollectionSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '需要 arms'):
             normalize_collection(document)
         document['capture']['arms'] = ['right']
-        document['processing']['tasks'] = dict(take_001=dict(arms=['left']))
-        with self.assertRaisesRegex(ValueError, r'tasks\.take_001\.arms'):
+        document['processing']['takes'] = dict(take_001=dict(arms=['left']))
+        with self.assertRaisesRegex(ValueError, r'takes\.take_001\.arms'):
             normalize_collection(document)
         for value in (None, [], ['right', 'right'], [['right']]):
-            document['processing']['tasks']['take_001']['arms'] = value
+            document['processing']['takes']['take_001']['arms'] = value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_collection(document)
 
@@ -293,33 +293,33 @@ class CollectionSchemaTests(unittest.TestCase):
                                  (value, enabled))
 
     def test_rejects_flat_unversioned_non_v2_and_conflicting_task_map_selectors(self):
-        with self.assertRaisesRegex(ValueError, 'schema_version: 2'):
+        with self.assertRaisesRegex(ValueError, 'schema_version: 3'):
             normalize_collection(dict(kit='kit_001', arms=['left']))
         with self.assertRaisesRegex(ValueError, '不支持 schema_version'):
             normalize_collection(dict(schema_version=1, capture=dict(kit='kit_001', arms=['left'])))
         with self.assertRaisesRegex(ValueError, 'processing 必须是配置表'):
-            normalize_collection(dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=None))
+            normalize_collection(dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=None))
         document = self.base()
-        document['processing']['tasks'] = dict(take_001=dict(map=dict(epoch='e', version='v')))
+        document['processing']['takes'] = dict(take_001=dict(map=dict(epoch='e', version='v')))
         with self.assertRaisesRegex(ValueError, '不能同时'):
             normalize_collection(document)
 
     def test_unsupported_collection_fields_use_the_same_validation(self):
         for document, field in (
-                (dict(schema_version=2, capture=dict(kit='kit_001', recording=dict(arms=['left']))), 'recording'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(scene=dict(description='x'))), 'scene'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(environment_poster=dict(layout_path='p.json'))),
+                (dict(schema_version=3, capture=dict(kit='kit_001', recording=dict(arms=['left']))), 'recording'),
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(scene=dict(description='x'))), 'scene'),
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(environment_poster=dict(layout_path='p.json'))),
                  'environment_poster'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(map=dict(selection=dict(version='v')))), 'map.selection'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', edge_trim={}))),
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(map=dict(selection=dict(version='v')))), 'map.selection'),
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', edge_trim={}))),
                  'backend.edge_trim'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', poster_independent={}))),
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(mode='auto', poster_independent={}))),
                  'backend.poster_independent'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(backend=dict(
                     mode='auto', poster_vio=dict(maximum_observation_gap_s=3.)))),
                  'backend.poster_vio.maximum_observation_gap_s'),
-                (dict(schema_version=2, capture=dict(kit='kit_001', arms=['left']), processing=dict(tasks=dict(take_001=dict(synchronization='audio_auto')))),
-                 'tasks.take_001.synchronization')):
+                (dict(schema_version=3, capture=dict(kit='kit_001', arms=['left']), processing=dict(takes=dict(take_001=dict(synchronization='audio_auto')))),
+                 'takes.take_001.synchronization')):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, rf'未知字段.*{field.rsplit(".", 1)[-1]}'):
                 normalize_collection(document)
 
@@ -334,8 +334,8 @@ class CollectionSchemaTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'poster 含未知字段'):
                 normalize_collection(document)
             document['processing']['poster'].pop(field)
-        document['processing']['tasks'] = dict(take_001=dict(reconstruction={}))
-        with self.assertRaisesRegex(ValueError, r'tasks\.take_001 含未知字段'):
+        document['processing']['takes'] = dict(take_001=dict(reconstruction={}))
+        with self.assertRaisesRegex(ValueError, r'takes\.take_001 含未知字段'):
             normalize_collection(document)
 
     def test_backend_and_edge_trim_report_invalid_options_at_public_paths(self):
@@ -344,7 +344,7 @@ class CollectionSchemaTests(unittest.TestCase):
             ('poster_vio', dict(base_tag=None), 'base_tag'),
         ):
             document = dict(
-                schema_version=2,
+                schema_version=3,
                 capture=dict(kit='kit_001', arms=['right']),
                 processing=dict(backend={'mode': 'auto', section: options}),
             )
@@ -352,18 +352,18 @@ class CollectionSchemaTests(unittest.TestCase):
                 normalize_collection(document)
         with self.assertRaisesRegex(ValueError, 'minimum_missing_duration_s'):
             normalize_collection(dict(
-                schema_version=2,
+                schema_version=3,
                 capture=dict(kit='kit_001', arms=['right']),
                 processing=dict(edge_trim=dict(minimum_missing_duration_s=0)),
             ))
 
     def test_rejects_invalid_backend_declarations(self):
         for record in (dict(mode=True), dict(mode='auto', extra=True), 'auto'):
-            document = dict(schema_version=2, capture=dict(kit='kit_001', arms=['right']), processing=dict(backend=record))
+            document = dict(schema_version=3, capture=dict(kit='kit_001', arms=['right']), processing=dict(backend=record))
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'backend'):
                 normalize_collection(document)
         with self.assertRaisesRegex(ValueError, 'reconstruction'):
-            normalize_collection(dict(schema_version=2, capture=dict(kit='kit_001', arms=['right']), processing=dict(reconstruction=dict(mode='auto'))))
+            normalize_collection(dict(schema_version=3, capture=dict(kit='kit_001', arms=['right']), processing=dict(reconstruction=dict(mode='auto'))))
 
 
 def _leaf_paths(values: dict, prefix=()):

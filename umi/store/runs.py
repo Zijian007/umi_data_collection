@@ -15,33 +15,36 @@ from typing import TYPE_CHECKING, Any
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import publish_link, read_yaml, write_json
 from umi.store import layout
-from umi.store.task_results import SCENE_RESULT_VERSION
+from umi.store.task_results import TAKE_RESULT_VERSION
 from umi.store.task_results import read_result
 from umi.store.task_results import result_paths
 
 if TYPE_CHECKING:
-    from umi.scene.models import Episode
+    from umi.solve.models import Take
 
 
-def invalidate_task_state(root: Path) -> None:
-    """原片清单变化后，只保留此前发布的运行引用和历史记录。"""
+def invalidate_task_state(root: Path, *, reason: str = '原片清单已变更，需重新求解') -> None:
+    """原片清单变化后，显式记录失效状态并保留此前发布的运行引用。"""
     state_path = layout.metadata(root, 'state.json')
     state = layout.read_state(root)
-    state.pop('attempt', None)
-    if state:
-        write_json(state_path, state)
-    else:
-        state_path.unlink(missing_ok=True)
+    has_published_link = any(
+        (root / link_name).exists() or (root / link_name).is_symlink()
+        for link_name in ('results', 'local_results')
+    )
+    if not state and not has_published_link:
+        return
+    state['attempt'] = {'status': 'invalidated', 'reason': reason}
+    write_json(state_path, state)
 
 
-def record_attempt(episode: Episode, status: str, target: Path | None, *, reason='') -> None:
+def record_attempt(episode: Take, status: str, target: Path | None, *, reason='') -> None:
     state_path = layout.metadata(episode.root, 'state.json')
     state = json.loads(state_path.read_text()) if state_path.is_file() else {}
     manifest_sha256 = artifact_identity.file_hash(episode.path)
-    session_sha256 = artifact_identity.file_hash(episode.session.path)
+    batch_sha256 = artifact_identity.file_hash(episode.session.path)
     state['attempt'] = dict(status=status, run=layout.run_reference(episode.root, target) if target else None,
-        manifest_sha256=manifest_sha256, session_sha256=session_sha256,
-        task_configuration_sha256=layout.task_configuration_hash(episode.root))
+        manifest_sha256=manifest_sha256, batch_sha256=batch_sha256,
+        take_configuration_sha256=layout.task_configuration_hash(episode.root))
     if reason and target is None:
         state['attempt']['reason'] = reason
     if status in ('ok', 'skipped', 'local_ok', 'local_skipped'):
@@ -49,7 +52,7 @@ def record_attempt(episode: Episode, status: str, target: Path | None, *, reason
     write_json(state_path, state)
 
 
-def record_unstarted_failure(episode: Episode, reason: str) -> None:
+def record_unstarted_failure(episode: Take, reason: str) -> None:
     """Leave the details of an already recorded attempt intact."""
     with layout.locked(episode.root):
         status = layout.read_state(episode.root).get('attempt', {}).get('status')
@@ -94,14 +97,14 @@ def stage_evidence(run: Path, *, keep_preflight: bool = False) -> Path:
     return evidence
 
 
-def commit_result(episode: Episode, run: Path, *, local: bool) -> Path:
+def commit_result(episode: Take, run: Path, *, local: bool) -> Path:
     output = episode.root / 'local_results' if local else episode.output
     publish_link(result_paths(run).published, output)
     record_attempt(episode, 'local_ok' if local else 'ok', run)
     return output
 
 
-def record_reuse(episode: Episode, status: str, run: Path) -> None:
+def record_reuse(episode: Take, status: str, run: Path) -> None:
     """Restore state from the already validated result pointer, including after an interrupted commit."""
     record_attempt(episode, status, run)
     restore_task_log_link(episode.root)
@@ -114,8 +117,8 @@ def read_task_state(root: Path, episode_path: Path, session_path: Path, expected
     if set(expected_arms) - set(recordings):
         status = 'incomplete'
     elif (attempt.get('manifest_sha256') == artifact_identity.file_hash(episode_path)
-          and attempt.get('session_sha256') == artifact_identity.file_hash(session_path)
-          and attempt.get('task_configuration_sha256', artifact_identity.canonical_hash({})) == layout.task_configuration_hash(root)):
+          and attempt.get('batch_sha256') == artifact_identity.file_hash(session_path)
+          and attempt.get('take_configuration_sha256', artifact_identity.canonical_hash({})) == layout.task_configuration_hash(root)):
         status = attempt['status']
 
     publications = []
@@ -126,7 +129,7 @@ def read_task_state(root: Path, episode_path: Path, session_path: Path, expected
         if not paths.manifest.resolve().is_relative_to(layout.metadata(root, 'runs').resolve()) or not paths.manifest.is_file():
             continue
         try:
-            if read_result(paths).get('schema_version') != SCENE_RESULT_VERSION:
+            if read_result(paths).get('schema_version') != TAKE_RESULT_VERSION:
                 continue
         except (OSError, ValueError):
             continue
@@ -143,7 +146,7 @@ def read_task_state(root: Path, episode_path: Path, session_path: Path, expected
     return dict(status=status, attempt=attempt, published=published, current=current)
 
 
-def task_status(episode: Episode) -> dict:
+def task_status(episode: Take) -> dict:
     view = read_task_state(episode.root, episode.path, episode.session.path, episode.expected_arms, episode.recordings)
     return dict(scene=episode.scene.name, session=episode.session.name, name=episode.root.name,
                 path=str(episode.path), kit=episode.session.kit['id'], arms=list(episode.expected_arms),
@@ -289,7 +292,7 @@ class RunAudit:
             pass
 
 
-def record_failure(episode: Episode, directory: Path, reason: str, *, identity: dict,
+def record_failure(episode: Take, directory: Path, reason: str, *, identity: dict,
                    status='failed', error: BaseException | None = None) -> Path:
     """写入失败记录并保留该次运行的诊断。"""
     # Publication is committed by replacing the result link. An audit or state

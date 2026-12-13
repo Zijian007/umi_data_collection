@@ -2,6 +2,7 @@
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 
 from umi.config.collection_schema import normalize_collection
@@ -30,14 +31,14 @@ def reject_legacy_user_file(path: Path) -> None:
 def owner(path: Path) -> Path:
     """从当前布局的配置或集中存储清单还原原片目录。"""
     parent = path.parent
-    if parent.parent.name == 'tasks' and parent.parent.parent.name == INTERNAL:
+    if parent.parent.name == 'takes' and parent.parent.parent.name == INTERNAL:
         return parent.parent.parent.parent / parent.name
-    if parent.name == INTERNAL and path.name != 'episode.yaml':
+    if parent.name == INTERNAL and path.name != 'take.yaml':
         return parent.parent
     if path.name == 'collection.yaml':
         return parent
     reject_legacy_user_file(path)
-    raise ValueError(f'不支持旧清单位置，请使用批次 {INTERNAL}/ 下的清单：{path}')
+    raise ValueError(f'不支持旧清单位置，请使用批次 {INTERNAL}/ 下的 v3 清单（旧批次请运行 python tools/migrate_v3.py）：{path}')
 
 
 def is_batch(root: Path) -> bool:
@@ -48,7 +49,7 @@ def internal(root: Path) -> Path:
     if is_batch(root):
         return root / INTERNAL
     if is_batch(root.parent):
-        return root.parent / INTERNAL / 'tasks' / root.name
+        return root.parent / INTERNAL / 'takes' / root.name
     return root / INTERNAL
 
 
@@ -71,23 +72,31 @@ def locked(root: Path, *, blocking: bool = False):
     return storage_lock(internal(root), SCENE_LOCK_NAME, blocking=blocking)
 
 
+@lru_cache(maxsize=256)
+def _collection_declaration(identity: tuple):
+    """按文件身份（路径、大小、mtime/ctime、inode）记忆解析结果；同批次数百个 take 不再重复解析同一份 YAML。"""
+    return normalize_collection(read_yaml(Path(identity[0])))
+
+
 def task_configuration(root: Path) -> dict:
     """读取任务选项；collection.yaml 是新的单文件用户入口。"""
     if (root / 'task.yaml').is_file():
         reject_legacy_user_file(root / 'task.yaml')
     batch = root
-    if batch.parent.name == 'tasks' and batch.parent.parent.name == INTERNAL:
+    if batch.parent.name == 'takes' and batch.parent.parent.name == INTERNAL:
         batch = batch.parent.parent.parent
     elif (batch.parent / 'collection.yaml').is_file():
-        # Raw task directories live directly under the batch root.
+        # Raw take directories live directly under the batch root.
         batch = batch.parent
     collection = batch / 'collection.yaml'
     if not collection.is_file():
         return {}
-    declaration = normalize_collection(read_yaml(collection))
-    task = declaration.tasks.get(root.name)
-    if task is not None:
-        return task.to_fingerprint_dict()
+    stat = collection.stat()
+    declaration = _collection_declaration(
+        (str(collection.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino))
+    take = declaration.takes.get(root.name)
+    if take is not None:
+        return take.to_fingerprint_dict()
     return {'instruction': declaration.instruction} if declaration.instruction else {}
 
 

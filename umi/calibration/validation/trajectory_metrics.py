@@ -38,6 +38,32 @@ def match_times(reference, trajectory, tolerance_ns=TIME_MATCH_TOLERANCE_NS):
     return ia, ib
 
 
+def _longest_unmatched_duration_s(ref_times_s: np.ndarray, matched_indices: np.ndarray) -> float:
+    n_ref = len(ref_times_s)
+    if n_ref == 0:
+        return 0.0
+    if len(matched_indices) == 0:
+        return float(ref_times_s[-1] - ref_times_s[0])
+    matched = np.zeros(n_ref, dtype=bool)
+    matched[matched_indices] = True
+    if np.all(matched):
+        return 0.0
+    longest = 0.0
+    idx = 0
+    while idx < n_ref:
+        if matched[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < n_ref and not matched[idx]:
+            idx += 1
+        end = idx - 1
+        t_left = float(ref_times_s[start - 1]) if start > 0 else float(ref_times_s[start])
+        t_right = float(ref_times_s[end + 1]) if end + 1 < n_ref else float(ref_times_s[end])
+        longest = max(longest, max(0.0, t_right - t_left))
+    return float(longest)
+
+
 def compare(ref: dict, times_s, positions_m, *, parameters=None) -> dict:
     p = parameters or config.load('calibration').values.board
     base = dict(
@@ -46,22 +72,35 @@ def compare(ref: dict, times_s, positions_m, *, parameters=None) -> dict:
         n=0,
         board_frames=len(ref['p']),
         trajectory_frames=len(positions_m),
+        coverage_fraction=0.0,
+        longest_unmatched_s=(
+            float(ref['video_time_s'][-1] - ref['video_time_s'][0])
+            if len(ref.get('video_time_s', ())) >= 2 else 0.0
+        ),
     )
     try:
         ia, ib = match_times(ref['video_time_s'], times_s)
+        ref_t = np.asarray(ref['video_time_s'], float)
         pr, pt = np.asarray(ref['p'], float), np.asarray(positions_m, float)
         if pr.shape != (len(ref['video_time_s']), 3) or pt.shape != (len(times_s), 3):
             raise ValueError('位置与时间数量不一致，位置必须为 N×3')
         valid = np.isfinite(pr[ia]).all(axis=1) & np.isfinite(pt[ib]).all(axis=1)
+        board_frames = int(base['board_frames'])
         base.update(
-            matched_frames=len(ia),
+            matched_frames=int(len(ia)),
             excluded_nonfinite=int((~valid).sum()),
-            unmatched_board_frames=len(pr) - len(ia),
-            unmatched_trajectory_frames=len(pt) - len(ib),
+            unmatched_board_frames=board_frames - len(ia),
+            unmatched_trajectory_frames=len(positions_m) - len(ib),
         )
         ia, ib = ia[valid], ib[valid]
         pr, pt = pr[ia], pt[ib]
-        base['n'] = len(ia)
+        coverage_fraction = round(float(len(ia) / board_frames), 4) if board_frames > 0 else 0.0
+        longest_unmatched_s = round(_longest_unmatched_duration_s(ref_t, ia), 3)
+        base.update(
+            n=len(ia),
+            coverage_fraction=coverage_fraction,
+            longest_unmatched_s=longest_unmatched_s,
+        )
         if len(ia) < p.minimum_comparison_frames:
             return dict(base, reason='共同有效时间点不足')
         base['time_range_s'] = [float(ref['video_time_s'][ia[0]]), float(ref['video_time_s'][ia[-1]])]

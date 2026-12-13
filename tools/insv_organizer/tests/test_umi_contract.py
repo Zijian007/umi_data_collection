@@ -30,18 +30,18 @@ if UMI_AVAILABLE:
     sys.path.insert(0, str(UMI_ROOT))
     from umi.config.collection_schema import EdgeTrimPolicy, apply_task_backend, normalize_collection
     from umi.config.reconstruction import load_reconstruction
-    from umi.scene.collection.config_report import effective_report
-    from umi.scene.collection.ingest import (
+    from umi.solve.collection.config_report import effective_report
+    from umi.solve.collection.ingest import (
         RecordingMetadata,
         plan_tasks,
         read_capture_order,
         save_epoch_plan,
     )
-    from umi.scene.collection.resolve import (
+    from umi.solve.collection.resolve import (
         read_scene,
         resolve_task_configuration,
     )
-    from umi.scene.maps import epochs as map_epoch_selection
+    from umi.solve.maps import epochs as map_epoch_selection
     from umi.store import layout as umi_layout
 
 
@@ -60,7 +60,7 @@ class ArchiveManifestTest(unittest.TestCase):
             collection.write_text("kit: kit_001\n")
             self.assertEqual(list(archived_recordings(collection)), [])
             with collection.open("w") as stream:
-                YAML().dump({"schema_version": 2, "capture": {"kit": "kit_001", "mapping": {}, "tasks": tasks}}, stream)
+                YAML().dump({"schema_version": 3, "capture": {"kit": "kit_001", "mapping": {}, "takes": tasks}}, stream)
             self.assertEqual(list(archived_recordings(collection)), [(recording["path"], recording["sha256"])])
 
 
@@ -128,13 +128,12 @@ class UmiHandoffContractTest(unittest.TestCase):
             self.assertTrue(all(len(line.split("sha256:", 1)[1].strip()) == 64 for line in sha_lines))
             document = YAML(typ="safe").load(raw_text)
             self.assertEqual(set(document), {"schema_version", "capture"})
-            self.assertEqual(document["schema_version"], 2)
+            self.assertEqual(document["schema_version"], 3)
             self.assertNotIn("processing", document)
-            self.assertEqual(set(document["capture"]), {"kit", "arms", "description", "mapping", "tasks"})
-            self.assertTrue(all(set(task) == {"sequence", "recordings"} for task in document["capture"]["tasks"].values()))
+            self.assertEqual(set(document["capture"]), {"kit", "arms", "mapping", "takes"})
+            self.assertTrue(all(set(task) == {"sequence", "recordings"} for task in document["capture"]["takes"].values()))
             declaration = normalize_collection(document)
             self.assertEqual((declaration.kit, list(declaration.arms)), ("kit_001", ["left", "right"]))
-            self.assertEqual(declaration.description, "Demo Task")
             self.assertEqual(declaration.backend.mode, "auto")
             document["processing"] = {"backend": {"auto_order": ["scene_map", "poster_vio", "poster_independent"]}}
             declaration = normalize_collection(document)
@@ -153,7 +152,7 @@ class UmiHandoffContractTest(unittest.TestCase):
             task = batch / "take_002"
             selected = resolve_task_configuration(task, scene, ("left", "right"), collection=declaration, epoch_plan=plan)
             self.assertEqual(selected.map_selection["epoch"], "epoch_002")
-            document["processing"]["tasks"] = {"take_002": {"map": {"epoch": "epoch_001"}}}
+            document["processing"]["takes"] = {"take_002": {"map": {"epoch": "epoch_001"}}}
             with collection.open("w", encoding="utf-8") as stream:
                 YAML().dump(document, stream)
             selected = resolve_task_configuration(task, scene, ("left", "right"), epoch_plan=plan)
@@ -191,7 +190,7 @@ class UmiHandoffContractTest(unittest.TestCase):
             collection = batch / "collection.yaml"
             handoff = YAML(typ="safe").load(collection)
             self.assertEqual(set(handoff), {"schema_version", "capture"})
-            self.assertEqual(set(handoff["capture"]), {"kit", "arms", "description", "instruction", "mapping", "tasks"})
+            self.assertEqual(set(handoff["capture"]), {"kit", "arms", "instruction", "mapping", "takes"})
             self.assertEqual(handoff["capture"]["mapping"], {})
             self.assertEqual(read_capture_order(batch)["maps"], [])
             self.assertFalse((batch / ".pipeline").exists())
@@ -208,7 +207,7 @@ class UmiHandoffContractTest(unittest.TestCase):
             self.assertIn("edge_trim.enabled", batch_effective["project_defaults_used"])
             toggled_edge_enabled = not default_edge_enabled
             updated = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "processing": {
                     "edge_trim": {"enabled": toggled_edge_enabled},
                     "backend": {"mode": "poster_vio", "poster_vio": {"base_tag": False}},

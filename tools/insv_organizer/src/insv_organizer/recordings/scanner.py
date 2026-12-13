@@ -120,6 +120,43 @@ def discover_invs(inbox: Path, *, recursive: bool, extensions: list[str], ignore
     return sorted(paths, key=lambda item: (item.name.lower(), str(item)))
 
 
+def stat_identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    """返回用于校验源文件未被替换或追加的底层文件身份元组。"""
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def inbox_snapshot(
+    inbox: Path,
+    *,
+    recursive: bool = True,
+    extensions: list[str] | None = None,
+    ignore_hidden: bool = True,
+) -> list[dict[str, Any]]:
+    """捕获收件箱内所有候选原片的文件路径与精确 stat 身份快照。"""
+    if not inbox.is_dir():
+        return []
+    snapshot: list[dict[str, Any]] = []
+    for path in discover_invs(
+        inbox,
+        recursive=recursive,
+        extensions=extensions or [".insv"],
+        ignore_hidden=ignore_hidden,
+    ):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        snapshot.append({
+            "path": str(path),
+            "size_bytes": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+            "dev": st.st_dev,
+            "inode": st.st_ino,
+        })
+    return snapshot
+
+
 def _inspect_file(
     path: Path,
     *,
@@ -136,6 +173,9 @@ def _inspect_file(
             return ("archived", path, None)
         duration, ffprobe_serial, format_error = _unpack_probe(probe_video(path))
         serial = serial or ffprobe_serial
+        after_stat = path.stat()
+        if stat_identity(after_stat) != stat_identity(stat):
+            return ("error", path, "扫描期间源文件发生变化，请等待写完后重新扫描")
         if kits is not None and serial and kits.resolve_serial(serial) is None:
             return ("other_kit", path, serial)
         if format_error:
@@ -144,7 +184,7 @@ def _inspect_file(
                 path,
                 {"path": str(path), "name": path.name, "reason": format_error, "camera_serial": serial},
             )
-        return ("candidate", path, (stat, duration, serial))
+        return ("candidate", path, (after_stat, duration, serial))
     except (OSError, ValueError) as error:
         return ("error", path, str(error))
 
@@ -253,7 +293,13 @@ def scan(
                 store.discard_source_record(path, committed=True)
             recording_id = store.upsert_recording({
                 "source_path": str(path), "source_name": path.name, "size_bytes": stat.st_size,
-                "modified_at": stat.st_mtime, "duration_seconds": duration,
+                "modified_at": stat.st_mtime,
+                "mtime_ns": stat.st_mtime_ns,
+                "ctime_ns": stat.st_ctime_ns,
+                "dev": stat.st_dev,
+                "inode": stat.st_ino,
+                "source_sha256": current_digest,
+                "duration_seconds": duration,
                 "camera_serial": serial,
                 "captured_at": capture_time_from_name(path.name),
                 "suggestion_role": suggestion_role,
@@ -276,4 +322,10 @@ def scan(
         "skipped_other_kit": dict(sorted(skipped_other_kit.items())),
         "invalid_format": invalid_format,
         "errors": errors,
+        "inbox_snapshot": inbox_snapshot(
+            inbox,
+            recursive=recursive,
+            extensions=extensions,
+            ignore_hidden=ignore_hidden,
+        ),
     }

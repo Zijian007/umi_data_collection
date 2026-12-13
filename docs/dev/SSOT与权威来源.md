@@ -6,16 +6,16 @@
 
 | 数据 | 唯一权威来源 | 其他文件的角色 |
 |---|---|---|
-| 场景、批次和任务的用户声明 | 批次根目录 `collection.yaml` | `.pipeline/manifest.yaml` 是解析后的批次快照；`episode.yaml` 只登记原片身份 |
+| 场景、批次和任务的用户声明 | 批次根目录 `collection.yaml` | `.pipeline/manifest.yaml` 是解析后的批次快照；`take.yaml` 只登记原片身份 |
 | 相机、套件、TCP 和夹爪资产 | `hardware/kits/<kit>/kit.yaml` 选择资产，`hardware/.registry/` 保存测量资产 | 运行目录中的 `devices/` 是本次运行冻结的副本 |
-| 原始录像内容 | 批次目录中的 `.insv` 文件 | `episode.yaml`、`manifest.yaml` 只保存路径、设备身份和内容哈希 |
+| 原始录像内容 | 批次目录中的 `.insv` 文件 | `take.yaml`、`manifest.yaml` 只保存路径、设备身份和内容哈希 |
 | Organizer 原片交接 | 批次 `collection.yaml` 中的 `mapping` 和 `tasks` | UMI 校验原片路径和 SHA-256，生成内部地图计划 `.pipeline/map_epochs.yaml`（包括已构建的地图版本） |
 | 批次省略字段的默认处理策略 | `config/collection_defaults.yaml`（与 `collection.yaml.processing` 同结构，全团队共用） | 运行报告保存本次实际解析值 |
 | 默认重建参数 | `config/algorithms/reconstruction/` | 单次 `--expert-config` 按顶层扁平路径（如 `video` / `poster_vio` / `scene_map`）覆盖参数，优先于项目默认及批次、任务覆盖 |
-| 多地图采集顺序与 epoch 规划 | `.pipeline/map_epochs.yaml` | 结果 `episode.json` 记录最终选择及选择理由 |
+| 多地图采集顺序与 epoch 规划 | `.pipeline/map_epochs.yaml` | 结果 `take.json` 记录最终选择及选择理由 |
 | 当前批次绑定的默认地图 | `.pipeline/manifest.yaml.map` | 地图目录中的 `manifest.json` 是该不可变版本的完整身份和资产清单 |
-| 任务最终使用的地图 | `umi.scene.collection.task.read_episode()` 解析出的 `map_selection` | 结果文件只保存解析后的不可变证据，不重新推断 |
-| 任务运行状态 | `.pipeline/tasks/<task>/state.json` | `episode.json` 是一次运行的不可变结果；`runs/` 保存运行现场 |
+| 任务最终使用的地图 | `umi.solve.collection.task.read_episode()` 解析出的 `map_selection` | 结果文件只保存解析后的不可变证据，不重新推断 |
+| 任务运行状态 | `.pipeline/takes/<task>/state.json` | `take.json` 是一次运行的不可变结果；`runs/` 保存运行现场 |
 | 阶段缓存 | 各缓存目录中的 `ready.json` 与资产哈希 | 缓存只能加速计算，不能定义场景、地图或任务语义 |
 
 ## 使用手的解析
@@ -29,7 +29,7 @@
 实际录像只用于检查完整性，不反过来修改声明。
 
 新批次快照显式保存解析后的 `expected_arms`；旧快照省略该字段时，统一从其中冻结的
-kit 绑定恢复默认，不查询当前 kit。任务 `episode.yaml` 仍只登记原片，不保存使用手配置。
+kit 绑定恢复默认，不查询当前 kit。任务 `take.yaml` 仍只登记原片，不保存使用手配置。
 
 ## 视觉标签术语
 
@@ -63,7 +63,7 @@ kit 声明设备序列号、逐镜头 `intrinsics` 来源和 `gripper` 资产。
     > 批次 manifest.yaml 中已绑定的默认地图
 ```
 
-使用手、后端、同步与地图决策由 `umi.scene.collection.resolve.resolve_task_configuration()` 统一解析；正式读取和配置展示消费同一结果。地图决策保存到 `Episode.map_selection`，展示包含选中版本、epoch、原因和 ready/pending/unavailable 状态。待建地图在执行 `scene_map` 时按需构建。无效选择在显式 `scene_map` 中报错，`auto` 按候选顺序处理。后续定位、报告和发布都消费这个结果，不在各阶段重新解释 `collection.yaml`、`map_epochs.yaml` 或批次地图指针。
+使用手、后端、同步与地图决策由 `umi.solve.collection.resolve.resolve_task_configuration()` 统一解析；正式读取和配置展示消费同一结果。地图决策保存到 `Episode.map_selection`，展示包含选中版本、epoch、原因和 ready/pending/unavailable 状态。待建地图在执行 `scene_map` 时按需构建。无效选择在显式 `scene_map` 中报错，`auto` 按候选顺序处理。后续定位、报告和发布都消费这个结果，不在各阶段重新解释 `collection.yaml`、`map_epochs.yaml` 或批次地图指针。
 
 `collection.yaml` 中的 `map.version` 是用户声明；`.pipeline/manifest.yaml.map` 是已经发布并冻结的批次状态；地图版本目录中的 `manifest.json` 是地图资产本身的权威身份。三者不能互相覆盖：声明变化需要重新解析和校验，地图资产变化必须拒绝运行。
 
@@ -79,9 +79,9 @@ tasks:
     sync: assumed_simultaneous
 ```
 
-`.pipeline/tasks/<task>/episode.yaml` 只记录自动发现的原片、序列号、路径和 SHA256，不保存另一份 `instruction`、`arms` 或 `sync`。读取任务时由 `resolve_task_configuration()` 应用批次默认和任务覆盖。
+`.pipeline/takes/<task>/take.yaml` 只记录自动发现的原片、序列号、路径和 SHA256，不保存另一份 `instruction`、`arms` 或 `sync`。读取任务时由 `resolve_task_configuration()` 应用批次默认和任务覆盖。
 
-当前批次没有 `tasks.<take>` 时，任务会继承批次默认值。这是有意的默认规则；如果某个 take 有独立指令、同步方式或地图选择，应显式写入 `collection.yaml.processing.tasks.<take>`。
+当前批次没有 `tasks.<take>` 时，任务会继承批次默认值。这是有意的默认规则；如果某个 take 有独立指令、同步方式或地图选择，应显式写入 `collection.yaml.processing.takes.<take>`。
 
 ## 快照、结果和缓存的边界
 
@@ -91,5 +91,5 @@ tasks:
 - 缓存用于回答“某个阶段是否可以复用”，不能决定任务使用哪张地图。
 - 报告用于展示和审计，不能成为算法阶段的第二个输入协议。
 
-因此，手工修改 `.pipeline/manifest.yaml`、`episode.yaml`、`state.json`、结果文件或缓存清单，都不应被当作修改批次事实的方式；应修改 `collection.yaml`、`kit.yaml` 或对应的公共配置，然后重新运行。
+因此，手工修改 `.pipeline/manifest.yaml`、`take.yaml`、`state.json`、结果文件或缓存清单，都不应被当作修改批次事实的方式；应修改 `collection.yaml`、`kit.yaml` 或对应的公共配置，然后重新运行。
 

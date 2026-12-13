@@ -42,16 +42,16 @@ from umi.perception.poster import layout as poster_layout
 from umi.perception.video import lens as make_lens_video
 from umi.reconstruction.backends import PosterVioQualityError
 from umi.reconstruction.estimation.fixed_map.fusion import SceneFusionQualityError
-from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import routing as estimation
-from umi.scene.episode.inputs import trim
-from umi.scene.episode.inputs import prepare as recordings
-from umi.scene.maps import binding as estimation_binding
+from umi.solve.take.inputs import detections as measurements
+from umi.solve.take import routing as estimation
+from umi.solve.take.inputs import trim
+from umi.solve.take.inputs import prepare as recordings
+from umi.solve.maps import binding as estimation_binding
 from umi.store.coordinates import OutputCoordinates
 from umi.store import layout
 from umi.store.cache import StageCache
 from umi.reconstruction.backend_result import BackendResult
-from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.solve.take.inputs.prepare import EpisodeInputs
 
 
 class CameraFrameTests(unittest.TestCase):
@@ -345,7 +345,7 @@ class SharedDecodingTests(unittest.TestCase):
     def test_scene_prepares_all_caches_then_consumers_need_no_more_decode(self):
         batch = self.root / 'shelf/batch_001'
         write_yaml(batch / 'collection.yaml', dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
             capture=dict(kit='fixture', arms=['left'])))
         episode = SimpleNamespace(root=batch / 'take_001', recordings=dict(left=self.video),
@@ -415,7 +415,7 @@ class TagTrimmingTests(unittest.TestCase):
     def test_configuration_defaults_and_invalid_values(self):
         from umi.config.collection_schema import EdgeTrimPolicy
 
-        doc = dict(schema_version=2, capture=dict(kit='rig', arms=['right']), processing=dict(backend=dict(mode='poster_vio')))
+        doc = dict(schema_version=3, capture=dict(kit='rig', arms=['right']), processing=dict(backend=dict(mode='poster_vio')))
         self.assertEqual(normalize_collection(doc).edge_trim, EdgeTrimPolicy(enabled=True, minimum_missing_duration_s=1.0))
         doc['processing']['trim'] = dict(enabled=True)
         with self.assertRaisesRegex(ValueError, '未知字段'):
@@ -615,7 +615,7 @@ class TagTrimmingTests(unittest.TestCase):
     def test_output_frame_provenance_and_viewer_clock_after_head_trim(self):
 
         from umi.reconstruction.backend_result import FusedTrajectory
-        from umi.scene.episode.publish import write_arm_trajectory
+        from umi.solve.take.publish import write_arm_trajectory
         from umi.store.task_results import read_arm_settings, read_arm_summary
 
         fixture = self.enterContext(SceneWorkflowWorkspace())
@@ -633,7 +633,7 @@ class TagTrimmingTests(unittest.TestCase):
         self.assertEqual([int(row['source_video_frame']) for row in rows], list(range(3 * step, 9 * step, step)))
         np.testing.assert_allclose([float(row['t_video_s']) for row in rows], recording.video_times_s)
         manifest = dict(
-            kind='umi_scene_episode', schema_version=9, status='local_ok', scene_name='test',
+            kind='umi_take', schema_version=10, status='local_ok', task_name='test',
             coordinates=dict(frame_id='local:test', scope='local', backend='independent',
                              source_map=None, T_output_map=None, axes=None, units='metres'),
             routing=dict(requested_mode='independent', attempts=[dict(backend='scene_map', status='succeeded')]),

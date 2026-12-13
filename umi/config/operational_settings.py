@@ -80,6 +80,9 @@ SCHEMA = {
         'max_linear_speed_m_s': (float, 0.0, None),
         'max_angular_speed_deg_s': (float, 0.0, None),
     },
+    'app': {
+        'host': (str, None, None), 'port': (int, 0, 65535),
+    },
 }
 
 

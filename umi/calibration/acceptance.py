@@ -59,6 +59,22 @@ def trajectory_checks(checks: list, c: dict, which: str, parameters: parameter_m
          failure=("FAIL" if not 1 - p.scale_fail <= sc <= 1 + p.scale_fail else "WARN"), code='trajectory.scale')
     record_check(checks, "C 段：有效板参考位姿帧数", c["board_frames"], c["board_frames"] >= p.minimum_board_frames,
          f">= {p.minimum_board_frames}（太少则这项验证不够可靠）", code='trajectory.board_frames')
+    if "n" in c and c["n"] is not None:
+        matched_n = int(c["n"])
+        board_total = int(c["board_frames"])
+        cov = float(c["coverage_fraction"]) if c.get("coverage_fraction") is not None else (
+            matched_n / board_total if board_total > 0 else 0.0
+        )
+        longest_s = c.get("longest_unmatched_s")
+        gap_text = f"，最长未匹配 {longest_s:.2f} s" if isinstance(longest_s, (int, float)) else ""
+        record_check(
+            checks,
+            "C 段：共同有效对比帧数与覆盖率",
+            f"{matched_n}/{board_total}（{cov * 100:.1f}%{gap_text}）",
+            matched_n >= p.minimum_comparison_acceptance_frames and cov >= p.minimum_comparison_coverage_fraction,
+            f"n >= {p.minimum_comparison_acceptance_frames} 且覆盖率 >= {p.minimum_comparison_coverage_fraction * 100:.0f}%（不足 WARN）",
+            code='trajectory.coverage',
+        )
     record_check(checks, "C 段：共同有效时间点的板参考移动范围 (m)", round(c["board_extent_m"], 3), c["board_extent_m"] >= p.minimum_board_extent_m,
          f">= {p.minimum_board_extent_m:g}（太小则量不准尺度）", failure="UNAVAILABLE", code='trajectory.extent', required=True)
 

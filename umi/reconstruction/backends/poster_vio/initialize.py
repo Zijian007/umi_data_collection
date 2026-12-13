@@ -83,13 +83,15 @@ def seed_arm(arm, detections, board, imu, output_times, rear, parameters, fusion
     times = np.round(times, 9)
     if len(np.unique(times)) < 3:
         raise PosterVioQualityError('poster_vio 标签时刻至少需要三个')
+    sampled_mask = sample_tag_frames(times, keyframe_maximum_dt_s)
     tags, training_times, tag_seeds, pnp_rms, initialization = _initialize_tags(
-        (ids, points, pixels, times), rear, imu, fusion, parameters, solve_candidates)
+        (ids, points, pixels, times), rear, imu, fusion, parameters, solve_candidates,
+        sampled_mask=sampled_mask, keyframe_maximum_dt_s=keyframe_maximum_dt_s)
     tag_seeds, gravity, acc_bias, velocities, inertial = _align_seed(
         training_times, tag_seeds, imu, fusion, arm, robust=True, coverage_gap=coverage_gap)
 
-    # 联合图只保留按关键帧间隔采样的完整标签帧；种子不受影响。
-    tags = tags.select(sample_tag_frames(tags.times, keyframe_maximum_dt_s))
+    # 联合图只保留按关键帧间隔采样的完整标签帧；留出帧已在同一采样网格上选出，避免相位冲突丢光留出帧。
+    tags = tags.select(sampled_mask)
     if len(np.unique(tags.times)) < 3:
         raise PosterVioQualityError('poster_vio 求解采样后标签时刻至少需要三个')
 
@@ -122,10 +124,31 @@ def seed_arm(arm, detections, board, imu, output_times, rear, parameters, fusion
         evidence=initialization, pnp_rms=pnp_rms)
 
 
-def _initialize_tags(observed, rear, imu, fusion, parameters, solve_candidates):
+def select_sampled_holdout_frames(times: np.ndarray, parameters, keyframe_maximum_dt_s: float) -> tuple[np.ndarray, np.ndarray]:
+    """先按关键帧间隔确定求解采样网格，再在采样网格上选取留出帧并映射回全量观测。"""
+    times_arr = np.asarray(times, dtype=float)
+    sampled_mask = sample_tag_frames(times_arr, keyframe_maximum_dt_s)
+    sampled_holdout = select_holdout_frames(times_arr[sampled_mask], parameters)
+    if not np.any(sampled_holdout):
+        return sampled_mask, np.zeros(len(times_arr), dtype=bool)
+    held_times = np.unique(times_arr[sampled_mask][sampled_holdout])
+    return sampled_mask, np.isin(times_arr, held_times)
+
+
+def _initialize_tags(observed, rear, imu, fusion, parameters, solve_candidates, *,
+                     sampled_mask: np.ndarray | None = None,
+                     keyframe_maximum_dt_s: float = 0.0):
     """Reserve complete tag frames for validation and fit the training poses."""
     ids, points, pixels, times = observed
-    holdout = select_holdout_frames(times, parameters)
+    if sampled_mask is None:
+        sampled_mask, holdout = select_sampled_holdout_frames(times, parameters, keyframe_maximum_dt_s)
+    else:
+        sampled_holdout = select_holdout_frames(times[sampled_mask], parameters)
+        if np.any(sampled_holdout):
+            held_times = np.unique(times[sampled_mask][sampled_holdout])
+            holdout = np.isin(times, held_times)
+        else:
+            holdout = np.zeros(len(times), dtype=bool)
     training_rows = np.flatnonzero(~holdout)
     training_times, training_indices = np.unique(times[training_rows], return_inverse=True)
     if len(training_times) < 3:
@@ -142,6 +165,15 @@ def _initialize_tags(observed, rear, imu, fusion, parameters, solve_candidates):
         row = int(training_rows[record['observation']])
         record.update(observation=row, tag_id=int(ids[row]))
         single_tag[row] = record.get('single_tag_candidate', False)
+    _, raw_counts = np.unique(times, return_counts=True)
+    _, sampled_counts = np.unique(times[sampled_mask], return_counts=True)
+    evidence['holdout_sampling'] = dict(
+        keyframe_maximum_dt_s=float(keyframe_maximum_dt_s),
+        stride=int(parameters.poster_vio.holdout.stride),
+        raw_multi_tag_frames=int(np.count_nonzero(raw_counts >= 2)),
+        sampled_multi_tag_frames=int(np.count_nonzero(sampled_counts >= 2)),
+        selected_holdout_frames=int(len(np.unique(times[holdout]))),
+    )
     return _TagRows(times, ids, points, pixels, holdout, initialized, single_tag), training_times, poses, rms, evidence
 
 

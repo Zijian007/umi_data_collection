@@ -151,7 +151,7 @@ def kept_map_versions(batch: Path, protected_versions: Callable[[Path], Iterable
         for run in kept_runs(task):
             paths = result_paths(run)
             if not paths.manifest.is_file():
-                if (run / 'episode.json').is_file() and versions.is_dir():
+                if (run / 'take.json').is_file() and versions.is_dir():
                     # A retained flat publication may still reference any of these maps.
                     return {path.name for path in versions.iterdir()}
                 continue
@@ -190,8 +190,8 @@ def prune_maps(batch: Path, removal: Removal, *, protected_versions: Callable[[P
 
 
 def task_roots(batch: Path) -> list[Path]:
-    tasks = layout.metadata(batch, 'tasks')
-    return [batch / entry.name for entry in sorted(tasks.iterdir()) if entry.is_dir()] if tasks.is_dir() else []
+    takes = layout.metadata(batch, 'takes')
+    return [batch / entry.name for entry in sorted(takes.iterdir()) if entry.is_dir()] if takes.is_dir() else []
 
 
 def after_task(task: Path, *, used_since: float | None = None) -> None:

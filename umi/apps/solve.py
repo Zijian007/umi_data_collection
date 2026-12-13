@@ -16,13 +16,13 @@ from pathlib import Path
 from umi.config import collection_schema
 from umi.config import operational_settings as settings
 from umi.config.collection_schema import MODES
-from umi.export import LEROBOT_VERSIONS, resolve_default_export_targets, validate_export_target
+from umi.export import resolve_default_export_targets, validate_export_target
 from umi.infra.terminal import display_path, style, use_color
-from umi.scene import schedule as scene_run
-from umi.scene import status as scene_status
-from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.errors import ITEM_FAILURES
-from umi.scene.models import SceneExecutionOptions
+from umi.solve import schedule as scene_run
+from umi.solve import status as scene_status
+from umi.solve.collection.resolve import SolveOverrides
+from umi.solve.errors import ITEM_FAILURES
+from umi.solve.models import SolveExecutionOptions
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORT_SCRIPT = PROJECT_ROOT / 'umi-export.sh'
@@ -38,21 +38,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('paths', nargs='+', type=Path, metavar='路径', help='一个或多个任务名、批次或 take 路径')
     parser.add_argument('--force', action='store_true', help='沿实际执行路径重新计算同步、地图和轨迹')
     parser.add_argument('--jobs', type=int, default=None,
-                        help='同时处理的任务数（默认读 config/operations/runtime.yaml 的 solve_jobs）')
+                        help='同时处理的 take 数（默认读 config/operations/runtime.yaml 的 solve_jobs）')
     parser.add_argument('--cores', default='', help='限制算法子进程可用 CPU，例如 0-3,8')
     parser.add_argument('--backend', choices=MODES, help='单次覆盖批次与任务后端（auto / scene_map / poster_vio / poster_independent）')
     parser.add_argument('--expert-config', type=Path, help='本次专家算法配置覆盖')
     parser.add_argument('--json', action='store_true', help='输出结构化 JSON')
     parser.add_argument('-v', '--verbose', action='store_true',
-                        help='展开终端任务阶段日志和全部总结明细。批量运行默认显示进度与异常，完整日志保存在各任务 run.log')
+                        help='展开终端阶段日志和全部总结明细。批量运行默认显示进度与异常，完整日志保存在各 take 的 run.log')
     parser.add_argument('--export', action='store_true',
-                        help='运行完成后按 config/operations/export.yaml 自动增量导出至 datasets/<任务名>')
-    parser.add_argument('--export-output', type=Path, default=None, metavar='目录',
-                        help='指定自动导出的 LeRobot 数据集目录（指定后自动开启导出，且仅导出本次传入路径内的结果）')
-    parser.add_argument('--export-fps', type=int, default=None, metavar='整数',
-                        help='自动导出帧率，正整数（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
-    parser.add_argument('--export-lerobot-version', choices=LEROBOT_VERSIONS, default=None,
-                        help='自动导出的 LeRobot 格式版本（默认读 config/operations/export.yaml；需配合 --export 或 --export-output）')
+                        help='运行完成后按 config/operations/export.yaml 自动增量导出至 datasets/<任务名>（定制参数请单独运行 ./umi-export.sh）')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--status', action='store_true', help='查看已记录的地图和任务状态')
     mode.add_argument('--show-config', action='store_true', help='查看生效配置及其来源')
@@ -63,7 +57,6 @@ def build_parser() -> argparse.ArgumentParser:
 @dataclass(frozen=True)
 class _AutoExportConfig:
     outputs: tuple[Path, ...]
-    explicit_output: bool
     requested_paths: tuple[Path, ...]
     fps: int
     lerobot_version: str
@@ -107,37 +100,17 @@ def _preflight_export_environment(lerobot_version: str, *, python_bin: str | Non
 
 
 def _resolve_export_request(args) -> _AutoExportConfig | None:
-    secondary = (
-        args.export_fps,
-        args.export_lerobot_version,
-    )
-    triggered = args.export or args.export_output is not None
-    if not triggered:
-        if any(value is not None for value in secondary):
-            raise ValueError('使用 --export-fps / --export-lerobot-version 时必须同时指定 --export 或 --export-output')
+    if not args.export:
         return None
     if args.status or args.show_config:
-        raise ValueError('--export / --export-output 不能与 --status 或 --show-config 同时使用')
-    if args.export_fps is not None and args.export_fps <= 0:
-        raise ValueError('--export-fps 必须是正整数')
+        raise ValueError('--export 不能与 --status 或 --show-config 同时使用')
 
-    explicit = {}
-    if args.export_fps is not None:
-        explicit['fps'] = args.export_fps
-    if args.export_lerobot_version is not None:
-        explicit['lerobot_version'] = args.export_lerobot_version
-    export_settings = settings.load('export', overrides=explicit)
-
-    explicit_output = args.export_output is not None
-    if explicit_output:
-        raw_output = args.export_output.expanduser().absolute()
-        outputs = (raw_output.parent.resolve() / raw_output.name,)
-    else:
-        datasets_root = settings.resolve_datasets_root()
-        outputs = tuple(
-            out.expanduser().absolute().parent.resolve() / out.expanduser().absolute().name
-            for out, _ in resolve_default_export_targets(args.paths, datasets_root)
-        )
+    export_settings = settings.load('export')
+    datasets_root = settings.resolve_datasets_root()
+    outputs = tuple(
+        out.expanduser().absolute().parent.resolve() / out.expanduser().absolute().name
+        for out, _ in resolve_default_export_targets(args.paths, datasets_root)
+    )
     for out in outputs:
         validate_export_target(out)
 
@@ -153,7 +126,6 @@ def _resolve_export_request(args) -> _AutoExportConfig | None:
         _preflight_export_environment(lerobot_version, python_bin=python_bin)
     return _AutoExportConfig(
         outputs=outputs,
-        explicit_output=explicit_output,
         requested_paths=tuple(args.paths),
         fps=fps,
         lerobot_version=lerobot_version,
@@ -165,7 +137,7 @@ def _is_exportable_result(item: dict, output_path: Path) -> bool:
     arms = (item.get('quality') or {}).get('arms')
     if isinstance(arms, dict) and arms:
         return bool(set(arms) & {'left', 'right'})
-    manifest_path = output_path / 'episode.json'
+    manifest_path = output_path / 'take.json'
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         manifest_arms = manifest.get('arms') or {}
@@ -214,24 +186,15 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
         return 1
     if failed_count:
         scene_run.console.write(
-            f'本批有 {failed_count} 个任务失败，仅导出成功的已发布任务。',
+            f'本次有 {failed_count} 条 take 失败，仅导出成功的已发布 take。',
             state='提醒',
         )
     if skipped_local:
         scene_run.console.write(
-            f'已跳过 {skipped_local} 个局部回退任务，仅导出非局部任务。',
+            f'已跳过 {skipped_local} 条局部回退 take，仅导出非局部轨迹。',
             state='提醒',
         )
-    if export_config.explicit_output:
-        cmd_inputs = [*(str(path) for path in export_inputs), '--output', str(export_config.outputs[0])]
-    else:
-        cmd_inputs = [str(path) for path in export_config.requested_paths]
-    cmd = [
-        str(EXPORT_SCRIPT),
-        *cmd_inputs,
-        '--fps', str(export_config.fps),
-        '--lerobot-version', export_config.lerobot_version,
-    ]
+    cmd = [str(EXPORT_SCRIPT), *(str(path) for path in export_config.requested_paths)]
     scene_run.console.write(
         f'开始自动导出 → {rendered_outputs}',
         state='导出',
@@ -240,7 +203,7 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
     completed = subprocess.run(cmd, env=env, stdout=sys.stderr if json_mode else None, check=False)
     if completed.returncode != 0:
         scene_run.console.write(
-            f'自动导出失败（退出码 {completed.returncode}）；已发布的任务结果均已保留，可稍后单独运行 ./umi-export.sh 重试。',
+            f'自动导出失败（退出码 {completed.returncode}）；已发布的 take 结果均已保留，可稍后单独运行 ./umi-export.sh 重试。',
             state='失败',
         )
         return completed.returncode
@@ -248,7 +211,7 @@ def _run_auto_export(export_config: _AutoExportConfig, result: list[dict], *, dr
 
 
 def _format_suspicious_triage(summary_paths: list[Path], *, color: bool) -> str:
-    entries: list[tuple[str, list[str]]] = []
+    raw_entries: list[tuple[str, str, str, list[str]]] = []
     task_dirs: list[Path] = []
     for summary_txt in summary_paths:
         batch_dir = summary_txt.parent
@@ -264,21 +227,25 @@ def _format_suspicious_triage(summary_paths: list[Path], *, color: bool) -> str:
             task_dirs.append(task_dir)
         batch_name = payload.get('batch') or batch_dir.name
         for item in payload.get('suspicious_takes') or ():
-            entries.append((f'{batch_name}/{item["name"]}', list(item.get('reasons') or ())))
-    if not entries:
+            raw_entries.append((task_dir.name, batch_name, item['name'], list(item.get('reasons') or ())))
+    if not raw_entries:
         return ''
-    header = style(f'  ⚠ 建议人工抽检（{len(entries)} 条）：', '33;1', enabled=color)
+    multi_task = len(task_dirs) > 1
+    header = style(f'  ⚠ 建议人工抽检（{len(raw_entries)} 条）：', '33;1', enabled=color)
     lines = ['', header]
-    for label, reasons in entries:
+    for task_name, batch_name, take_name, reasons in raw_entries:
+        label = f'{task_name}/{batch_name}/{take_name}' if multi_task else f'{batch_name}/{take_name}'
         lines.append(f'    - {label}：{"；".join(reasons)}')
     tasks_root = settings.resolve_tasks_root()
-    if len(task_dirs) == 1 and task_dirs[0].parent == tasks_root:
-        view_arg = task_dirs[0].name
-    elif len(task_dirs) == 1:
-        view_arg = display_path(task_dirs[0])
+    if len(task_dirs) == 1:
+        view_arg = task_dirs[0].name if task_dirs[0].parent == tasks_root else display_path(task_dirs[0])
+        view_cmd = shlex.join(['./umi-view.sh', view_arg])
+    elif all(path.parent == tasks_root for path in task_dirs):
+        view_cmd = './umi-view.sh'
     else:
-        view_arg = display_path(summary_paths[0].parent.parent)
-    lines.append(f'  抽检与排除命令：{shlex.join(["./umi-view.sh", view_arg])}')
+        common_parent = Path(os.path.commonpath([str(path) for path in task_dirs]))
+        view_cmd = shlex.join(['./umi-view.sh', display_path(common_parent)])
+    lines.append(f'  抽检与排除命令：{view_cmd}')
     return '\n'.join(lines)
 
 
@@ -376,14 +343,14 @@ def _format_solve_summary(report: dict) -> str:
     resources = report['operational']['resources']
     execution = report['execution']
     cores = execution.get('cores') or '全部可用'
-    lines.append(f"执行      任务并发 {resources['jobs']} · CPU {resources['cpu_count']}（--cores {cores}）"
+    lines.append(f"执行      并行 take {resources['jobs']} · CPU {resources['cpu_count']}（--cores {cores}）"
                  f" · 解码 {resources['decode_threads']} 线程 · OpenCV {resources['opencv_threads']} 线程")
     lines.append('加 --json 输出完整配置和每项来源')
     return '\n'.join(lines)
 
 
 def _show_config(args, overrides, *, jobs: int):
-    from umi.scene.collection.config_report import effective_report
+    from umi.solve.collection.config_report import effective_report
 
     report = dict(program='umi-solve', operation='solve', scope='configuration_only',
         precedence=['project_defaults', 'config/collection_defaults.yaml', 'collection.yaml', '--expert-config'],
@@ -403,7 +370,7 @@ def _run(args):
     export_config = _resolve_export_request(args)
     if args.status:
         return _status(args)
-    overrides = SceneOverrides.compose(args.expert_config, backend=args.backend)
+    overrides = SolveOverrides.compose(args.expert_config, backend=args.backend)
     if args.show_config:
         return _show_config(args, overrides, jobs=jobs)
     if not args.dry_run:
@@ -412,13 +379,13 @@ def _run(args):
         resources = settings.execution_report(cores=args.cores, jobs=jobs)['resources']
         cv2.setNumThreads(resources['opencv_threads'])
         scene_run.console.write(
-            f'CPU {resources["cpu_count"]} · 任务并发 {resources["jobs"]} · '
+            f'CPU {resources["cpu_count"]} · 并行 take {resources["jobs"]} · '
             f'解码 {resources["decode_threads"]} 线程 · OpenCV {resources["opencv_threads"]} 线程 · '
             f'{settings.dual_arm_mode_label(resources)}',
             state='资源',
         )
     started = time.monotonic()
-    options = SceneExecutionOptions(
+    options = SolveExecutionOptions(
         jobs=jobs, force=args.force, cores=args.cores, dry_run=args.dry_run, overrides=overrides, verbose=args.verbose,
     )
     result = scene_run.run(args.paths, options=options)

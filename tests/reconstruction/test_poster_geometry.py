@@ -37,9 +37,9 @@ from umi.reconstruction.estimation import poster_factors
 from umi.reconstruction.estimation.fixed_map import fusion, poster
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
 from umi.reconstruction.backend_result import FusedTrajectory
-from umi.scene import schedule as workflow
+from umi.solve import schedule as workflow
 from umi.config.reconstruction import load_reconstruction
-from umi.scene.collection.resolve import SceneOverrides
+from umi.solve.collection.resolve import SolveOverrides
 from umi.store.task_results import read_arm_summary
 from umi.store.task_results import result_paths
 
@@ -916,11 +916,11 @@ class PosterWorkflowTests(unittest.TestCase):
     def test_configuration_requires_layout_and_valid_thresholds(self):
         import tempfile
 
-        from umi.scene.collection import resolve as scene_inputs
+        from umi.solve.collection import resolve as scene_inputs
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary)/'batch/collection.yaml'
             write_yaml(path, dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(
                     poster=dict(detection=True),
                     map=dict(layout='shared', reference_arm='left'),
@@ -931,7 +931,7 @@ class PosterWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'poster.layout 是必需字段'):
                 scene_inputs.read_scene(path)
             write_yaml(path, dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(
                     map=dict(layout='shared', reference_arm='left'),
                     poster=dict(layout=str(poster_layout.DEFAULT_LAYOUT), detection=True),
@@ -942,7 +942,7 @@ class PosterWorkflowTests(unittest.TestCase):
             expert = Path(temporary)/'expert.yaml'
             write_yaml(expert, dict(standalone=dict(poster_fusion=True)))
             with self.assertRaisesRegex(ValueError, '未知字段'):
-                SceneOverrides.load(expert)
+                SolveOverrides.load(expert)
             self.assertTrue(scene_inputs.read_scene(path).scene_map_poster_constraint_enabled)
             for override in (
                 dict(poster=dict(detection=dict(minimum_pose_observation_times=2))),
@@ -985,7 +985,7 @@ class PosterWorkflowTests(unittest.TestCase):
         for arm in ('left', 'right'):
             summary = read_arm_summary(output / arm)
             self.assertEqual(summary['fusion']['environment_poster']['status'], 'missing_rear_calibration')
-        metadata = json.loads((output / 'episode.json').read_text())
+        metadata = json.loads((output / 'take.json').read_text())
         self.assertIn('devices/environment_poster.json', metadata['evidence_assets'])
         provenance.validate_assets(output.resolve(), metadata['assets'])
 
@@ -1000,7 +1000,7 @@ class PosterWorkflowTests(unittest.TestCase):
 
     def test_result_distinguishes_rear_localization_from_poster_fusion(self):
 
-        from umi.scene.episode import publish as trajectory_writers
+        from umi.solve.take import publish as trajectory_writers
         helper = self.enterContext(SceneWorkflowWorkspace())
         recording = helper.prepared_recordings[helper.recording_paths['left']]
         count = len(recording.video_times_s)

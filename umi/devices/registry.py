@@ -317,7 +317,7 @@ def pin(serial: str, *, intrinsics_source: str | None = None) -> dict:
     return binding
 
 
-def register_rear(source: Path, *, note: str | None = None, summary: dict | None = None) -> dict:
+def _prepare_rear_registration(source: Path, *, note: str | None = None, summary: dict | None = None) -> dict:
     rear_calibration_record = json.loads(source.read_text())
     serial = validate_id(rear_calibration_record.get('camera_serial'))
     try:
@@ -327,22 +327,19 @@ def register_rear(source: Path, *, note: str | None = None, summary: dict | None
     key = _current_key(measurement['intrinsics_source'])
     files = {'rear_calibration.json': source}
     version = _version_id(serial=serial, lens='rear', source=key, files=files)
-    with locked(ROOT, '.registry.lock'):
-        index = load_index()
-        previous = index['devices'].get(serial, {})
-        store_version(_version_directory(serial, 'rear', key, version).parent, version, files,
-                      kind='umi_rear_calibration', serial=serial, lens='rear',
-                      intrinsics_source=key, note=note, summary=summary)
-        rear_sources = dict(previous.get('rear_calibration_sources', {}))
-        rear_sources[key] = version
-        index['devices'][serial] = dict(
-            previous,
-            serial=serial,
-            status=previous.get('status', 'active'),
-            rear_calibration_sources=rear_sources,
-        )
-        save_index(index)
-    return dict(serial=serial, version=version, source=key)
+    return dict(
+        serial=serial,
+        key=key,
+        version=version,
+        files=files,
+        parent=_version_directory(serial, 'rear', key, version).parent,
+        note=note,
+        summary=summary,
+    )
+
+
+def register_rear(source: Path, *, note: str | None = None, summary: dict | None = None) -> dict:
+    return register_transaction(rear=dict(source=source, note=note, summary=summary))['rear']
 
 
 def current_rear_version(serial: str, source: str) -> str | None:
@@ -385,14 +382,14 @@ def rear_path(serial: str, version: str) -> Path:
     return directory / 'rear_calibration.json'
 
 
-def register_base_tag(
+def _prepare_base_tag_registration(
     source: Path,
     *,
     camera_serial: str | None = None,
     note: str | None = None,
     summary: dict | None = None,
+    require_existing_device: bool = True,
 ) -> dict:
-    """登记夹爪基座标签相对工作镜头的离线标定外参（不可变版本 + 当前指针）。"""
     source = Path(source).expanduser().resolve()
     try:
         document = gripper_assets.read_base_tag_extrinsic(source)
@@ -402,7 +399,8 @@ def register_base_tag(
     serial = validate_id((camera_serial or file_serial or '').strip())
     if file_serial and file_serial != serial:
         raise RegistryError(f'base_tag 外参相机序列号 {file_serial} 与目标 {serial} 不一致')
-    get(serial)
+    if require_existing_device:
+        get(serial)
     tag_id = document.get('tag_id')
     tag_size_mm = document.get('tag_size_mm')
     files = {'base_tag_extrinsic.json': source}
@@ -421,23 +419,29 @@ def register_base_tag(
                 for key in ('reprojection_rms_px', 'inlier_frames')
                 if key in metrics
             } or None
-    with locked(ROOT, '.registry.lock'):
-        store_version(
-            _named_asset_version_directory(serial, 'base_tag', version).parent,
-            version,
-            files,
-            kind='umi_base_tag_camera_extrinsic',
-            serial=serial,
-            tag_id=tag_id,
-            tag_size_mm=tag_size_mm,
-            note=note,
-            summary=summary,
-        )
-        index = load_index()
-        record = index['devices'][serial]
-        record['base_tag_calibration'] = version
-        save_index(index)
-    return dict(serial=serial, version=version, tag_id=tag_id, tag_size_mm=tag_size_mm)
+    return dict(
+        serial=serial,
+        version=version,
+        tag_id=tag_id,
+        tag_size_mm=tag_size_mm,
+        files=files,
+        parent=_named_asset_version_directory(serial, 'base_tag', version).parent,
+        note=note,
+        summary=summary,
+    )
+
+
+def register_base_tag(
+    source: Path,
+    *,
+    camera_serial: str | None = None,
+    note: str | None = None,
+    summary: dict | None = None,
+) -> dict:
+    """登记夹爪基座标签相对工作镜头的离线标定外参（不可变版本 + 当前指针）。"""
+    return register_transaction(
+        base_tag=dict(source=source, camera_serial=camera_serial, note=note, summary=summary)
+    )['base_tag']
 
 
 def base_tag_path(serial: str, version: str) -> Path:
@@ -569,8 +573,14 @@ def resolve_insv(path: Path, device: str | None = None, *, intrinsics_source: st
     return cal
 
 
-def register(serial: str, bundle_dir: Path, *, status: str = "active",
-             note: str | None = None, summary: dict | None = None) -> dict:
+def _prepare_front_registration(
+    serial: str,
+    bundle_dir: Path,
+    *,
+    status: str = "active",
+    note: str | None = None,
+    summary: dict | None = None,
+) -> dict:
     serial = validate_id(serial.strip())
     if status != 'active':
         raise RegistryError('登记设备的状态必须为 active')
@@ -581,23 +591,138 @@ def register(serial: str, bundle_dir: Path, *, status: str = "active",
             raise RegistryError('标定清单的相机序列号或镜头与登记目标不一致')
     names = ('calibration.json', 'manifest.json') if (bundle_dir / 'manifest.json').is_file() else tuple(
         path.name for path in bundle_dir.iterdir() if path.is_file())
-    files = {'bundle/'+name: bundle_dir / name for name in names}
+    files = {'bundle/' + name: bundle_dir / name for name in names}
+    source = _current_key(description['intrinsics_source'])
+    version = _version_id(serial=serial, lens='front', source=source, files=files)
+    return dict(
+        serial=serial,
+        status=status,
+        source=source,
+        version=version,
+        files=files,
+        parent=_version_directory(serial, 'front', source, version).parent,
+        note=note,
+        summary=summary,
+    )
+
+
+def register_transaction(
+    *,
+    front: dict | None = None,
+    base_tag: dict | None = None,
+    rear: dict | None = None,
+) -> dict:
+    """在单次设备库事务中验证、写入不可变版本并原子提交 index.json。"""
+    front_plan = _prepare_front_registration(**front) if front is not None else None
+    front_serial = front_plan['serial'] if front_plan is not None else None
+    bt_plan = (
+        _prepare_base_tag_registration(
+            **base_tag,
+            require_existing_device=not (
+                front_serial is not None
+                and (base_tag.get('camera_serial') or front_serial) == front_serial
+            ),
+        )
+        if base_tag is not None else None
+    )
+    rear_plan = _prepare_rear_registration(**rear) if rear is not None else None
+    if front_plan is not None and bt_plan is not None and bt_plan['serial'] != front_plan['serial']:
+        raise RegistryError(f'事务中的 front ({front_plan["serial"]}) 与 base_tag ({bt_plan["serial"]}) 相机序列号不一致')
+    if front_plan is not None and rear_plan is not None and rear_plan['serial'] != front_plan['serial']:
+        raise RegistryError(f'事务中的 front ({front_plan["serial"]}) 与 rear ({rear_plan["serial"]}) 相机序列号不一致')
+
     with locked(ROOT, '.registry.lock'):
-        source = _current_key(description['intrinsics_source'])
-        version = _version_id(serial=serial, lens='front', source=source, files=files)
-        store_version(_version_directory(serial, 'front', source, version).parent, version, files,
-                      kind='umi_camera_calibration', serial=serial, lens='front',
-                      intrinsics_source=source, note=note, summary=summary)
-        idx = load_index()
-        previous = idx['devices'].get(serial, {})
-        variants = dict(previous.get('calibration_sources', {}))
-        variants[source] = version
-        record = dict(previous, serial=serial, status=status, calibration_sources=variants)
-        if note is not None:
-            record['note'] = note
-        idx['devices'][serial] = record
-        save_index(idx)
-    return get(serial, intrinsics_source=source)
+        index = json.loads(json.dumps(load_index()))
+        devices_map = index['devices']
+        if front_plan is not None:
+            store_version(
+                front_plan['parent'],
+                front_plan['version'],
+                front_plan['files'],
+                kind='umi_camera_calibration',
+                serial=front_plan['serial'],
+                lens='front',
+                intrinsics_source=front_plan['source'],
+                note=front_plan['note'],
+                summary=front_plan['summary'],
+            )
+            previous = devices_map.get(front_plan['serial'], {})
+            variants = dict(previous.get('calibration_sources', {}))
+            variants[front_plan['source']] = front_plan['version']
+            record = dict(
+                previous,
+                serial=front_plan['serial'],
+                status=front_plan['status'],
+                calibration_sources=variants,
+            )
+            if front_plan['note'] is not None:
+                record['note'] = front_plan['note']
+            devices_map[front_plan['serial']] = record
+        if bt_plan is not None:
+            serial = bt_plan['serial']
+            if serial not in devices_map:
+                raise UnknownCameraError(f'相机 {serial!r} 尚未登记；标定验收后执行 ./umi-calib.sh install。')
+            store_version(
+                bt_plan['parent'],
+                bt_plan['version'],
+                bt_plan['files'],
+                kind='umi_base_tag_camera_extrinsic',
+                serial=serial,
+                tag_id=bt_plan['tag_id'],
+                tag_size_mm=bt_plan['tag_size_mm'],
+                note=bt_plan['note'],
+                summary=bt_plan['summary'],
+            )
+            record = dict(devices_map[serial])
+            record['base_tag_calibration'] = bt_plan['version']
+            devices_map[serial] = record
+        if rear_plan is not None:
+            serial = rear_plan['serial']
+            store_version(
+                rear_plan['parent'],
+                rear_plan['version'],
+                rear_plan['files'],
+                kind='umi_rear_calibration',
+                serial=serial,
+                lens='rear',
+                intrinsics_source=rear_plan['key'],
+                note=rear_plan['note'],
+                summary=rear_plan['summary'],
+            )
+            previous = devices_map.get(serial, {})
+            rear_sources = dict(previous.get('rear_calibration_sources', {}))
+            rear_sources[rear_plan['key']] = rear_plan['version']
+            devices_map[serial] = dict(
+                previous,
+                serial=serial,
+                status=previous.get('status', 'active'),
+                rear_calibration_sources=rear_sources,
+            )
+        save_index(index)
+        result: dict = {}
+        if front_plan is not None:
+            result['front'] = get(front_plan['serial'], intrinsics_source=front_plan['source'])
+        if bt_plan is not None:
+            result['base_tag'] = dict(
+                serial=bt_plan['serial'],
+                version=bt_plan['version'],
+                tag_id=bt_plan['tag_id'],
+                tag_size_mm=bt_plan['tag_size_mm'],
+            )
+        if rear_plan is not None:
+            result['rear'] = dict(
+                serial=rear_plan['serial'],
+                version=rear_plan['version'],
+                source=rear_plan['key'],
+            )
+        return result
+
+
+def register(serial: str, bundle_dir: Path, *, status: str = "active",
+             note: str | None = None, summary: dict | None = None) -> dict:
+    return register_transaction(
+        front=dict(serial=serial, bundle_dir=bundle_dir, status=status, note=note, summary=summary)
+    )['front']
 
 
 def activate_version(version_id: str) -> dict:

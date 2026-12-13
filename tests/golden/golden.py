@@ -29,7 +29,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[2]
 SOURCE = PROJECT / 'tasks/test_shelf/20261120_002'
 BACKENDS = ('poster_vio', 'poster_independent', 'scene_map')
-SNAPSHOT_FILES = ('episode.json', 'bimanual.csv', 'poster_vio/quality.json', 'reconstruction.json')
+SNAPSHOT_FILES = ('take.json', 'bimanual.csv', 'poster_vio/quality.json', 'reconstruction.json')
 ARMS = ('left', 'right')
 
 
@@ -104,7 +104,7 @@ def snapshot(out: Path, backends: list[str], source: Path | None) -> None:
         if target.exists():
             shutil.rmtree(target)
         sources = {name: paths.evidence / name for name in SNAPSHOT_FILES}
-        sources.update({'episode.json': paths.manifest, 'bimanual.csv': paths.published / 'bimanual.csv'})
+        sources.update({'take.json': paths.manifest, 'bimanual.csv': paths.published / 'bimanual.csv'})
         for arm in ARMS:
             sources[f'{arm}/trajectory.csv'] = paths.published / arm / 'trajectory.csv'
             sources[f'{arm}/details/frames.csv'] = paths.evidence / arm / 'details/frames.csv'
@@ -189,8 +189,8 @@ def compare(base: Path, new: Path, position_tol: float, rotation_tol: float, *, 
         if not (new / backend).is_dir():
             print('  MISSING in new snapshot'); failures += 1
             continue
-        summary_a = _summary(json.loads((base / backend / 'episode.json').read_text()))
-        summary_b = _summary(json.loads((new / backend / 'episode.json').read_text()))
+        summary_a = _summary(json.loads((base / backend / 'take.json').read_text()))
+        summary_b = _summary(json.loads((new / backend / 'take.json').read_text()))
         for key in summary_a:
             if summary_a[key] != summary_b[key]:
                 print(f'  {key}: {summary_a[key]!r} -> {summary_b[key]!r}')

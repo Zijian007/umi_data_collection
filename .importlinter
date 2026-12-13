@@ -10,7 +10,7 @@ layers =
     umi.apps
     umi.viewer | umi.export
     umi.calibration
-    umi.scene
+    umi.solve
     umi.reconstruction.backends
     umi.reconstruction.local_orb
     umi.reconstruction.orb_mapping
@@ -30,7 +30,7 @@ name = 流程之间：标定 > 场景 > 本地 ORB 重建
 type = layers
 layers =
     umi.calibration
-    umi.scene
+    umi.solve
     umi.reconstruction.backends
     umi.reconstruction.local_orb
 
@@ -39,7 +39,7 @@ name = Viewer reads stored results and recordings
 type = forbidden
 source_modules = umi.viewer
 forbidden_modules =
-    umi.scene
+    umi.solve
     umi.reconstruction
 
 [importlinter:contract:export]
@@ -47,7 +47,7 @@ name = Export reads stored results and recordings
 type = forbidden
 source_modules = umi.export
 forbidden_modules =
-    umi.scene
+    umi.solve
     umi.reconstruction
     umi.calibration
     umi.viewer

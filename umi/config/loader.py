@@ -118,6 +118,10 @@ def _validate_parameters(values: CalibrationParameters) -> None:
         raise ValueError('board.minimum_bearing_z 或 coverage_percentile 超出范围')
     if values.board.minimum_reference_tags < values.board.minimum_pnp_tags or values.board.minimum_pnp_tags < 4:
         raise ValueError('board 需要 minimum_reference_tags >= minimum_pnp_tags >= 4')
+    if values.checks.minimum_comparison_acceptance_frames < values.board.minimum_comparison_frames:
+        raise ValueError('checks.minimum_comparison_acceptance_frames 不能小于 board.minimum_comparison_frames')
+    if not 0 < values.checks.minimum_comparison_coverage_fraction <= 1:
+        raise ValueError('checks.minimum_comparison_coverage_fraction 必须在 (0, 1] 之间')
     a_sel = values.intrinsics_selection
     if a_sel.min_tags < 4:
         raise ValueError('intrinsics_selection.min_tags 必须 >= 4')

@@ -6,9 +6,16 @@ class PosterVioQualityError(ValueError):
 
     category = 'poster_vio_quality'
 
-    def __init__(self, message: str, *, rejection_quality: dict | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        rejection_quality: dict | None = None,
+        attempt_failures: list[dict] | None = None,
+    ):
         super().__init__(message)
         self.rejection_quality = rejection_quality
+        self.attempt_failures = list(attempt_failures) if attempt_failures is not None else []
 
 
 class PosterIndependentQualityError(ValueError):

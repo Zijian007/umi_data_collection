@@ -21,7 +21,7 @@ from umi.store.coordinates import (
 
 
 POSE_COLUMNS = ('t_episode_s', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw')
-SCENE_RESULT_VERSION = 9
+TAKE_RESULT_VERSION = 10
 _ROUTING_FIELDS = ('attempts', 'fallback', 'front_natural_selection', 'recording_trim')
 
 
@@ -33,11 +33,11 @@ class ResultPaths:
 
     @property
     def manifest(self) -> Path:
-        return self.published / 'episode.json'
+        return self.published / 'take.json'
 
 
 def _internal_run(run: Path) -> bool:
-    return (run.parent.name == 'runs' and run.parent.parent.parent.name == 'tasks'
+    return (run.parent.name == 'runs' and run.parent.parent.parent.name == 'takes'
             and run.parent.parent.parent.parent.name == '.pipeline')
 
 
@@ -46,7 +46,7 @@ def result_paths(directory: Path) -> ResultPaths:
     directory = directory.resolve()
     if directory.name == 'published' and _internal_run(directory.parent):
         run, published = directory.parent, directory
-    elif _internal_run(directory) or (directory / 'published' / 'episode.json').is_file():
+    elif _internal_run(directory) or (directory / 'published' / 'take.json').is_file():
         run, published = directory, directory / 'published'
     else:
         run = published = directory
@@ -55,7 +55,7 @@ def result_paths(directory: Path) -> ResultPaths:
 
 def is_published_arm(directory: Path) -> bool:
     parent = directory.resolve().parent
-    return (parent / 'episode.json').is_file()
+    return (parent / 'take.json').is_file()
 
 
 def published_arm_run(directory: Path) -> Path:
@@ -101,9 +101,9 @@ def scene_map_identity(map_manifest: dict) -> str:
         for key in ('version', 'frame_id', 'mode', 'assets')})
 
 
-def scene_result_fields(coordinates: OutputCoordinates, evidence: dict, *, scene_name: str, requested_mode: str,
+def scene_result_fields(coordinates: OutputCoordinates, evidence: dict, *, task_name: str, requested_mode: str,
                         map_record: dict | None) -> dict:
-    """Serialize the canonical coordinate and routing records for a new scene result."""
+    """Serialize the canonical coordinate and routing records for a new take result."""
     coordinate_record = asdict(coordinates)
     if map_record is not None:
         coordinate_record['source_map'].update(map_record)
@@ -111,7 +111,7 @@ def scene_result_fields(coordinates: OutputCoordinates, evidence: dict, *, scene
     selected = 'scene_map' if coordinates.scope == 'local' else coordinates.backend
     routing.setdefault('attempts', [dict(backend=selected, status='succeeded')])
     estimate = {key: value for key, value in evidence.items() if key not in (*_ROUTING_FIELDS, 'name', 'session')}
-    return dict(kind='umi_scene_episode', schema_version=SCENE_RESULT_VERSION, scene_name=scene_name,
+    return dict(kind='umi_take', schema_version=TAKE_RESULT_VERSION, task_name=task_name,
                 coordinates=coordinate_record, routing=dict(requested_mode=requested_mode, **routing),
                 estimate=estimate)
 
@@ -127,11 +127,11 @@ def result_routing(manifest: dict) -> dict:
 
 def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
     record = manifest.get('coordinates')
-    if manifest.get('kind') != 'umi_scene_episode' or not isinstance(record, dict):
-        raise ValueError('场景结果缺少坐标声明')
-    if (not isinstance(manifest.get('routing'), dict) or not isinstance(manifest.get('scene_name'), str)
+    if manifest.get('kind') != 'umi_take' or not isinstance(record, dict):
+        raise ValueError('take 结果缺少坐标声明')
+    if (not isinstance(manifest.get('routing'), dict) or not isinstance(manifest.get('task_name'), str)
             or not isinstance(manifest.get('estimate', {}), dict)):
-        raise ValueError('场景结果缺少有效的场景身份或后端证据')
+        raise ValueError('take 结果缺少有效的任务身份或后端证据')
     scope, frame_id, backend = (record.get(key) for key in ('scope', 'frame_id', 'backend'))
     if (scope not in ('shared_scene', 'task_poster', 'local') or not isinstance(frame_id, str) or not frame_id
             or backend not in ('scene_map', 'independent', 'poster_vio', 'poster_independent')
@@ -185,14 +185,14 @@ def _read_explicit_coordinates(manifest: dict) -> OutputCoordinates:
 
 
 def read_coordinates(manifest: dict) -> OutputCoordinates:
-    """读取唯一的场景坐标声明，并核对它与输入摘要中的地图身份一致。"""
-    if manifest.get('schema_version') != SCENE_RESULT_VERSION:
-        raise ValueError('任务清单需要受支持的结果版本')
+    """读取唯一的坐标声明，并核对它与输入摘要中的地图身份一致。"""
+    if manifest.get('schema_version') != TAKE_RESULT_VERSION:
+        raise ValueError('take 清单需要受支持的结果版本（v10）；旧结果请运行 python tools/migrate_v3.py 迁移')
     return _read_explicit_coordinates(manifest)
 
 
 def scene_reference(manifest: dict) -> dict:
-    """Adapt validated coordinates to the scene dictionary used by existing readers."""
+    """Adapt validated coordinates to the task dictionary used by existing readers."""
     return _scene_record(manifest, read_coordinates(manifest))
 
 
@@ -200,21 +200,21 @@ def _scene_record(manifest: dict, coordinates: OutputCoordinates) -> dict:
     routing = result_routing(manifest)
     explicit = routing.get('requested_mode') != 'auto'
     evidence = {key: routing[key] for key in _ROUTING_FIELDS if key in routing and (key != 'attempts' or not explicit)}
-    return {**manifest.get('estimate', {}), **evidence, **coordinates.to_record(), 'name': manifest['scene_name']}
+    return {**manifest.get('estimate', {}), **evidence, **coordinates.to_record(), 'name': manifest['task_name']}
 
 
 def _manifest(directory: Path, manifest: dict | None) -> dict:
     if manifest is None:
-        path = directory.parent / 'episode.json'
+        path = directory.parent / 'take.json'
         if not is_published_arm(directory):
-            raise ValueError(f'缺少当前格式任务清单：{path}')
+            raise ValueError(f'缺少当前格式 take 清单：{path}')
         manifest = json.loads(path.read_text(encoding='utf-8'))
-    if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') != SCENE_RESULT_VERSION):
-        raise ValueError('任务清单需要受支持的场景结果版本')
+    if (manifest.get('kind') != 'umi_take'
+            or manifest.get('schema_version') != TAKE_RESULT_VERSION):
+        raise ValueError('take 清单需要受支持的结果版本（v10）')
     arm = directory.name
     if manifest['arms'].get(arm) != arm or arm not in manifest['arm_results']:
-        raise ValueError('任务结果缺少对应的手或运行元数据')
+        raise ValueError('take 结果缺少对应的手或运行元数据')
     return manifest
 
 
@@ -233,10 +233,10 @@ def read_arm_summary(directory: Path, manifest: dict | None = None) -> dict:
         video=manifest['inputs']['cameras'][arm]['serial'], flange_frame=manifest['flange_frames'][arm],
         video_time_offset_s=arm_metadata.get('video_time_offset_s', manifest['synchronization']['offsets_s'][arm]))
     if coordinates.scope == 'local':
-        summary.update(mode='local', notes=[*summary['notes'], '独立回退：局部坐标，不与场景共享。'])
+        summary.update(mode='local', notes=[*summary['notes'], '仅局部排障（不导出）：本段独立局部坐标。'])
         return summary
     if not coordinates.uses_map:
-        summary.update(mode='poster', notes=[*summary['notes'], '任务海报坐标；无预建场景地图，不跨任务共享。'])
+        summary.update(mode='poster', notes=[*summary['notes'], '海报米制坐标（标准导出轨迹）。'])
         return summary
     reference = result_map(manifest)
     if not isinstance(reference.get('path'), str) or Path(reference['path']).is_absolute():
@@ -373,14 +373,14 @@ def resolve_recording_path(
 
 
 def published_episode_arms(paths: ResultPaths, manifest: dict) -> dict[str, Path]:
-    """Validate a published scene manifest and locate its arm trajectories."""
+    """Validate a published take manifest and locate its arm trajectories."""
     local = manifest.get('status') == 'local_ok'
-    if (manifest.get('kind') != 'umi_scene_episode'
-            or manifest.get('schema_version') != SCENE_RESULT_VERSION
+    if (manifest.get('kind') != 'umi_take'
+            or manifest.get('schema_version') != TAKE_RESULT_VERSION
             or manifest.get('status') != ('local_ok' if local else 'ok')
             or not isinstance(manifest.get('arms'), dict) or not manifest['arms']
             or manifest['arms'].keys() - {'left', 'right'}):
-        raise ValueError('共享场景任务清单无效')
+        raise ValueError('take 结果清单无效')
     scene_reference(manifest)
     arms = {}
     for arm, relative in manifest['arms'].items():

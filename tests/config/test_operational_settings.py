@@ -39,7 +39,7 @@ from umi.perception.gripper.detection import MarkerDetector
 from umi.perception.video.lens import prepare_mask
 from umi.reconstruction.estimation.models import FusionArtifacts
 from umi.reconstruction.local_orb import attempts as reconstruction
-from umi.scene.episode.inputs import prepare as recordings
+from umi.solve.take.inputs import prepare as recordings
 
 
 class ConfigTests(unittest.TestCase):
@@ -353,8 +353,8 @@ class SafetyTests(unittest.TestCase):
 
     def test_calibration_dry_run_does_not_prepare_runtime_or_touch_output(self):
         segments = SegmentPaths(*(self.root / f'{name}.insv' for name in 'ABCD'))
-        for _, path in segments.items():
-            path.write_bytes(b'recording')
+        for name, path in segments.items():
+            path.write_bytes(f'recording-{name}'.encode())
         request = CalibrationRequest(None, segments, self.output, 24, force=True, dry_run=True)
         with patch.object(registry, 'read_insv_serial', return_value='camera'), patch.object(calibration_workflow.runtime, 'prepare') as prepare, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(calibration_workflow.run(request), 0)

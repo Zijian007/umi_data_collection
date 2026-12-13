@@ -15,7 +15,7 @@ from umi.export.dataset import ACTION_KEY, CAMERAS, POSE_NAMES, STATE_KEY, expor
 from umi.export.episode import ArmRecording, build_speed_capped_times, discover_results, load_episode
 from umi.export.frames import IDENTITY_ARM_POSE
 from umi.infra.provenance import artifact_hashes
-from umi.store.task_results import POSE_COLUMNS, SCENE_RESULT_VERSION
+from umi.store.task_results import POSE_COLUMNS, TAKE_RESULT_VERSION
 
 
 def write_video(path, count):
@@ -23,7 +23,7 @@ def write_video(path, count):
         stream = video.add_stream('mpeg4', rate=10)
         stream.width, stream.height, stream.pix_fmt = 32, 24, 'yuv420p'
         for index in range(count):
-            pixels = np.full((24, 32, 3), 20 + index * 50, dtype=np.uint8)
+            pixels = np.full((24, 32, 3), (20 + index * 50) % 256, dtype=np.uint8)
             for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format='rgb24')):
                 video.mux(packet)
         for packet in stream.encode():
@@ -43,7 +43,7 @@ def write_take(
     arms=('left', 'right'),
     scope='task_poster',
     short_video=False,
-    version=SCENE_RESULT_VERSION,
+    version=TAKE_RESULT_VERSION,
     instruction='把盒子放到货架上',
     flange_frames=None,
     poses_fn=None,
@@ -57,7 +57,7 @@ def write_take(
 ):
     take = batch / name
     take.mkdir()
-    run = batch / '.pipeline/tasks' / name / 'runs/example'
+    run = batch / '.pipeline/takes' / name / 'runs/example'
     published = run / 'published'
     evidence = run / 'evidence'
     evidence.mkdir(parents=True, exist_ok=True)
@@ -130,8 +130,8 @@ def write_take(
         flange_frames=default_flange_frames if flange_frames is None else flange_frames,
         assets=artifact_hashes(published, tuple(arms)),
         evidence_assets=artifact_hashes(evidence, ('diagnostics.json',)),
-        kind='umi_scene_episode',
-        scene_name='shelf',
+        kind='umi_take',
+        task_name='shelf',
         routing={},
         coordinates=dict(backend='independent' if scope == 'local' else 'poster_vio', **frame),
         inputs=dict(cameras={arm: dict(serial=f'SERIAL_{arm}') for arm in arms}),
@@ -139,7 +139,7 @@ def write_take(
     if include_tag_report:
         arm_report = dict(closed_mm=closed_mm, open_mm=open_mm)
         manifest['tag_distance'] = {arm: dict(arm_report) for arm in arms}
-    (published / 'episode.json').write_text(json.dumps(manifest))
+    (published / 'take.json').write_text(json.dumps(manifest))
     (take / 'results').symlink_to(published, target_is_directory=True)
     return take
 
@@ -386,7 +386,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(custom_args.action_shift_frames, 2)
 
     def test_supported_coordinate_versions_and_rejects_legacy_versions(self):
-        take = write_take(self.batch, 'take_009', version=SCENE_RESULT_VERSION)
+        take = write_take(self.batch, 'take_009', version=TAKE_RESULT_VERSION)
         results, _ = discover_results([take / 'results'])
         loaded = load_episode(*results[0], fps=20)
         self.assertEqual(loaded.state.shape, (6, 20))
@@ -634,32 +634,37 @@ class ExportTests(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
         from umi.apps import export as export_cli
-        from umi.export import default_export_output, expand_task_inputs
+        from umi.export import resolve_default_export_targets
 
-        task_dir = self.root / 'tasks' / 'test_shelf'
+        task_dir = self.root / 'takes' / 'test_shelf'
         batch_dir = task_dir / '20261109_002'
         batch_dir.mkdir(parents=True)
         take_dir = write_take(batch_dir)
         out_root = self.root / 'datasets'
 
-        # 单批次、单 take 或任务目录统一推导为 datasets/<任务名>
-        self.assertEqual(default_export_output([batch_dir], out_root), out_root / 'test_shelf')
-        self.assertEqual(default_export_output([take_dir], out_root), out_root / 'test_shelf')
-        self.assertEqual(default_export_output([take_dir / 'results'], out_root), out_root / 'test_shelf')
-        self.assertEqual(default_export_output([task_dir], out_root), out_root / 'test_shelf')
+        # 单批次、单 take 或任务目录统一推导为 (datasets/<任务名>, [task_dir])
+        expected = [(out_root / 'test_shelf', [task_dir.resolve()])]
+        self.assertEqual(resolve_default_export_targets([batch_dir], out_root), expected)
+        self.assertEqual(resolve_default_export_targets([take_dir], out_root), expected)
+        self.assertEqual(resolve_default_export_targets([take_dir / 'results'], out_root), expected)
+        self.assertEqual(resolve_default_export_targets([task_dir], out_root), expected)
 
         second_batch = task_dir / '20261110_001'
         second_batch.mkdir(parents=True)
         (second_batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
-        self.assertEqual(default_export_output([task_dir], out_root), out_root / 'test_shelf')
-        self.assertEqual(expand_task_inputs([batch_dir]), [task_dir.resolve()])
-        self.assertEqual(expand_task_inputs([batch_dir, second_batch]), [task_dir.resolve()])
+        self.assertEqual(resolve_default_export_targets([batch_dir, second_batch], out_root), expected)
 
-        other_batch = self.root / 'tasks' / 'other_task' / '20261111_001'
+        other_task = self.root / 'takes' / 'other_task'
+        other_batch = other_task / '20261111_001'
         other_batch.mkdir(parents=True)
         (other_batch / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, '多个任务'):
-            default_export_output([batch_dir, other_batch], out_root)
+        self.assertEqual(
+            resolve_default_export_targets([batch_dir, other_batch], out_root),
+            [
+                (out_root / 'test_shelf', [task_dir.resolve()]),
+                (out_root / 'other_task', [other_task.resolve()]),
+            ],
+        )
 
         with redirect_stdout(io.StringIO()) as stdout_buf:
             self.assertEqual(
@@ -682,7 +687,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(report['configuration']['origins']['image_size_px'], 'command_line:--image-size')
 
         with self.assertRaisesRegex(ValueError, '输入路径不存在'):
-            default_export_output([self.root / 'missing'], out_root)
+            resolve_default_export_targets([self.root / 'missing'], out_root)
 
         take_two = write_take(second_batch, 'take_002')
         (second_batch / 'take_003').mkdir()
@@ -754,23 +759,29 @@ class ExportTests(unittest.TestCase):
     def test_batch_discover_skips_stale_failed_attempt_and_rejects_legacy_poster_board(self):
         good = write_take(self.batch, 'take_001', arms=('right',))
         stale_failed = write_take(self.batch, 'take_002', arms=('right',))
-        state_path = self.batch / '.pipeline/tasks/take_002/state.json'
+        state_path = self.batch / '.pipeline/takes/take_002/state.json'
         state_path.write_text(json.dumps({
-            'attempt': {'status': 'failed', 'run': '../.pipeline/tasks/take_002/runs/failed_run'},
-            'published_run': '../.pipeline/tasks/take_002/runs/example',
+            'attempt': {'status': 'failed', 'run': '../.pipeline/takes/take_002/runs/failed_run'},
+            'published_run': '../.pipeline/takes/take_002/runs/example',
         }))
         stale_mismatch = write_take(self.batch, 'take_003', arms=('right',))
-        (self.batch / '.pipeline/tasks/take_003/state.json').write_text(json.dumps({
-            'attempt': {'status': 'ok', 'run': '../.pipeline/tasks/take_003/runs/newer_run'},
-            'published_run': '../.pipeline/tasks/take_003/runs/example',
+        (self.batch / '.pipeline/takes/take_003/state.json').write_text(json.dumps({
+            'attempt': {'status': 'ok', 'run': '../.pipeline/takes/take_003/runs/newer_run'},
+            'published_run': '../.pipeline/takes/take_003/runs/example',
         }))
 
         sources, skipped = discover_results([self.batch])
         self.assertEqual([pub for pub, _ in sources], [good / 'results'])
         self.assertEqual(skipped, (stale_failed, stale_mismatch))
 
-        # 旧版 +Y 朝海报外的 T_output_board 在加载阶段即被拦截。
-        legacy_manifest_path = stale_failed / 'results/episode.json'
+        # 直接传入 take / results / run 时同样会拦截已失效或失败的批次结果；
+        # 独立（无状态记录的合成）结果中的旧版 +Y 朝海报外仍在加载阶段拦截。
+        with self.assertRaisesRegex(ValueError, '已失效'):
+            discover_results([stale_failed / 'results'])
+        with self.assertRaisesRegex(ValueError, '已失效'):
+            discover_results([stale_mismatch])
+
+        legacy_manifest_path = good / 'results/take.json'
         legacy_manifest = json.loads(legacy_manifest_path.read_text())
         legacy_manifest['coordinates']['T_output_board'] = [
             [0.0, -1.0, 0.0, 0.75],
@@ -780,7 +791,7 @@ class ExportTests(unittest.TestCase):
         ]
         legacy_manifest_path.write_text(json.dumps(legacy_manifest))
         with self.assertRaisesRegex(ValueError, r'\+X 朝海报外'):
-            load_episode(*discover_results([stale_failed / 'results'])[0][0], fps=20)
+            load_episode(*discover_results([good / 'results'])[0][0], fps=20)
 
     def test_speed_capped_retiming_slows_only_fast_segments_and_cli_overrides(self):
         import io
@@ -1045,7 +1056,7 @@ class ExportTests(unittest.TestCase):
         from umi.export import resolve_default_export_targets
         from umi.export.dataset import ExportResult
 
-        task_a = self.root / 'tasks' / 'task_alpha'
+        task_a = self.root / 'takes' / 'task_alpha'
         batch_a1 = task_a / '20261209_001'
         batch_a2 = task_a / '20261210_001'
         batch_a1.mkdir(parents=True)
@@ -1053,7 +1064,7 @@ class ExportTests(unittest.TestCase):
         (batch_a1 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
         (batch_a2 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
 
-        task_b = self.root / 'tasks' / 'task_beta'
+        task_b = self.root / 'takes' / 'task_beta'
         batch_b1 = task_b / '20261211_001'
         batch_b1.mkdir(parents=True)
         (batch_b1 / 'collection.yaml').write_text('schema_version: 2\n', encoding='utf-8')
@@ -1110,12 +1121,38 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(run_mock.call_args_list[0].args, ([task_a.resolve()], out_root / 'task_alpha'))
         self.assertEqual(run_mock.call_args_list[1].args, ([task_b.resolve()], out_root / 'task_beta'))
         batch_out = out_buf.getvalue()
+        self.assertIn('提示：未指定 --output，已自动聚合任务全部批次', batch_out)
         self.assertIn('[1/2] 导出任务 task_alpha', batch_out)
         self.assertIn('[2/2] 导出任务 task_beta', batch_out)
         self.assertIn('批量导出完成：成功 2/2 个任务 · 共 5 个 episode（复用视频 1 个，新编码 4 个） · 50 帧', batch_out)
         self.assertIn('sources:', batch_out)
         self.assertIn(f'- {out_root / "task_alpha"}', batch_out)
         self.assertIn(f'- {out_root / "task_beta"}', batch_out)
+
+        # 混手别多任务批量导出时，明确提醒不可跨手别混训并按手别分组打印配置
+        def mixed_arm_run(inputs, output, **_kwargs):
+            return ExportResult(
+                output=output,
+                episodes=2,
+                frames=20,
+                skipped=(),
+                instructions=(f'instruction for {output.name}',),
+                arms=('right',) if output.name == 'task_alpha' else ('left',),
+            )
+
+        with (
+            patch.object(settings, 'resolve_datasets_root', return_value=out_root),
+            patch.object(export_cli, '_run_export_with_cache', side_effect=mixed_arm_run),
+            redirect_stdout(io.StringIO()) as mixed_buf,
+        ):
+            self.assertEqual(export_cli.main([str(task_a), str(task_b)]), 0)
+        mixed_out = mixed_buf.getvalue()
+        self.assertNotIn('提示：未指定 --output，已自动聚合任务全部批次', mixed_out)
+        self.assertIn('包含不同手别，训练不可跨手别混用；已按手别分组列出配置', mixed_out)
+        self.assertIn('[右手]', mixed_out)
+        self.assertIn('[左手]', mixed_out)
+        self.assertIn('cameras: [hand_right_color]', mixed_out)
+        self.assertIn('cameras: [hand_left_color]', mixed_out)
 
         # 显式传入 --output 时仍合并导出到单一目录
         merged_dir = out_root / 'merged_ab'
@@ -1143,6 +1180,125 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(export_cli.main([str(task_a), str(task_b)]), 1)
         self.assertIn('[task_alpha] 没有可导出的已发布结果', partial_err.getvalue())
         self.assertIn('成功 1/2 个任务 · 失败 1 个', partial_out.getvalue())
+
+    def test_invalidation_and_instruction_edit_block_batch_and_direct_export(self):
+        from umi.infra.files import write_yaml
+        from umi.infra.provenance import file_hash
+        from umi.store import layout, runs
+
+        take = write_take(self.batch, 'take_001', arms=('right',))
+        write_yaml(self.batch / 'collection.yaml', {
+            'schema_version': 3,
+            'capture': {'kit': 'k', 'arms': ['right'], 'instruction': '旧指令', 'mapping': {}, 'takes': {}},
+        })
+        manifest_path = self.batch / '.pipeline' / 'manifest.yaml'
+        write_yaml(manifest_path, {'schema_version': 6, 'collection': 'collection.yaml'})
+        take_yaml = self.batch / '.pipeline' / 'takes' / 'take_001' / 'take.yaml'
+        write_yaml(take_yaml, {'schema_version': 5, 'recordings': {}})
+        run_ref = '../.pipeline/takes/take_001/runs/example'
+        state_path = self.batch / '.pipeline' / 'takes' / 'take_001' / 'state.json'
+
+        def mark_solved():
+            state_path.write_text(json.dumps({
+                'attempt': {
+                    'status': 'ok',
+                    'run': run_ref,
+                    'manifest_sha256': file_hash(take_yaml),
+                    'batch_sha256': file_hash(manifest_path),
+                    'take_configuration_sha256': layout.task_configuration_hash(take),
+                },
+                'published_run': run_ref,
+            }))
+
+        mark_solved()
+        self.assertEqual(len(discover_results([self.batch])[0]), 1)
+        self.assertEqual(len(discover_results([take])[0]), 1)
+        self.assertEqual(len(discover_results([take / 'results'])[0]), 1)
+
+        # 1. 原片清单失效后：显式记录 invalidated，整批和单条入口均拦截旧发布
+        runs.invalidate_task_state(take)
+        self.assertEqual(json.loads(state_path.read_text())['attempt']['status'], 'invalidated')
+        with self.assertRaisesRegex(ValueError, '没有可导出的已发布 take'):
+            discover_results([self.batch])
+        with self.assertRaisesRegex(ValueError, '已失效'):
+            discover_results([take])
+        with self.assertRaisesRegex(ValueError, '已失效'):
+            discover_results([take / 'results'])
+
+        # 2. 重新求解恢复后可用；随后修改指令未重跑也应拦截
+        mark_solved()
+        self.assertEqual(len(discover_results([take])[0]), 1)
+        write_yaml(self.batch / 'collection.yaml', {
+            'schema_version': 3,
+            'capture': {'kit': 'k', 'arms': ['right'], 'instruction': '新指令', 'mapping': {}, 'takes': {}},
+        })
+        with self.assertRaisesRegex(ValueError, '没有可导出的已发布 take'):
+            discover_results([self.batch])
+        with self.assertRaisesRegex(ValueError, '已变更'):
+            discover_results([take / 'results'])
+
+        # 3. 脱离批次的独立历史结果目录仍可按兼容规则读取
+        standalone = self.root / 'standalone_results'
+        import shutil
+        shutil.copytree(take / 'results', standalone)
+        self.assertEqual(len(discover_results([standalone])[0]), 1)
+
+    def test_gripper_crossing_gap_records_provenance_and_optional_block(self):
+        # 构造第 0 帧全开 (30mm -> 0.0)、第 1..12 帧缺失、第 13..15 帧全闭 (10mm -> 1.0)
+        run = self.batch / '.pipeline/takes/take_gap/runs/example'
+        published = run / 'published'
+        evidence = run / 'evidence'
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / 'diagnostics.json').write_text('{}')
+        take = self.batch / 'take_gap'
+        take.mkdir()
+        arm_dir = published / 'right'
+        arm_dir.mkdir(parents=True)
+        write_video(arm_dir / 'front.mp4', 16)
+        with (arm_dir / 'trajectory.csv').open('w', newline='') as stream:
+            rows = csv.writer(stream)
+            rows.writerow(('row', *POSE_COLUMNS, 'tag_distance_mm', 'tag_distance_valid', 'tag_distance_source', 'gripper_closure'))
+            q = Rotation.identity().as_quat()
+            for idx in range(16):
+                t = idx * 0.1
+                valid = 1 if (idx == 0 or idx >= 13) else 0
+                dist = 30.0 if idx == 0 else 10.0
+                closure = 0.0 if idx == 0 else 1.0
+                rows.writerow([
+                    idx, f'{t:.9f}', 0.0, 0.0, 0.0, *q,
+                    f'{dist:.6f}' if valid else '', valid, 'two_tags' if valid else 'missing',
+                    f'{closure:.6f}' if valid else '',
+                ])
+        from umi.core.geometry import poster_plane_frame_transform
+        manifest = dict(
+            schema_version=TAKE_RESULT_VERSION,
+            status='ok',
+            instruction='gap',
+            common_interval_s=[0.0, 1.5],
+            arms={'right': 'right'},
+            arm_results={'right': {'fusion': {'scene_map_priors_used': False, 'environment_poster': {'status': 'fused'}}}},
+            flange_frames={'right': {'flange_link': 'arm_r_end_link', 'arm': 'right', 'status': 'MEASURED_HAND_EYE'}},
+            assets=artifact_hashes(published, ('right',)),
+            evidence_assets=artifact_hashes(evidence, ('diagnostics.json',)),
+            kind='umi_take',
+            task_name='shelf',
+            routing={},
+            coordinates={'backend': 'poster_vio', 'scope': 'task_poster', 'frame_id': 'poster:gap',
+                         'axes': 'poster_plane', 'units': 'metres',
+                         'T_output_board': poster_plane_frame_transform((1.0, 1.5)).tolist()},
+            inputs={'cameras': {'right': {'serial': 'SERIAL_right'}}},
+        )
+        (published / 'take.json').write_text(json.dumps(manifest))
+        (take / 'results').symlink_to(published, target_is_directory=True)
+        pub, paths = discover_results([take / 'results'])[0][0]
+        ep = load_episode(pub, paths, fps=20, gripper_action_close_threshold=0.25)
+        diag = ep.provenance['gripper']['right']['diagnostics']
+        self.assertEqual(diag['observed_valid_frames'], 4)
+        self.assertEqual(diag['interpolated_frames'], 12)
+        self.assertEqual(len(diag['crossing_gaps']), 1)
+        self.assertEqual(diag['crossing_gaps'][0]['missing_frames'], 12)
+        with self.assertRaisesRegex(ValueError, '跨越开闭阈值'):
+            load_episode(pub, paths, fps=20, gripper_action_close_threshold=0.25, max_gripper_crossing_gap_frames=8)
 
 
 

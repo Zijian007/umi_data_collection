@@ -1,6 +1,7 @@
 """Pure canonical fixture builders for cameras, kits, batches and episodes."""
 
 from copy import deepcopy
+import json
 import os
 import shutil
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 from umi.devices import calibration_assets
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.provenance import file_hash
-from umi.scene.collection import kit as kit_inputs
+from umi.solve.collection import kit as kit_inputs
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / 'fixtures'
 SAMPLE_CAMERA_JSON = FIXTURES_DIR / 'sample_camera.json'
@@ -46,7 +47,14 @@ def write_kit(name: str, arms: dict, *, description: str = '') -> dict:
     arms = deepcopy(arms)
     directory = kit_inputs.KITS / name
     directory.mkdir(parents=True, exist_ok=True)
-    for binding in arms.values():
+    raw_flange_names = [
+        Path(binding['gripper']['flange_camera']).name
+        for binding in arms.values()
+        if isinstance(binding.get('gripper'), dict) and binding['gripper'].get('flange_camera')
+    ]
+    duplicate_rel_targets = len(set(raw_flange_names)) < len(raw_flange_names)
+    for arm_name, binding in arms.items():
+        orig_flange = (binding.get('gripper') or {}).get('flange_camera')
         for asset, filename in binding['gripper'].items():
             if asset == 'base_tag':
                 if isinstance(filename, dict) and filename.get('extrinsic'):
@@ -57,14 +65,26 @@ def write_kit(name: str, arms: dict, *, description: str = '') -> dict:
                             shutil.copyfile(ext_source, directory / ext_source.name)
                 continue
             source = Path(filename)
+            if asset == 'flange_camera' and duplicate_rel_targets:
+                dst_name = f'{arm_name}_{source.name}'
+                binding['gripper'][asset] = dst_name
+                if source.is_absolute():
+                    if source.exists() and source.resolve() != (directory / dst_name).resolve():
+                        shutil.copyfile(source, directory / dst_name)
+                continue
             if source.is_absolute():
                 binding['gripper'][asset] = source.name
                 if source.exists() and source.resolve() != (directory / source.name).resolve():
                     shutil.copyfile(source, directory / source.name)
         flange = directory / binding['gripper']['flange_camera']
-        if not flange.exists():
+        source_fc = Path(orig_flange) if orig_flange else None
+        if not flange.exists() or (source_fc is not None and not source_fc.is_absolute() and flange.name.endswith('flange_camera.json')):
             flange.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(FIXTURES_DIR / 'flange_camera.json', flange)
+            doc = json.loads((FIXTURES_DIR / 'flange_camera.json').read_text(encoding='utf-8'))
+            doc['camera_serial'] = binding['serial']
+            doc['arm'] = arm_name
+            doc['camera_lens'] = 'front'
+            flange.write_text(json.dumps(doc, indent=2) + '\n', encoding='utf-8')
     data = dict(arms=arms)
     if description:
         data['description'] = description
@@ -74,7 +94,7 @@ def write_kit(name: str, arms: dict, *, description: str = '') -> dict:
 
 def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None) -> Path:
     """Write a canonical batch collection.yaml and persist its resolved snapshot."""
-    from umi.scene.collection import batch as batches
+    from umi.solve.collection import batch as batches
 
     if scene.suffix in ('.yaml', '.yml'):
         root = scene.parent.parent if scene.name == 'collection.yaml' else scene.parent
@@ -112,7 +132,7 @@ def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None
     )
     if 'poster' in source_processing:
         processing['poster'] = deepcopy(source_processing['poster'])
-    data = dict(schema_version=2, processing=processing, capture=capture)
+    data = dict(schema_version=3, processing=processing, capture=capture)
     write_yaml(batch / 'collection.yaml', data)
     return batches.save_record(batches.read_inputs(batch, require_mapping=False))
 
@@ -120,7 +140,7 @@ def write_batch(scene: Path, name: str, *, kit: str, arms=None, map_version=None
 def write_task(session, name: str, recording_paths: dict, *, arms=None, instruction=None) -> Path:
     """Arrange an episode record for reader, map, and result tests."""
     from umi.devices.x3 import insv_reader as x3_metadata
-    from umi.scene.collection import recordings as raw_recordings
+    from umi.solve.collection import recordings as raw_recordings
     from umi.store import layout
 
     directory = session.root / name
@@ -137,22 +157,22 @@ def write_task(session, name: str, recording_paths: dict, *, arms=None, instruct
     if task_cfg:
         collection_path = session.root / 'collection.yaml'
         collection = read_yaml(collection_path) if collection_path.is_file() else dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(backend=dict(mode='scene_map')),
             capture=dict(kit=session.kit['id'], arms=list(session.expected_arms), description=''),
         )
-        collection.setdefault('processing', {}).setdefault('tasks', {})[name] = task_cfg
+        collection.setdefault('processing', {}).setdefault('takes', {})[name] = task_cfg
         write_yaml(collection_path, collection)
-    path = layout.metadata(directory, 'episode.yaml')
+    path = layout.metadata(directory, 'take.yaml')
     write_yaml(path, task_record)
     return path
 
 
 def _owner_batch(task: Path) -> tuple[Path, str]:
     task = Path(task)
-    if task.name == 'episode.yaml':
+    if task.name == 'take.yaml':
         task = task.parent
-    if task.parent.name == 'tasks' and task.parent.parent.name == '.pipeline':
+    if task.parent.name == 'takes' and task.parent.parent.name == '.pipeline':
         return task.parent.parent.parent, task.name
     if (task.parent / 'collection.yaml').is_file():
         return task.parent, task.name
@@ -164,16 +184,16 @@ def write_task_configuration(task: Path, data: dict) -> Path:
     batch, task_name = _owner_batch(task)
     path = batch / 'collection.yaml'
     collection = read_yaml(path) if path.is_file() else dict(
-        schema_version=2,
+        schema_version=3,
         processing=dict(backend=dict(mode='scene_map')),
         capture=dict(kit='rig', arms=['left', 'right'], description=''),
     )
-    collection.setdefault('processing', {}).setdefault('tasks', {})[task_name] = deepcopy(data)
+    collection.setdefault('processing', {}).setdefault('takes', {})[task_name] = deepcopy(data)
     write_yaml(path, collection)
     return path
 
 
 def read_task_configuration(task: Path) -> dict:
     batch, task_name = _owner_batch(task)
-    tasks = (read_yaml(batch / 'collection.yaml').get('processing') or {}).get('tasks') or {}
+    tasks = (read_yaml(batch / 'collection.yaml').get('processing') or {}).get('takes') or {}
     return deepcopy(tasks.get(task_name, {}))

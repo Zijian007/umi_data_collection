@@ -32,9 +32,9 @@ from umi.reconstruction.backends.poster_vio.models import validate_problem
 from umi.reconstruction.backends.poster_vio.observations.triangulation import triangulate_batch
 from umi.reconstruction.estimation import poster_factors as factors
 from umi.reconstruction.estimation.fixed_map.geometry import VisualObservations
-from umi.scene.episode.inputs import detections as measurements
+from umi.solve.take.inputs import detections as measurements
 from umi.config.reconstruction import load_reconstruction
-from umi.scene.collection.kit import gripper_paths
+from umi.solve.collection.kit import gripper_paths
 
 
 class CrossCameraBaseTagTests(unittest.TestCase):

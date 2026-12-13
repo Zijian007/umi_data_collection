@@ -55,42 +55,122 @@ def maximum_support_gap(times: np.ndarray, visual: np.ndarray, poster_times: np.
     return float(np.max(np.diff(np.r_[times[0], supported, times[-1]])))
 
 
+def _support_interval_metrics(times: np.ndarray, events: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """基于精确支持事件时刻计算每帧距上次支持的时间与所处支持间隔长度。"""
+    t = np.asarray(times, dtype=float)
+    if not len(t):
+        empty = np.empty(0, dtype=float)
+        return empty, empty
+    t0, t1 = float(t[0]), float(t[-1])
+    ev = np.unique(np.clip(np.asarray(events, dtype=float), t0, t1)) if len(events) else np.empty(0, dtype=float)
+    if not len(ev):
+        return np.maximum(0.0, t - t0), np.full(len(t), max(0.0, t1 - t0), dtype=float)
+    prev_idx = np.searchsorted(ev, t + 1e-6, side='right') - 1
+    prev_t = np.where(prev_idx >= 0, ev[np.maximum(prev_idx, 0)], t0)
+    time_since = np.maximum(0.0, t - prev_t)
+    next_idx = np.searchsorted(ev, t - 1e-6, side='left')
+    next_t = np.where(next_idx < len(ev), ev[np.minimum(next_idx, len(ev) - 1)], t1)
+    gap_s = np.maximum(0.0, next_t - prev_t)
+    return time_since, gap_s
+
+
+def support_timing_diagnostics(
+    times: np.ndarray,
+    visual: np.ndarray,
+    poster: dict | None,
+    support: dict,
+    *,
+    high_direct_gap_s: float = 0.25,
+    medium_combined_gap_s: float = 0.5,
+) -> dict:
+    """按精确曝光时刻计算逐帧确定性位置支持时距、缺口长度与经验质量分级（纯诊断）。"""
+    n = len(times)
+    if support.get('poster_position_supported') is None:
+        return dict(
+            time_since_direct_support_s=None,
+            time_since_position_support_s=None,
+            position_support_gap_s=None,
+            direct_support_gap_s=None,
+            quality_tier=['unknown'] * n,
+        )
+    fused = poster is not None and poster.get('status') == 'fused'
+    poster_events = (poster.get('position_support_video_times_s') or []) if fused else []
+    cross_events = (poster.get('cross_position_support_video_times_s') or []) if fused else []
+    natural_events = poster.get('natural_support_video_times_s') if fused else None
+    if natural_events is None:
+        visual_events = np.asarray(times, dtype=float)[np.asarray(visual, dtype=bool)]
+    else:
+        visual_events = np.asarray(natural_events, dtype=float)
+    direct_events = np.r_[visual_events, np.asarray(poster_events, dtype=float)]
+    combined_events = np.r_[direct_events, np.asarray(cross_events, dtype=float)]
+    since_direct, direct_gap = _support_interval_metrics(times, direct_events)
+    since_combined, combined_gap = _support_interval_metrics(times, combined_events)
+    tiers = [
+        'high' if d_gap <= high_direct_gap_s + 1e-9
+        else 'medium' if c_gap <= medium_combined_gap_s + 1e-9
+        else 'low'
+        for d_gap, c_gap in zip(direct_gap.tolist(), combined_gap.tolist())
+    ]
+    return dict(
+        time_since_direct_support_s=since_direct,
+        time_since_position_support_s=since_combined,
+        position_support_gap_s=combined_gap,
+        direct_support_gap_s=direct_gap,
+        quality_tier=tiers,
+    )
+
+
 def position_support(times: np.ndarray, visual: np.ndarray, poster: dict | None) -> dict:
-    """仅为输出关联最近帧的时间单元；求解器与缺口检查仍使用精确观测时间。
+    """仅为输出关联最近帧的时间单元（区分直接观测与跨手支持）；求解器与缺口检查仍使用精确观测时间。
 
     历史融合记录缺少观测/几何证据时返回 unknown，不推断海报未使用。
     """
     fused = poster is not None and poster.get('status') == 'fused'
     observed = poster.get('observation_video_times_s') if fused else []
     supported = poster.get('position_support_video_times_s') if fused else []
+    cross_supported = (poster.get('cross_position_support_video_times_s') or []) if fused else []
 
     def cells(events):
         if events is None:
             return None
         events = np.asarray(events, float)
         if (events.ndim != 1 or not np.isfinite(events).all() or np.any(np.diff(events) <= 0)
-                or np.any(events < times[0]-1e-8) or np.any(events > times[-1]+1e-8)):
+                or np.any(events < times[0] - 1e-8) or np.any(events > times[-1] + 1e-8)):
             raise ValueError('海报支持时间证据无效')
         mask = np.zeros(len(times), bool)
-        mask[np.searchsorted((times[:-1]+times[1:])/2, events, side='right')] = True
+        mask[np.searchsorted((times[:-1] + times[1:]) / 2, events, side='right')] = True
         return mask
 
-    observed_mask, poster_mask = cells(observed), cells(supported)
+    observed_mask, poster_mask, cross_mask = cells(observed), cells(supported), cells(cross_supported)
     if supported is not None and observed is not None and not np.isin(supported, observed).all():
         raise ValueError('海报位置支持不属于已记录观测')
-    return dict(visual_position_supported=visual, poster_observed=observed_mask,
-                poster_position_supported=poster_mask,
-                position_supported=(visual | poster_mask) if poster_mask is not None else None)
+    direct_mask = (visual | poster_mask) if poster_mask is not None else None
+    combined_mask = (direct_mask | cross_mask) if (direct_mask is not None and cross_mask is not None) else direct_mask
+    return dict(
+        visual_position_supported=visual,
+        poster_observed=observed_mask,
+        poster_position_supported=poster_mask,
+        direct_position_supported=direct_mask,
+        cross_position_supported=cross_mask,
+        position_supported=combined_mask,
+    )
 
 
 def position_support_summary(times: np.ndarray, visual: np.ndarray, poster: dict) -> dict:
     masks = position_support(times, visual, poster)
     if masks['position_supported'] is None:
         raise ValueError('缺少海报几何支持证据')
-    return dict(position_support_fraction=float(masks['position_supported'].mean()),
-                maximum_position_support_gap_s=maximum_support_gap(
-                    times, visual, np.asarray(poster['position_support_video_times_s'], float)),
-                poster_supported_frames=len(poster['position_support_video_times_s']))
+    poster_times = np.asarray(poster['position_support_video_times_s'], float)
+    cross_times = np.asarray(poster.get('cross_position_support_video_times_s') or [], float)
+    combined_times = np.r_[poster_times, cross_times] if len(cross_times) else poster_times
+    return dict(
+        position_support_fraction=float(masks['position_supported'].mean()),
+        direct_position_support_fraction=float(masks['direct_position_supported'].mean()),
+        cross_position_support_fraction=float(masks['cross_position_supported'].mean()),
+        maximum_position_support_gap_s=maximum_support_gap(times, visual, combined_times),
+        poster_supported_frames=len(poster_times),
+        cross_supported_frames=len(cross_times),
+    )
 
 
 def assess_required_poster_support(times, visual, poster, *, minimum_frames, maximum_gap_s) -> tuple[dict, str | None]:

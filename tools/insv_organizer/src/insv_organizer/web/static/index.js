@@ -642,7 +642,7 @@ async function init() {
   bind();
   try {
     state.config = await api("/api/config");
-    byId("task-name").textContent = state.config.task.name || state.config.task.id;
+    byId("task-name").textContent = state.config.task.id;
     await refresh();
     if (state.data.job?.state === "running") {
       await followJob(state.data.job);

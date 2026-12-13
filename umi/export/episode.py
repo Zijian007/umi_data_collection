@@ -21,7 +21,9 @@ from umi.export.frames import (
     POSE_FRAME,
     matrix_to_rot6d,
 )
-from umi.infra.provenance import canonical_hash
+from umi.infra.provenance import canonical_hash, file_hash
+from umi.perception.gripper.distance import detect_gripper_crossing_gaps
+from umi.store import layout
 from umi.store.exclusions import read_excluded_takes, take_exclusion
 from umi.store.task_results import (
     POSE_COLUMNS,
@@ -89,7 +91,7 @@ class ExportEpisode:
 def _expand_scene_batches(source: Path) -> list[Path]:
     if (
         is_batch_directory(source)
-        or (source / 'episode.json').is_file()
+        or (source / 'take.json').is_file()
         or (source / 'results').exists()
         or (source / 'results').is_symlink()
     ):
@@ -97,24 +99,71 @@ def _expand_scene_batches(source: Path) -> list[Path]:
     return sorted((child for child in source.iterdir() if is_batch_directory(child)), key=lambda item: item.name)
 
 
-def _is_stale_batch_publication(take: Path, publication: Path) -> bool:
-    """批次导出时忽略最近一次运行失败或与当前已发布软链接不一致的残留结果。"""
-    state_path = take.parent / '.pipeline' / 'tasks' / take.name / 'state.json'
+def _publication_batch_and_take(
+    source: Path,
+    publication: Path,
+    paths: ResultPaths,
+) -> tuple[Path | None, Path | None]:
+    """还原发布目录所属的（批次目录, take 目录）；独立历史结果返回 (None, None)。"""
+    candidate = source.parent if source.name in ('results', 'local_results') else source
+    if is_batch_directory(candidate.parent):
+        return candidate.parent, candidate
+    if publication.name in ('results', 'local_results') and is_batch_directory(publication.parent.parent):
+        return publication.parent.parent, publication.parent
+    run = paths.run
+    if (
+        run.parent.name == 'runs'
+        and run.parent.parent.parent.name == 'takes'
+        and run.parent.parent.parent.parent.name == '.pipeline'
+    ):
+        batch = run.parents[3]
+        if is_batch_directory(batch):
+            return batch, batch / run.parents[1].name
+    return None, None
+
+
+def _publication_staleness_reason(batch: Path, take: Path, paths: ResultPaths) -> str | None:
+    """校验批次所属 take 的最近成功记录、当前输入摘要与发布 run 是否一致；一致或独立旧结果返回 None。"""
+    pipeline_take = batch / '.pipeline' / 'takes' / take.name
+    state_path = pipeline_take / 'state.json'
+    take_manifest = pipeline_take / 'take.yaml'
+    batch_manifest = batch / '.pipeline' / 'manifest.yaml'
+    has_pipeline_manifests = take_manifest.is_file() or batch_manifest.is_file()
+
     if not state_path.is_file():
-        return False
+        if has_pipeline_manifests:
+            return '缺少求解状态记录 state.json，需重新运行 umi-solve.sh'
+        return None
+
     try:
         state = json.loads(state_path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        return False
-    attempt = state.get('attempt') if isinstance(state, dict) else None
+        return '求解状态文件 state.json 损坏'
+    if not isinstance(state, dict):
+        return '求解状态文件 state.json 格式无效'
+    attempt = state.get('attempt')
     if not isinstance(attempt, dict):
-        return False
-    if attempt.get('status') not in ('ok', 'skipped', 'local_ok', 'local_skipped'):
-        return True
+        return '最近运行记录已失效，需重新求解'
+    status = attempt.get('status')
+    if status not in ('ok', 'skipped', 'local_ok', 'local_skipped'):
+        return f'最近一次求解状态不可导出（{status or "unknown"}）'
     attempt_run = attempt.get('run')
     if not isinstance(attempt_run, str) or not attempt_run:
-        return False
-    return (take / attempt_run).resolve() != result_paths(publication).run.resolve()
+        return '最近一次成功记录缺少运行目录引用'
+    if (take / attempt_run).resolve() != paths.run.resolve():
+        return '已发布结果与最近一次运行记录不一致'
+    if take_manifest.is_file() and attempt.get('manifest_sha256') != file_hash(take_manifest):
+        return '原片清单 take.yaml 已变更，需重新求解'
+    if batch_manifest.is_file() and attempt.get('batch_sha256') != file_hash(batch_manifest):
+        return '批次清单 manifest.yaml 已变更，需重新求解'
+    if has_pipeline_manifests or 'take_configuration_sha256' in attempt:
+        try:
+            current_cfg_hash = layout.task_configuration_hash(take)
+        except (OSError, ValueError) as error:
+            return f'任务配置无效：{error}'
+        if attempt.get('take_configuration_sha256', canonical_hash({})) != current_cfg_hash:
+            return 'collection.yaml 中的任务指令或参数已变更，需重新求解'
+    return None
 
 
 def discover_results_detailed(
@@ -133,7 +182,7 @@ def discover_results_detailed(
             batch = is_batch_directory(source)
             if batch:
                 excluded_takes = read_excluded_takes(source)
-                candidates = {source / record.name for record in (source / '.pipeline/tasks').glob('*') if record.is_dir()}
+                candidates = {source / record.name for record in (source / '.pipeline/takes').glob('*') if record.is_dir()}
                 candidates.update(
                     child
                     for child in source.iterdir()
@@ -150,7 +199,7 @@ def discover_results_detailed(
                         excluded.append(take)
                         continue
                 else:
-                    logical_take = take.parent if take.name == 'results' else take
+                    logical_take = take.parent if take.name in ('results', 'local_results') else take
                     if take_exclusion(logical_take) is not None:
                         raise ValueError(
                             f'{logical_take} 已在 excluded_takes.json 中标记排除，如需导出请先在 umi-view 恢复'
@@ -160,10 +209,17 @@ def discover_results_detailed(
                 if batch and not publication.exists() and not publication.is_symlink():
                     skipped.append(take)
                     continue
-                if batch and _is_stale_batch_publication(take, publication):
-                    skipped.append(take)
-                    continue
                 paths = result_paths(publication)
+                if batch:
+                    if _publication_staleness_reason(source, take, paths) is not None:
+                        skipped.append(take)
+                        continue
+                else:
+                    owner_batch, owner_take = _publication_batch_and_take(source, publication, paths)
+                    if owner_batch is not None and owner_take is not None:
+                        stale_reason = _publication_staleness_reason(owner_batch, owner_take, paths)
+                        if stale_reason is not None:
+                            raise ValueError(f'{publication} 发布结果已失效，请先重新运行 umi-solve.sh：{stale_reason}')
                 if not paths.manifest.is_file():
                     raise ValueError(f'找不到已发布的结果清单：{publication}')
                 if paths.manifest in results:
@@ -316,6 +372,7 @@ def load_episode(
     action_shift_frames: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    max_gripper_crossing_gap_frames: int | None = None,
 ) -> ExportEpisode:
     export_defaults = settings.values('export')
     if gripper_action_close_threshold is None:
@@ -326,6 +383,10 @@ def load_episode(
     shift = validate_action_shift_frames(action_shift_frames)
     v_max = validate_speed_limit(max_linear_speed_m_s, 'max_linear_speed_m_s')
     w_max_deg = validate_speed_limit(max_angular_speed_deg_s, 'max_angular_speed_deg_s')
+    if max_gripper_crossing_gap_frames is not None and (
+        type(max_gripper_crossing_gap_frames) is not int or max_gripper_crossing_gap_frames < 0
+    ):
+        raise ValueError('max_gripper_crossing_gap_frames 必须是非负整数或 None')
     manifest = read_result(paths)
     coordinates = validate_result(paths, manifest)
     directories = published_episode_arms(paths, manifest)
@@ -406,6 +467,28 @@ def load_episode(
             if len(valid_mm):
                 diagnostics['distance_mm_p05'] = round(float(np.percentile(valid_mm, 5)), 1)
                 diagnostics['distance_mm_p95'] = round(float(np.percentile(valid_mm, 95)), 1)
+        valid_mask = arms[arm].gripper_valid
+        observed_frames = int(valid_mask.sum())
+        total_frames = int(len(valid_mask))
+        crossing_gaps = detect_gripper_crossing_gaps(
+            arms[arm].times,
+            arms[arm].gripper_closure,
+            valid_mask,
+            close_threshold=close_th,
+        )
+        if max_gripper_crossing_gap_frames is not None and crossing_gaps:
+            worst = max(crossing_gaps, key=lambda gap: gap['missing_frames'])
+            if worst['missing_frames'] > max_gripper_crossing_gap_frames:
+                raise ValueError(
+                    f'{arm} 夹爪存在跨越开闭阈值 {close_th} 的长缺口'
+                    f'（缺 {worst["missing_frames"]} 帧 / {worst["duration_s"]:.2f}s），'
+                    '已阻止导出；请先在 umi-view 核对或排除该 take'
+                )
+        diagnostics['observed_valid_frames'] = observed_frames
+        diagnostics['total_source_frames'] = total_frames
+        diagnostics['observed_valid_fraction'] = round(observed_frames / max(1, total_frames), 4)
+        diagnostics['interpolated_frames'] = total_frames - observed_frames
+        diagnostics['crossing_gaps'] = crossing_gaps
         gripper_meta[arm] = dict(
             filter='median_3',
             action_close_threshold=close_th,

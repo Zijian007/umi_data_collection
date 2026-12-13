@@ -95,6 +95,7 @@ _ZERO_ALLOWED = frozenset({
     'poster_vio.holdout.natural_stride',
     'poster_vio.board_tilt_minimum_gap_s',
     'poster_vio.frontend.front_bridge_margin_s',
+    'poster_vio.frontend.spatial_grid_size',
     'base_tag.maximum_single_tag_rms_px',
     'base_tag.cross_gyro_sigma_px_per_rad_s',
     'scene_map.fusion.visual_factor_period_s',
@@ -331,6 +332,8 @@ def validate_reconstruction(parameters: ReconstructionParameters) -> Reconstruct
         raise ValueError('poster_vio.maximum_gravity_difference_deg 不能超过 180')
     if vio.frontend.flow_backend not in POSTER_VIO_FLOW_BACKENDS:
         raise ValueError(f'poster_vio.frontend.flow_backend 必须为 {" / ".join(POSTER_VIO_FLOW_BACKENDS)} 之一')
+    if vio.frontend.spatial_grid_size == 1 or vio.frontend.spatial_grid_size > 16:
+        raise ValueError('poster_vio.frontend.spatial_grid_size 必须为 0（关闭）或 2–16')
     if not 2 <= vio.frontend.minimum_track_length <= vio.frontend.maximum_track_length:
         raise ValueError('poster_vio.frontend 轨迹长度必须满足 2 <= minimum <= maximum')
     if vio.frontend.maximum_observations_per_track < vio.frontend.minimum_track_length:

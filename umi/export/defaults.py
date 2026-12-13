@@ -13,7 +13,7 @@ def is_batch_directory(path: Path) -> bool:
         return True
     try:
         return any(
-            (child / 'results' / 'episode.json').is_file()
+            (child / 'results' / 'take.json').is_file()
             for child in path.iterdir()
             if child.is_dir()
         )
@@ -25,7 +25,7 @@ def _is_take_directory(path: Path) -> bool:
     if not path.is_dir():
         return False
     return (
-        (path / 'results' / 'episode.json').is_file()
+        (path / 'results' / 'take.json').is_file()
         or (path.parent / 'collection.yaml').is_file()
         or (path.parent / '.pipeline').is_dir()
     )
@@ -37,17 +37,17 @@ def _task_directory_for(raw: Path) -> Path | None:
         if path.name == 'collection.yaml':
             path = path.parent
         elif (
-            path.name == 'episode.yaml'
-            and path.parent.parent.name == 'tasks'
+            path.name == 'take.yaml'
+            and path.parent.parent.name == 'takes'
             and path.parent.parent.parent.name == '.pipeline'
         ):
             path = path.parent.parent.parent.parent
-        elif path.name == 'episode.json':
+        elif path.name == 'take.json':
             path = path.parent
         else:
             return None
 
-    if (path / 'episode.json').is_file() or path.name == 'results':
+    if (path / 'take.json').is_file() or path.name == 'results':
         if path.name == 'results' and len(path.parents) >= 3 and path.parent.parent.parent.name:
             return path.parent.parent.parent
         if path.name == 'published' and path.parent.parent.name == 'runs':
@@ -92,25 +92,6 @@ def resolve_default_export_targets(inputs: Sequence[Path], datasets_root: Path) 
     if not by_name:
         raise ValueError('无法从输入路径推导默认导出目录（datasets/<任务名>），请显式指定 --output')
     return [(datasets_root / name, [task_dir]) for name, task_dir in by_name.items()]
-
-
-def default_export_output(inputs: Sequence[Path], datasets_root: Path) -> Path:
-    """Derive single-task default output directory (``<datasets_root>/<task_name>``) from task/batch/take inputs."""
-    targets = resolve_default_export_targets(inputs, datasets_root)
-    if len(targets) > 1:
-        raise ValueError('输入包含多个任务，无法自动推导默认导出目录，请显式指定 --output')
-    return targets[0][0]
-
-
-def expand_task_inputs(inputs: Sequence[Path]) -> list[Path]:
-    """Expand batch/take inputs to their enclosing task directories so default exports aggregate all batches."""
-    expanded: list[Path] = []
-    for raw in inputs:
-        task_dir = _task_directory_for(raw)
-        target = task_dir if task_dir is not None else raw.expanduser().resolve()
-        if target not in expanded:
-            expanded.append(target)
-    return expanded
 
 
 def internal_repo_id(output: Path) -> str:

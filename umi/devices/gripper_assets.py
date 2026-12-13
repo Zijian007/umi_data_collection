@@ -57,16 +57,91 @@ def read_tag_sizes(path: Path) -> dict:
     return validate_tag_sizes(json.loads(path.read_text(encoding='utf-8')))
 
 
-def read_flange_camera_geometry(path: Path) -> dict:
-    """在资产入口读取并验证相机–法兰实测外参，计算阶段直接使用已解析的几何。"""
-    geometry = json.loads(Path(path).read_text(encoding='utf-8'))
+_UNACCEPTABLE_HAND_EYE_VALUES = frozenset({'FAIL', 'FAILED', 'REJECTED', 'INVALID', 'ERROR'})
+
+
+def _parse_se3_block(block: object, label: str) -> np.ndarray:
+    if not isinstance(block, dict) or 'R_rows' not in block or 't_m' not in block:
+        raise ValueError(f'相机–法兰外参文件缺少 {label}.{{R_rows, t_m}}')
+    try:
+        rot = np.asarray(block['R_rows'], dtype=float)
+        trans = np.asarray(block['t_m'], dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'{label} 数值无效：{error}') from error
+    if rot.shape != (3, 3) or trans.shape != (3,):
+        raise ValueError(f'{label} 需要 3×3 的 R_rows 和长度为 3 的 t_m')
+    mat = np.eye(4, dtype=float)
+    mat[:3, :3] = rot
+    mat[:3, 3] = trans
+    return validate_transform(mat)
+
+
+def read_flange_camera_geometry(
+    path: Path,
+    *,
+    expected_serial: str | None = None,
+    expected_lens: str | None = None,
+    require_identity: bool = False,
+) -> dict:
+    """在资产入口统一读取并严格校验相机–法兰实测或跨手派生外参（设备身份、镜头、验收状态与双向矩阵）。"""
+    path = Path(path)
+    geometry = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(geometry, dict) or geometry.get('units') != 'metres':
         raise ValueError('相机–法兰外参变换的 units 必须为 metres')
     if 'T_camera_flange' not in geometry:
         raise ValueError('相机–法兰外参文件缺少 T_camera_flange')
+    verdict = geometry.get('verdict')
+    if verdict is not None:
+        v_norm = str(verdict).strip().upper()
+        if v_norm in _UNACCEPTABLE_HAND_EYE_VALUES or v_norm not in ('PASS', 'WARN'):
+            raise ValueError(f'相机–法兰外参 {path.name} 验收结论未通过（verdict={verdict!r}）')
+    status = geometry.get('status')
+    if status is not None and str(status).strip().upper() in _UNACCEPTABLE_HAND_EYE_VALUES:
+        raise ValueError(f'相机–法兰外参 {path.name} 状态无效（status={status!r}）')
     if 'arm' in geometry and geometry['arm'] not in ('left', 'right'):
         raise ValueError('相机–法兰外参文件的 arm 必须为 left 或 right')
-    validate_transform(camera_from_flange(geometry))
+
+    T_cf = validate_transform(camera_from_flange(geometry))
+    if 'T_flange_camera' in geometry:
+        T_fc = _parse_se3_block(geometry['T_flange_camera'], 'T_flange_camera')
+        product = T_fc @ T_cf
+        rot_err_deg = float(np.degrees(Rotation.from_matrix(product[:3, :3]).magnitude()))
+        trans_err_m = float(np.linalg.norm(product[:3, 3]))
+        if rot_err_deg > 0.1 or trans_err_m > 1e-4:
+            raise ValueError(
+                f'相机–法兰外参 {path.name} 双向矩阵互逆校验失败（角度差 {rot_err_deg:.3f}°，平移差 {trans_err_m * 1000:.3f} mm）'
+            )
+    elif require_identity:
+        raise ValueError(f'相机–法兰外参 {path.name} 缺少逆矩阵 T_flange_camera')
+
+    lens = geometry.get('camera_lens')
+    if expected_lens is not None:
+        if lens is None:
+            if require_identity:
+                raise ValueError(f'相机–法兰外参 {path.name} 缺少 camera_lens（需要 {expected_lens}）')
+        elif lens != expected_lens:
+            raise ValueError(f'相机–法兰外参 {path.name} 镜头为 {lens!r}，与要求的 {expected_lens!r} 不一致')
+
+    fc_serial = geometry.get('camera_serial')
+    if expected_serial is not None:
+        if fc_serial is None or not str(fc_serial).strip():
+            if require_identity:
+                raise ValueError(f'相机–法兰外参 {path.name} 缺少 camera_serial（无法确认是否属于相机 {expected_serial}）')
+        elif str(fc_serial).strip() != expected_serial:
+            raise ValueError(
+                f'相机–法兰外参 {path.name} 序列号 {fc_serial} 与相机 {expected_serial} 不一致'
+            )
+
+    derived_from = geometry.get('derived_from')
+    if derived_from is not None:
+        if not isinstance(derived_from, dict):
+            raise ValueError(f'相机–法兰外参 {path.name} 的 derived_from 格式无效')
+        source_arm = derived_from.get('source_arm')
+        target_arm = geometry.get('arm')
+        if source_arm not in _FLANGE_LINK_BY_ARM or target_arm not in _FLANGE_LINK_BY_ARM or source_arm == target_arm:
+            raise ValueError(f'相机–法兰外参 {path.name} 的跨手派生 source_arm/arm 配置无效')
+        if not str(derived_from.get('transform', '')).strip():
+            raise ValueError(f'相机–法兰外参 {path.name} 的 derived_from 缺少 transform 描述')
     return geometry
 
 

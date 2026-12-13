@@ -2,8 +2,8 @@
 # umi-organize.sh：整理 INSV 原片并按相机套件归档为任务采集批次。
 #
 # 常用命令（完整参数运行 ./umi-organize.sh --help）：
-#   ./umi-organize.sh [<任务名或原片目录>] [--solve] [--export] [-y]
-#   ./umi-organize.sh <新任务名或原片目录> --instruction "<指令>" [-y]
+#   ./umi-organize.sh [<任务1> <任务2> ...] [--solve] [--export] [-y]
+#   ./umi-organize.sh <新任务名或原片目录> --arm right --instruction "<指令>" [-y]
 #   ./umi-organize.sh --show-config
 #
 # 环境变量：UMI_DATA_ROOT、UMI_ORGANIZE_PYTHON、UMI_DEPS；默认配置见根目录 organize.yaml。

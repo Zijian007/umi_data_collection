@@ -28,10 +28,10 @@ from umi.reconstruction.backends.poster_vio import assets as vio_assets
 from umi.reconstruction.backends.poster_vio import prepare as poster_vio_inputs
 from umi.reconstruction.backends.poster_vio import task as poster_vio
 from umi.reconstruction.backends.poster_vio import solve as refinement
-from umi.scene.episode.inputs import detections as measurements
-from umi.scene.episode import run as publication
+from umi.solve.take.inputs import detections as measurements
+from umi.solve.take import run as publication
 from umi.store import layout
-from umi.scene.episode.inputs.prepare import EpisodeInputs
+from umi.solve.take.inputs.prepare import EpisodeInputs
 from umi.store.task_results import result_paths
 
 
@@ -405,13 +405,319 @@ class PosterVioWorkflowTests(unittest.TestCase):
         self.assertEqual(solved.quality.status, 'rejected')
         self.assertTrue(np.isfinite(solved.trajectories['left']).all())
 
+    def test_replay_rejects_rear_extrinsic_and_model_even_without_natural_tracks(self):
+        for with_features in (False, True):
+            with self.subTest(with_features=with_features):
+                if with_features:
+                    with patch.object(vio_assets, 'track_cameras', side_effect=self.feature_tracks):
+                        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+                else:
+                    request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+                    self.assertFalse(arms[0].natural_tracks)
+
+                shifted = arms[0].T_cam_imu.copy()
+                shifted[0, 3] += 0.010
+                bad_ext_arm = replace(arms[0], T_cam_imu=shifted)
+                with self.assertRaisesRegex(ValueError, 'rear.*标定'):
+                    poster_vio.replay_task(
+                        vio_input(self.inputs), request=request, arms=(bad_ext_arm, arms[1]), board_seed=seed,
+                    )
+
+                bad_model = replace(arms[0].camera_model, fx=arms[0].camera_model.fx + 5.0)
+                bad_model_arm = replace(arms[0], camera_model=bad_model)
+                with self.assertRaisesRegex(ValueError, 'rear.*标定'):
+                    poster_vio.replay_task(
+                        vio_input(self.inputs), request=request, arms=(bad_model_arm, arms[1]), board_seed=seed,
+                    )
+
+                if 'rear' in (arms[0].natural_cameras or {}):
+                    cameras = dict(arms[0].natural_cameras)
+                    bad_rear = cameras['rear'].T_cam_imu.copy()
+                    bad_rear[0, 3] += 0.010
+                    cameras['rear'] = replace(cameras['rear'], T_cam_imu=bad_rear)
+                    bad_override_arm = replace(arms[0], natural_cameras=cameras)
+                    with self.assertRaisesRegex(ValueError, 'rear.*标定'):
+                        poster_vio.replay_task(
+                            vio_input(self.inputs), request=request, arms=(bad_override_arm, arms[1]), board_seed=seed,
+                        )
+
+    def test_bridge_windows_prevent_reexpansion_localize_holdout_and_cap_budget(self):
+        from umi.reconstruction.backends.poster_vio import recovery
+
+        times = np.arange(101) * 0.1
+        arm = SimpleNamespace(times_s=times, pixels=np.zeros((0, 4, 2)), tag_indices=np.zeros(0, dtype=int),
+                              tag_holdout_mask=np.zeros(0, dtype=bool), natural_tracks=())
+        frames = [dict(position_supported=True, video_time_s=float(t)) for t in times]
+        base = dict(position_support=dict(frames=frames))
+        prev = dict(imu_windows_s=[[3.0, 6.0]])
+
+        # No new anomaly must NOT re-expand [3, 6] to [1.5, 7.5].
+        self.assertEqual(
+            recovery.arm_bridge_windows(arm, 0.0, base, prev, min_gap_s=0.8, margin_s=1.5),
+            [],
+        )
+
+        # A new anomaly far away expands ONLY itself, keeping prev [1.0, 2.0] unexpanded.
+        natural = dict(status='rejected', observations=[dict(node=80, error_px=15.0)])
+        windows_with_prev = recovery.arm_bridge_windows(
+            arm, 0.0, dict(base, natural_holdout=natural), dict(imu_windows_s=[[1.0, 2.0]]),
+            min_gap_s=0.8, margin_s=1.5,
+        )
+        self.assertEqual(windows_with_prev, [(1.0, 2.0), (6.5, 9.5)])
+
+        # Rejected holdout without per-frame peaks does not flood the whole clip;
+        # with per-frame peaks it localizes strictly around the failing node.
+        tag_no_peaks = dict(status='rejected', imu_times_s=times[::5].tolist())
+        self.assertEqual(
+            recovery.arm_bridge_windows(arm, 0.0, dict(base, holdout=tag_no_peaks), None, min_gap_s=0.8, margin_s=1.5),
+            [],
+        )
+        tag_localized = dict(
+            status='rejected',
+            maximum_rms_px=5.0,
+            imu_times_s=times[::5].tolist(),
+            frame_peak_whitened_px={10: 1.2, 50: 12.4, 90: 1.1},
+        )
+        self.assertEqual(
+            recovery.arm_bridge_windows(arm, 0.0, dict(base, holdout=tag_localized), None, min_gap_s=0.8, margin_s=1.5),
+            [(3.5, 6.5)],
+        )
+
+        # Rejected natural_holdout alone produces a localized bridge window.
+        natural_mid = dict(status='rejected', observations=[dict(node=50, error_px=15.0)])
+        self.assertEqual(
+            recovery.arm_bridge_windows(arm, 0.0, dict(base, natural_holdout=natural_mid), None, min_gap_s=0.8, margin_s=1.5),
+            [(3.5, 6.5)],
+        )
+
+        # Budget must never exceed maximum_tracks.
+        self.assertEqual(recovery.windowed_front_track_budget(16, [(0.0, 1.0)], 0.0, 10.0), 16)
+        self.assertEqual(recovery.windowed_front_track_budget(100, [(0.0, 1.0)], 0.0, 10.0), 32)
+
+        # Candidate front replacement is strictly lexicographic: gap first, then node count, then tracks.
+        def _tracks_at(nodes, count=3):
+            return tuple(
+                dict(track_id=tid, camera='front', node_indices=np.array(nodes, dtype=int),
+                     holdout_mask=np.zeros(len(nodes), dtype=bool))
+                for tid in range(count)
+            )
+
+        existing_front = _tracks_at([20, 40, 60, 80], count=3)  # 2, 4, 6, 8 s -> max gap 2.0 s
+        worse_new_zone = _tracks_at([10, 20, 30], count=3)      # 1, 2, 3 s -> max gap 7.0 s
+        worse_more_tracks = _tracks_at([20, 40, 60], count=8)   # 2, 4, 6 s -> max gap 4.0 s
+        better_gap = _tracks_at([10, 20, 30, 40, 50, 60, 70, 80, 90], count=3)  # max gap 1.0 s
+        self.assertFalse(recovery._front_candidate_improves(arm, (), existing_front, worse_new_zone))
+        self.assertFalse(recovery._front_candidate_improves(arm, (), existing_front, worse_more_tracks))
+        self.assertTrue(recovery._front_candidate_improves(arm, (), existing_front, better_gap))
+        self.assertFalse(recovery._front_candidate_improves(arm, (), existing_front, existing_front))
+
+        # Multi-window budget apportionment never exceeds total_budget and diagnostics aggregate cleanly.
+        alloc = recovery._allocate_window_budgets([(0.0, 2.0), (4.0, 6.0), (8.0, 10.0)], 32)
+        self.assertEqual(alloc, [11, 11, 10])
+        self.assertEqual(sum(alloc), 32)
+        merged_diag: dict = {}
+        for count in alloc:
+            recovery._merge_front_diagnostics(
+                merged_diag,
+                {'front': dict(flow_backend='lk_cpu', retained_tracks=count, created_tracks=count * 2)},
+            )
+        self.assertEqual(merged_diag['front']['retained_tracks'], 32)
+        self.assertEqual(merged_diag['front']['created_tracks'], 64)
+        self.assertEqual(len(merged_diag['front']['window_segments']), 3)
+
+        # Disjoint windows are tracked as independent segments with unique track_ids.
+        seg_calls = []
+
+        def fake_track(video, streams, **kwargs):
+            seg_calls.append((float(streams[0].video_times_s[0]), float(streams[0].video_times_s[-1])))
+            return {'front': (dict(track_id=0, camera='front', node_indices=streams[0].node_indices[:3]),)}
+
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+        task_in = vio_input(self.inputs)
+        rec = task_in.recordings['left']
+        out_times = rec.video_times_s + rec.camera.measurements['front']['cam_time_offset_ns'] * 1e-9
+        with patch.object(vio_assets, 'track_cameras', side_effect=fake_track):
+            seg_tracks = recovery._track_front_windows(
+                task_in,
+                'left',
+                0,
+                rec,
+                out_times,
+                arms[0].times_s,
+                arms[0].seed_poses,
+                arms[0].natural_cameras['front'],
+                {},
+                [(float(out_times[0]), float(out_times[10])), (float(out_times[20]), float(out_times[-1]))],
+                arm_options=task_in.options,
+                eff_max_features=100,
+                budget=32,
+                mask_path=rec.camera.files['mask'],
+                diagnostics={},
+            )
+        self.assertEqual(len(seg_calls), 2)
+        self.assertEqual([t['track_id'] for t in seg_tracks], [0, 1])
+
+    def test_report_uses_effective_poster_vio_gap_limit_and_whitened_rms(self):
+        from umi.solve.take.publish import _format_episode_report
+
+        self.inputs.episode.scene.parameters = self.inputs.episode.scene.parameters.with_overrides({
+            'poster_vio.maximum_position_support_gap_s': 0.9,
+        })
+        task_in = vio_input(self.inputs)
+        request, arms, seed = poster_vio_inputs.prepare_task_inputs(task_in)
+        solved = poster_vio.replay_task(task_in, request=request, arms=arms, board_seed=seed)
+        tracks = {}
+        for arm, traj in solved.trajectories.items():
+            tracks[arm] = SimpleNamespace(metadata=dict(
+                duration_s=1.8,
+                path_length_m=0.4,
+                constraint_fraction=dict(full=1.0),
+                fusion=traj.evidence,
+                localization={},
+            ))
+        coords = SimpleNamespace(backend='poster_vio', scope='task_poster', uses_map=False)
+        episode = SimpleNamespace(**(self.inputs.episode.__dict__ | {
+            'instruction': 'test',
+            'synchronization': {'method': 'single_camera', 'confirmed': True, 'note': ''},
+        }))
+        report = _format_episode_report(
+            episode,
+            tracks,
+            common_interval_s=[0.1, 1.9],
+            coordinates=coords,
+            evidence={},
+            video_offsets_s={arm: 0.0 for arm in tracks},
+            preflight=None,
+            tag_distance={},
+        )
+        self.assertIn('上限 0.9 s', report)
+        self.assertNotIn('上限 2 s', report)
+        self.assertIn('白化', report)
+
+    def test_per_frame_natural_geometry_and_deterministic_support_diagnostics(self):
+        import csv
+        from umi.reconstruction.estimation.constraint_quality import position_support
+        from umi.solve.take.publish import _write_frame_provenance
+        from umi.viewer.trajectory import read_frames
+
+        with patch.object(vio_assets, 'track_cameras', side_effect=self.feature_tracks):
+            request, arms, seed = poster_vio_inputs.prepare_task_inputs(vio_input(self.inputs))
+        solved = poster_vio.replay_task(vio_input(self.inputs), request=request, arms=arms, board_seed=seed)
+        left_traj = solved.trajectories['left']
+        rear_geom = left_traj.evidence['poster_vio']['natural_by_camera']['rear']['geometry_summary']
+        self.assertGreater(rear_geom['frames_with_landmarks'], 0)
+        self.assertIsNotNone(rear_geom['median_spatial_spread'])
+        self.assertIsNotNone(rear_geom['median_spatial_isotropy'])
+        self.assertIsNotNone(rear_geom['median_occupied_grid_ratio'])
+        self.assertIsNotNone(rear_geom['zero_landmark_frame_ratio'])
+        self.assertIsNotNone(rear_geom['median_depth_m'])
+
+        # Direct unit check: collinear vs cross distribution have identical spatial_spread,
+        # but spatial_isotropy cleanly separates collinear (0.0) from isotropic cross (1.0),
+        # and zero_landmark_frame_ratio accounts for sampled frames without landmarks.
+        from umi.reconstruction.backends.poster_vio.observations.quality import _camera_natural_geometry
+
+        collinear_pts = np.array([[584.0, 960.0], [584.0, 960.0], [1336.0, 960.0], [1336.0, 960.0]])
+        cross_pts = np.array([[584.0, 960.0], [1336.0, 960.0], [960.0, 584.0], [960.0, 1336.0]])
+        nodes_col = np.zeros(4, dtype=int)
+        depths = np.full(4, 2.0)
+        t_arr = np.arange(10) * 0.1
+        _, _, spr_col, iso_col, occ_col, sum_col = _camera_natural_geometry(
+            nodes_col, collinear_pts, depths, t_arr, 960.0, cx=960.0, cy=960.0, total_sampled_frames=10,
+        )
+        _, _, spr_crs, iso_crs, occ_crs, sum_crs = _camera_natural_geometry(
+            nodes_col, cross_pts, depths, t_arr, 960.0, cx=960.0, cy=960.0, total_sampled_frames=10,
+        )
+        self.assertAlmostEqual(spr_col[0], spr_crs[0], places=4)
+        self.assertEqual(iso_col[0], 0.0)
+        self.assertEqual(iso_crs[0], 1.0)
+        self.assertGreater(occ_crs[0], occ_col[0])
+        self.assertAlmostEqual(sum_col['zero_landmark_frame_ratio'], 0.9, places=4)
+        self.assertAlmostEqual(sum_crs['zero_landmark_frame_ratio'], 0.9, places=4)
+        prov = left_traj.evidence['frame_provenance']
+        self.assertIn('natural_front_count', prov[0])
+        self.assertIn('natural_rear_count', prov[0])
+        self.assertIn('natural_spatial_spread', prov[0])
+
+        # Verify constraint='imu' with poster support is NOT misclassified as IMU outage,
+        # cross_arm-only support gets medium tier with nonzero direct gap, and viewer reads all 4 cross_arm sources.
+        times = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])
+        tracked = np.array([True, False, False, False, False, False, True, True, False])
+        poster = dict(
+            status='fused',
+            observation_video_times_s=[0.0, 0.5, 3.0, 3.5, 4.0],
+            position_support_video_times_s=[0.5, 3.0, 3.5],
+            cross_position_support_video_times_s=[2.0, 3.0, 3.5, 4.0],
+            natural_support_video_times_s=[0.0, 3.0, 3.5],
+        )
+        sup = position_support(times, tracked, poster)
+        fake_rec = SimpleNamespace(
+            video_times_s=times,
+            source_frame_start=0,
+            parameters=SimpleNamespace(video=SimpleNamespace(frame_step=1)),
+        )
+        fake_res = SimpleNamespace(
+            tracked=tracked,
+            front_tracked=np.zeros(len(times), dtype=bool),
+            evidence=dict(
+                environment_poster=poster,
+                frame_provenance=[
+                    dict(constraint='full' if tracked[i] else 'imu', visual_lens='rear' if tracked[i] else None,
+                         visual_lenses=['rear'] if tracked[i] else [],
+                         natural_front_count=0, natural_rear_count=12 if tracked[i] else 0,
+                         natural_spatial_spread=0.45 if tracked[i] else 0.0)
+                    for i in range(len(times))
+                ],
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / 'frames.csv'
+            _write_frame_provenance(csv_path, fake_rec, fake_res, times, sup)
+            with csv_path.open(encoding='utf-8', newline='') as f:
+                rows = list(csv.DictReader(f))
+            # Frame 1 (t=0.5): constraint='imu' but poster_position_supported=1 -> time_since=0, tier=high!
+            self.assertEqual(rows[1]['constraint'], 'imu')
+            self.assertEqual(rows[1]['position_source'], 'poster')
+            self.assertEqual(float(rows[1]['time_since_position_support_s']), 0.0)
+            self.assertEqual(rows[1]['quality_tier'], 'high')
+            # Frame 4 (t=2.0): cross_arm only -> combined time_since=0, direct time_since=1.5, tier=medium!
+            self.assertEqual(rows[4]['position_source'], 'cross_arm')
+            self.assertEqual(float(rows[4]['time_since_position_support_s']), 0.0)
+            self.assertAlmostEqual(float(rows[4]['time_since_direct_support_s']), 1.5, places=3)
+            self.assertEqual(rows[4]['quality_tier'], 'medium')
+            # Frame 2 (t=1.0): inside 1.5s gap -> low!
+            self.assertEqual(rows[2]['position_source'], 'imu')
+            self.assertAlmostEqual(float(rows[2]['position_support_gap_s']), 1.5, places=3)
+            self.assertEqual(rows[2]['quality_tier'], 'low')
+            # Frame 6 (t=3.0): visual + poster + cross_arm!
+            self.assertEqual(rows[6]['position_source'], 'visual_and_poster_and_cross_arm')
+
+            parsed, notes = read_frames(csv_path, times.tolist())
+            self.assertEqual(notes, [])
+            self.assertEqual(parsed[4]['position_source'], 'cross_arm')
+            self.assertEqual(parsed[6]['position_source'], 'visual_and_poster_and_cross_arm')
+            self.assertEqual(parsed[6]['natural_rear_count'], 12)
+            self.assertAlmostEqual(parsed[6]['natural_spatial_spread'], 0.45, places=4)
+            self.assertEqual(parsed[4]['quality_tier'], 'medium')
+
+            # Legacy unknown poster evidence must produce quality_tier='unknown' and empty timing columns.
+            unknown_sup = position_support(times, tracked, dict(status='fused', position_support_video_times_s=None))
+            unknown_csv = Path(tmp) / 'unknown_frames.csv'
+            _write_frame_provenance(unknown_csv, fake_rec, fake_res, times, unknown_sup)
+            with unknown_csv.open(encoding='utf-8', newline='') as f:
+                unknown_rows = list(csv.DictReader(f))
+            self.assertEqual(unknown_rows[0]['quality_tier'], 'unknown')
+            self.assertEqual(unknown_rows[0]['time_since_position_support_s'], '')
+            self.assertEqual(unknown_rows[0]['position_support_gap_s'], '')
+
+
 
 class PosterVioPublicationTests(unittest.TestCase):
     def test_no_map_workflow_publication_reuse_viewer_and_atomic_failure(self):
 
         from umi.viewer import maps
-        from umi.scene import schedule as workflow
-        from umi.scene.maps import binding as lifecycle_binding
+        from umi.solve import schedule as workflow
+        from umi.solve.maps import binding as lifecycle_binding
         from umi.store.task_results import read_arm_summary
 
         boundary = self.enterContext(PosterIndependentWorkspace())
@@ -426,15 +732,15 @@ class PosterVioPublicationTests(unittest.TestCase):
         plan = helper.batch_root / '.pipeline/map_epochs.yaml'
         plan.write_text('invalid: [this map plan must not be read')
         with patch.object(lifecycle_binding, 'bind_map', side_effect=AssertionError('must not bind a map')), \
-                patch('umi.scene.episode.run.validate_engines', side_effect=AssertionError('must not require ORB')), \
+                patch('umi.solve.take.run.validate_engines', side_effect=AssertionError('must not require ORB')), \
                 patch.object(vio_assets, 'track_cameras', side_effect=numerical.feature_tracks):
             result = workflow.run_episode(helper.episode_path)
         self.assertEqual(result['status'], 'ok')
         output = helper.task_root / 'results'
-        manifest = json.loads((output / 'episode.json').read_text())
+        manifest = json.loads((output / 'take.json').read_text())
         run = result_paths(output).evidence
-        self.assertEqual(manifest['kind'], 'umi_scene_episode')
-        self.assertEqual(manifest['schema_version'], 9)
+        self.assertEqual(manifest['kind'], 'umi_take')
+        self.assertEqual(manifest['schema_version'], 10)
         self.assertIsNone(manifest['coordinates']['source_map'])
         self.assertIsNone(manifest['inputs']['scene_map_sha256'])
         self.assertIsNone(manifest['inputs']['map_epoch_plan_sha256'])
@@ -527,6 +833,8 @@ class PosterVioPublicationTests(unittest.TestCase):
             self.assertEqual(rewritten['diagnostics']['left']['feature_tracks'], 3)
             self.assertEqual(rewritten['diagnostics']['left']['feature_tracks_by_camera'], {'front': 2, 'rear': 1})
             self.assertEqual(rewritten['diagnostics']['left']['frontend']['rear']['flow_backend'], 'dis_cuda')
+
+
 
 
 

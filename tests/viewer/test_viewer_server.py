@@ -37,14 +37,14 @@ from umi.infra import provenance
 from umi.evaluation import evaluate_rigid_pair
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import write_json, write_yaml
-from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as batch_inputs_task_manifest
-from umi.scene.collection import batch as batches
-from umi.scene.collection import task as episode_inputs
-from umi.scene.collection import batch as processing_batch
-from umi.scene.collection import ingest
-from umi.scene.collection import kit as kit_inputs
-from umi.scene.collection import recordings as raw_recordings
+from umi.solve.collection import batch as batch_inputs
+from umi.solve.collection import batch as batch_inputs_task_manifest
+from umi.solve.collection import batch as batches
+from umi.solve.collection import task as episode_inputs
+from umi.solve.collection import batch as processing_batch
+from umi.solve.collection import ingest
+from umi.solve.collection import kit as kit_inputs
+from umi.solve.collection import recordings as raw_recordings
 from umi.devices.x3 import insv_reader as metadata
 from umi.store import layout
 
@@ -68,7 +68,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
     video = arm / 'front.mp4'
     video.write_bytes(b'0123456789')
     manifest = dict(
-        kind='umi_scene_episode', schema_version=9, scene_name='test_scene', status='ok',
+        kind='umi_take', schema_version=10, task_name='test_scene', status='ok',
         name='take_001', session='s1', arms={'left': 'left'}, flange_frames={'left': {'flange_link': 'arm_l_end_link'}},
         common_interval_s=[0.0, 1.0], rows=3,
         assets={'left/trajectory.csv': provenance.file_hash(pose_csv)},
@@ -87,7 +87,7 @@ def _write_scene_episode(root: Path) -> tuple[Path, Path]:
             'extrinsic_status': 'MEASURED_HAND_EYE', 'T_camera_flange': {'R_rows': np.eye(3).tolist(), 't_m': [0, 0, 0]}, 'frame_geometry': {},
         }},
     )
-    write_json(root / 'episode.json', manifest)
+    write_json(root / 'take.json', manifest)
     return root, video
 
 
@@ -116,7 +116,7 @@ class ViewerDataTests(unittest.TestCase):
         from umi.store.task_results import read_coordinates
 
         episode, _ = _write_scene_episode(self.root / 'results')
-        manifest = json.loads((episode / 'episode.json').read_text(encoding='utf-8'))
+        manifest = json.loads((episode / 'take.json').read_text(encoding='utf-8'))
         for axes in ('board_layout', 'z_up'):
             manifest['coordinates']['axes'] = axes
             with self.assertRaisesRegex(ValueError, '坐标声明无效'):
@@ -147,7 +147,7 @@ class ViewerDataTests(unittest.TestCase):
         from umi.core.geometry import poster_plane_frame_transform
 
         modern_ep, _ = _write_scene_episode(self.root / 'modern/results')
-        manifest_path = modern_ep / 'episode.json'
+        manifest_path = modern_ep / 'take.json'
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         T_output_board = poster_plane_frame_transform((1.0, 1.5), gravity_in_board=np.array([-9.81, 0.0, 0.0]))
         manifest['coordinates']['axes'] = 'poster_plane'
@@ -174,7 +174,7 @@ class ViewerDataTests(unittest.TestCase):
         self.assertEqual(modern_data['summary']['position_support']['fractions']['position_supported'], 0.75)
 
         local_ep, _ = _write_scene_episode(self.root / 'local/results')
-        local_path = local_ep / 'episode.json'
+        local_path = local_ep / 'take.json'
         local_manifest = json.loads(local_path.read_text(encoding='utf-8'))
         local_manifest['status'] = 'local_ok'
         local_manifest['coordinates'] = {
@@ -196,7 +196,7 @@ class ViewerDataTests(unittest.TestCase):
                 read_flange_trajectory(path)
 
     def test_shared_manifest_cache_is_invalidated_and_returns_independent_data(self):
-        path = self.root / 'episode.json'
+        path = self.root / 'take.json'
         path.write_text('{"arms": {"left": "left"}}')
         first = read_manifest(path)
         first['arms']['left'] = 'changed'
@@ -210,9 +210,9 @@ class ViewerDataTests(unittest.TestCase):
     def test_capture_manifests_use_the_shared_yaml_version_check(self):
         task = self.root / 'scene/batch/take_001'
         task.mkdir(parents=True)
-        write_yaml(task.parent / 'collection.yaml', dict(schema_version=2, capture=dict(kit='test', arms=['left'])))
+        write_yaml(task.parent / 'collection.yaml', dict(schema_version=3, capture=dict(kit='test', arms=['left'])))
         write_yaml(layout.metadata(task.parent, 'manifest.yaml'), dict(kit=dict(id='test', arms={'left': {}})))
-        manifest = layout.metadata(task, 'episode.yaml')
+        manifest = layout.metadata(task, 'take.yaml')
         write_yaml(manifest, {'recordings': {'left': {}}})
         self.assertEqual(capture_status(task)['status'], 'pending')
 
@@ -223,7 +223,7 @@ class ViewerDataTests(unittest.TestCase):
     def test_missing_video_and_unaligned_optional_track(self):
         episode, video = _write_scene_episode(self.root / 'results')
         video.unlink()
-        manifest_path = episode / 'episode.json'
+        manifest_path = episode / 'take.json'
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         manifest['arm_results']['left']['measurements'] = {}
         manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
@@ -239,8 +239,8 @@ class ViewerDataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp) / 'private.json'
             outside.write_text('{"secret":true}')
-            (episode / 'episode.json').unlink()
-            (episode / 'episode.json').symlink_to(outside)
+            (episode / 'take.json').unlink()
+            (episode / 'take.json').symlink_to(outside)
             self.assertEqual(RecordingCatalog(self.root).scan()['recordings'], [])
 
     def test_frame_reader_retains_poster_support_and_native_source_frame(self):
@@ -258,7 +258,7 @@ class ViewerDataTests(unittest.TestCase):
         from umi.store.task_results import recording_identity
 
         take = self.root / 'take_001'
-        run = self.root / '.pipeline/tasks' / take.name / 'runs/completed'
+        run = self.root / '.pipeline/takes' / take.name / 'runs/completed'
         arm = run / 'published/left'
         arm.mkdir(parents=True)
         frames = run / 'evidence/left/details/frames.csv'
@@ -267,11 +267,11 @@ class ViewerDataTests(unittest.TestCase):
         raw = take / 'left/camera.insv'
         raw.parent.mkdir(parents=True)
         raw.write_bytes(b'fixture')
-        metadata = dict(schema_version=9, inputs=dict(recordings=dict(left=recording_identity(raw))),
+        metadata = dict(schema_version=10, inputs=dict(recordings=dict(left=recording_identity(raw))),
             arm_results=dict(left=dict(rows=3, frame_geometry=dict(
                 profile='x3_360_4k_60', source_px=[3840, 1920], frame_step=2,
                 rear_lens=dict(crop_xywh=[240, 240, 1440, 1440])))))
-        manifest = arm.parent / 'episode.json'
+        manifest = arm.parent / 'take.json'
         manifest.write_text(json.dumps(metadata))
         contains = RecordingCatalog(self.root).contains
         source, clip = rear_source(arm, contains)
@@ -291,7 +291,7 @@ class ViewerDataTests(unittest.TestCase):
         from umi.store.task_results import recording_identity
 
         take = self.root / 'take_001'
-        run = self.root / '.pipeline' / 'tasks' / take.name / 'runs' / 'completed'
+        run = self.root / '.pipeline' / 'takes' / take.name / 'runs' / 'completed'
         arm = run / 'published/left'
         arm.mkdir(parents=True)
         frames = run / 'evidence/left/details/frames.csv'
@@ -303,12 +303,12 @@ class ViewerDataTests(unittest.TestCase):
         (take / 'results').symlink_to(run / 'published', target_is_directory=True)
         catalog = RecordingCatalog(take / 'results')
         catalog.directories['left'] = arm
-        manifest = arm.parent / 'episode.json'
+        manifest = arm.parent / 'take.json'
         geometry = dict(profile='x3_360_4k_60', source_px=[3840, 1920], frame_step=2,
                         rear_lens=dict(crop_xywh=[240, 240, 1440, 1440]))
 
         def record(path):
-            manifest.write_text(json.dumps(dict(schema_version=9,
+            manifest.write_text(json.dumps(dict(schema_version=10,
                 inputs=dict(recordings=dict(left=recording_identity(path))),
                 arm_results=dict(left=dict(rows=2, frame_geometry=geometry)))))
 
@@ -327,7 +327,7 @@ class ViewerDataTests(unittest.TestCase):
         from umi.store.task_results import recording_identity
 
         take = self.root / 'take_001'
-        run = self.root / '.pipeline' / 'tasks' / take.name / 'runs' / 'completed'
+        run = self.root / '.pipeline' / 'takes' / take.name / 'runs' / 'completed'
         arm = run / 'published/left'
         arm.mkdir(parents=True)
         frames = run / 'evidence/left/details/frames.csv'
@@ -338,14 +338,14 @@ class ViewerDataTests(unittest.TestCase):
         raw.write_bytes(b'fixture')
         geometry = dict(profile='x3_360_4k_60', source_px=[3840, 1920], frame_step=2,
                         rear_lens=dict(crop_xywh=[240, 240, 1440, 1440]))
-        manifest = arm.parent / 'episode.json'
+        manifest = arm.parent / 'take.json'
         contains = RecordingCatalog(self.root).contains
 
         # 1. 新格式：相对批次目录路径
         rel_id = recording_identity(raw, relative_to=self.root)
         self.assertEqual(rel_id['path'], 'take_001/left/camera.insv')
         manifest.write_text(json.dumps(dict(
-            schema_version=9, inputs=dict(recordings=dict(left=rel_id)),
+            schema_version=10, inputs=dict(recordings=dict(left=rel_id)),
             arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
         )))
         self.assertEqual(rear_source(arm, contains)[0], raw.resolve())
@@ -353,7 +353,7 @@ class ViewerDataTests(unittest.TestCase):
         # 2. 路径越界（../）必须拒绝
         traversal_id = dict(rel_id, path='../../etc/passwd.insv')
         manifest.write_text(json.dumps(dict(
-            schema_version=9, inputs=dict(recordings=dict(left=traversal_id)),
+            schema_version=10, inputs=dict(recordings=dict(left=traversal_id)),
             arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
         )))
         self.assertIsNone(rear_source(arm, contains))
@@ -361,7 +361,7 @@ class ViewerDataTests(unittest.TestCase):
         # 3. 老格式：搬家后旧绝对路径已不存在，但尾部 take_001/left/camera.insv 匹配且大小/mtime一致
         legacy_moved_id = dict(rel_id, path='/old/home/scenes/scene_x/batch_1/take_001/left/camera.insv')
         manifest.write_text(json.dumps(dict(
-            schema_version=9, inputs=dict(recordings=dict(left=legacy_moved_id)),
+            schema_version=10, inputs=dict(recordings=dict(left=legacy_moved_id)),
             arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
         )))
         self.assertEqual(rear_source(arm, contains)[0], raw.resolve())
@@ -369,9 +369,9 @@ class ViewerDataTests(unittest.TestCase):
         # 4. 老格式尾部任务或手不匹配，必须拒绝
         wrong_task_id = dict(rel_id, path='/old/home/scenes/scene_x/batch_1/take_002/left/camera.insv')
         manifest.write_text(json.dumps(dict(
-            schema_version=9, inputs=dict(recordings=dict(left=wrong_task_id)),
+            schema_version=10, inputs=dict(recordings=dict(left=wrong_task_id)),
             arm_results=dict(left=dict(rows=2, frame_geometry=geometry)),
-        )))
+        ), indent=2))
         self.assertIsNone(rear_source(arm, contains))
 
     def test_bad_frame_times_are_unknown_instead_of_misleading(self):
@@ -382,6 +382,35 @@ class ViewerDataTests(unittest.TestCase):
         data = catalog.load(catalog.scan()['recordings'][0]['id'])
         self.assertEqual(data['frames'][1]['constraint'], 'unknown')
         self.assertTrue(data['notes'])
+
+    def test_viewer_preserves_cross_arm_position_sources_and_frame_diagnostics(self):
+        from umi.viewer.trajectory import read_frames
+
+        csv_path = self.root / 'cross_frames.csv'
+        csv_path.write_text(
+            'row,video_frame,source_video_frame,t_video_s,t_episode_s,constraint,front_lens_tracked,'
+            'poster_position_supported,direct_position_supported,cross_position_supported,position_source,'
+            'natural_front_count,natural_rear_count,natural_spatial_spread,'
+            'time_since_direct_support_s,time_since_position_support_s,position_support_gap_s,quality_tier\n'
+            '0,0,10,0.0,0.0,imu,0,0,0,1,cross_arm,0,0,0.0000,1.2000,0.0000,0.0000,medium\n'
+            '1,1,12,0.5,0.5,full,0,0,1,1,visual_and_cross_arm,0,18,0.4100,0.0000,0.0000,0.0000,high\n'
+            '2,2,14,1.0,1.0,imu,0,1,1,1,poster_and_cross_arm,0,0,0.0000,0.0000,0.0000,0.0000,high\n'
+            '3,3,16,1.5,1.5,full,1,1,1,1,visual_and_poster_and_cross_arm,6,14,0.5200,0.0000,0.0000,0.0000,high\n',
+            encoding='utf-8',
+        )
+        frames, notes = read_frames(csv_path, [0.0, 0.5, 1.0, 1.5])
+        self.assertEqual(notes, [])
+        self.assertEqual(
+            [f['position_source'] for f in frames],
+            ['cross_arm', 'visual_and_cross_arm', 'poster_and_cross_arm', 'visual_and_poster_and_cross_arm'],
+        )
+        self.assertEqual(frames[0]['cross_position_supported'], True)
+        self.assertEqual(frames[0]['direct_position_supported'], False)
+        self.assertEqual(frames[0]['quality_tier'], 'medium')
+        self.assertEqual(frames[3]['natural_front_count'], 6)
+        self.assertEqual(frames[3]['natural_rear_count'], 14)
+        self.assertAlmostEqual(frames[3]['natural_spatial_spread'], 0.52, places=4)
+
 
 
 class HTTPContractTests(unittest.TestCase):
@@ -647,7 +676,7 @@ class SceneVideoLayoutTests(unittest.TestCase):
         mapping.parent.mkdir(parents=True)
         mapping.write_text('mapping')
         collection = normalize_collection(dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(backend=dict(mode='auto', auto_order=['scene_map', 'poster_vio'])),
             capture=dict(kit='rig', arms=['left']),
         ))
@@ -671,7 +700,7 @@ class SceneVideoLayoutTests(unittest.TestCase):
             infos.append(ingest.RecordingMetadata(path, 'SERIAL_' + arm, artifact_identity.file_hash(path), 1000., 8.))
         before = {path: (path.read_bytes(), path.stat().st_ino) for path in scene.rglob('*.insv')}
         write_yaml(batch / 'collection.yaml', dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='auto', reference_arm='left'), backend=dict(mode='scene_map')),
             capture=dict(description='', kit='rig', arms=['left', 'right']),
         ))
@@ -703,7 +732,7 @@ class SceneVideoLayoutTests(unittest.TestCase):
         self.assertEqual(batches.save_record(batches.read_inputs(batch, require_mapping=False)), manifest)
         self.assertEqual({path: (path.read_bytes(), path.stat().st_ino) for path in batch.rglob('*') if path.is_file()}, before)
         other = self.f.scene.root / 'other'
-        write_yaml(other / 'take_001/.pipeline/episode.yaml', dict(schema_version=5))
+        write_yaml(other / 'take_001/.pipeline/take.yaml', dict(schema_version=5))
         with self.assertRaisesRegex(ValueError, '只允许'):
             write_batch(self.f.scene.root, other.name, kit='rig')
 
@@ -912,7 +941,7 @@ class RelativeEvaluationTests(unittest.TestCase):
         diagnostics = self.run/'evidence/diagnostics.json'
         diagnostics.parent.mkdir(parents=True, exist_ok=True)
         diagnostics.write_text('{}')
-        manifest = dict(kind='umi_scene_episode', schema_version=9, status='ok', scene_name='fixture',
+        manifest = dict(kind='umi_take', schema_version=10, status='ok', task_name='fixture',
             routing={},
             coordinates=dict(frame_id='poster:fixture', scope='task_poster', backend='poster_vio',
                              source_map=None, T_output_map=None,
@@ -923,7 +952,7 @@ class RelativeEvaluationTests(unittest.TestCase):
             synchronization=dict(confirmed=confirmed, offsets_s=dict(left=0., right=0.)),
             arm_results={arm: dict(fusion=dict(scene_map_priors_used=False,
                 environment_poster=dict(status='fused'))) for arm in ('left', 'right')})
-        (self.data/'episode.json').write_text(json.dumps(manifest))
+        (self.data/'take.json').write_text(json.dumps(manifest))
 
     def test_common_motion_and_coordinate_changes_preserve_relative_accuracy(self):
         common = np.eye(4)
@@ -1025,7 +1054,7 @@ class TakeExclusionStoreAndServerTests(unittest.TestCase):
 
         with SceneWorkflowWorkspace() as f:
             f.build_scene()
-            from umi.scene import schedule as scene_schedule
+            from umi.solve import schedule as scene_schedule
 
             scene_schedule.run_episode(f.episode_path)
             catalog = RecordingCatalog(f.root)

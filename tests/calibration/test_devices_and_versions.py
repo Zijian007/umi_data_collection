@@ -25,7 +25,7 @@ from umi.config import loader as config
 from umi.infra import provenance
 from umi.infra import provenance as artifact_identity
 from umi.infra.files import locked
-from umi.scene.collection import kit as kit_inputs
+from umi.solve.collection import kit as kit_inputs
 import copy
 from argparse import Namespace
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -36,12 +36,12 @@ from umi.calibration.models import RunPaths
 from umi.devices import calibration_assets as calibration_source
 from umi.devices import calibration_assets as origin
 from umi.devices.x3 import factory_geometry as optical
-from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as batches
-from umi.scene.collection import kit as batches_kit
+from umi.solve.collection import batch as batch_inputs
+from umi.solve.collection import batch as batches
+from umi.solve.collection import kit as batches_kit
 from umi.devices import camera_selection
-from umi.scene.episode.inputs import prepare as camera_assets
-from umi.scene.maps import versions as map_repository
+from umi.solve.take.inputs import prepare as camera_assets
+from umi.solve.maps import versions as map_repository
 from unittest.mock import patch
 from tests.fakes.registry import v2_calibration_bundle
 from umi.calibration import result_io
@@ -545,11 +545,13 @@ class BatchSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);batch=root/'shelf/batch_001';batch.mkdir(parents=True)
             kits=root/'kits';gripper=kits/'rig/flange_camera.json'
-            write_json(gripper,dict(units='metres',T_camera_flange=dict(R_rows=np.eye(3).tolist(),t_m=[0.,0.,0.])))
+            write_json(gripper,dict(units='metres',camera_serial='camera',camera_lens='front',
+                T_camera_flange=dict(R_rows=np.eye(3).tolist(),t_m=[0.,0.,0.]),
+                T_flange_camera=dict(R_rows=np.eye(3).tolist(),t_m=[0.,0.,0.])))
             write_yaml(kits/'rig/kit.yaml',dict(arms=dict(left=dict(serial='camera',gripper=dict(flange_camera='flange_camera.json'),
                 intrinsics=dict(front='measured',rear='factory')))))
             write_yaml(batch/'collection.yaml',dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
                 capture=dict(description='', kit='rig', arms=['left'])))
             def current_camera(serial, *, front, rear):
@@ -574,7 +576,7 @@ class BatchSourceTests(unittest.TestCase):
                 archives=path.parent/'snapshots'
                 self.assertFalse(archives.exists())
                 self.assertEqual(read_yaml(batch/'collection.yaml'), dict(
-                    schema_version=2,
+                    schema_version=3,
                     processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
                     capture=dict(description='', kit='rig', arms=['left'])))
 
@@ -639,7 +641,7 @@ class CurrentLensSelectionTests(unittest.TestCase):
     def test_install_updates_current_without_editing_kit_or_frozen_batch(self):
         batch = self.root/'scene/batch'
         write_yaml(batch/'collection.yaml', dict(
-            schema_version=2,
+            schema_version=3,
             processing=dict(map=dict(layout='shared', reference_arm='left'), backend=dict(mode='scene_map')),
             capture=dict(description='', kit='rig', arms=['right'])))
         first = batches.read_inputs(batch, require_mapping=False)
@@ -836,6 +838,7 @@ class RegistryVersionTests(unittest.TestCase):
                 camera_serial=serial,
                 camera_lens='front',
                 T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, 0.05, tz]),
+                T_flange_camera=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, -0.05, -tz]),
                 calibration_summary=dict(used_poses=20, reproj_rmse_px=1.8, loop_board_trans_rms_mm=1.2),
             ))
             return path
@@ -919,7 +922,7 @@ class RegistryVersionTests(unittest.TestCase):
         from unittest import mock
 
         from umi.devices import gripper_assets
-        from umi.scene.collection import kit as kit_inputs
+        from umi.solve.collection import kit as kit_inputs
 
         kit_dir = self.root / 'kits' / 'single_right_cam_a'
         kit_dir.mkdir(parents=True, exist_ok=True)
@@ -941,7 +944,9 @@ class RegistryVersionTests(unittest.TestCase):
                 units='metres',
                 arm='left',
                 camera_serial='CAMERA_A',
+                camera_lens='front',
                 T_camera_flange=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, 0.075, tz]),
+                T_flange_camera=dict(R_rows=np.eye(3).tolist(), t_m=[0.0, -0.075, -tz]),
             ))
             return path
 
@@ -1013,6 +1018,94 @@ class RegistryVersionTests(unittest.TestCase):
         rolled = gripper_assets.read_flange_camera_geometry(derived_path)
         self.assertEqual(rolled['derived_from']['registry_version'], ver1)
         self.assertAlmostEqual(rolled['T_camera_flange']['t_m'][2], -0.043)
+
+    def test_explicit_flange_camera_rejects_wrong_serial_lens_verdict_and_inverse_even_without_derived_from(self):
+        from unittest import mock
+        from umi.devices import camera_selection
+        from umi.solve.collection import kit as kit_inputs
+
+        kit_dir = self.root / 'kits' / 'kit_check'
+        kit_dir.mkdir(parents=True, exist_ok=True)
+        valid_r = np.eye(3).tolist()
+
+        def write_raw_fc(name: str, **overrides) -> Path:
+            payload = dict(
+                status='MEASURED_HAND_EYE',
+                verdict='PASS',
+                units='metres',
+                arm='right',
+                camera_serial='CAMERA_A',
+                camera_lens='front',
+                T_camera_flange=dict(R_rows=valid_r, t_m=[0.0, 0.05, -0.045]),
+                T_flange_camera=dict(R_rows=valid_r, t_m=[0.0, -0.05, 0.045]),
+            )
+            payload.update(overrides)
+            path = kit_dir / name
+            write_json(path, payload)
+            return path
+
+        # 1. Wrong camera serial WITHOUT derived_from (valid SE(3) matrix!) MUST be rejected at kit read and selection.
+        wrong_fc = write_raw_fc('other_cam_right.json', camera_serial='M4CP_OTHER')
+        write_yaml(kit_dir / 'kit.yaml', dict(
+            arms=dict(right=dict(
+                serial='CAMERA_A',
+                intrinsics=dict(front='measured', rear='factory'),
+                gripper=dict(flange_camera='other_cam_right.json'),
+            )),
+        ))
+        with self.assertRaisesRegex(ValueError, '序列号 M4CP_OTHER 与相机 CAMERA_A 不一致'):
+            kit_inputs.read_kit('kit_check')
+        video = self.root / 'clip.insv'
+        video.write_bytes(b'x3-clip')
+        with mock.patch.object(registry, 'read_insv_serial', return_value='CAMERA_A'), \
+             self.assertRaisesRegex(ValueError, '序列号 M4CP_OTHER 与相机 CAMERA_A 不一致'):
+            camera_selection.select_calibrated_camera(
+                video,
+                {'CAMERA_A': dict(
+                    serial='CAMERA_A',
+                    calibration=self.root_calib if hasattr(self, 'root_calib') else registry.get('CAMERA_A')['calibration_version'],
+                    intrinsics_source='measured',
+                    gripper=dict(flange_camera=str(wrong_fc)),
+                )},
+                check_forward_kb4=lambda: None,
+            )
+
+        # 2. Wrong lens / failed verdict / mismatched inverse matrix MUST also be rejected.
+        for filename, bad_fields, pattern in (
+            ('wrong_lens.json', {'camera_lens': 'rear'}, '镜头'),
+            ('fail_verdict.json', {'verdict': 'FAIL'}, 'FAIL'),
+            ('bad_inverse.json', {'T_flange_camera': dict(R_rows=valid_r, t_m=[0.2, 0.0, 0.0])}, '互逆'),
+        ):
+            write_raw_fc(filename, **bad_fields)
+            write_yaml(kit_dir / 'kit.yaml', dict(
+                arms=dict(right=dict(
+                    serial='CAMERA_A',
+                    intrinsics=dict(front='measured', rear='factory'),
+                    gripper=dict(flange_camera=filename),
+                )),
+            ))
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, pattern):
+                kit_inputs.read_kit('kit_check')
+
+    def test_install_bundle_commits_front_and_base_tag_atomically_on_registry_failure(self):
+        from unittest import mock
+        from tests.calibration.test_joint_refinement import _create_monocular_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = _create_monocular_session(Path(tmp), serial='CAM_BUNDLE_ATOM', with_base_tag=True)
+            front_out = sess / 'front/calibration_result'
+            self.assertEqual(devices.install_bundle(front_out), 0)
+            idx_before = json.loads(registry.INDEX.read_text(encoding='utf-8'))
+
+            # Mutate calibration parameters slightly in another output dir so hashes differ if committed,
+            # then fail the second store_version (base_tag) inside register_transaction.
+            sess2 = _create_monocular_session(Path(tmp) / 'v2', serial='CAM_BUNDLE_ATOM', front_p=(0.005, 0.001, 0.02), with_base_tag=True)
+            front_out2 = sess2 / 'front/calibration_result'
+            with mock.patch.object(registry, 'store_version', side_effect=[None, RuntimeError('injected bt failure')]):
+                self.assertEqual(devices.install_bundle(front_out2), 2)
+            idx_after = json.loads(registry.INDEX.read_text(encoding='utf-8'))
+            self.assertEqual(idx_after, idx_before)
+
 
 
 

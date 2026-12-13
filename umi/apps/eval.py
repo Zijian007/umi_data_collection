@@ -35,11 +35,11 @@ from umi.infra.paths import ENVIRONMENT_POSTER_LAYOUT, KITS_ROOT, PROJECT_ROOT
 from umi.infra.terminal import Console, display_path, format_duration
 from umi.perception.poster import layout as poster_layout_loader
 from umi.perception.video.decode import configure_decoder
-from umi.scene import schedule as scene_schedule
-from umi.scene.collection import kit as collection_kit
-from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.errors import ITEM_FAILURES
-from umi.scene.models import SceneExecutionOptions
+from umi.solve import schedule as scene_schedule
+from umi.solve.collection import kit as collection_kit
+from umi.solve.collection.resolve import SolveOverrides
+from umi.solve.errors import ITEM_FAILURES
+from umi.solve.models import SolveExecutionOptions
 
 BACKEND_CHOICES = ('poster_vio', 'poster_independent', 'auto', 'all')
 ALL_BACKENDS = ('poster_vio', 'poster_independent')
@@ -323,7 +323,7 @@ def _prepare_variant_batch(
     arm: str,
     layout_path: Path,
     expert_config: Path | None,
-) -> tuple[Path, SceneOverrides | None]:
+) -> tuple[Path, SolveOverrides | None]:
     variant_dir = out_dir / 'runs' / variant
     batch_dir = variant_dir / 'eval_batch'
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -338,12 +338,12 @@ def _prepare_variant_batch(
     write_yaml(batch_dir / 'collection.yaml', collection)
     _link_or_copy_recording(video, batch_dir / 'take_001' / arm / video.name)
 
-    overrides: SceneOverrides | None = None
+    overrides: SolveOverrides | None = None
     if expert_config is not None:
         overlay = read_yaml(expert_config)
         override_path = variant_dir / 'expert_config.yaml'
         write_yaml(override_path, overlay)
-        overrides = SceneOverrides.load(override_path)
+        overrides = SolveOverrides.load(override_path)
     return batch_dir, overrides
 
 
@@ -373,7 +373,7 @@ def _run_variant(
     started = time.monotonic()
     summaries = scene_schedule.run(
         [batch_dir],
-        options=SceneExecutionOptions(
+        options=SolveExecutionOptions(
             jobs=1,
             force=force,
             cores=cores,

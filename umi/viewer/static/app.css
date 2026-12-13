@@ -1851,7 +1851,11 @@ pre {
 .quality-timeline [data-kind="map"],
 .quality-timeline [data-kind="natural"] { --quality-color:#83cbb0 }
 .quality-timeline [data-kind="visual_and_poster"] { --quality-color:#91d3d6 }
+.quality-timeline [data-kind="visual_and_poster_and_cross_arm"] { --quality-color:#8fd5e5 }
+.quality-timeline [data-kind="visual_and_cross_arm"] { --quality-color:#8dcbb9 }
+.quality-timeline [data-kind="poster_and_cross_arm"] { --quality-color:#9cb0f2 }
 .quality-timeline [data-kind="poster"] { --quality-color:#84a9e7 }
+.quality-timeline [data-kind="cross_arm"] { --quality-color:#b79cf2 }
 .quality-timeline [data-kind="rot"] { --quality-color:#d9b67b }
 .quality-timeline [data-kind="imu"] { --quality-color:#e29a87 }
 .quality-timeline [data-kind="unknown"] { --quality-color:#6d8083 }
@@ -1964,3 +1968,8 @@ body.dual-fullscreen .video-stage {
     flex-basis:100%
   }
 }
+
+/* 工作台内嵌（?embed=1）：隐藏重复的顶栏，让录像库与检查区占满 iframe。 */
+body.embedded-mode .app-header { display:none }
+body.embedded-mode .workspace { min-height:100vh }
+body.embedded-mode .library { height:calc(100vh - 90px) }

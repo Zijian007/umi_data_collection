@@ -38,12 +38,19 @@ class CalibrationRequest:
     intrinsics_source: str = 'measured'
 
     @property
-    def output_directory(self) -> Path:
+    def raw_output_path(self) -> Path:
         default_name = 'calibration_result' + ('_factory' if self.intrinsics_source == 'factory' else '')
         source_directory = self.folder or (self.recordings.a.parent if self.recordings else None)
         if self.output is None and source_directory is None:
             raise ValueError('需要标定输入目录或录像才能确定结果目录')
-        return (self.output or source_directory/default_name).expanduser().resolve()
+        return (self.output or source_directory / default_name).expanduser()
+
+    @property
+    def output_directory(self) -> Path:
+        raw = self.raw_output_path
+        if raw.is_symlink():
+            raise ValueError(f'标定结果路径不能是软链接：{raw}')
+        return raw.resolve()
 
 
 @dataclass(frozen=True)

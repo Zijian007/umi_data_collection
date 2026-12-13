@@ -212,7 +212,7 @@ def solve_arm(inputs: SceneMapInput, arm: str, *, map_dir: Path, map_manifest: d
     except SceneFusionQualityError as shared_error:
         if not allow_local_fallback or len(inputs.arms) != 1 or len(inputs.recordings) != 1:
             raise
-        console.write(f'{arm_label(arm)} {shared_error} · 自动回退到独立局部轨迹',
+        console.write(f'{arm_label(arm)} {shared_error} · 自动回退到仅局部排障（不导出）',
                       recording=inputs.name, step=(2, 3), state='回退')
         write_json(run_dir / 'fallback.json',
                    dict(shared_failure=str(shared_error), shared_scene=coordinate_record))

@@ -117,8 +117,10 @@ checks:
   cross_lens_time_offset_diff_fail_ms: 3.0   # [验收红线] 双镜头时偏之差失败上限（ms，同批成对禁装）
 
   # · C 段（轨迹位置 ATE 与尺度误差）
-  minimum_board_frames: 100               # [验收红线] C 最少有效板参考帧数（不足 WARN）
-  minimum_board_extent_m: 0.15            # [验收红线] C 移动包围盒对角线下限（m，不足 INCOMPLETE）
+  minimum_board_frames: 100                  # [验收红线] C 最少有效板参考帧数（不足 WARN）
+  minimum_comparison_acceptance_frames: 60   # [验收红线] C 放行所需最少共同有效对比帧数 n（高于计算下限 30，不足 WARN）
+  minimum_comparison_coverage_fraction: 0.4  # [验收红线] C 共同有效帧占板参考总帧数最低重叠率 (0, 1]（不足 WARN）
+  minimum_board_extent_m: 0.15               # [验收红线] C 移动包围盒对角线下限（m，不足 INCOMPLETE）
   ate_warn_mm: 12.0                       # [验收红线] C 位置 ATE 提醒上限（mm，仅 verify/recheck）
   ate_fail_mm: 30.0                       # [验收红线] C 位置 ATE 失败上限（mm，超限 FAIL）
   scale_warn: 0.03                        # [验收红线] C 尺度偏差提醒上限（3%）

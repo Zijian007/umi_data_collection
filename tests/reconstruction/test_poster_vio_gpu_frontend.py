@@ -17,7 +17,7 @@ from umi.core.frame import CROP, SRC_H, SRC_W
 from umi.devices.x3.factory_geometry import Kb4Model
 from umi.perception.video import hwaccel
 from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, track_frames
-from umi.scene.episode import reuse
+from umi.solve.take import reuse
 
 
 class PosterVioGpuRoutingTests(unittest.TestCase):

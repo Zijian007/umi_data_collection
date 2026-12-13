@@ -11,7 +11,7 @@
 | 流程 | 阅读入口 |
 |---|---|
 | 标定 | [标定代码指南](../../umi/calibration/README.md)：`umi/apps/calib.py` → `calibration/workflow.run()` / `verify()` |
-| 轨迹解算 | [场景代码指南](../../umi/scene/README.md)：`umi/apps/solve.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
+| 轨迹解算 | [场景代码指南](../../umi/solve/README.md)：`umi/apps/solve.py` → `scene/schedule.run()` → `scene/schedule.run_episodes()` 与按需地图绑定 |
 | 任务后端 | `scene/episode/run.run_episode()` → `scene/episode/routing.choose()` → [scene_map](../../umi/reconstruction/backends/scene_map/README.md) / [poster_independent](../../umi/reconstruction/backends/poster_independent/README.md) / [poster_vio](../../umi/reconstruction/backends/poster_vio/README.md)（`auto` 由 `_AutoRoute` 按顺序尝试） |
 | 本地 ORB 重建 | `scene` 回退或前摄标定 C 调用 `local_orb/reconstruct.reconstruct_prepared()` → `attempts.run_attempts()`。环境检查用 `python -m umi.apps.check`。[重建指南](../../umi/reconstruction/local_orb/README.md) |
 | 共用估计与因子 | [estimation 代码指南](../../umi/reconstruction/estimation/README.md)：三个后端及 `local_orb/` 共用的惯性、初始化、对齐与因子原语 |
@@ -34,7 +34,7 @@
 | apps | [umi/apps](../../umi/apps) | 命令入口 `calib.py`、`solve.py`、`export.py`、`eval.py` 与环境自检 `check.py` |
 | viewer / export | [umi/viewer](../../umi/viewer) · [umi/export](../../umi/export) | 只读 `store/`：查看器提供浏览器播放与地图预览，导出模块将已发布双手结果导出为 LeRobot 数据集；两者同层且不互相依赖 |
 | calibration | [umi/calibration](../../umi/calibration) | 标定与验收流程 |
-| scene | [umi/scene](../../umi/scene) | 批次准备、任务清单、地图、后端选择与轨迹发布 |
+| solve | [umi/solve](../../umi/solve) | 批次准备、take 清单、地图、后端选择与轨迹发布 |
 | backends | [umi/reconstruction/backends](../../umi/reconstruction/backends) | scene_map、poster_independent、poster_vio 的观测到轨迹流程 |
 | local_orb | [umi/reconstruction/local_orb](../../umi/reconstruction/local_orb) | 本地 ORB 建图、重定位、选轮与融合工作进程 |
 | orb_mapping | [umi/reconstruction/orb_mapping.py](../../umi/reconstruction/orb_mapping.py) | ORB 地图候选、定位、米制化和放置 |

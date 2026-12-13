@@ -101,6 +101,65 @@ class _ActiveTrack:
             self.history = [self.history[i] for i in _sample_indices(len(self.history), limit)]
 
 
+def _count_valid_grid_cells(mask: np.ndarray, grid_size: int, *, min_valid_fraction: float = 0.05) -> int:
+    """统计有效鱼眼掩膜覆盖到的网格单元数量，避免圆外黑边稀释每格配额。"""
+    if grid_size <= 0:
+        return 1
+    h, w = mask.shape[:2]
+    ys = np.linspace(0, h, grid_size + 1, dtype=int)
+    xs = np.linspace(0, w, grid_size + 1, dtype=int)
+    valid = 0
+    for gy in range(grid_size):
+        for gx in range(grid_size):
+            cell = mask[ys[gy] : ys[gy + 1], xs[gx] : xs[gx + 1]]
+            if cell.size and float(np.mean(cell > 0)) >= min_valid_fraction:
+                valid += 1
+    return max(1, valid)
+
+
+def select_spatial_grid_corners(
+    candidates: np.ndarray,
+    active_points: np.ndarray,
+    *,
+    need: int,
+    max_features: int,
+    grid_size: int,
+    active_cell_count: int,
+    image_size: int = CROP,
+) -> np.ndarray:
+    """在全图统一阈值筛选并按响应降序排列的候选中，按鱼眼网格均衡取点并全局高质量回补。"""
+    if need <= 0 or not len(candidates):
+        return np.empty((0, 2), dtype=candidates.dtype if len(candidates) else np.float32)
+    if grid_size <= 0 or len(candidates) <= need:
+        return candidates[:need]
+    cell_size = float(image_size) / float(grid_size)
+    counts = np.zeros((grid_size, grid_size), dtype=int)
+    if len(active_points):
+        ax = np.clip((active_points[:, 0] / cell_size).astype(int), 0, grid_size - 1)
+        ay = np.clip((active_points[:, 1] / cell_size).astype(int), 0, grid_size - 1)
+        np.add.at(counts, (ay, ax), 1)
+    valid_cells = max(1, int(active_cell_count))
+    per_cell_quota = max(1, (int(max_features) + valid_cells - 1) // valid_cells)
+    cx = np.clip((candidates[:, 0] / cell_size).astype(int), 0, grid_size - 1)
+    cy = np.clip((candidates[:, 1] / cell_size).astype(int), 0, grid_size - 1)
+    picked_mask = np.zeros(len(candidates), dtype=bool)
+    picked_indices: list[int] = []
+    # 第一轮：按全图响应降序优先填满未达配额的网格，绝不降低全局角点响应门槛
+    for idx in range(len(candidates)):
+        gx, gy = int(cx[idx]), int(cy[idx])
+        if counts[gy, gx] < per_cell_quota:
+            counts[gy, gx] += 1
+            picked_mask[idx] = True
+            picked_indices.append(idx)
+            if len(picked_indices) >= need:
+                break
+    # 第二轮：若有效纹理集中在局部导致总数不足，按全图响应降序用剩余候选回补
+    if len(picked_indices) < need:
+        remaining = np.flatnonzero(~picked_mask)[: need - len(picked_indices)]
+        picked_indices.extend(remaining.tolist())
+    return candidates[picked_indices]
+
+
 class _FeatureTracker:
     def __init__(self, camera_input, *, max_features, maximum_tracks, minimum_track_length, maximum_track_length,
                  parameters, maximum_observations_per_track=None):
@@ -129,6 +188,8 @@ class _FeatureTracker:
         self.crop = crop_xywh(LENS_HALF[camera_input.camera])
         self.camera_from_imu_inverse = np.linalg.inv(camera_input.camera_from_imu)
         self.max_features = max_features
+        self.spatial_grid_size = int(getattr(parameters.frontend, 'spatial_grid_size', 0))
+        self._valid_grid_cells = _count_valid_grid_cells(self.mask, self.spatial_grid_size)
         effective_min_len = camera_input.minimum_track_length if camera_input.minimum_track_length is not None else minimum_track_length
         if type(effective_min_len) is not int or not 2 <= effective_min_len <= maximum_track_length:
             raise ValueError('poster_vio 自然特征相机最短轨迹长度无效')
@@ -139,7 +200,8 @@ class _FeatureTracker:
         self.active: dict[int, _ActiveTrack] = {}
         self.retained, self.bank = {}, {}
         self.pending = []
-        self.stats = dict(created_tracks=0, reassociations=0, geometric_rejections=0, triangulation_batches=0)
+        self.stats = dict(created_tracks=0, reassociations=0, reassociation_rollbacks=0,
+                          geometric_rejections=0, triangulation_batches=0)
         self.next_id = 0
         # Reserve output slots across the entire recording. Active tracks keep
         # renewing even after early intervals have filled their archive quota.
@@ -229,11 +291,29 @@ class _FeatureTracker:
                 mask = mask.copy()
             for track in self.active.values():
                 cv2.circle(mask, tuple(np.round(track.point).astype(int)), 12, 0, -1)
-        found = cv2.goodFeaturesToTrack(current, maxCorners=self.max_features - len(self.active),
+        need = self.max_features - len(self.active)
+        if need <= 0:
+            return
+        candidate_limit = max(need * 4, self.max_features * 4) if self.spatial_grid_size > 0 else need
+        found = cv2.goodFeaturesToTrack(current, maxCorners=candidate_limit,
                                          qualityLevel=.01, minDistance=10, blockSize=7, mask=mask)
         if found is None:
             return
         points = found.reshape(-1, 2)
+        if self.spatial_grid_size > 0:
+            active_pts = (
+                np.asarray([track.point for track in self.active.values()], dtype=np.float32)
+                if self.active
+                else np.empty((0, 2), dtype=np.float32)
+            )
+            points = select_spatial_grid_corners(
+                points,
+                active_pts,
+                need=need,
+                max_features=self.max_features,
+                grid_size=self.spatial_grid_size,
+                active_cell_count=self._valid_grid_cells,
+            )
         descriptors, matches = {}, {}
         if self._orb is not None:
             descriptors = describe(current, points, orb=self._orb)
@@ -252,8 +332,6 @@ class _FeatureTracker:
                 retired = self.bank.pop(track_id)
                 track.history = list(zip(retired['node_indices'].tolist(), retired['pixels'].copy()))
                 track.revisit_count = retired.get('revisit_count', 0) + 1
-                for bucket in self.retained.values():
-                    bucket[:] = [record for record in bucket if record['track_id'] != track_id]
                 self.stats['reassociations'] += 1
             else:
                 if self.next_id >= 1_000_000:
@@ -281,6 +359,8 @@ class _FeatureTracker:
         for track in self.pending:
             held = (track['node_indices'] % stride == stride - 1) if stride else np.zeros(len(track['pixels']), dtype=bool)
             if np.count_nonzero(~held) < self.minimum_track_length:
+                if track.get('revisit_count', 0) > 0:
+                    self.stats['reassociation_rollbacks'] += 1
                 continue
             track['holdout_mask'] = held
             candidates.append(track)
@@ -292,8 +372,13 @@ class _FeatureTracker:
         self.stats['triangulation_batches'] += 1
         for track, point in zip(candidates, points):
             if not np.isfinite(point).all():
+                if track.get('revisit_count', 0) > 0:
+                    self.stats['reassociation_rollbacks'] += 1
                 continue
             track['initial_point_m'] = point
+            # 仅在重关联后的合并轨迹通过三角化后才替换旧轨迹，避免失败重关联丢弃历史有效轨迹。
+            for existing_bucket in self.retained.values():
+                existing_bucket[:] = [record for record in existing_bucket if record['track_id'] != track['track_id']]
             start = int(np.searchsorted(self.nodes, track['node_indices'][0]))
             end = int(np.searchsorted(self.nodes, track['node_indices'][-1]))
             track['last_time_s'] = float(self.times[end])

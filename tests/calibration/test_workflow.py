@@ -1442,7 +1442,7 @@ class FullWorkflowTests(unittest.TestCase):
                          force=False, cores=None, tag_size_mm=24.0,
                          install=False, workers=1)
         for stage in "ABCD":
-            (folder / f"{stage}.insv").write_bytes(b"recording")
+            (folder / f"{stage}.insv").write_bytes(f"recording-{stage}".encode())
         commands = []
 
         def build(video, destination, **kwargs):
@@ -1762,10 +1762,10 @@ class FullWorkflowTests(unittest.TestCase):
     def test_untracked_directory_is_reset_cleanly_in_place(self):
         with tempfile.TemporaryDirectory() as tmp, calibration_simulation(Path(tmp)) as (args, _, _):
             output = Path(args.out)
-            output.mkdir()
-            (output / 'stale.txt').write_text('historical result')
+            (output / 'run').mkdir(parents=True)
+            (output / 'report.txt').write_text('historical result')
             self.assertEqual(calibration_workflow.run(inputs.parse_run_args(args)), 0)
-            self.assertFalse((output / 'stale.txt').exists())
+            self.assertNotEqual((output / 'report.txt').read_text(), 'historical result')
             self.assertTrue((output / 'report.txt').is_file())
 
     def test_resume_verify_skips_decode_detection_and_trajectory(self):
@@ -2157,6 +2157,123 @@ class FactoryWorkflowTests(unittest.TestCase):
                 self.assertTrue((Path(args.out)/'factory/intrinsics.json').is_file())
                 self.assertEqual(calibration_assets.describe(Path(args.out),'user')['intrinsics_source'],'factory')
                 self.assertIn('A 独立验证',(Path(args.out)/'report.txt').read_text())
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    """Regressions for review items 01, 06, and 09."""
+
+    def test_output_target_protection_prevents_overwriting_media_symlinks_and_unrecognized_dirs(self):
+        from argparse import Namespace
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp, calibration_simulation(Path(tmp)) as (args, _, _):
+            root = Path(tmp)
+            a_bytes_before = args.a.read_bytes()
+
+            # 1. Input folder itself and parent session dir must be refused without touching raw videos.
+            for bad_target in (args.folder, root):
+                req = inputs.parse_run_args(Namespace(**{**vars(args), 'out': str(bad_target)}))
+                self.assertEqual(calibration_workflow.run(req), 2)
+                self.assertTrue(args.a.exists())
+                self.assertEqual(args.a.read_bytes(), a_bytes_before)
+
+            # 2. Symlink pointing to a directory must be rejected before .resolve() inside output_directory.
+            real_target = root / 'real_out'
+            real_target.mkdir()
+            (real_target / 'keep.txt').write_text('do-not-delete')
+            sym_target = root / 'link_out'
+            os.symlink(real_target, sym_target)
+            req_sym = inputs.parse_run_args(Namespace(**{**vars(args), 'out': str(sym_target)}))
+            with self.assertRaisesRegex(ValueError, '软链接'):
+                _ = req_sym.output_directory
+            self.assertEqual(calibration_workflow.run(req_sym), 2)
+            self.assertEqual((real_target / 'keep.txt').read_text(), 'do-not-delete')
+
+            # 3. Non-empty unrecognized directory (no project marker / alien file) must not be wiped.
+            alien_dir = root / 'alien_dir'
+            alien_dir.mkdir()
+            (alien_dir / 'personal_notes.txt').write_text('keep me')
+            req_alien = inputs.parse_run_args(Namespace(**{**vars(args), 'out': str(alien_dir)}))
+            self.assertEqual(calibration_workflow.run(req_alien), 2)
+            self.assertEqual((alien_dir / 'personal_notes.txt').read_text(), 'keep me')
+
+            # 4. verify() also refuses symlink / parent / video-containing targets.
+            verify_sym = root / 'verify_link'
+            os.symlink(real_target, verify_sym)
+            v_req = inputs.parse_verify_args(Namespace(
+                config=None, dry_run=False, video=args.c, out=str(verify_sym),
+                force=False, cores=None, tag_size_mm=24.0, workers=1, use_gripper_mask=False,
+            ))
+            self.assertEqual(calibration_workflow.verify(v_req), 2)
+            self.assertEqual((real_target / 'keep.txt').read_text(), 'do-not-delete')
+
+            # 5. Normal dedicated subdirectory still succeeds cleanly.
+            sub_out = args.folder / 'custom_sub_result'
+            req_ok = inputs.parse_run_args(Namespace(**{**vars(args), 'out': str(sub_out)}))
+            self.assertEqual(calibration_workflow.run(req_ok), 0)
+            self.assertTrue((sub_out / 'calibration.json').is_file())
+
+    def test_single_lens_run_rejects_duplicate_b_c_renamed_and_hardlinked_recordings_before_open_run(self):
+        from argparse import Namespace
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp, calibration_simulation(Path(tmp)) as (args, _, _):
+            out = Path(args.out)
+            (out / 'run').mkdir(parents=True)
+            (out / 'report.txt').write_text('keep-previous-report')
+
+            # Renamed byte-identical copy of B placed as C
+            args.c.write_bytes(args.b.read_bytes())
+            for dry_run in (True, False):
+                req = inputs.parse_run_args(Namespace(**{**vars(args), 'dry_run': dry_run}))
+                self.assertEqual(calibration_workflow.run(req), 2)
+                self.assertEqual((out / 'report.txt').read_text(), 'keep-previous-report')
+
+            # Hardlink from B to C (bypassing precheck)
+            args.c.unlink()
+            os.link(args.b, args.c)
+            req_hl = inputs.parse_run_args(args)
+            self.assertEqual(calibration_workflow.run(req_hl), 2)
+            self.assertEqual((out / 'report.txt').read_text(), 'keep-previous-report')
+
+    def test_compare_exposes_coverage_and_unmatched_gap_and_gates_sparse_30_of_300_acceptance(self):
+        from umi.calibration.validation import trajectory_metrics
+        from umi.config import loader as config
+
+        ref_t = np.linspace(0.0, 9.9, 300)
+        ref_p = np.column_stack([
+            0.3 * np.sin(0.7 * ref_t),
+            0.25 * np.cos(0.5 * ref_t),
+            0.2 * ref_t / 10.0,
+        ])
+        ref = dict(video_time_s=ref_t, p=ref_p)
+
+        # Sparse 1-in-10 subsampling -> n=30 >= 30 computable, but only 10% coverage over 300 ref frames!
+        sparse_idx = np.arange(0, 300, 10)
+        sparse_comp = trajectory_metrics.compare(ref, ref_t[sparse_idx], ref_p[sparse_idx])
+        self.assertEqual(sparse_comp['status'], 'ok')
+        self.assertEqual(sparse_comp['n'], 30)
+        self.assertEqual(sparse_comp['board_frames'], 300)
+        self.assertAlmostEqual(sparse_comp['coverage_fraction'], 0.1)
+        self.assertGreater(sparse_comp['longest_unmatched_s'], 0.25)
+
+        checks_sparse: list = []
+        acceptance.trajectory_checks(checks_sparse, sparse_comp, '测试', config.load('calibration').values.checks)
+        cov_row = next(row for row in checks_sparse if row['id'] == 'trajectory.coverage')
+        self.assertEqual(cov_row['result'], 'WARN')
+        self.assertEqual(acceptance.decision(checks_sparse), Decision.WARNINGS)
+
+        # Dense 80% overlap passes both metric calculation and acceptance coverage gate as OK.
+        dense_idx = np.arange(0, 300)
+        dense_idx = dense_idx[(dense_idx % 5) != 4]  # 240 / 300 = 80%
+        dense_comp = trajectory_metrics.compare(ref, ref_t[dense_idx], ref_p[dense_idx])
+        self.assertEqual(dense_comp['status'], 'ok')
+        self.assertEqual(dense_comp['n'], 240)
+        self.assertAlmostEqual(dense_comp['coverage_fraction'], 0.8)
+        checks_dense: list = []
+        acceptance.trajectory_checks(checks_dense, dense_comp, '测试', config.load('calibration').values.checks)
+        dense_cov = next(row for row in checks_dense if row['id'] == 'trajectory.coverage')
+        self.assertEqual(dense_cov['result'], 'OK')
 
 
 """当前镜头来源、安装替换、历史冻结与混合来源的业务约定。"""

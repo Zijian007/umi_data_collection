@@ -1,0 +1,4 @@
+# 本地数据流水线工作台（./umi-app.sh）默认值；数据目录继承 config/operations/storage.yaml 的 data_root。
+# 作业数据库与日志默认写入 $XDG_CACHE_HOME/umi-app（或 ~/.cache/umi-app），可用环境变量 UMI_APP_CACHE 或 --cache-dir 覆盖。
+host: "127.0.0.1"  # HTTP 监听地址；局域网直连可改为 0.0.0.0（或单次 --host 0.0.0.0）。
+port: 9090  # HTTP 监听端口；0 表示自动选择空闲端口。

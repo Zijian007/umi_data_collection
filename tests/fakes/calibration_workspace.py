@@ -75,7 +75,7 @@ def calibration_simulation(root: Path | None = None, *, fail_command=None, fail_
             out=str(root / 'out'), force=False, cores=None, tag_size_mm=24.0, install=False, workers=1,
         )
         for stage in 'ABCD':
-            (folder / f'{stage}.insv').write_bytes(b'recording')
+            (folder / f'{stage}.insv').write_bytes(f'recording-{stage}'.encode())
         commands = []
 
         def build(video, destination, **kwargs):

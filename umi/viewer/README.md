@@ -49,7 +49,7 @@ umi/viewer/
 
 `trajectory.py` 一次读取场景任务 `<手>/trajectory.csv` 中的法兰位姿和夹爪测距，并使用标准库和记录的实测 `T_camera_flange` 外参重建相机、IMU 的显示轨迹。首屏 `/playback` 返回回放所需的数据，完整清单由 `/details` 提供。
 
-`GET /api/recordings/<id>/map` 独立加载地图，不阻塞轨迹与视频。`umi.store.task_results` 从场景任务的 `results/episode.json` 读取各手指标和共享 `map` 引用。查看器校验相对路径、本场景范围、版本、坐标系与 SHA256。直接打开原位置的任务结果也使用同一份地图。
+`GET /api/recordings/<id>/map` 独立加载地图，不阻塞轨迹与视频。`umi.store.task_results` 从场景任务的 `results/take.json` 读取各手指标和共享 `map` 引用。查看器校验相对路径、本场景范围、版本、坐标系与 SHA256。直接打开原位置的任务结果也使用同一份地图。
 
 每张子地图默认最多展示 50000 点（`viewer.map_max_points` 可降低，仅抽样响应，不修改已发布地图），关键帧保留时间、位置和姿态。展示拟合不修改融合算法，残差不能解释为真实轨迹精度。环境镜头地图暂不展示。对于 `poster_vio` 任务，前端按需通过 `GET /api/recordings/<id>/poster_vio` 从 `evidence/poster_vio/` 只读加载三维海报标签网格、当前帧活跃约束射线（环境镜头→海报标签、工作镜头→跨手 `base_tag`）与保留/剔除分色自然路标点云（优先使用 `landmarks.json` 的优化后三维点，历史运行自动回退为 `numerical_inputs.npz` 的三角化初值），不影响 `published/` 结果与导出契约。
 
@@ -61,6 +61,6 @@ umi/viewer/
 
 缓存默认在 `$XDG_CACHE_HOME/umi-view`（通常为 `~/.cache/umi-view`），`UMI_VIEW_CACHE` 可指定其他目录。`maps/`、`previews/`、`posters/` 都是可再生数据，与录像目录隔离。大文件以路径、尺寸、mtime、ctime、inode 识别变更，预览编码选项及 FFmpeg 身份也进入缓存键；跨进程文件锁防重复生成，原子发布避免读取半成品。缓存可以清理，之后按需重建；不自动删除用户录像或轨迹。
 
-默认扫描 `<data_root>/tasks/`，任务按“任务/套件/批次/take”显示。采集批次位于 `tasks/<任务>/<批次>/`，各批次独立保存 `.pipeline/maps/`；任务内部数据集中在该批次 `.pipeline/tasks/<take>/`，单独打开 take 仍可查看其结果。套件身份从 `.pipeline/manifest.yaml` 读取；自动扫描跳过 `archive/` 历史归档，直接指定归档目录仍可查看独立结果。
+默认扫描 `<data_root>/tasks/`，任务按“任务/套件/批次/take”显示。采集批次位于 `tasks/<任务>/<批次>/`，各批次独立保存 `.pipeline/maps/`；任务内部数据集中在该批次 `.pipeline/takes/<take>/`，单独打开 take 仍可查看其结果。套件身份从 `.pipeline/manifest.yaml` 读取；自动扫描跳过 `archive/` 历史归档，直接指定归档目录仍可查看独立结果。
 
 查看器配置、覆盖优先级和缓存失效范围见 [配置说明](../../config/README.md#运行与查看器默认值)。`--show-config` 不创建线程池、不扫描数据、不监听端口，输出逐项来源和实际缓存路径。修改配置后重启服务。

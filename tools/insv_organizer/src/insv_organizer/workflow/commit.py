@@ -21,6 +21,7 @@ from insv_organizer.configuration.app import default_data_root
 from insv_organizer.configuration.kit import (
     KitCatalog,
     KitDefinition,
+    arm_label_zh,
     as_kit_catalog,
     load_kit,
     load_kits,
@@ -29,6 +30,7 @@ from insv_organizer.configuration.names import validate_batch_id
 from insv_organizer.recordings.clock import batch_aligner, batch_offsets, take_offsets
 from insv_organizer.recordings.content import CHUNK_SIZE, FileHashCache, file_hash
 from insv_organizer.recordings.store import RecordingStore
+from insv_organizer.workflow.history import inspect_task_history
 from insv_organizer.workflow.pairing import pair_in_order, pairing_limits, pending_work
 
 _SAFE_NAME = re.compile(r"[^\w.-]+")
@@ -245,6 +247,17 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
             for member in members:
                 reject(member, "kit", f"同一批次不能混用多个 kit（{names}），请拆分为独立批次")
             continue
+        history = inspect_task_history(output_root, task_id)
+        if history.has_batches and history.arms is not None and batch_kit.arms != history.arms:
+            hist_batches = "、".join(history.arms_by_batch[history.arms])
+            for member in members:
+                reject(
+                    member,
+                    "arm",
+                    f"手别冲突：任务 {task_id} 的历史批次（{hist_batches}）为 {arm_label_zh(history.arms)}，"
+                    f"与当前 kit（{batch_kit.name}，{arm_label_zh(batch_kit.arms)}）不一致",
+                )
+            continue
         if conflict:
             for member in members:
                 reject(member, "target", f"批次目录已存在，请重新生成批次编号：{batch_root}")
@@ -290,6 +303,12 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
             "duration_seconds": recording.get("duration_seconds"),
             "serial": recording.get("camera_serial"), "captured_at": recording.get("captured_at"),
             "aligned_at": aligned(recording),
+            "size_bytes": recording.get("size_bytes"),
+            "mtime_ns": recording.get("mtime_ns"),
+            "ctime_ns": recording.get("ctime_ns"),
+            "dev": recording.get("dev"),
+            "inode": recording.get("inode"),
+            "source_sha256": recording.get("source_sha256"),
         })
     issue_counts: dict[str, int] = {}
     target_entries: dict[Path, list[dict[str, Any]]] = {}
@@ -313,6 +332,20 @@ def build_plan(store: RecordingStore, config: dict[str, Any], *,
     }
 
 
+def _verify_source_stat(source: Path, stat: os.stat_result, expected: dict[str, Any]) -> None:
+    checks = (
+        ("size_bytes", stat.st_size),
+        ("mtime_ns", stat.st_mtime_ns),
+        ("ctime_ns", stat.st_ctime_ns),
+        ("dev", stat.st_dev),
+        ("inode", stat.st_ino),
+    )
+    for field, actual in checks:
+        recorded = expected.get(field)
+        if recorded is not None and actual != recorded:
+            raise ValueError(f"原片在扫描后发生变化，请重新扫描后再提交：{source}")
+
+
 def commit(store: RecordingStore, config: dict[str, Any],
            progress: Callable[[int, int, str], None] | None = None, *,
            scope: tuple[str, str] | None = None,
@@ -331,8 +364,10 @@ def commit(store: RecordingStore, config: dict[str, Any],
     batch_root = Path(decision["path"])
     batch_kit_path = Path(decision["kit_yaml"] or config["paths"]["kit_yaml"])
     for entry in entries:
-        if not Path(entry["source"]).is_file():
+        source_path = Path(entry["source"])
+        if not source_path.is_file():
             raise ValueError(f"原片不存在：{entry['source']}")
+        _verify_source_stat(source_path.resolve(), source_path.resolve().stat(), entry)
 
     commit_id = uuid.uuid4().hex
     journal = []
@@ -344,8 +379,17 @@ def commit(store: RecordingStore, config: dict[str, Any],
             target = staged / Path(entry["target"]).relative_to(batch_root)
             if progress:
                 progress(index, len(entries), f"复制 {source.name}")
+            before_stat = source.stat()
+            _verify_source_stat(source, before_stat, entry)
             target.parent.mkdir(parents=True, exist_ok=True)
             digest = copy_with_hash(source, target)
+            after_stat = source.stat()
+            if (after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns, after_stat.st_ctime_ns) != (
+                before_stat.st_dev, before_stat.st_ino, before_stat.st_size, before_stat.st_mtime_ns, before_stat.st_ctime_ns
+            ):
+                raise ValueError(f"原片在复制期间发生变化，请等待写完并重新扫描后再提交：{source}")
+            if entry.get("source_sha256") is not None and digest != entry["source_sha256"]:
+                raise ValueError(f"原片内容与扫描时摘要不一致，请重新扫描后再提交：{source}")
             if file_hash(target) != digest:
                 raise ValueError(f"SHA-256 校验失败：{source}")
             journal.append({**entry, "source": str(source), "sha256": digest})
@@ -415,9 +459,8 @@ def _write_collection(staged: Path, entries: list[dict[str, Any]], config: dict[
     kit = load_kit(resolved_kit_path)
     assert kit is not None
     task_meta = {}
-    for key, field in (("name", "description"), ("instruction", "instruction")):
-        if value := config["task"].get(key):
-            task_meta[field] = value
+    if value := config["task"].get("instruction"):
+        task_meta["instruction"] = value
     mapping_entries = [entry for entry in entries if entry["role"] == "mapping"]
     work_entries = [entry for entry in entries if entry["role"] == "work"]
     mapping = {
@@ -429,10 +472,10 @@ def _write_collection(staged: Path, entries: list[dict[str, Any]], config: dict[
         "arms": sorted(set(kit.serial_to_arm.values())),
         **task_meta,
         "mapping": mapping,
-        "tasks": {take: _collection_recordings(group, batch_root)
+        "takes": {take: _collection_recordings(group, batch_root)
                   for take, group in sorted(_group_by(work_entries, "take").items())},
     }
-    document = {"schema_version": 2, "capture": capture}
+    document = {"schema_version": 3, "capture": capture}
     yaml = YAML()
     yaml.width = 4096
     _atomic_write(staged / "collection.yaml", lambda stream: yaml.dump(document, stream))

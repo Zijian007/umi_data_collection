@@ -10,13 +10,13 @@
 
 | 层级 | 权威入口 | 负责内容 | 典型修改者 |
 |---|---|---|---|
-| 采集声明 | 根目录 [`organize.yaml`](../organize.yaml)、批次 `collection.yaml`（v2）、套件 `hardware/kits/<kit>/kit.yaml` | 归档当前任务与指令、使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
+| 采集声明 | 根目录 [`organize.yaml`](../organize.yaml)、批次 `collection.yaml`（v3）、套件 `hardware/kits/<kit>/kit.yaml` | 归档当前任务与指令、使用手、后端、同步、海报/地图选项、相机来源与夹爪资产 | 数据采集者 |
 | 项目默认与算法参数 | [`collection_defaults.yaml`](collection_defaults.yaml)、`algorithms/` | 批次默认处理策略、标定阈值、夹爪检测与重建/同步算法参数 | 算法维护者 |
-| 运行与存储配置 | `operations/storage.yaml`、`operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml` | 数据根目录、CPU/线程预算、超时、查看器预览预算与默认导出配置（不影响结果哈希） | 工程维护者 |
+| 运行与存储配置 | `operations/storage.yaml`、`operations/runtime.yaml`、`operations/viewer.yaml`、`operations/export.yaml`、`operations/app.yaml` | 数据根目录、CPU/线程预算、超时、查看器预览预算、默认导出配置与工作台监听地址（不影响结果哈希） | 工程维护者 |
 
-- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.tasks.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-solve.sh` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: true`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
+- **批次与任务配置优先级**：[`collection_defaults.yaml`](collection_defaults.yaml) → 批次 `collection.yaml.processing` → `processing.takes.<take>`（后者优先，`edge_trim` 按字段逐层继承）；`umi-solve.sh` 还可用 `--backend` 单次覆盖后端。当前项目默认策略为 `audio_auto`（`kiwi`）、`map.layout: auto`（`left` 参考）、`edge_trim.enabled: true`（`1.0s`）与 `backend.mode: auto`（`auto_order: [poster_vio, poster_independent]`、`poster_vio.base_tag: true`，单手套件/单手任务默认关闭），具体值以该 YAML 为准。
 - **算法参数优先级**：`config/algorithms/` 默认 YAML → 单次 `--expert-config experiment.yaml`（后者优先）。
-- 已发布结果（`episode.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
+- 已发布结果（`take.json` / `run/record.json`）会冻结当时解析后的配置与输入身份；修改默认 YAML 不会自动改写历史结果。
 
 ---
 
@@ -31,6 +31,7 @@
 ./umi-calib.sh run /path/to/front --show-config
 ./umi-view.sh <任务> --port 9092 --show-config
 ./umi-export.sh --show-config
+./umi-app.sh --show-config
 ```
 
 `umi-solve` 的 `--show-config` 摘要输出后端、任务覆盖、地图、同步、基座标签、与默认不同的参数及执行资源；`--show-config`、`--status` 与 `--dry-run` 互斥。
@@ -44,10 +45,11 @@
 | 文件 | 核心参数与当前初始值 | 对缓存的影响 |
 |---|---|---|
 | [storage.yaml](operations/storage.yaml) | `data_root`（统一派生 `<data_root>/raw`、`<data_root>/tasks`、`<data_root>/datasets`，支持 `UMI_DATA_ROOT` 环境变量覆盖） | 不影响算法结果哈希与复用 |
-| [organize.yaml](../organize.yaml)（根目录） | `task.id`、`task.instruction`、`paths.kit`（可选 `run.web.enabled` 开启网页手动整理） | 不影响已归档批次与算法缓存 |
+| [organize.yaml](../organize.yaml)（根目录） | `task.id`、`task.arm`（`left`/`right`/`dual`，自动匹配 `hardware/kits/` 套件）、`task.instruction`、`run.mode`（`auto`/`web`）、`archive.pairing/mapping` 与 `web.*` | 不影响已归档批次与算法缓存 |
 | [runtime.yaml](operations/runtime.yaml) | `solve_jobs: 4`；解码 8 线程、求解 OpenCV 4 线程、标定 1 线程；`video_hwaccel: auto`（可用时自动启用 NVIDIA `h264_cuvid`/`h264_nvenc` 硬编解码，支持 `UMI_VIDEO_HWACCEL` 覆盖）；标定默认预留 1 核、上限 24 worker；双手并行需每手 ≥ 4 核；SLAM 超时 `floor(帧数/30)×16 + 300` s，地图导出 180 s | 不影响算法结果哈希与复用 |
 | [viewer.yaml](operations/viewer.yaml) | `127.0.0.1:9092`（默认打开 `<data_root>/tasks`）；解码并发 2、预览并发 2（待处理上限 4）；内存帧缓存 64；预览 720 宽、1500 kbps、CRF 12、GOP 30；单图最多显示 50,000 点 | 尺寸/画质仅影响 `$XDG_CACHE_HOME/umi-view` 查看器预览缓存 |
 | [export.yaml](operations/export.yaml) | `python: ""`（默认优先 `UMI_EXPORT_PYTHON`，回退 `PATH` `python3`）；默认聚合导出至 `<data_root>/datasets/<任务>`（自动增量复用未改动 MP4）；`fps: 30`；`lerobot_version: v2.1`；`image_size_px: 384`；`max_linear_speed_m_s: 0.20`；`max_angular_speed_deg_s: 60.0` | 不影响重建结果哈希 |
+| [app.yaml](operations/app.yaml) | 本地工作台 `./umi-app.sh` 监听 `127.0.0.1:9090`；作业数据库与日志默认 `~/.cache/umi-app`（`UMI_APP_CACHE` / `--cache-dir` 覆盖） | 不影响任何数据与缓存 |
 
 解析顺序为 **项目 YAML → 环境变量（如 `UMI_OPENCV_THREADS`、`UMI_VIDEO_HWACCEL`、`UMI_EXPORT_PYTHON`）→ CLI 显式参数**。固定硬件与图像协议常量（X3 原片尺寸、原生标定半幅 `1920×1920`、ArUco 字典与 ID 约定、丢帧与 IMU 覆盖容差）定义于 [`umi/core/frame.py`](../umi/core/frame.py)。
 
@@ -108,7 +110,7 @@ video:
   audio_bitrate_kbps: 128
 ```
 
-镜头视频用于 ORB 输入、结果查看和导出。裁切与缩放会同步换算工作/环境镜头的 SLAM 内参与遮手图（KB4 畸变系数与相机–IMU/TCP 外参保持不变），完整参数写入 `episode.json` 的 `inputs.trajectory_parameters.video` 与各手 `frame_geometry`。
+镜头视频用于 ORB 输入、结果查看和导出。裁切与缩放会同步换算工作/环境镜头的 SLAM 内参与遮手图（KB4 畸变系数与相机–IMU/TCP 外参保持不变），完整参数写入 `take.json` 的 `inputs.trajectory_parameters.video` 与各手 `frame_geometry`。
 
 ---
 
@@ -116,11 +118,11 @@ video:
 
 ### 环境海报参与任务融合
 
-在批次 `collection.yaml`（v2）的 `processing.poster.layout` 声明布局文件（省略且需要海报时默认使用项目海报，显式 `null` 表示禁用）：
+在批次 `collection.yaml`（v3）的 `processing.poster.layout` 声明布局文件（省略且需要海报时默认使用项目海报，显式 `null` 表示禁用）：
 
 <!-- check: collection -->
 ```yaml
-schema_version: 2
+schema_version: 3
 capture:
   kit: kit_001
   arms: [left, right]
@@ -140,4 +142,4 @@ processing:
 
 ## 配置维护与实现位置
 
-新增参数须放在实际消费它的流程节点并附完整单位/取值/调参注释。算法参数模型与校验分别定义于 [`umi/config/parameter_models.py`](../umi/config/parameter_models.py) 与 [`umi/config/reconstruction.py`](../umi/config/reconstruction.py)，统一加载与指纹快照由 [`umi/config/loader.py`](../umi/config/loader.py) 与 [`umi/scene/collection/resolve.py`](../umi/scene/collection/resolve.py) 负责。运行解释器优先读取 `UMI_PY`。
+新增参数须放在实际消费它的流程节点并附完整单位/取值/调参注释。算法参数模型与校验分别定义于 [`umi/config/parameter_models.py`](../umi/config/parameter_models.py) 与 [`umi/config/reconstruction.py`](../umi/config/reconstruction.py)，统一加载与指纹快照由 [`umi/config/loader.py`](../umi/config/loader.py) 与 [`umi/solve/collection/resolve.py`](../umi/solve/collection/resolve.py) 负责。运行解释器优先读取 `UMI_PY`。

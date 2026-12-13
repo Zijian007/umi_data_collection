@@ -979,6 +979,73 @@ def _reprojection_residuals(
     return np.concatenate(all_vecs), per_pose_errors
 
 
+def _assess_observability(
+    observations: list[PoseObservation],
+    jac: np.ndarray,
+    *,
+    rot_fail_sv: float = 0.015,
+    rot_warn_sv: float = 0.06,
+    jac_fail_sv: float = 0.005,
+    jac_warn_sv: float = 0.02,
+) -> dict[str, Any]:
+    """评估有效姿态的旋转激励秩与 12-DoF BA 雅可比条件，拦截单轴不可观平移等退化情况。"""
+    n_obs = len(observations)
+    rots = np.stack([obs.T_base_flange[:3, :3] for obs in observations], axis=0)
+    r_mean = np.mean(rots, axis=0)
+    centered = (rots - r_mean).reshape(-1, 3) / max(1.0, float(np.sqrt(n_obs)))
+    s_rot = np.linalg.svd(centered, compute_uv=False)
+    rot_min_sv = float(s_rot[-1])
+    rot_rank = int(np.sum(s_rot >= rot_fail_sv))
+
+    j_mat = np.asarray(jac, dtype=np.float64)
+    if j_mat.ndim != 2 or j_mat.shape[1] == 0:
+        jac_min_sv = 0.0
+        jac_rank = 0
+        jac_cond = float('inf')
+        n_cols = 12
+    else:
+        n_cols = int(j_mat.shape[1])
+        col_norms = np.linalg.norm(j_mat, axis=0)
+        nonzero_cols = col_norms > 1e-12
+        zero_count = int(n_cols - np.sum(nonzero_cols))
+        safe_norms = np.where(nonzero_cols, col_norms, 1.0)
+        j_equil = j_mat / safe_norms
+        s_jac = np.linalg.svd(j_equil, compute_uv=False)
+        jac_min_sv = 0.0 if zero_count > 0 else float(s_jac[-1])
+        jac_rank = int(max(0, int(np.sum(s_jac >= jac_fail_sv)) - zero_count))
+        jac_cond = float(s_jac[0] / jac_min_sv) if jac_min_sv > 1e-15 else float('inf')
+
+    reasons: list[str] = []
+    status = 'PASS'
+    if rot_rank < 3 or rot_min_sv < rot_fail_sv:
+        status = 'FAIL'
+        reasons.append(f'去均值旋转激励秩亏（rank={rot_rank}/3，σ_min={rot_min_sv:.4f} < {rot_fail_sv:g}）')
+    elif rot_min_sv < rot_warn_sv:
+        status = 'WARN'
+        reasons.append(f'去均值旋转激励偏弱（σ_min={rot_min_sv:.4f} < {rot_warn_sv:g}）')
+
+    if jac_rank < n_cols or jac_min_sv < jac_fail_sv:
+        status = 'FAIL'
+        reasons.append(f'BA 雅可比秩亏（rank={jac_rank}/{n_cols}，σ_min={jac_min_sv:.5f} < {jac_fail_sv:g}）')
+    elif jac_min_sv < jac_warn_sv:
+        if status == 'PASS':
+            status = 'WARN'
+        reasons.append(f'BA 雅可比接近奇异（σ_min={jac_min_sv:.5f} < {jac_warn_sv:g}）')
+
+    return {
+        'status': status,
+        'n_poses': n_obs,
+        'rotation_rank': rot_rank,
+        'rotation_singular_values': [round(float(v), 5) for v in s_rot],
+        'rotation_min_sv': round(rot_min_sv, 5),
+        'jacobian_rank': jac_rank,
+        'jacobian_cols': n_cols,
+        'jacobian_min_sv': round(jac_min_sv, 6),
+        'jacobian_cond': (round(jac_cond, 2) if math.isfinite(jac_cond) else None),
+        'reasons': reasons,
+    }
+
+
 def solve_hand_eye(
     observations: list[PoseObservation],
     camera: Kb4Camera,
@@ -1046,6 +1113,7 @@ def solve_hand_eye(
     opt = least_squares(_ba_residuals, np.zeros(12, dtype=np.float64), loss='soft_l1', f_scale=1.5, max_nfev=300)
     T_fc_opt = T_fc_init @ se3_exp(opt.x[:6])
     T_wb_opt = T_wb_init @ se3_exp(opt.x[6:12])
+    observability = _assess_observability(observations, opt.jac)
 
     _, per_pose_errs = _reprojection_residuals(observations, camera, T_fc_opt, T_wb_opt)
     all_errs = np.concatenate(per_pose_errs)
@@ -1107,6 +1175,7 @@ def solve_hand_eye(
         cv_opt = least_squares(_train_res, np.zeros(12, dtype=np.float64), loss='soft_l1', f_scale=1.5, max_nfev=200)
         T_fc_cv = T_fc_cv_init @ se3_exp(cv_opt.x[:6])
         T_wb_cv = T_wb_cv_init @ se3_exp(cv_opt.x[6:12])
+        cv_observability = _assess_observability(train_obs, cv_opt.jac)
         _, val_errs_list = _reprojection_residuals(val_obs, camera, T_fc_cv, T_wb_cv)
         val_errs = np.concatenate(val_errs_list)
         cv_diff = transform_diff(T_fc_cv, T_fc_opt)
@@ -1116,6 +1185,7 @@ def solve_hand_eye(
             'holdout_reproj_p95_px': round(float(np.percentile(val_errs, 95)), 4),
             'param_shift_mm': round(cv_diff['translation_norm_mm'], 3),
             'param_shift_deg': round(cv_diff['rotation_diff_deg'], 3),
+            'observability': cv_observability,
         }
 
     return {
@@ -1132,6 +1202,7 @@ def solve_hand_eye(
         'loop_board_trans_rms_mm': round(float(np.sqrt(np.mean(np.square(board_trans_errs_mm)))), 3),
         'loop_board_rot_rms_deg': round(float(np.sqrt(np.mean(np.square(board_rot_errs_deg)))), 3),
         'per_pose': per_pose_report,
+        'observability': observability,
         'cross_validation': cv_summary,
         'ba_success': bool(opt.success),
         'ba_nfev': int(opt.nfev),
@@ -1241,8 +1312,29 @@ def evaluate_verdict(solved: dict[str, Any]) -> tuple[str, list[str]]:
         _escalate('WARN')
         notes.append(f'闭环标定板旋转 RMS={loop_deg:.3f} deg（> 1.0 deg）')
 
+    obs_info = solved.get('observability')
+    if isinstance(obs_info, dict):
+        obs_status = obs_info.get('status')
+        obs_reasons = '；'.join(obs_info.get('reasons') or [])
+        if obs_status == 'FAIL':
+            _escalate('FAIL')
+            notes.append(f'姿态激励不足或平移不可观（{obs_reasons}）；请补录多轴倾斜旋转姿态后重标，拒绝安装')
+        elif obs_status == 'WARN':
+            _escalate('WARN')
+            notes.append(f'姿态旋转激励接近退化（{obs_reasons}）；建议补录绕其他正交轴的转动以提升平移可观性')
+
     cv_info = solved.get('cross_validation')
     if cv_info:
+        cv_obs = cv_info.get('observability')
+        if isinstance(cv_obs, dict):
+            cv_status = cv_obs.get('status')
+            cv_reasons = '；'.join(cv_obs.get('reasons') or [])
+            if cv_status == 'FAIL':
+                _escalate('FAIL')
+                notes.append(f'交叉验证训练子集存在秩亏或不可观分量（{cv_reasons}）；请增加多轴旋转覆盖')
+            elif cv_status == 'WARN':
+                _escalate('WARN')
+                notes.append(f'交叉验证训练子集旋转激励接近退化（{cv_reasons}）；建议补录绕其他轴的转动')
         shift_mm = cv_info['param_shift_mm']
         shift_deg = cv_info['param_shift_deg']
         holdout_px = cv_info['holdout_reproj_rmse_px']
@@ -1643,6 +1735,7 @@ def main(argv: list[str] | None = None) -> int:
             'loop_board_trans_rms_mm': solved['loop_board_trans_rms_mm'],
             'loop_board_rot_rms_deg': solved['loop_board_rot_rms_deg'],
             'axxb_comparison': solved['axxb_comparison'],
+            'observability': solved.get('observability'),
             'cross_validation': solved['cross_validation'],
         },
         per_pose=solved['per_pose'],

@@ -173,7 +173,7 @@ class OrganizerHandler(BaseHTTPRequestHandler):
                 path = ensure_thumbnail(recording, application.workspace)
         else:
             with application.video_slots:
-                path = (ensure_quick_preview(recording, application.workspace, application.config["preview"])
+                path = (ensure_quick_preview(recording, application.workspace, application.config["web"]["preview"])
                         if kind == "quick" else ensure_preview(recording, application.workspace))
         # 页面地址带 ?v=<media_key>：同一地址内容永不改变，浏览器可以长期缓存。
         self.send_file(path, "image/jpeg" if kind == "thumbnail" else "video/mp4",
@@ -278,7 +278,7 @@ class OrganizerApplication:
         self._mutation_lock = threading.Lock()
         self.thumbnail_slots = threading.Semaphore(THUMBNAIL_SLOTS)
         self.video_slots = threading.Semaphore(VIDEO_SLOTS)
-        preview = config["preview"]
+        preview = config["web"]["preview"]
         self.preview_enabled = preview["enabled"]
         self.prewarmer = (Prewarmer(workspace, preview, workers=PREWARM_WORKERS,
                                    paused=lambda: self.jobs.running("commit"), log=self.log)
@@ -286,7 +286,7 @@ class OrganizerApplication:
 
     def public_config(self) -> dict[str, Any]:
         return {
-            "preview": self.config["preview"],
+            "preview": self.config["web"]["preview"],
             "task": self.config["task"],
             "kit": {
                 "enabled": self.kit is not None,
@@ -473,7 +473,7 @@ class OrganizerApplication:
 
     def log(self, message: str) -> None:
         print(message, flush=True)
-        logging = self.config["logging"]
+        logging = self.config["web"]["logging"]
         if logging["enabled"]:
             path = Path(logging["file_path"])
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,7 +494,7 @@ def serve(config: dict[str, Any], workspace: Path, store: RecordingStore, *, sca
     )
     organize(store, config)  # 启动时补齐已有标注的批次结构
     application.refresh_media()
-    web = config["run"]["web"]
+    web = config["web"]
     host = web["host"]
     port = web["port"]
     server = ThreadingHTTPServer((host, port), OrganizerHandler)

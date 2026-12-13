@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS recordings (
     source_name TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     modified_at REAL NOT NULL,
+    mtime_ns INTEGER,
+    ctime_ns INTEGER,
+    dev INTEGER,
+    inode INTEGER,
+    source_sha256 TEXT,
     duration_seconds REAL,
     camera_serial TEXT,
     captured_at TEXT,
@@ -72,6 +77,18 @@ class RecordingStore:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as connection:
             connection.executescript(SCHEMA)
+            existing = {
+                row["name"] for row in connection.execute("PRAGMA table_info(recordings)").fetchall()
+            }
+            for col, col_type in (
+                ("mtime_ns", "INTEGER"),
+                ("ctime_ns", "INTEGER"),
+                ("dev", "INTEGER"),
+                ("inode", "INTEGER"),
+                ("source_sha256", "TEXT"),
+            ):
+                if col not in existing:
+                    connection.execute(f"ALTER TABLE recordings ADD COLUMN {col} {col_type}")
 
     def connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path)
@@ -85,6 +102,11 @@ class RecordingStore:
             "source_name": recording["source_name"],
             "size_bytes": int(recording["size_bytes"]),
             "modified_at": float(recording["modified_at"]),
+            "mtime_ns": recording.get("mtime_ns"),
+            "ctime_ns": recording.get("ctime_ns"),
+            "dev": recording.get("dev"),
+            "inode": recording.get("inode"),
+            "source_sha256": recording.get("source_sha256"),
             "duration_seconds": recording.get("duration_seconds"),
             "camera_serial": recording.get("camera_serial"),
             "captured_at": recording.get("captured_at"),
@@ -97,13 +119,20 @@ class RecordingStore:
             connection.execute(
                 """INSERT INTO recordings
                 (source_path, source_name, size_bytes, modified_at,
+                 mtime_ns, ctime_ns, dev, inode, source_sha256,
                  duration_seconds, camera_serial, captured_at, arm, suggestion_role, suggestion_reason, created_at, updated_at)
                 VALUES (:source_path, :source_name, :size_bytes, :modified_at,
+                        :mtime_ns, :ctime_ns, :dev, :inode, :source_sha256,
                         :duration_seconds, :camera_serial, :captured_at, :arm, :suggestion_role, :suggestion_reason, :updated_at, :updated_at)
                 ON CONFLICT(source_path) DO UPDATE SET
                     source_name=excluded.source_name,
                     size_bytes=excluded.size_bytes,
                     modified_at=excluded.modified_at,
+                    mtime_ns=excluded.mtime_ns,
+                    ctime_ns=excluded.ctime_ns,
+                    dev=excluded.dev,
+                    inode=excluded.inode,
+                    source_sha256=excluded.source_sha256,
                     duration_seconds=excluded.duration_seconds,
                     camera_serial=excluded.camera_serial,
                     captured_at=excluded.captured_at,

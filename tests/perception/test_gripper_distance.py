@@ -32,11 +32,11 @@ from umi.infra.files import write_json
 from umi.perception.gripper import detection, recovery, sampling
 from umi.perception.gripper import distance as tag_distance
 from umi.perception.gripper.distance import TagDistanceRequest, TagDistanceResult, TagDistanceSeries, TagPoseEstimator, TagPoseQuality
-from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import kit as kit_inputs
+from umi.solve.collection import batch as batch_inputs
+from umi.solve.collection import kit as kit_inputs
 from umi.devices.camera_selection import snapshot_cameras
 from umi.devices.gripper_assets import read_tag_sizes
-from umi.scene.episode.inputs import prepare as camera_assets
+from umi.solve.take.inputs import prepare as camera_assets
 
 
 FULL_SEARCH_INTERVAL = reconstruction.gripper_tag_detection_defaults()['full_search_interval']
@@ -473,7 +473,7 @@ class DistancePipelineTests(unittest.TestCase):
         )
         coordinates = dict(frame_id='scene/v1', scope='shared_scene', backend='scene_map',
                            source_map=source_map, T_output_map=None, axes=None, units='metres')
-        metadata = dict(kind='umi_scene_episode', schema_version=9, status='ok', scene_name='fixture',
+        metadata = dict(kind='umi_take', schema_version=10, status='ok', task_name='fixture',
                         coordinates=coordinates, routing={}, inputs=inputs)
         with patch.object(episodes, 'read_episode', return_value=(metadata, paths)), \
              patch.object(episodes, 'sample_track', wraps=episodes.sample_track) as interpolate:
@@ -556,7 +556,7 @@ class DistancePipelineTests(unittest.TestCase):
 class DistanceWorkflowTests(unittest.TestCase):
     def test_scene_publishes_distances(self):
 
-        from umi.scene import schedule as workflow
+        from umi.solve import schedule as workflow
         f = self.enterContext(SceneWorkflowWorkspace())
         f.build_scene()
         for video,camera in list(f.cameras.items()):
@@ -576,7 +576,7 @@ class DistanceWorkflowTests(unittest.TestCase):
             self.assertEqual(process.call_count,2)
             self.assertEqual(workflow.run_episode(f.episode_path)['status'],'skipped')
         output=f.task_root/'results'
-        data=json.loads((output / 'episode.json').read_text())
+        data=json.loads((output / 'take.json').read_text())
         self.assertEqual(set(data['tag_distance']),{'left','right'})
         for arm in ('left','right'):
             path=output / arm/'trajectory.csv'
@@ -1292,7 +1292,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
 
     def test_each_arm_reports_measurement_quality_without_blocking_accepted_tracks(self):
 
-        from umi.scene import schedule as workflow
+        from umi.solve import schedule as workflow
         fixture = self.enterContext(SceneWorkflowWorkspace())
         fixture.build_scene()
         workflow.run_episode(fixture.episode_path)
@@ -1326,7 +1326,7 @@ class TagDistanceAcceptanceTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertNotEqual(output.resolve(), previous)
         self.assertEqual(len(calls), 2)
-        episode = json.loads((output / 'episode.json').read_text())
+        episode = json.loads((output / 'take.json').read_text())
         self.assertTrue(episode['tag_distance']['left']['acceptance']['passed'])
         self.assertFalse(episode['tag_distance']['right']['acceptance']['passed'])
 

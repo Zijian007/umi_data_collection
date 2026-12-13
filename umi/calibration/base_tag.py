@@ -898,14 +898,31 @@ def identify_static_target_role(
     return video_a, video_b, False, (p95_a, p95_b)
 
 
-def _estimate_observer_to_target_offset_s(target_video: Path, observer_video: Path) -> tuple[float, str]:
+def _estimate_observer_to_target_offset_s(target_video: Path, observer_video: Path) -> dict:
     try:
         pair = kiwi.RecordingPair.read(target_video, observer_video, parameters=sync_config.load('kiwi'))
         estimate = pair.estimate()
-        # other_started_later_s > 0 表示同一事件在 observer 本地时间更晚，故 t_target = t_observer - other_started_later_s
-        return -float(estimate.other_started_later_s), str(estimate.method)
-    except (AudioSyncError, OSError, ValueError, RuntimeError):
-        return 0.0, 'timestamp_nearest_fallback'
+    except (AudioSyncError, OSError, ValueError, RuntimeError) as error:
+        raise ValueError(
+            f'动态模式下 E 段双机音频时间同步失败（{error}）；'
+            '为避免匀速运动把时钟误差伪装为刚性外参平移，拒绝回退至 0 偏移，请静态录制 E 段或保证双机录音可同步'
+        ) from error
+    offset_s = -float(estimate.other_started_later_s)
+    mode = str(getattr(estimate, 'method', '') or '').strip()
+    if not math.isfinite(offset_s) or not mode or mode == 'timestamp_nearest_fallback':
+        raise ValueError(f'动态模式下 E 段同步结果不可靠（mode={mode!r}, offset_s={offset_s!r}），拒绝继续验收')
+    quality: dict[str, float | None] = {}
+    for field in ('peak_ratio', 'peak_value', 'coarse_offset_s', 'sample_rate_hz'):
+        val = getattr(estimate, field, None)
+        if isinstance(val, (int, float)) and math.isfinite(val):
+            quality[field] = float(val)
+    # other_started_later_s > 0 表示同一事件在 observer 本地时间更晚，故 t_target = t_observer - other_started_later_s
+    return dict(
+        offset_s=offset_s,
+        mode=mode,
+        degraded=False,
+        quality=quality,
+    )
 
 
 def resolve_calibration_json(
@@ -1014,7 +1031,8 @@ def _pair_e_observations(
     target_cam_toff_s: float,
     observer_cam_toff_s: float,
     target_gyro_p95_deg_s: float | None,
-) -> tuple[list[BaseTagFrameObservation], str, float, bool, float]:
+    independent_sync: tuple[float, str] | None = None,
+) -> tuple[list[BaseTagFrameObservation], dict, bool, float]:
     static_candidates = _select_static_target_poses(target_times, target_front_poses, imu_info)
     static_pose, target_translation_std_m = aggregate_static_pose(static_candidates)
     is_static = (
@@ -1026,10 +1044,37 @@ def _pair_e_observations(
             BaseTagFrameObservation(time_s, static_pose, T_grid_obs, corners_px)
             for time_s, T_grid_obs, corners_px in observer_frames
         ]
-        return observations, 'static_target_pose', 0.0, True, target_translation_std_m
+        sync_info = dict(
+            mode='static_target_pose',
+            offset_s=0.0,
+            cam_toff_diff_s=0.0,
+            degraded=False,
+            quality={},
+        )
+        return observations, sync_info, True, target_translation_std_m
 
-    sync_offset_s, sync_mode = _estimate_observer_to_target_offset_s(target_video, observer_video)
+    if independent_sync is not None:
+        sync_offset_raw, sync_mode_raw = independent_sync
+        if not math.isfinite(sync_offset_raw) or not str(sync_mode_raw).strip() or sync_mode_raw == 'timestamp_nearest_fallback':
+            raise ValueError(f'显式独立时间基准无效（mode={sync_mode_raw!r}）')
+        sync_info = dict(
+            mode=str(sync_mode_raw).strip(),
+            offset_s=float(sync_offset_raw),
+            degraded=False,
+            quality={'independent_reference': True},
+        )
+    else:
+        sync_info = _estimate_observer_to_target_offset_s(target_video, observer_video)
+    if sync_info.get('degraded') or sync_info.get('mode') == 'timestamp_nearest_fallback':
+        raise ValueError('动态模式下 E 段同步发生退化，拒绝在无可靠时间基准下求解外参')
+
+    sync_offset_s = float(sync_info['offset_s'])
+    # 视频帧时间戳使用容器 PTS；若各相机内参标定了不同的 IMU–相机时偏，则按既有约定叠加其差值。
+    # 请用真实物理同步事件验证音频与 PTS 时钟基准后再变更此偏移公式。
     cam_toff_diff_s = observer_cam_toff_s - target_cam_toff_s
+    sync_info['cam_toff_diff_s'] = cam_toff_diff_s
+    sync_info['target_cam_toff_s'] = target_cam_toff_s
+    sync_info['observer_cam_toff_s'] = observer_cam_toff_s
     observations: list[BaseTagFrameObservation] = []
     for time_s, T_grid_obs, corners_px in observer_frames:
         target_time_s = time_s + sync_offset_s + cam_toff_diff_s
@@ -1043,7 +1088,7 @@ def _pair_e_observations(
         observations.append(BaseTagFrameObservation(time_s, interp_target_pose, T_grid_obs, corners_px))
     if not observations:
         raise ValueError('动态模式下双机时间配对失败或运动角速度过高，无有效配对观测帧')
-    return observations, sync_mode, sync_offset_s, False, target_translation_std_m
+    return observations, sync_info, False, target_translation_std_m
 
 
 def calibrate_from_paths(
@@ -1122,12 +1167,17 @@ def calibrate_from_paths(
         e_cache_dir=_resolve_e_cache_dir(target_video, output_path), parallel=parallel,
     )
     observer_frames, observer_blur_filtered = _filter_observer_blur_frames(observer_frames_raw, obs_imu_info)
-    observations, sync_mode, sync_offset_s, is_static, target_translation_std_m = _pair_e_observations(
+    observations, sync_info, is_static, target_translation_std_m = _pair_e_observations(
         target_video, observer_video, target_times, target_front_poses, observer_frames,
         imu_info=imu_info, obs_imu_info=obs_imu_info,
         target_cam_toff_s=target_cam_toff_s, observer_cam_toff_s=observer_cam_toff_s,
         target_gyro_p95_deg_s=target_gyro_p95_deg_s,
     )
+    sync_mode = str(sync_info['mode'])
+    sync_offset_s = float(sync_info['offset_s'])
+    sync_degraded = bool(sync_info['degraded'])
+    cam_toff_diff_s = float(sync_info.get('cam_toff_diff_s', 0.0))
+    sync_quality = dict(sync_info.get('quality') or {})
 
     solved = solve_base_tag_extrinsic(observations, observer_kb4_model, base_tag_size_mm / 1000.0)
     T_camera_base_tag = solved['T_camera_base_tag']
@@ -1146,6 +1196,12 @@ def calibrate_from_paths(
             'target_calibration_id': target_calib_id,
             'observer_serial': observer_serial,
             'observer_calibration_id': observer_calib_id,
+            'target_static': is_static,
+            'sync_mode': sync_mode,
+            'sync_offset_s': sync_offset_s,
+            'sync_degraded': sync_degraded,
+            'sync_quality': sync_quality,
+            'cam_toff_diff_s': cam_toff_diff_s,
             'inlier_frames': solved['inlier_frames'],
             'reprojection_rms_px': round(solved['reprojection_rms_px'], 4),
             'reprojection_rms_mm': round(solved['reprojection_rms_mm'], 4),
@@ -1167,6 +1223,9 @@ def calibrate_from_paths(
         'grid_tag_size_mm': grid_tag_size_mm,
         'sync_mode': sync_mode,
         'sync_offset_s': sync_offset_s,
+        'sync_degraded': sync_degraded,
+        'sync_quality': sync_quality,
+        'cam_toff_diff_s': cam_toff_diff_s,
         'target_static': is_static,
         'target_valid_grid_frames': len(target_front_poses),
         'target_translation_std_mm': round(target_translation_std_m * 1000.0, 4),

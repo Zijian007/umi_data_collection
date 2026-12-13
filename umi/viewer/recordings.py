@@ -53,6 +53,16 @@ def read_manifest(path: Path) -> dict:
     return deepcopy(_read_manifest(file_identity(path)))
 
 
+@lru_cache(maxsize=4096)
+def _read_capture_yaml(identity: tuple) -> dict:
+    return read_yaml(Path(identity[0]))
+
+
+def read_capture_yaml(path: Path) -> dict:
+    """采集清单很小但纯 Python YAML 解析很慢；按文件身份记忆，返回独立副本。"""
+    return deepcopy(_read_capture_yaml(file_identity(path)))
+
+
 def recording_key(path: Path) -> str:
     return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:20]
 
@@ -61,12 +71,12 @@ def capture_status(directory: Path) -> dict:
     """从采集清单和状态读取身份、最近尝试与已发布结果。"""
     def read_manifest_yaml(path: Path) -> dict:
         try:
-            return read_yaml(path)
+            return read_capture_yaml(path)
         except (ValueError, YAMLError) as error:
             raise ViewerDataError(f'采集清单格式无效：{path}；{error}') from error
 
     session_dir = directory.parent
-    episode_path = layout.manifest(directory, 'episode.yaml')
+    episode_path = layout.manifest(directory, 'take.yaml')
     session_path = layout.manifest(session_dir, 'manifest.yaml')
     episode = read_manifest_yaml(episode_path)
     session = read_manifest_yaml(session_path)
@@ -77,7 +87,7 @@ def capture_status(directory: Path) -> dict:
         task_options = layout.task_configuration(directory)
     except (ValueError, YAMLError) as error:
         raise ViewerDataError(f'批次配置格式无效：{collection_path}；{error}') from error
-    if ('scene' in session and (session_dir / session['scene']).resolve() != collection_path.resolve()
+    if ('collection' in session and (session_dir / session['collection']).resolve() != collection_path.resolve()
             or 'session' in episode and layout.manifest((directory / episode['session']).resolve(), 'manifest.yaml') != session_path):
         raise ViewerDataError('采集清单与所属目录不一致')
     batch_arms = session.get('expected_arms', [arm for arm in ('left', 'right') if arm in session['kit']['arms']])
@@ -87,11 +97,12 @@ def capture_status(directory: Path) -> dict:
                 name=directory.name, expected_arms=expected_arms, **view)
 
 
-def read_episode(directory: Path, contains) -> tuple[dict, dict[str, Path]]:
+def read_episode(directory: Path, contains, *, shared: bool = False) -> tuple[dict, dict[str, Path]]:
+    """shared=True 返回缓存中的只读清单（录像库扫描只取标量字段，省去每条 take 的深拷贝）。"""
     paths = result_paths(directory)
     if not contains(paths.manifest):
         raise ViewerDataError('任务清单超出查看目录')
-    manifest = read_manifest(paths.manifest)
+    manifest = _read_manifest(file_identity(paths.manifest)) if shared else read_manifest(paths.manifest)
     try:
         arms = published_episode_arms(paths, manifest)
     except ValueError as error:
@@ -254,7 +265,7 @@ class RecordingCatalog:
             return True
         # 单独打开任务时，允许读取该任务在批次内的集中产物。
         if layout.is_batch(self.root.parent):
-            internal = self.root.parent / layout.INTERNAL / 'tasks' / self.root.name
+            internal = self.root.parent / layout.INTERNAL / 'takes' / self.root.name
             if internal.resolve().is_relative_to(self.root.parent):
                 return resolved.is_relative_to(internal.resolve())
         return False
@@ -263,7 +274,7 @@ class RecordingCatalog:
         return self._read_summary(directory)[0]
 
     def _read_summary(self, directory: Path) -> tuple[dict, dict]:
-        manifest_path = directory.parent / 'episode.json'
+        manifest_path = directory.parent / 'take.json'
         if not is_published_arm(directory) or not self.contains(manifest_path):
             raise ViewerDataError('摘要文件超出当前数据目录。')
         try:
@@ -332,16 +343,16 @@ class RecordingCatalog:
         capture: dict,
         exclusion: dict,
     ) -> tuple[dict, dict[str, Path]]:
-        metadata, arms = read_episode(episode, self.contains)
+        metadata, arms = read_episode(episode, self.contains, shared=True)
         key = recording_key(episode)
         interval = metadata['common_interval_s']
         kit = capture.get('kit') or metadata.get('kit', {}).get('id')
         scene = scene_reference(metadata)
         label = '/'.join(filter(None, (scene.get('name'), kit, metadata.get('session'), metadata.get('name', task_name))))
         entry = dict(id=key, name=label, path=str(episode.relative_to(self.root)),
-            serial=('任务海报轨迹' if scene.get('scope') == 'task_poster' else
-                    '独立局部轨迹' if scene.get('scope') == 'local' else
-                    '双手场景' if len(arms) == 2 else '场景任务'), status=capture.get('status', metadata['status']),
+            serial=('海报轨迹' if scene.get('scope') == 'task_poster' else
+                    '仅局部排障（不导出）' if scene.get('scope') == 'local' else
+                    '双手任务' if len(arms) == 2 else '单手任务'), status=capture.get('status', metadata['status']),
             published=capture.get('published'), current=capture.get('current'), attempt=capture.get('attempt'),
             available=True, duration=interval[1] - interval[0],
             rows=metadata.get('rows'), calibration=scene['version'],
@@ -361,7 +372,7 @@ class RecordingCatalog:
             capture = {}
             episode = directory
             task_target = None
-            capture_path = layout.manifest(directory, 'episode.yaml')
+            capture_path = layout.manifest(directory, 'take.yaml')
             if capture_path.is_file() and self.contains(capture_path):
                 children.clear()
                 capture = self._capture(directory)
@@ -389,7 +400,7 @@ class RecordingCatalog:
                 directories.update(index)
                 if task_target is not None:
                     task_dirs[entry['id']] = task_target
-            elif 'episode.json' in files:
+            elif 'take.json' in files:
                 children.clear()
         self.directories = directories
         self.task_dirs = task_dirs
@@ -442,7 +453,7 @@ class RecordingCatalog:
             # In that mode only the matching task and arm may supply an INSV.
             run = published_arm_run(directory)
             task = run.parent.parent
-            if (self.run_root != run or run.parent.name != 'runs' or task.parent.name != 'tasks'
+            if (self.run_root != run or run.parent.name != 'runs' or task.parent.name != 'takes'
                     or task.parent.parent.name != layout.INTERNAL):
                 return False
             arm_inputs = task.parent.parent.parent / task.name / directory.name

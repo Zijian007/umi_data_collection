@@ -21,17 +21,17 @@ from umi.viewer.recordings import capture_status
 from umi.infra.files import read_yaml, write_json, write_yaml
 from umi.infra.paths import KITS_ROOT, PROJECT_ROOT
 from umi.store import runs as episodes
-from umi.scene import schedule as processing
-from umi.scene import schedule as workflow
-from umi.scene.collection import batch as batch_inputs
-from umi.scene.collection import batch as batch_inputs_task_manifest
-from umi.scene.collection import task as episode_inputs
-from umi.scene.collection import batch as processing_batch
-from umi.scene.collection.resolve import SceneOverrides
-from umi.scene.collection.resolve import apply_overrides
-from umi.scene.maps import versions as map_repository
-from umi.scene.collection.batch import episode_paths as discover_episode_paths
-from umi.scene.collection.task import read_episode as read_task_episode
+from umi.solve import schedule as processing
+from umi.solve import schedule as workflow
+from umi.solve.collection import batch as batch_inputs
+from umi.solve.collection import batch as batch_inputs_task_manifest
+from umi.solve.collection import task as episode_inputs
+from umi.solve.collection import batch as processing_batch
+from umi.solve.collection.resolve import SolveOverrides
+from umi.solve.collection.resolve import apply_overrides
+from umi.solve.maps import versions as map_repository
+from umi.solve.collection.batch import episode_paths as discover_episode_paths
+from umi.solve.collection.task import read_episode as read_task_episode
 from umi.store import layout
 
 
@@ -43,7 +43,7 @@ CURRENT_DOCS = (
     'hardware/calibration_targets/README.md', 'hardware/environment_poster/README.md',
     *(str(path.relative_to(ROOT)) for path in sorted((ROOT / 'docs').rglob('*.md'))),
     'umi/calibration/README.md', 'umi/viewer/README.md', 'umi/export/README.md',
-    'umi/scene/README.md', 'umi/reconstruction/local_orb/README.md',
+    'umi/solve/README.md', 'umi/reconstruction/local_orb/README.md',
     'umi/reconstruction/backends/poster_vio/README.md',
     'umi/reconstruction/backends/poster_independent/README.md',
     'umi/reconstruction/backends/scene_map/README.md',
@@ -82,7 +82,7 @@ class DocumentationContractsTests(unittest.TestCase):
                             path = Path(temporary) / 'expert.yaml'
                             write_yaml(path, document)
                             from umi.config.reconstruction import load_reconstruction
-                            apply_overrides(load_reconstruction(), SceneOverrides.load(path))
+                            apply_overrides(load_reconstruction(), SolveOverrides.load(path))
                     elif kind == 'collection':
                         from umi.config.collection_schema import normalize_collection
                         normalize_collection(YAML(typ='safe').load(source))
@@ -97,12 +97,12 @@ class DocumentationContractsTests(unittest.TestCase):
     def test_templates_are_valid_examples_and_excluded_from_discovery(self):
         from umi.viewer.recordings import RecordingCatalog
         from umi.config.collection_schema import normalize_collection
-        from umi.scene.collection import kit as kit_inputs
+        from umi.solve.collection import kit as kit_inputs
         from umi.store import layout as batch_processing_layout
         normalize_collection(read_yaml(ROOT / 'tasks/example_task/collection.example.yaml'))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            tasks_dir = root / 'tasks'
+            tasks_dir = root / 'takes'
             shutil.copytree(ROOT / 'tasks/example_task', tasks_dir / 'example_task')
             write_yaml(root / 'kits/example_kit/kit.example.yaml',
                        dict(arms=dict(right=dict(serial='EXAMPLE', gripper=dict(flange_camera='flange_camera.json')))))
@@ -130,15 +130,15 @@ class DocumentationContractsTests(unittest.TestCase):
     def test_scene_call_chain_references_existing_functions(self):
         # 指南的明确阅读入口必须存在；解析 AST，不导入或启动求解器。
         references = {
-            'scene/maps/binding.py': ('select_map',),
-            'scene/episode/routing.py': ('choose',),
+            'solve/maps/binding.py': ('select_map',),
+            'solve/take/routing.py': ('choose',),
             'reconstruction/backends/scene_map/task.py': ('execute_task', 'solve_arm', 'finish_task'),
             'reconstruction/backends/poster_independent/task.py': ('execute_task', 'solve_task'),
-            'scene/episode/run.py': ('run_episode', 'write_arm_result'),
-            'scene/episode/publish.py': ('write_bimanual_trajectory', 'write_episode_result'),
-            'scene/collection/batch.py': ('read_inputs', 'make_record', 'save_record'),
+            'solve/take/run.py': ('run_episode', 'write_arm_result'),
+            'solve/take/publish.py': ('write_bimanual_trajectory', 'write_episode_result'),
+            'solve/collection/batch.py': ('read_inputs', 'make_record', 'save_record'),
         }
-        guide = (ROOT / 'umi/scene/README.md').read_text()
+        guide = (ROOT / 'umi/solve/README.md').read_text()
         for module, functions in references.items():
             tree = ast.parse((ROOT / 'umi' / module).read_text())
             defined = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
@@ -165,7 +165,7 @@ class DocumentationContractsTests(unittest.TestCase):
         self.assertTrue(examples)
         for path in examples:
             with self.subTest(example=path.name):
-                apply_overrides(load_reconstruction(), SceneOverrides.load(path))
+                apply_overrides(load_reconstruction(), SolveOverrides.load(path))
 
 
 class SharedBoundaryTests(unittest.TestCase):
@@ -177,8 +177,8 @@ packages = ('umi.perception.poster', 'umi.reconstruction.estimation.fusion',
             'umi.reconstruction.backends.poster_vio',
             'umi.reconstruction.backends.poster_independent',
             'umi.reconstruction.backends.scene_map',
-            'umi.scene.maps', 'umi.perception.gripper', 'umi.scene.episode.inputs',
-            'umi.scene', 'umi.viewer')
+            'umi.solve.maps', 'umi.perception.gripper', 'umi.solve.take.inputs',
+            'umi.solve', 'umi.viewer')
 for name in packages:
     package = importlib.import_module(name)
     assert package.__file__.endswith('/__init__.py'), name
@@ -201,7 +201,7 @@ print('lightweight')
         for path in (PROJECT_ROOT / 'umi/reconstruction/orb_mapping.py', PROJECT_ROOT / 'umi/store/cache.py'):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.module:
-                    self.assertFalse(node.module.startswith(('umi.calibration', 'umi.scene')), str(path))
+                    self.assertFalse(node.module.startswith(('umi.calibration', 'umi.solve')), str(path))
 
     def test_shared_visual_code_has_no_business_module_dependencies(self):
         perception = PROJECT_ROOT / 'umi/perception'
@@ -211,10 +211,10 @@ print('lightweight')
         for path in paths:
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.module:
-                    self.assertFalse(node.module.startswith(('umi.calibration', 'umi.scene', 'umi.apps', 'umi.perception.gripper')), str(path))
+                    self.assertFalse(node.module.startswith(('umi.calibration', 'umi.solve', 'umi.apps', 'umi.perception.gripper')), str(path))
 
     def test_camera_assets_and_models_do_not_import_calibration_or_trajectory_applications(self):
-        forbidden = ('umi.calibration', 'umi.scene', 'umi.apps', 'umi.store', 'umi.reconstruction.estimation')
+        forbidden = ('umi.calibration', 'umi.solve', 'umi.apps', 'umi.store', 'umi.reconstruction.estimation')
         for path in (PROJECT_ROOT / 'umi/devices').rglob('*.py'):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.module:
@@ -231,7 +231,7 @@ print('lightweight')
         files = [*((PROJECT_ROOT / 'umi/reconstruction/backends/poster_vio').rglob('*.py')),
                  *estimation.joinpath('fixed_map').rglob('*.py'),
                  estimation / 'inertial.py']
-        forbidden = ('umi.calibration', 'umi.scene', 'umi.apps', 'umi.config.loader')
+        forbidden = ('umi.calibration', 'umi.solve', 'umi.apps', 'umi.config.loader')
         for path in files:
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom):
@@ -248,7 +248,7 @@ print('lightweight')
     def test_scene_dispatch_does_not_load_poster_vio_before_selecting_it(self):
         script = (
             "import sys\n"
-            "from umi.scene.episode import routing as estimation\n"
+            "from umi.solve.take import routing as estimation\n"
             "assert 'poster_vio' in estimation.ESTIMATORS\n"
             "for name in ('poster_vio', 'poster_independent', 'scene_map'):\n"
             "    assert f'umi.reconstruction.backends.{name}' not in sys.modules, name\n"
@@ -280,17 +280,17 @@ class InternalLayoutTests(unittest.TestCase):
             write_yaml(batch / 'batch.yaml', {})
             self.assertFalse(layout.is_batch(batch))
             write_yaml(batch / 'collection.yaml', dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
                 capture=dict(kit='rig', arms=['left'])))
-            for old in (task / 'episode.yaml', task / '.pipeline/episode.yaml'):
+            for old in (task / 'take.yaml', task / '.pipeline/take.yaml'):
                 write_yaml(old, {})
                 with self.subTest(path=old), self.assertRaisesRegex(ValueError, '旧清单位置'):
                     episode_inputs.read_episode(old)
             with self.assertRaisesRegex(ValueError, '旧清单位置'):
                 batch_inputs.read_batch(batch / 'manifest.yaml')
-            current = batch / '.pipeline/tasks/take_001/episode.yaml'
-            self.assertEqual(layout.manifest(task, 'episode.yaml'), current)
+            current = batch / '.pipeline/takes/take_001/take.yaml'
+            self.assertEqual(layout.manifest(task, 'take.yaml'), current)
             self.assertFalse(current.exists())
             self.assertEqual(discover_episode_paths([batch]), [])
 
@@ -299,7 +299,7 @@ class InternalLayoutTests(unittest.TestCase):
             batch = Path(temporary) / 'shelf/batch_001'
             task = batch / 'take_001'
             write_yaml(batch / 'collection.yaml', dict(
-                schema_version=2,
+                schema_version=3,
                 processing=dict(map=dict(layout='shared'), backend=dict(mode='scene_map')),
                 capture=dict(kit='rig', arms=['left'])))
             write_yaml(batch / 'batch.yaml', {})
@@ -347,10 +347,10 @@ class InternalLayoutTests(unittest.TestCase):
         self.assertEqual({p.name for p in fixture.batch.iterdir()}, {'collection.yaml', 'mapping', 'take_001', '.pipeline'})
         take = fixture.batch / 'take_001'
         self.assertEqual({p.name for p in take.iterdir()}, {'left', 'right'})
-        self.assertTrue((layout.metadata(take, 'episode.yaml')).is_file())
+        self.assertTrue((layout.metadata(take, 'take.yaml')).is_file())
         self.assertFalse((layout.metadata(take, 'state.json')).exists())
         self.assertFalse((fixture.batch / 'imports').exists())
-        self.assertEqual(discover_episode_paths([fixture.batch]), [layout.metadata(take, 'episode.yaml')])
+        self.assertEqual(discover_episode_paths([fixture.batch]), [layout.metadata(take, 'take.yaml')])
 
     def test_identical_failures_share_one_diagnostic_and_keep_previous_success(self):
         fixture = self.enterContext(SceneWorkflowWorkspace())
@@ -385,7 +385,7 @@ class InternalLayoutTests(unittest.TestCase):
         self.assertEqual(capture_status(take)['status'], 'pending')
         self.assertEqual(processing.run([take])[0]['status'], 'ok')
         self.assertEqual(batch_inputs.read_batch(fixture.batch).map_version, map_version)
-        self.assertEqual(json.loads((take / 'results/episode.json').read_text())['instruction'], '拿起盒子')
+        self.assertEqual(json.loads((take / 'results/take.json').read_text())['instruction'], '拿起盒子')
         configuration.write_text('# 注释不改变任务\n' + configuration.read_text())
         self.assertEqual(processing.run([take])[0]['status'], 'skipped')
         self.assertEqual(capture_status(take)['status'], 'skipped')
@@ -434,7 +434,7 @@ class InternalLayoutTests(unittest.TestCase):
         defaults = load_reconstruction()
         for path in examples:
             with self.subTest(example=str(path.relative_to(ROOT))):
-                resolved = apply_overrides(defaults, SceneOverrides.load(path))
+                resolved = apply_overrides(defaults, SolveOverrides.load(path))
                 self.assertGreater(resolved.poster_vio.maximum_position_support_gap_s, 0.0)
 
 

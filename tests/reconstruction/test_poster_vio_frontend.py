@@ -632,6 +632,172 @@ class FeatureGeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(np.flatnonzero(tracks[0]['holdout_mask']), [4, 9])
         np.testing.assert_array_equal(tracks[0]['pixels'], pixels)
 
+    def test_failed_reassociation_preserves_previously_retained_track_cpu_and_gpu(self):
+        from umi.reconstruction.backends.poster_vio import gpu_tracker, track as vio_track
+        from umi.reconstruction.backends.poster_vio.track import FeatureCameraInput, _FeatureTracker
+
+        poses = np.tile(np.eye(4), (10, 1, 1))
+        poses[:, 0, 3] = np.arange(10) * 0.05
+        point = np.array([0.2, -0.1, 2.0])
+        pixels = self.model.project(point - poses[:, :3, 3]).astype(np.float32)
+        item = FeatureCameraInput(
+            'rear', np.arange(10), np.arange(10) * 0.1, np.arange(10), poses, np.eye(4), self.model,
+        )
+        params = load_reconstruction().poster_vio
+
+        # 1) CPU tracker: failed reassociation must keep the original retained track intact.
+        tracker = _FeatureTracker(
+            item, max_features=20, maximum_tracks=20, minimum_track_length=3,
+            maximum_track_length=40, parameters=params,
+        )
+        orig_track = dict(
+            track_id=7,
+            node_indices=np.array([0, 1, 2, 3], dtype=int),
+            pixels=pixels[:4].copy(),
+            camera='rear',
+            descriptor=np.zeros(32, dtype=np.uint8),
+            revisit_count=0,
+            holdout_mask=np.zeros(4, dtype=bool),
+            initial_point_m=point.copy(),
+            last_time_s=0.3,
+        )
+        tracker.retained[0] = [orig_track]
+        tracker.bank[7] = orig_track
+        tracker.selected_index = 10
+
+        # Simulate reassociation match on track_id=7 followed by corrupted pixels failing triangulation.
+        with patch.object(cv2, 'goodFeaturesToTrack', return_value=pixels[6:7, None]), \
+             patch.object(vio_track, 'describe', return_value={0: np.zeros(32, dtype=np.uint8)}), \
+             patch.object(vio_track, 'match_revisits', return_value={0: 7}):
+            tracker._detect_tracks(np.zeros((1920, 1920), dtype=np.uint8), tracker.mask, 6, 0.6)
+        self.assertEqual(tracker.stats['reassociations'], 1)
+        # Original track must still be staged in retained before flush succeeds.
+        self.assertEqual([t['track_id'] for t in tracker.retained[0]], [7])
+
+        with patch.object(vio_track, 'triangulate_batch', return_value=np.full((1, 3), np.nan)):
+            tracks_after_fail = tracker.finish()
+        self.assertEqual([t['track_id'] for t in tracks_after_fail], [7])
+        self.assertEqual(len(tracks_after_fail[0]['node_indices']), 4)
+        self.assertEqual(tracker.stats['reassociation_rollbacks'], 1)
+
+        # 2) CPU tracker: successful reassociation replaces old track with at most one record per track_id.
+        tracker_ok = _FeatureTracker(
+            item, max_features=20, maximum_tracks=20, minimum_track_length=3,
+            maximum_track_length=40, parameters=params,
+        )
+        tracker_ok.retained[0] = [dict(orig_track)]
+        tracker_ok.pending = [dict(
+            track_id=7,
+            node_indices=np.array([0, 1, 2, 3, 6], dtype=int),
+            pixels=np.vstack([pixels[:4], pixels[6:7]]),
+            camera='rear',
+            descriptor=np.zeros(32, dtype=np.uint8),
+            revisit_count=1,
+        )]
+        tracker_ok.selected_index = 10
+        with patch.object(vio_track, 'triangulate_batch', return_value=point[None]):
+            tracks_after_ok = tracker_ok.finish()
+        self.assertEqual([t['track_id'] for t in tracks_after_ok], [7])
+        self.assertEqual(len(tracks_after_ok[0]['node_indices']), 5)
+        self.assertEqual(tracks_after_ok[0]['revisit_count'], 1)
+
+        # 3) GPU tracker flush rollback and deduplication without requiring a live CUDA device.
+        gpu_stub = object.__new__(gpu_tracker.GpuFeatureTracker)
+        gpu_stub.camera_input = item
+        gpu_stub.parameters = params
+        gpu_stub.minimum_track_length = 3
+        gpu_stub.nodes = item.node_indices
+        gpu_stub.times = item.video_times_s
+        gpu_stub.bin_count = 1
+        gpu_stub.bin_quotas = [20]
+        gpu_stub.retained = {0: [dict(orig_track)]}
+        gpu_stub.bank = {}
+        gpu_stub.stats = dict(created_tracks=0, reassociations=1, reassociation_rollbacks=0,
+                              geometric_rejections=0, triangulation_batches=0)
+        gpu_stub.pending = [dict(
+            track_id=7,
+            node_indices=np.array([0, 1, 2, 3, 6], dtype=int),
+            pixels=np.vstack([pixels[:4], pixels[6:7]]),
+            camera='rear',
+            descriptor=np.zeros(32, dtype=np.uint8),
+            revisit_count=1,
+        )]
+        with patch.object(gpu_tracker, 'triangulate_batch', return_value=np.full((1, 3), np.nan)):
+            gpu_stub.flush()
+        self.assertEqual([t['track_id'] for t in gpu_stub.retained[0]], [7])
+        self.assertEqual(len(gpu_stub.retained[0][0]['node_indices']), 4)
+        self.assertEqual(gpu_stub.stats['reassociation_rollbacks'], 1)
+
+        gpu_stub.pending = [dict(
+            track_id=7,
+            node_indices=np.array([0, 1, 2, 3, 6], dtype=int),
+            pixels=np.vstack([pixels[:4], pixels[6:7]]),
+            camera='rear',
+            descriptor=np.zeros(32, dtype=np.uint8),
+            revisit_count=1,
+        )]
+        with patch.object(gpu_tracker, 'triangulate_batch', return_value=point[None]):
+            gpu_stub.flush()
+        self.assertEqual([t['track_id'] for t in gpu_stub.retained[0]], [7])
+        self.assertEqual(len(gpu_stub.retained[0][0]['node_indices']), 5)
+
+    def test_spatial_grid_corners_balances_cells_keeps_global_threshold_and_falls_back(self):
+        from umi.reconstruction.backends.poster_vio.track import (
+            FeatureCameraInput,
+            _FeatureTracker,
+            select_spatial_grid_corners,
+        )
+
+        # 1) Strong-left + weak-right synthetic image: global threshold rejects 1/400th weak-texture corners!
+        img = np.full((1920, 1920), 128, dtype=np.uint8)
+        for y in range(400, 1500, 40):
+            for x in range(300, 880, 40):
+                cv2.rectangle(img, (x, y), (x + 12, y + 12), 255, -1)
+        for y in range(400, 1500, 40):
+            for x in range(1040, 1620, 40):
+                cv2.rectangle(img, (x, y), (x + 12, y + 12), 130, -1)  # contrast=2 vs 127 -> ~1/4000 eigenval
+        params_grid = load_reconstruction(overrides={'poster_vio': {'frontend': {'spatial_grid_size': 4}}}).poster_vio
+        item = FeatureCameraInput(
+            'rear', np.array([0]), np.array([0.0]), np.array([0]),
+            np.eye(4)[None], np.eye(4), self.model,
+        )
+        tracker = _FeatureTracker(
+            item, max_features=40, maximum_tracks=40, minimum_track_length=3,
+            maximum_track_length=20, parameters=params_grid,
+        )
+        tracker._detect_tracks(img, tracker.mask, 0, 0.0)
+        detected_xs = [float(t.point[0]) for t in tracker.active.values()]
+        self.assertEqual(len(detected_xs), 40)
+        # Every corner must come from the strong-texture left half (x < 960), zero weak-texture junk on right!
+        self.assertTrue(all(x < 960.0 for x in detected_xs))
+
+        # 2) Balanced selection across two strong cells + global fallback when remaining cells are empty.
+        top_left = np.column_stack([np.linspace(100, 300, 20), np.linspace(100, 300, 20)]).astype(np.float32)
+        bottom_right = np.column_stack([np.linspace(1500, 1700, 10), np.linspace(1500, 1700, 10)]).astype(np.float32)
+        candidates = np.vstack([top_left, bottom_right])
+        # Without grid (0): takes all 16 from top_left (none from bottom_right).
+        greedy = select_spatial_grid_corners(
+            candidates, np.empty((0, 2), dtype=np.float32),
+            need=16, max_features=16, grid_size=0, active_cell_count=4,
+        )
+        self.assertTrue(np.all(greedy[:, 0] < 500.0))
+        # With 4x4 grid (active_cell_count=4 -> quota=4/cell): takes 4 from top_left, 4 from bottom_right,
+        # then falls back globally to reach total=16 (4+4+8 -> includes bottom_right!).
+        balanced = select_spatial_grid_corners(
+            candidates, np.empty((0, 2), dtype=np.float32),
+            need=16, max_features=16, grid_size=4, active_cell_count=4,
+        )
+        self.assertEqual(len(balanced), 16)
+        self.assertGreaterEqual(int(np.count_nonzero(balanced[:, 0] > 1000.0)), 4)
+
+        # 3) Config validation rejects spatial_grid_size=1 and > 16.
+        with self.assertRaisesRegex(ValueError, 'spatial_grid_size'):
+            load_reconstruction(overrides={'poster_vio': {'frontend': {'spatial_grid_size': 1}}})
+        with self.assertRaisesRegex(ValueError, 'spatial_grid_size'):
+            load_reconstruction(overrides={'poster_vio': {'frontend': {'spatial_grid_size': 17}}})
+
+
+
 
 class PosterVioNaturalFeatureAndKeypointMaskTests(unittest.TestCase):
     def test_valid_fisheye_disc_mask_centers_on_principal_point(self):

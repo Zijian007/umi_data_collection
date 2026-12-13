@@ -1,14 +1,17 @@
-import {nearestIndex, formatTime} from './math.mjs';
-import {TrajectoryScene} from './scene.mjs';
-import {SpeedChart} from './chart.mjs';
-import {createPlayback} from './playback.mjs';
-import {api, apiPost, createLibrary, recordingLabel} from './library.mjs';
-import {formatTagDistance, tagDistanceReadout} from './measurements.mjs';
-import {QualityTimeline, frameQuality, qualityLabels} from './quality.mjs';
+import { nearestIndex, formatTime } from './math.mjs';
+import { TrajectoryScene } from './scene.mjs';
+import { SpeedChart } from './chart.mjs';
+import { createPlayback } from './playback.mjs';
+import { api, apiPost, createLibrary, recordingLabel } from './library.mjs';
+import { formatTagDistance, interpolatedTagDistance, tagDistanceReadout } from './measurements.mjs';
+import { QualityTimeline, formatFrameDiagnostics, frameQuality, qualityLabels } from './quality.mjs';
 
 const $ = id => document.getElementById(id);
-const state = {recording: null, maps: [], track: 'flange', chartMode: 'speed', load: 0};
-const playback = createPlayback($, {renderFrame, message});
+const launch = new URLSearchParams(location.search);
+if (launch.get('embed') === '1') document.body.classList.add('embedded-mode');
+if (launch.get('task')) $('search').value = launch.get('task');
+const state = { recording: null, maps: [], track: 'flange', chartMode: 'speed', load: 0 };
+const playback = createPlayback($, { renderFrame, message });
 const library = createLibrary({
   search: $('search'), list: $('recording-list'), count: $('record-count'), root: $('root-path'),
   refreshButton: $('refresh'), filters: $('library-filters'), onSelect: load, onError: text => message(text, true),
@@ -19,8 +22,12 @@ const seekTime = time => {
 const qualityTimeline = new QualityTimeline($('quality-timeline'), seekTime);
 const scene = new TrajectoryScene($('trajectory-canvas'), index => playback.seek(index));
 const chart = new SpeedChart($('speed-canvas'), seekTime);
-const qualityColors = {visual: '#8ee3bf', natural: '#8ee3bf', map: '#8ee3bf',
-  visual_and_poster: '#92d8d9', poster: '#91b7f4', rot: '#d9b67b', imu: '#e29a87', unknown: '#849597'};
+const qualityColors = {
+  visual: '#8ee3bf', natural: '#8ee3bf', map: '#8ee3bf',
+  visual_and_poster: '#92d8d9', visual_and_poster_and_cross_arm: '#8fd5e5',
+  visual_and_cross_arm: '#8dcbb9', poster_and_cross_arm: '#9cb0f2',
+  poster: '#91b7f4', cross_arm: '#b79cf2', rot: '#d9b67b', imu: '#e29a87', unknown: '#849597'
+};
 
 function message(text = '', error = false) {
   $('message').textContent = text; $('message').className = `message${error ? ' error' : ''}`; $('message').hidden = !text;
@@ -56,7 +63,7 @@ function renderExclusionState(recording) {
   button.hidden = false;
   button.disabled = false;
   button.classList.toggle('is-excluded', excluded);
-  button.textContent = excluded ? '恢复有效' : '标记废片';
+  button.textContent = excluded ? '恢复' : '排除';
   button.title = excluded
     ? '恢复为有效 take：重新参与后续 umi-solve 与 umi-export'
     : '标记为废片（软排除）：保留原片和结果，后续 umi-solve / umi-export 将自动跳过，随时可恢复';
@@ -68,14 +75,17 @@ async function toggleExclusion() {
   const nextExcluded = !Boolean(recording.excluded);
   button.disabled = true;
   try {
-    const result = await apiPost(`/api/recordings/${recording.id}/exclusion`, {excluded: nextExcluded});
+    const result = await apiPost(`/api/recordings/${recording.id}/exclusion`, { excluded: nextExcluded });
     if (state.recording !== recording) return;
     Object.assign(recording, result);
     renderExclusionState(recording);
     library.updateEntry(recording.id, result);
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'umi-viewer-exclusion-changed', recordingId: recording.id, excluded: nextExcluded }, location.origin);
+    }
     message(nextExcluded
-      ? '已标记为废片（软排除）：后续 umi-solve / umi-export 将自动跳过，随时可点「恢复有效」。'
-      : '已恢复有效：该 take 将重新参与后续 umi-solve 与 umi-export。');
+      ? '已排除（软排除）：后续 umi-solve / umi-export 将自动跳过，随时可点「恢复」。'
+      : '已恢复：该 take 将重新参与后续 umi-solve 与 umi-export。');
   } catch (error) {
     if (state.recording === recording) {
       button.disabled = false;
@@ -104,7 +114,7 @@ async function load(id) {
     const summary = recording.summary, selection = summary.calibration_used || {};
     $('record-title').textContent = recordingLabel(recording.name); $('record-title').title = recording.name;
     $('record-meta').textContent = `${recording.name} · ${summary.scene?.frame_id || summary.mode || 'handheld'}`;
-    $('status-badge').textContent = summary.scene?.scope === 'task_poster' ? '海报轨迹 · 任务坐标' : summary.mode === 'local' ? '独立回退 · 局部坐标' : summary.status === 'ok' ? '抽取成功' : summary.status === 'failed' ? '抽取失败' : '已加载轨迹';
+    $('status-badge').textContent = summary.scene?.scope === 'task_poster' ? '海报轨迹' : summary.mode === 'local' ? '仅局部排障（不导出）' : summary.status === 'ok' ? '求解成功' : summary.status === 'failed' ? '求解失败' : '已加载轨迹';
     $('status-badge').classList.toggle('failed', summary.status === 'failed');
     renderExclusionState(recording);
     $('stat-duration').replaceChildren(document.createTextNode((recording.times.at(-1) - recording.times[0]).toFixed(1)), unit(' s'));
@@ -244,7 +254,7 @@ function selectMap() {
   const count = `${map.points.length.toLocaleString()} 点${map.point_count > map.points.length ? `（原始 ${map.point_count.toLocaleString()}）` : ''} · ${map.keyframes.length} 关键帧`;
   const alignment = map.alignment;
   const detail = map.alignment.source === 'fixed_scene' ? (state.recording.summary.scene?.scope === 'task_poster' ? '固定地图已对齐到任务海报坐标' : '固定场景坐标 · 验收残差不是真实误差') : map.coordinates === 'trajectory'
-    ? `展示拟合 ${(alignment.rmse_m*1000).toFixed(1)} mm · 非真实误差`
+    ? `展示拟合 ${(alignment.rmse_m * 1000).toFixed(1)} mm · 非真实误差`
     : `原始地图坐标 · 不叠加轨迹：${alignment.reason}`;
   $('map-status').textContent = `${count} · ${detail}`;
   updateMapLegend();
@@ -253,7 +263,7 @@ function updateMapLegend() {
   const sceneInfo = state.recording?.summary?.scene;
   const axes = sceneInfo?.scope === 'task_poster' ? '任务海报坐标（中心 · +Z 沿重力竖直向上）'
     : sceneInfo?.scope === 'local' ? '局部米制坐标 · Z 朝上'
-    : '共享场景坐标 · Z 朝上';
+      : '地图坐标 · Z 朝上';
   $('frame-description').textContent = axes;
   $('scene-scale').textContent = scene.rawMap ? '地图单位 · 朝向未对齐' : `单位 m · ${axes}`;
   $('legend-track').parentElement.hidden = scene.rawMap;
@@ -287,7 +297,7 @@ function updateChart() {
     $('chart-title').textContent = '高度变化 Z(t)';
     $('chart-unit').textContent = 'm';
     chart.load(times, track.position.map(p => p[2]), companion ? companion.position.map(p => p[2]) : null,
-      {zeroBase: false, unit: 'm', decimals: 2});
+      { zeroBase: false, unit: 'm', decimals: 2 });
   } else if (state.chartMode === 'distance') {
     $('chart-title').textContent = '夹爪标签中心距';
     $('chart-unit').textContent = 'mm';
@@ -298,11 +308,11 @@ function updateChart() {
       const otherValues = recording.companion.tag_distance.distance_mm;
       companionDist = times.map(t => otherValues[nearestIndex(otherTimes, t)]);
     }
-    chart.load(times, primaryDist, companionDist, {zeroBase: false, unit: 'mm', decimals: 1});
+    chart.load(times, primaryDist, companionDist, { zeroBase: false, unit: 'mm', decimals: 1 });
   } else {
     $('chart-title').textContent = '运动速度';
     $('chart-unit').textContent = 'm/s';
-    chart.load(times, track.speed, companion?.speed || null, {zeroBase: true, unit: 'm/s', decimals: 2});
+    chart.load(times, track.speed, companion?.speed || null, { zeroBase: true, unit: 'm/s', decimals: 2 });
   }
 }
 function setTrack(track) {
@@ -311,7 +321,7 @@ function setTrack(track) {
   const primaryLabel = state.recording.primary_arm === 'right' ? '右手' : '左手';
   const companionLabel = state.recording.companion?.arm === 'right' ? '右手' : '左手';
   const paired = Boolean(state.recording.companion);
-  const referenceNames = {flange: '法兰', camera: '相机光心', imu: 'IMU 原点'};
+  const referenceNames = { flange: '法兰', camera: '相机光心', imu: 'IMU 原点' };
   const reference = referenceNames[track];
   $('legend-track').textContent = `${paired ? primaryLabel + ' ' : ''}${reference} 轨迹`;
   $('legend-companion-text').textContent = `${companionLabel} ${reference} 轨迹`;
@@ -325,7 +335,7 @@ function setTrack(track) {
   chartLegend.hidden = !state.recording.companion_tracks?.[track];
   chartLegend.querySelector('[data-primary]').textContent = primaryLabel;
   chartLegend.querySelector('[data-companion]').textContent = companionLabel;
-  $('legend-color').style.background = state.recording.companion ? '#8ee3bf' : {flange: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b'}[track];
+  $('legend-color').style.background = state.recording.companion ? '#8ee3bf' : { flange: '#8ee3bf', camera: '#91b7f4', imu: '#d9b67b' }[track];
   document.querySelectorAll('[data-track]').forEach(button => button.classList.toggle('active', button.dataset.track === track));
   $('stat-path').replaceChildren(document.createTextNode(state.recording.tracks[track].path_length.toFixed(2)), unit(' m'));
   $('stat-path').previousElementSibling.textContent = track === 'flange' ? '法兰路程' : track === 'camera' ? '相机路程' : 'IMU 路程';
@@ -353,12 +363,19 @@ function frameLabel(frame) {
   return frame?.video_frame != null ? `视频帧 ${frame.video_frame}` : '帧 —';
 }
 function renderHandReadout(root, hand, index) {
-  root.querySelector('[data-quality]').textContent = qualityLabels[frameQuality(hand.frames?.[index], hand.summary)];
+  root.querySelector('[data-quality]').textContent = formatFrameDiagnostics(hand.frames?.[index], hand.summary);
   const distance = root.querySelector('[data-distance]');
   distance.hidden = !hand.tag_distance;
   if (!distance.hidden) {
     const value = formatTagDistance(hand.tag_distance, index);
-    distance.textContent = `标签中心距 ${value}${value === '—' ? '' : ' mm'}`;
+    if (value !== '—') {
+      distance.textContent = `标签中心距 ${value} mm（实测）`;
+    } else {
+      const interp = interpolatedTagDistance(hand.tag_distance, hand.times, index);
+      distance.textContent = Number.isFinite(interp)
+        ? `标签中心距 缺失（插值约 ${interp.toFixed(2)} mm）`
+        : '标签中心距 缺失';
+    }
   }
 }
 function renderFrame(index) {
@@ -367,7 +384,7 @@ function renderFrame(index) {
   ['x', 'y', 'z'].forEach((axis, k) => { $(`pose-${axis}`).textContent = p[k].toFixed(4); });
   $('pose-speed').textContent = track.speed[index].toFixed(3);
   const quality = frameQuality(frame, recording.summary);
-  $('pose-constraint').textContent = qualityLabels[quality];
+  $('pose-constraint').textContent = formatFrameDiagnostics(frame, recording.summary);
   $('pose-constraint').style.color = qualityColors[quality];
   $('detail-quaternion').textContent = q.map(value => value.toFixed(3)).join('  ');
   const time = recording.times[index];
@@ -442,7 +459,7 @@ $('details-button').addEventListener('click', async () => {
   try {
     const details = await api(`/api/recordings/${recording.id}/details`);
     if (state.recording !== recording || !dialog.open) return;
-    content.textContent = JSON.stringify({...details, extent_m: recording.tracks[track].extent, notes: recording.notes}, null, 2);
+    content.textContent = JSON.stringify({ ...details, extent_m: recording.tracks[track].extent, notes: recording.notes }, null, 2);
   } catch (error) {
     if (state.recording === recording && dialog.open) content.textContent = `读取失败：${error.message}`;
   }
@@ -453,7 +470,7 @@ document.addEventListener('keydown', event => {
   if (event.code === 'Space' && event.target.tagName !== 'BUTTON') { event.preventDefault(); playback.toggle(); }
   else if (event.key === 'ArrowLeft') { event.preventDefault(); playback.step(-1); }
   else if (event.key === 'ArrowRight') { event.preventDefault(); playback.step(1); }
-  else if (['r', 'R', '1', '2', '3', '4'].includes(event.key)) setView({'2': 'top', '3': 'front', '4': 'side'}[event.key] || 'home');
+  else if (['r', 'R', '1', '2', '3', '4'].includes(event.key)) setView({ '2': 'top', '3': 'front', '4': 'side' }[event.key] || 'home');
   else if (event.key === '?') $('help-dialog').showModal();
 });
 library.refresh(true);

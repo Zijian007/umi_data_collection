@@ -125,6 +125,8 @@ class CheckParameters:
     scale_warn: float
     scale_fail: float
     minimum_board_frames: int
+    minimum_comparison_acceptance_frames: int
+    minimum_comparison_coverage_fraction: float
     minimum_board_extent_m: float
     intrinsics_minimum_corners: int
     intrinsics_minimum_reach: float
@@ -496,6 +498,7 @@ class PosterVioFrontendOptions:
     flow_backend: str
     maximum_features: int
     cuda_maximum_features: int
+    spatial_grid_size: int
     maximum_tracks: int
     minimum_track_length: int
     maximum_track_length: int

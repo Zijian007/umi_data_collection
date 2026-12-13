@@ -215,6 +215,7 @@ def _preflight_v21_sources(
     action_shift_frames: int = 1,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    max_gripper_crossing_gap_frames: int | None = None,
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], list]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
@@ -230,6 +231,7 @@ def _preflight_v21_sources(
                 action_shift_frames=action_shift_frames,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
+                max_gripper_crossing_gap_frames=max_gripper_crossing_gap_frames,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
@@ -516,6 +518,7 @@ def _export_v30_episodes(
     ffmpeg_error: type[Exception],
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    max_gripper_crossing_gap_frames: int | None = None,
 ) -> tuple[tuple[str, ...], dict[str, tuple[int, int, int]], list[dict], list[tuple[int, str, np.ndarray, np.ndarray]], int]:
     dataset_arms: tuple[str, ...] = ()
     camera_shapes: dict[str, tuple[int, int, int]] = {}
@@ -537,6 +540,7 @@ def _export_v30_episodes(
                 action_shift_frames=action_shift_frames,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
+                max_gripper_crossing_gap_frames=max_gripper_crossing_gap_frames,
             )
             active_arms, shapes, coord_spec = _episode_contract(episode)
             if index == 0:
@@ -683,6 +687,8 @@ def _warn_gripper_clipping(episode_records: list[dict]) -> None:
                     total=0,
                     saturated=0,
                     both_ends=0,
+                    crossing_gaps=0,
+                    max_crossing_frames=0,
                     min_values=[],
                     max_values=[],
                     both_fractions=[],
@@ -691,6 +697,12 @@ def _warn_gripper_clipping(episode_records: list[dict]) -> None:
                 ),
             )
             bucket['total'] += 1
+            if diag.get('crossing_gaps'):
+                bucket['crossing_gaps'] += 1
+                bucket['max_crossing_frames'] = max(
+                    bucket['max_crossing_frames'],
+                    *(int(item['missing_frames']) for item in diag['crossing_gaps']),
+                )
             if diag.get('saturated'):
                 bucket['saturated'] += 1
             if diag.get('both_ends_clipped'):
@@ -731,6 +743,13 @@ def _warn_gripper_clipping(episode_records: list[dict]) -> None:
                 '（调 action 闭合点请改 config/operations/export.yaml 的 gripper_action_close_threshold）',
                 file=sys.stderr,
             )
+        if stats['crossing_gaps'] > 0:
+            print(
+                f'提醒：批次 {batch} {arm_labels.get(arm, arm)}夹爪有 {stats["crossing_gaps"]}/{stats["total"]} 条 episode '
+                f'存在跨越开闭阈值的连续缺失（最长缺 {stats["max_crossing_frames"]} 帧），期间由线性插值推定开闭时刻；'
+                '如需阻止导出此类样本，可传 --max-gripper-crossing-gap-frames <帧数>',
+                file=sys.stderr,
+            )
 
 
 def export_dataset(
@@ -745,6 +764,7 @@ def export_dataset(
     workers: int | None = None,
     max_linear_speed_m_s: float | None = None,
     max_angular_speed_deg_s: float | None = None,
+    max_gripper_crossing_gap_frames: int | None = None,
     full: bool = False,
 ) -> ExportResult:
     export_defaults = settings.values('export')
@@ -778,6 +798,7 @@ def export_dataset(
             action_shift_frames=action_shift_frames,
             max_linear_speed_m_s=max_linear_speed_m_s,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
+            max_gripper_crossing_gap_frames=max_gripper_crossing_gap_frames,
         )
         output_shapes = _target_shapes(camera_shapes, image_size)
 
@@ -805,6 +826,7 @@ def export_dataset(
                 image_size=image_size, ffmpeg_error=FFmpegError,
                 max_linear_speed_m_s=max_linear_speed_m_s,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
+                max_gripper_crossing_gap_frames=max_gripper_crossing_gap_frames,
             )
 
         writer.close()

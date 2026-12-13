@@ -39,7 +39,7 @@ QUICK_TESTS = (
     'tests.platform.test_execution_and_provenance.CodeRevisionTests',
     'tests.platform.test_execution_and_provenance.FileHashTests',
     'tests.perception.test_audio_sync.AudioSyncTests',
-    'tests.scene.test_collection_ingest.IngestTests',
+    'tests.solve.test_collection_ingest.IngestTests',
     'tests.reconstruction.test_scene_maps.MapEpochTests',
     'tests.reconstruction.test_scene_maps.RecoveryTests',
     'tests.reconstruction.test_scene_maps.ReverseRuntimeTests',
@@ -66,7 +66,7 @@ QUICK_TESTS = (
 
 def _python_env() -> dict[str, str]:
     env = dict(os.environ)
-    entries = [str(ROOT_DIR), str(ROOT_DIR / 'tools' / 'insv_organizer' / 'src')]
+    entries = [str(ROOT_DIR), str(ROOT_DIR / 'tools' / 'insv_organizer' / 'src'), str(ROOT_DIR / 'tools' / 'umi_app' / 'src')]
     if existing := env.get('PYTHONPATH'):
         entries.append(existing)
     env['PYTHONPATH'] = os.pathsep.join(entries)
@@ -193,9 +193,12 @@ def _run_quick_tests(jobs: int) -> int:
 def _run_js_tests() -> int:
     node = shutil.which('node')
     if node is None:
-        print('[-] 未安装 node，跳过查看器前端测试')
+        print('[-] 未安装 node，跳过前端 JS 测试')
         return 0
-    return subprocess.run([node, '--test', 'tests/js/viewer.test.mjs'], cwd=ROOT_DIR).returncode
+    return subprocess.run(
+        [node, '--test', 'tests/js/viewer.test.mjs', 'tests/js/umi_app.test.mjs'],
+        cwd=ROOT_DIR,
+    ).returncode
 
 
 def _is_type_checking_guard(node: ast.stmt) -> bool:

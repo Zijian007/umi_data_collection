@@ -1,6 +1,6 @@
 # 本地 ORB 重建
 
-每条录像独立建 ORB 地图、重定位并融合 IMU。场景后端（`poster_independent` 与 `scene_map` 回退）以及前摄标定 C 从 `reconstruct.reconstruct_prepared()` 进入，统一经 `attempts.run_attempts()` 调度重试、重定位合并与融合工作进程。场景和双手任务由 [scene](../../scene/README.md) 编排。[算法实现约定](../../../docs/dev/算法实现约定.md)
+每条录像独立建 ORB 地图、重定位并融合 IMU。场景后端（`poster_independent` 与 `scene_map` 回退）以及前摄标定 C 从 `reconstruct.reconstruct_prepared()` 进入，统一经 `attempts.run_attempts()` 调度重试、重定位合并与融合工作进程。任务和双手 take 由 [solve](../../solve/README.md) 编排。[算法实现约定](../../../docs/dev/算法实现约定.md)
 
 各模块通过真实目录直接导入；包初始化只说明职责。
 
