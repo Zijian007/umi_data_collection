@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 import socket
+import sqlite3
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -207,8 +208,45 @@ class WorkbenchApplication:
             raise FileNotFoundError(f'take 不存在：{batch_dir / take}')
         updated = set_take_excluded(batch_dir, take, excluded=excluded, reason=reason)
         info = updated.get(take)
+        self.scanner.invalidate()
         return {'task': task, 'batch': batch, 'take': take, 'excluded': info is not None,
                 'excluded_reason': (info or {}).get('reason', '')}
+
+    def set_exclusions_batch(self, task: str, body: dict[str, Any]) -> dict[str, Any]:
+        validate_name(task, '任务')
+        items = body.get('items')
+        excluded = body.get('excluded')
+        reason = body.get('reason', '')
+        if not isinstance(items, list) or not items:
+            raise ValueError('请至少选择一个 take')
+        if len(items) > 500:
+            raise ValueError('单次批量操作最多支持 500 条 take')
+        if not isinstance(excluded, bool):
+            raise ValueError('字段 excluded 必须是布尔值')
+        if not isinstance(reason, str) or len(reason) > 500:
+            raise ValueError('字段 reason 必须是长度不超过 500 的字符串')
+        resolved: list[tuple[str, Path, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise ValueError('items 的每项必须是包含 batch 和 take 的对象')
+            batch = validate_name(entry.get('batch', ''), '批次')
+            take = validate_name(entry.get('take', ''), 'take')
+            if (batch, take) in seen:
+                continue
+            seen.add((batch, take))
+            batch_dir = self.scanner.batch_dir(task, batch)
+            if not (batch_dir / take).is_dir() and not (batch_dir / '.pipeline' / 'tasks' / take).is_dir():
+                raise FileNotFoundError(f'take 不存在：{batch_dir / take}')
+            resolved.append((batch, batch_dir, take))
+        results = []
+        for batch, batch_dir, take in resolved:
+            updated = set_take_excluded(batch_dir, take, excluded=excluded, reason=reason)
+            info = updated.get(take)
+            results.append({'batch': batch, 'take': take, 'excluded': info is not None,
+                            'excluded_reason': (info or {}).get('reason', '')})
+        self.scanner.invalidate()
+        return {'task': task, 'excluded': excluded, 'count': len(results), 'results': results}
 
     def settings_report(self) -> dict[str, Any]:
         report = {kind: settings.current(kind).report() for kind in ('storage', 'runtime', 'export', 'viewer', 'app')}
@@ -328,10 +366,11 @@ class WorkbenchHandler(ViewerRequestHandler):
 
     def _api_get(self, route: str, query: dict[str, list[str]]) -> None:
         app = self.app
+        refresh = (query.get('refresh') or ['0'])[0].lower() in ('1', 'true')
         if route == '/api/workbench/overview':
-            self.json({**app.scanner.overview(), 'jobs': app.jobs.list(limit=20)})
+            self.json({**app.scanner.overview(refresh=refresh), 'jobs': app.jobs.list(limit=20)})
         elif match := re.fullmatch(r'/api/workbench/tasks/([^/]+)', route):
-            task = app.scanner.task(match.group(1), include_takes=True)
+            task = app.scanner.task(match.group(1), include_takes=True, refresh=refresh)
             self.json({**task, 'jobs': [job for job in app.jobs.list(limit=200) if match.group(1) in job['tasks']][:20]})
         elif (match := TAKE_ROUTE.fullmatch(route)) and match.group(4) == 'log':
             self.json(app.scanner.take_log(*match.groups()[:3]))
@@ -342,8 +381,14 @@ class WorkbenchHandler(ViewerRequestHandler):
         elif route == '/api/workbench/jobs':
             limit = int((query.get('limit') or ['100'])[0])
             self.json({'jobs': app.jobs.list(limit=max(1, min(limit, 500)))})
+        elif match := re.fullmatch(r'/api/workbench/jobs/(\d+)', route):
+            job = app.jobs.get(int(match.group(1)))
+            self.json({'job': job, 'pipeline': app.jobs.pipeline(job['pipeline_id'])})
         elif match := re.fullmatch(r'/api/workbench/jobs/(\d+)/stream', route):
-            self._stream(int(match.group(1)), int((query.get('offset') or ['0'])[0]))
+            offset = int((query.get('offset') or ['0'])[0])
+            if offset < 0:
+                raise ValueError('offset 不能为负数')
+            self._stream(int(match.group(1)), offset)
         elif route == '/api/workbench/settings':
             self.json(app.settings_report())
         else:
@@ -368,17 +413,28 @@ class WorkbenchHandler(ViewerRequestHandler):
             offset = start
         last_state = None
         last_beat = time.monotonic()
-        while True:
-            text, offset = jobs.read_log(job_id, offset)
+        while not jobs.is_stopping:
+            try:
+                text, offset = jobs.read_log(job_id, offset)
+            except sqlite3.ProgrammingError:
+                return
             if text:
                 self._sse('log', {'text': text, 'offset': offset})
             job = jobs.get(job_id)
-            state = (job['status'], job['progress_text'], job['progress_done'], job['cancel_requested'])
+            pipeline = jobs.pipeline(job['pipeline_id'])
+            state = (
+                job['status'],
+                job['progress_text'],
+                job['progress_done'],
+                job['progress_total'],
+                job['cancel_requested'],
+                tuple((step['id'], step['status'], step['cancel_requested']) for step in pipeline),
+            )
             if state != last_state:
-                self._sse('status', {'job': job})
+                self._sse('status', {'job': job, 'pipeline': pipeline})
                 last_state = state
             if job['status'] in FINAL_STATUSES and not text:
-                self._sse('done', {'job': job})
+                self._sse('done', {'job': job, 'pipeline': pipeline})
                 return
             if time.monotonic() - last_beat > SSE_HEARTBEAT_S:
                 self.wfile.write(b': keep-alive\n\n')
@@ -401,6 +457,7 @@ class WorkbenchHandler(ViewerRequestHandler):
                     self.json({'error': f'数据目录不存在：{self.app.roots.tasks}'}, 404)
                 else:
                     super().do_POST()
+                    self.app.scanner.invalidate()
             elif route.startswith('/api/workbench/'):
                 self._api_post(route)
             else:
@@ -425,6 +482,8 @@ class WorkbenchHandler(ViewerRequestHandler):
                 instruction=_optional_text(body.get('instruction'), 'instruction', limit=MAX_INSTRUCTION_CHARS)), 202)
         elif (match := TAKE_ROUTE.fullmatch(route)) and match.group(4) == 'exclusion':
             self.json(app.set_exclusion(*match.groups()[:3], body))
+        elif match := re.fullmatch(r'/api/workbench/tasks/([^/]+)/exclusions', route):
+            self.json(app.set_exclusions_batch(match.group(1), body))
         elif route == '/api/workbench/jobs':
             self.json({'jobs': app.enqueue(body)}, 201)
         elif match := re.fullmatch(r'/api/workbench/jobs/(\d+)/cancel', route):

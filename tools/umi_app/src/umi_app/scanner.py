@@ -233,9 +233,25 @@ class WorkspaceScanner:
             return []
         return [child for child in children if (child / 'collection.yaml').is_file()]
 
+    @staticmethod
+    def _raw_dir_signature(raw_dir: Path) -> tuple:
+        if not raw_dir.is_dir():
+            return ()
+        entries: list[tuple[str, tuple[int, int, int] | None, tuple[str, ...]]] = []
+        try:
+            for current, dirnames, filenames in os.walk(raw_dir):
+                dirnames[:] = sorted(name for name in dirnames if not name.startswith('.'))
+                current_path = Path(current)
+                rel = '' if current_path == raw_dir else current_path.relative_to(raw_dir).as_posix()
+                insvs = tuple(sorted(name for name in filenames if not name.startswith('.') and name.lower().endswith('.insv')))
+                entries.append((rel, _stat_key(current_path), insvs))
+        except OSError:
+            return ()
+        return tuple(entries)
+
     def _signature(self, task_id: str, batch_dirs: list[Path]) -> tuple:
         return (
-            _stat_key(self.roots.raw / task_id),
+            self._raw_dir_signature(self.roots.raw / task_id),
             _stat_key(self.roots.tasks / task_id),
             _stat_key(self.roots.datasets / task_id / 'meta' / 'umi_export.json'),
             _stat_key(operational_settings.DIRECTORY / 'export.yaml'),
@@ -366,14 +382,14 @@ class WorkspaceScanner:
                 'to_add': to_add, 'to_remove': to_remove}
 
     # ------------------------------------------------------------------ 汇总
-    def task(self, task_id: str, *, include_takes: bool) -> dict[str, Any]:
+    def task(self, task_id: str, *, include_takes: bool, refresh: bool = False) -> dict[str, Any]:
         validate_name(task_id, '任务')
         batch_dirs = self._batch_dirs(task_id)
         signature = self._signature(task_id, batch_dirs)
         key = (task_id, include_takes)
         with self._lock:
             generation = self._generation
-            cached = self._tasks.get(key)
+            cached = None if refresh else self._tasks.get(key)
         if (cached is not None and cached[0] == signature and cached[1] == generation
                 and time.monotonic() - cached[2] < TASK_CACHE_TTL_S):
             return cached[3]
@@ -448,8 +464,10 @@ class WorkspaceScanner:
         cameras = ', '.join(f'hand_{arm}_color' for arm in (dataset.get('arms') or arms))
         return f'data:\n  sources:\n    - {dataset["path"]}\n  cameras: [{cameras}]\n'
 
-    def overview(self) -> dict[str, Any]:
-        tasks = [self.task(task_id, include_takes=False) for task_id in self.task_ids()]
+    def overview(self, *, refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            self.invalidate()
+        tasks = [self.task(task_id, include_takes=False, refresh=refresh) for task_id in self.task_ids()]
         tasks.sort(key=lambda item: item['last_activity'] or '', reverse=True)
         active_tasks = [item for item in tasks if item['next_step'] not in ('orphan', 'empty')]
         other_tasks = len(tasks) - len(active_tasks)

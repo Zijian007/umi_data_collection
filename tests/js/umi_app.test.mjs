@@ -167,7 +167,8 @@ globalThis.fetch = (url, opts) => fetchMock(url, opts);
 
 const { jobBadge } = await import('../../tools/umi_app/src/umi_app/static/api.mjs');
 const { ctx } = await import('../../tools/umi_app/src/umi_app/static/app.mjs');
-const { datasetBadge } = await import('../../tools/umi_app/src/umi_app/static/views/tasks.mjs');
+const { datasetBadge, renderTasks } = await import('../../tools/umi_app/src/umi_app/static/views/tasks.mjs');
+const { openSolve, openExport } = await import('../../tools/umi_app/src/umi_app/static/views/actions.mjs');
 const { renderTaskDetail } = await import('../../tools/umi_app/src/umi_app/static/views/task_detail.mjs');
 const { openOrganize } = await import('../../tools/umi_app/src/umi_app/static/views/organize.mjs');
 const { renderJobs } = await import('../../tools/umi_app/src/umi_app/static/views/jobs.mjs');
@@ -302,4 +303,77 @@ test('task detail disables OpenPI copy when no_exportable and separates sample s
 
   const syncedBadge = datasetBadge({ state: 'up_to_date', episodes: 3, params_match: false, param_diffs: [{ label: '采样帧率', exported: 15, preset: 30, unit: 'fps' }], path: '/x' });
   assert.equal(syncedBadge.textContent, '样本已同步 3 条 · 参数不同');
+});
+
+test('tasks view counts error/no_exportable in attention chip and keeps filter link on task name', async () => {
+  fetchMock = async () => ({
+    ok: true,
+    json: async () => ({
+      roots: { data: '/tmp/data' },
+      totals: { tasks: 1, other_tasks: 0, raw_unarchived: 0, total: 1, succeeded: 0, failed: 0, pending: 0, attention: 0, episodes: 1, stale_datasets: 0 },
+      tasks: [{
+        id: 'broken_task',
+        arm_label: '右手',
+        instruction: '',
+        batch_count: 1,
+        next_step: 'error',
+        last_activity: '2026-12-13T00:00:00+08:00',
+        raw: { exists: false, files: 0, unarchived: 0 },
+        takes: { total: 1, succeeded: 0, local: 0, failed: 0, pending: 0, excluded: 0, attention: 0 },
+        dataset: { state: 'error', error: 'corrupt json' },
+      }],
+    }),
+  });
+  const root = makeElement('div');
+  const dispose = renderTasks(root, new URLSearchParams('filter=attention'));
+  await flush();
+  const attentionChip = root.querySelectorAll('.chip').find(el => el.textContent.startsWith('需关注'));
+  assert.equal(attentionChip.textContent, '需关注1');
+  const nameLink = root.querySelector('.task-name');
+  assert.equal(nameLink.attrs.href, '#/task/broken_task?filter=attention');
+  dispose();
+});
+
+test('solve command reflects chained export and export modal recommends --full on param diffs', async () => {
+  let modalContent = null;
+  ctx.openModal = content => { modalContent = content; };
+  ctx.closeModal = () => {};
+
+  openSolve(['cup/20261201_001/take_001']);
+  const checkboxes = modalContent.querySelectorAll('input').filter(el => el.attrs.type === 'checkbox');
+  const chainExport = checkboxes.at(-1);
+  chainExport.checked = true;
+  chainExport.dispatch('change');
+  assert.ok(modalContent.querySelector('.command').textContent.includes('&& ./umi-export.sh cup'));
+
+  openExport(['cup'], { paramDiffNote: '采样帧率：15 fps（当前预设 30 fps）', recommendFull: true });
+  const fullBox = modalContent.querySelectorAll('input').find(el => el.attrs.type === 'checkbox');
+  assert.equal(fullBox.checked, true);
+  assert.ok(modalContent.querySelector('.command').textContent.includes('--full'));
+  assert.ok(modalContent.textContent.includes('采样帧率'));
+});
+
+test('jobs view shows re-preview action for failed organize job and supports log filtering', async () => {
+  const job = {
+    id: 11, pipeline_id: 'p2', step_index: 0, kind: 'organize', lane: 'light', title: '归档 cup',
+    tasks: ['cup'], params: {}, command: ['./umi-organize.sh', 'cup', '-y'], status: 'failed',
+    cancel_requested: false, progress_text: '', progress_done: null, progress_total: null,
+    exit_code: 1, error: '退出码 1', created_at: '2026-12-13T00:00:00+08:00', started_at: '2026-12-13T00:00:01+08:00',
+  };
+  ctx.jobs = [job];
+  eventSources.length = 0;
+  const host = makeElement('div');
+  const dispose = renderJobs(host, 11);
+  await flush();
+  eventSources.at(-1)?.emit('status', { job, pipeline: [job] });
+  eventSources.at(-1)?.emit('log', { offset: 30, text: 'INFO ok\nERROR bad frame\n' });
+  await flush();
+  assert.ok(host.textContent.includes('重新归档预览'));
+  const logFilter = host.querySelectorAll('input').find(el => (el.attrs.placeholder || '').includes('过滤日志'));
+  logFilter.value = 'ERROR';
+  logFilter.dispatch('input');
+  const terminal = host.querySelector('.terminal');
+  assert.ok(terminal.textContent.includes('ERROR bad frame'));
+  assert.equal(terminal.textContent.includes('INFO ok'), false);
+  dispose();
 });

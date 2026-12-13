@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import sys
 import time
 import unittest
 import urllib.error
@@ -179,6 +180,39 @@ class ServerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '重新扫描预览'):
                 app_obj.enqueue({'action': 'organize', 'task': 'cup', 'arm': 'right', 'preview_id': preview_id})
 
+
+    def test_batch_exclusions_job_detail_and_negative_stream_offset(self):
+        status, body = self.request(
+            '/api/workbench/tasks/cup/exclusions',
+            {'items': [{'batch': '20261201_001', 'take': 'take_001'}, {'batch': '20261201_001', 'take': 'take_002'}],
+             'excluded': True, 'reason': '批量清理'},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body['count'], 2)
+        status, task = self.request('/api/workbench/tasks/cup?refresh=1')
+        self.assertEqual(status, 200)
+        self.assertEqual(task['takes']['excluded'], 2)
+
+        status, body = self.request(
+            '/api/workbench/tasks/cup/exclusions',
+            {'items': [{'batch': '20261201_001', 'take': 'take_001'}], 'excluded': False, 'reason': ''},
+        )
+        self.assertEqual((status, body['count']), (200, 1))
+
+        created = self.jobs.enqueue([{'kind': 'solve', 'title': '求解 cup', 'tasks': ['cup'],
+                                      'params': {}, 'command': [sys.executable, '-c', 'print("ok")']}])
+        job_id = created[0]['id']
+        status, detail = self.request(f'/api/workbench/jobs/{job_id}')
+        self.assertEqual(status, 200)
+        self.assertEqual(detail['job']['id'], job_id)
+        self.assertEqual(len(detail['pipeline']), 1)
+
+        status, _ = self.request('/api/workbench/jobs/999999')
+        self.assertEqual(status, 404)
+
+        status, err = self.request(f'/api/workbench/jobs/{job_id}/stream?offset=-5')
+        self.assertEqual(status, 400)
+        self.assertIn('offset', err['error'])
 
 if __name__ == '__main__':
     unittest.main()

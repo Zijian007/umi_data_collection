@@ -11,12 +11,15 @@ const modalBody = document.getElementById('modal-body');
 const listeners = new Set();
 const jobListListeners = new Set();
 let disposeView = null;
-let lastFinishedSignature = '';
+let lastFinishedSignature = null;
+let consecutiveJobFailures = 0;
 
 export const ctx = {
   repoRoot: '',
   roots: null,
   jobs: [],
+  offline: false,
+  viewState: { taskDetail: {} },
   toast(message, tone = 'ok', action = null) {
     const node = h('div', {class: `toast ${tone}`},
       h('span', {class: 'toast-msg'}, message),
@@ -43,14 +46,25 @@ export const ctx = {
   async refreshJobs() {
     try {
       const {jobs} = await api('/api/workbench/jobs?limit=60');
+      const reconnected = ctx.offline;
+      consecutiveJobFailures = 0;
+      ctx.offline = false;
       ctx.jobs = jobs;
       renderLanes(jobs);
       jobListListeners.forEach(callback => callback(jobs));
       const signature = jobs.filter(job => ['succeeded', 'partial', 'failed', 'cancelled'].includes(job.status))
         .map(job => `${job.id}:${job.status}`).join(',');
-      if (lastFinishedSignature && signature !== lastFinishedSignature) listeners.forEach(callback => callback(jobs));
+      if (reconnected || (lastFinishedSignature !== null && signature !== lastFinishedSignature)) {
+        listeners.forEach(callback => callback(jobs));
+      }
       lastFinishedSignature = signature;
-    } catch { /* 服务暂不可用时保持上次状态 */ }
+    } catch {
+      consecutiveJobFailures += 1;
+      if (consecutiveJobFailures >= 2 && !ctx.offline) {
+        ctx.offline = true;
+        renderLanes(ctx.jobs);
+      }
+    }
   },
 };
 
@@ -71,7 +85,10 @@ function renderLanes(jobs) {
       job ? h('span', {class: 'lane-text'}, `${job.cancel_requested ? '取消中 ' : ''}${JOB_KIND[job.kind]} ${job.tasks.join('、')}`,
         percent !== null ? ` · ${percent}%` : '', ` · ${fmtDuration(job.started_at)}`) : h('span', {class: 'lane-text'}, '空闲'));
   };
-  fill(document.getElementById('lanes'), lane('heavy', '求解车道'), lane('light', '归档/导出车道'),
+  fill(document.getElementById('lanes'),
+    ctx.offline ? h('span', {class: 'lane offline', title: '无法连接工作台服务，正在自动重试'},
+      h('span', {class: 'lane-dot'}), h('b', {}, '连接断开'), h('span', {class: 'lane-text'}, '重连中…')) : null,
+    lane('heavy', '求解车道'), lane('light', '归档/导出车道'),
     queued ? h('span', {class: 'lane-queue'}, `排队 ${queued}`) : null);
 }
 
@@ -99,6 +116,7 @@ window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.data?.type !== 'umi-viewer-exclusion-changed') return;
   ctx.toast(event.data.excluded ? '已排除：重新导出后该 take 将从数据集移除' : '已恢复：重新导出后该 take 将加入数据集',
     event.data.excluded ? 'warn' : 'ok');
+  listeners.forEach(callback => callback(ctx.jobs));
 });
 
 (async () => {

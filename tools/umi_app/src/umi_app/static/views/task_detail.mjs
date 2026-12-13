@@ -39,14 +39,21 @@ function qualityCells(take) {
 }
 
 export function renderTaskDetail(root, taskId, params) {
-  const state = {data: null, filter: params.get('filter') || 'all', query: '', open: null};
+  const saved = ctx.viewState?.taskDetail?.[taskId] || {};
+  const initialFilter = params.get('filter') || saved.filter || 'all';
+  const state = {data: null, filter: initialFilter, query: saved.query || '', open: null, selected: new Set()};
+  function persistViewState() {
+    if (!ctx.viewState) return;
+    ctx.viewState.taskDetail[taskId] = {filter: state.filter, query: state.query};
+  }
+  persistViewState();
   const header = h('div', {class: 'page-head'});
   const cards = h('section', {class: 'cards'});
   const toolbar = h('div', {class: 'toolbar'});
   const batches = h('div', {class: 'batches'});
   fill(root, h('a', {class: 'back', href: '#/'}, '← 任务总览'), header, cards, toolbar, batches);
-  const search = h('input', {type: 'search', class: 'search', placeholder: '筛选 take 名称或原因…',
-    oninput: () => { state.query = search.value.trim().toLowerCase(); drawBatches(); }});
+  const search = h('input', {type: 'search', class: 'search', placeholder: '筛选 take 名称或原因…', value: state.query,
+    oninput: () => { state.query = search.value.trim().toLowerCase(); persistViewState(); drawToolbar(); drawBatches(); }});
 
   function viewerLink(recordingId) {
     return `#/viewer?task=${encodeURIComponent(taskId)}${recordingId ? `&recording=${recordingId}` : ''}`;
@@ -93,18 +100,68 @@ export function renderTaskDetail(root, taskId, params) {
     reasonInput.focus();
   }
 
+  async function submitBatchExclusion(entries, excluded, reason) {
+    try {
+      const result = await post(`/api/workbench/tasks/${encodeURIComponent(taskId)}/exclusions`, {
+        items: entries.map(item => ({batch: item.batch.id, take: item.take.name})),
+        excluded,
+        reason,
+      });
+      state.selected.clear();
+      ctx.toast(excluded ? `已批量排除 ${result.count} 条 take：重新导出后从数据集移除` : `已批量恢复 ${result.count} 条 take`,
+        excluded ? 'warn' : 'ok');
+      load({refresh: true});
+    } catch (error) {
+      ctx.toast(error.message, 'bad');
+    }
+  }
+
+  function openBatchExclude(entries) {
+    const suspicious = [...new Set(entries.flatMap(item => item.take.suspicious || []))];
+    const presets = [...new Set([...suspicious, ...QUICK_REASONS])];
+    const reasonInput = h('input', {class: 'input', placeholder: '可选：填写排除原因（统一写入对应批次的 excluded_takes.json）',
+      value: suspicious.length === 1 ? suspicious[0] : ''});
+    const submit = h('button', {type: 'submit', class: 'btn primary', onclick: async () => {
+      submit.disabled = true;
+      ctx.closeModal();
+      await submitBatchExclusion(entries, true, reasonInput.value.trim());
+    }}, `确认排除 ${entries.length} 条`);
+    ctx.openModal(dialogShell(
+      `批量排除 ${entries.length} 条 take`,
+      '软排除：保留原片与轨迹，后续求解和导出自动跳过，随时可恢复。',
+      [
+        h('div', {class: 'field'}, h('label', {}, '已选 take'),
+          h('div', {class: 'tags'}, entries.slice(0, 12).map(item => h('span', {class: 'tag'}, `${item.batch.id}/${item.take.name}`)),
+            entries.length > 12 ? h('span', {class: 'muted small'}, `等共 ${entries.length} 条`) : null)),
+        h('div', {class: 'field'}, h('label', {}, '快捷原因'),
+          h('div', {class: 'quick-picks'}, presets.map(text => h('button', {
+            type: 'button',
+            class: 'pick-chip',
+            onclick: () => { reasonInput.value = text; reasonInput.focus(); },
+          }, text)))),
+        h('div', {class: 'field'}, h('label', {}, '排除原因'), reasonInput),
+      ],
+      [h('button', {type: 'button', class: 'btn ghost', onclick: () => ctx.closeModal()}, '取消'), submit],
+    ));
+    reasonInput.focus();
+  }
+
   async function showLog(batch, take) {
     const pre = h('pre', {class: 'terminal tall'}, '正在读取…');
+    const pathLine = h('p', {class: 'sub'});
+    let modalOpen = true;
     ctx.openModal(h('div', {class: 'dialog'},
-      h('header', {}, h('div', {}, h('h2', {}, `${batch.id}/${take.name} · run.log`), h('p', {class: 'sub', id: 'log-path'})),
+      h('header', {}, h('div', {}, h('h2', {}, `${batch.id}/${take.name} · run.log`), pathLine),
         h('button', {type: 'button', class: 'icon-btn', onclick: () => ctx.closeModal()}, '×')),
-      h('div', {class: 'dialog-body'}, pre)), {wide: true});
+      h('div', {class: 'dialog-body'}, pre)), {wide: true, onClose: () => { modalOpen = false; }});
     try {
       const log = await api(`/api/workbench/tasks/${encodeURIComponent(taskId)}/batches/${encodeURIComponent(batch.id)}/takes/${encodeURIComponent(take.name)}/log`);
+      if (!modalOpen) return;
       pre.textContent = (log.truncated ? `……（仅显示末尾 256 KB，共 ${(log.size / 1024).toFixed(0)} KB）\n` : '') + log.content;
-      document.getElementById('log-path').textContent = log.path;
+      pathLine.textContent = log.path;
       pre.scrollTop = pre.scrollHeight;
     } catch (error) {
+      if (!modalOpen) return;
       pre.textContent = error.message;
     }
   }
@@ -120,14 +177,20 @@ export function renderTaskDetail(root, taskId, params) {
         h('p', {class: 'sub'}, `${data.arm_label} · ${data.kits.join('、') || '尚无套件'} · ${data.batch_count} 个批次`),
         data.instruction ? h('p', {class: 'instruction'}, '“', data.instruction, '”') : null),
       h('div', {class: 'head-actions'},
-        h('button', {class: 'btn ghost', onclick: () => load()}, '刷新'),
+        h('button', {class: 'btn ghost', onclick: () => load({refresh: true})}, '刷新'),
         h('button', {class: `btn ${next === 'organize' ? 'primary' : ''}`, onclick: () => openOrganize(taskId),
           disabled: !data.raw.exists}, '归档预览'),
         failedTargets.length ? h('button', {class: 'btn warn', onclick: () => openSolve(failedTargets,
           {title: `重试失败 take（${failedTargets.length}）`})}, `重试失败 ${failedTargets.length}`) : null,
         h('button', {class: `btn ${next === 'solve' ? 'primary' : 'info'}`, onclick: () => openSolve([taskId]),
           disabled: !data.batch_count}, '求解全部'),
-        h('button', {class: `btn ${next === 'export' ? 'primary' : 'accent'}`, onclick: () => openExport([taskId]),
+        h('button', {class: `btn ${next === 'export' ? 'primary' : 'accent'}`, onclick: () => {
+          const hasDiff = data.dataset.params_match === false && data.dataset.param_diffs?.length;
+          openExport([taskId], {
+            paramDiffNote: hasDiff ? formatParamDiffs(data.dataset.param_diffs) : '',
+            recommendFull: Boolean(hasDiff),
+          });
+        },
           disabled: !data.batch_count || ['no_exportable', 'error'].includes(data.dataset.state) || (!data.dataset.exportable && data.dataset.state === 'empty')}, '导出'),
         h('a', {class: 'btn', href: viewerLink(null)}, '3D 抽检')));
   }
@@ -167,11 +230,35 @@ export function renderTaskDetail(root, taskId, params) {
           h('small', {class: 'muted'}, ` ${fmtTime(job.created_at)} · ${fmtDuration(job.started_at, job.finished_at)}`)))) : h('p', {class: 'muted'}, '暂无作业')));
   }
 
+  function selectedEntries() {
+    if (!state.data) return [];
+    const items = [];
+    for (const batch of state.data.batches) {
+      for (const take of batch.takes) {
+        if (state.selected.has(`${batch.id}/${take.name}`)) items.push({batch, take});
+      }
+    }
+    return items;
+  }
+
   function drawToolbar() {
     const all = state.data.batches.flatMap(batch => batch.takes);
+    const chosen = selectedEntries();
+    const canExclude = chosen.filter(item => !item.take.excluded);
+    const canRestore = chosen.filter(item => item.take.excluded);
+    const bulk = chosen.length ? h('div', {class: 'bulk'},
+      h('span', {class: 'muted small'}, `已选 ${chosen.length} 条`),
+      canExclude.length ? h('button', {class: 'btn small danger', onclick: () => openBatchExclude(canExclude)}, `批量排除 ${canExclude.length}`) : null,
+      canRestore.length ? h('button', {class: 'btn small', onclick: () => submitBatchExclusion(canRestore, false, '')}, `批量恢复 ${canRestore.length}`) : null,
+      h('button', {class: 'btn small info', onclick: () => openSolve(
+        chosen.map(item => `${taskId}/${item.batch.id}/${item.take.name}`),
+        {title: `重算已选 take（${chosen.length}）`},
+      )}, `重算 ${chosen.length}`),
+      h('button', {class: 'btn small ghost', onclick: () => { state.selected.clear(); drawToolbar(); drawBatches(); }}, '清空')) : null;
     fill(toolbar, search, h('div', {class: 'chips'}, FILTERS.map(([key, label]) => h('button', {
-      class: `chip ${state.filter === key ? 'active' : ''}`, onclick: () => { state.filter = key; drawToolbar(); drawBatches(); },
-    }, label, h('span', {}, all.filter(take => matches(take, key)).length)))));
+      class: `chip ${state.filter === key ? 'active' : ''}`,
+      onclick: () => { state.filter = key; persistViewState(); drawToolbar(); drawBatches(); },
+    }, label, h('span', {}, all.filter(take => matches(take, key)).length)))), bulk);
   }
 
   function drawBatches() {
@@ -191,9 +278,23 @@ export function renderTaskDetail(root, taskId, params) {
           ...Object.entries(counts).map(([key, value]) => badge(`${CATEGORY[key][0]} ${value}`, CATEGORY[key][1])),
           h('span', {class: 'muted'}, batch.solved_at ? ` · 最近求解 ${fmtTime(batch.solved_at)}` : ' · 尚未求解'),
           h('span', {class: 'spacer'}),
-          h('button', {class: 'btn small', onclick: event => { event.preventDefault(); openSolve([`${taskId}/${batch.id}`]); }}, '求解此批次')),
+          h('button', {class: 'btn small', onclick: event => { event.preventDefault(); event.stopPropagation(); openSolve([`${taskId}/${batch.id}`]); }}, '求解此批次')),
         rows.length ? h('table', {class: 'grid takes'},
-          h('thead', {}, h('tr', {}, h('th', {}, 'Take'), h('th', {}, '状态'), h('th', {}, '后端'), h('th', {}, '时长'),
+          h('thead', {}, h('tr', {},
+            h('th', {class: 'check'}, (() => {
+              const keys = rows.map(take => `${batch.id}/${take.name}`);
+              const allBox = h('input', {
+                type: 'checkbox',
+                checked: keys.length > 0 && keys.every(key => state.selected.has(key)),
+                onchange: () => {
+                  keys.forEach(key => (allBox.checked ? state.selected.add(key) : state.selected.delete(key)));
+                  drawToolbar();
+                  drawBatches();
+                },
+              });
+              return allBox;
+            })()),
+            h('th', {}, 'Take'), h('th', {}, '状态'), h('th', {}, '后端'), h('th', {}, '时长'),
             h('th', {title: '位置约束最大连续缺口（上限 2.0s）'}, '定位缺口'),
             h('th', {title: '环境海报重投影 RMS 误差（上限 5.0 px）'}, '海报误差'),
             h('th', {title: '夹爪开合测距检查（未通过表示缺失偏多，不代表失败）'}, '夹爪测距'),
@@ -202,7 +303,18 @@ export function renderTaskDetail(root, taskId, params) {
           h('tbody', {}, rows.map(take => {
             const [label, tone] = CATEGORY[take.category];
             const [statusText, statusTip] = STATUS_TEXT[take.status] || [take.status, ''];
+            const takeKey = `${batch.id}/${take.name}`;
+            const box = h('input', {
+              type: 'checkbox',
+              checked: state.selected.has(takeKey),
+              onchange: () => {
+                box.checked ? state.selected.add(takeKey) : state.selected.delete(takeKey);
+                drawToolbar();
+                drawBatches();
+              },
+            });
             return h('tr', {class: take.excluded ? 'dim' : ''},
+              h('td', {class: 'check'}, box),
               h('td', {class: 'nowrap'}, h('b', {}, take.name)),
               h('td', {class: 'nowrap'}, badge(label, tone),
                 h('small', {class: 'muted', title: statusTip}, ` ${statusText}`)),
@@ -227,11 +339,16 @@ export function renderTaskDetail(root, taskId, params) {
   }
 
   let loading = false;
-  async function load() {
+  async function load({refresh = false} = {}) {
     if (loading) return;
     loading = true;
     try {
-      state.data = await api(`/api/workbench/tasks/${encodeURIComponent(taskId)}`);
+      const suffix = refresh ? '?refresh=1' : '';
+      state.data = await api(`/api/workbench/tasks/${encodeURIComponent(taskId)}${suffix}`);
+      const validKeys = new Set(state.data.batches.flatMap(batch => batch.takes.map(take => `${batch.id}/${take.name}`)));
+      for (const key of [...state.selected]) {
+        if (!validKeys.has(key)) state.selected.delete(key);
+      }
       drawHeader(); drawCards(); drawToolbar(); drawBatches();
     } catch (error) {
       fill(header, h('div', {class: 'empty error'}, `读取任务失败：${error.message}`));

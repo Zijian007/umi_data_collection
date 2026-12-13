@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -81,6 +82,19 @@ class OrganizerBridgeTests(unittest.TestCase):
 
         return YAML(typ='safe').load(self.config.read_text(encoding='utf-8'))
 
+
+    def test_preview_manager_marks_unexpected_exception_as_failed(self):
+        from unittest import mock
+        from umi_app.organizer_bridge import PreviewManager
+        manager = PreviewManager(self.roots, is_organize_running=lambda: False, config_path=self.config)
+        with mock.patch('umi_app.organizer_bridge._build_preview_bundle', side_effect=RuntimeError('boom')):
+            started = manager.start('cup', arm='right', instruction='Pick')
+            deadline = time.monotonic() + 5.0
+            while manager.get(started['id'])['status'] == 'running' and time.monotonic() < deadline:
+                time.sleep(0.02)
+        final = manager.get(started['id'])
+        self.assertEqual(final['status'], 'failed')
+        self.assertIn('boom', final['error'])
 
 if __name__ == '__main__':
     unittest.main()

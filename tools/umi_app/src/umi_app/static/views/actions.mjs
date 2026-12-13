@@ -24,12 +24,16 @@ export function openSolve(targets, {title = null, note = null} = {}) {
   const force = h('input', {type: 'checkbox'});
   const chainExport = h('input', {type: 'checkbox'});
   const error = h('p', {class: 'error-text', hidden: true});
-  const command = commandBox(() => shellJoin(['./umi-solve.sh',
-    ...targets.map(target => (target.includes('/') && ctx.roots ? `${ctx.roots.tasks}/${target}` : target)),
-    ...(jobs.value ? ['--jobs', jobs.value] : []), ...(force.checked ? ['--force'] : [])]),
-  {onCopy: ok => ctx.toast(ok ? '已复制命令' : '复制失败', ok ? 'ok' : 'bad')});
+  const exportTasks = [...new Set(targets.map(target => target.split('/')[0]))].sort();
+  const command = commandBox(() => {
+    const solveCmd = shellJoin(['./umi-solve.sh',
+      ...targets.map(target => (target.includes('/') && ctx.roots ? `${ctx.roots.tasks}/${target}` : target)),
+      ...(jobs.value ? ['--jobs', jobs.value] : []), ...(force.checked ? ['--force'] : [])]);
+    return chainExport.checked ? `${solveCmd} && ${shellJoin(['./umi-export.sh', ...exportTasks])}` : solveCmd;
+  }, {onCopy: ok => ctx.toast(ok ? '已复制命令' : '复制失败', ok ? 'ok' : 'bad')});
   jobs.addEventListener('input', command.refresh);
   force.addEventListener('change', command.refresh);
+  chainExport.addEventListener('change', command.refresh);
   const submit = h('button', {type: 'submit', class: 'btn primary', onclick: async () => {
     submit.disabled = true;
     try {
@@ -52,8 +56,8 @@ export function openSolve(targets, {title = null, note = null} = {}) {
     [h('button', {type: 'button', class: 'btn ghost', onclick: () => ctx.closeModal()}, '取消'), submit]));
 }
 
-export function openExport(tasks) {
-  const full = h('input', {type: 'checkbox'});
+export function openExport(tasks, {paramDiffNote = '', recommendFull = false} = {}) {
+  const full = h('input', {type: 'checkbox', checked: recommendFull});
   const error = h('p', {class: 'error-text', hidden: true});
   const command = commandBox(() => shellJoin(['./umi-export.sh', ...tasks, ...(full.checked ? ['--full'] : [])]),
     {onCopy: ok => ctx.toast(ok ? '已复制命令' : '复制失败', ok ? 'ok' : 'bad')});
@@ -70,6 +74,8 @@ export function openExport(tasks) {
   ctx.openModal(dialogShell('导出 LeRobot 数据集', '每个任务分别增量导出至 datasets/<任务名>：自动跳过已排除 take，复用未变更的视频编码。',
     [
       h('div', {class: 'field'}, h('label', {}, '任务'), h('div', {class: 'tags'}, tasks.map(task => h('span', {class: 'tag'}, task)))),
+      paramDiffNote ? h('div', {class: 'alert warn'}, h('b', {}, '检测到导出参数与当前 export.yaml 预设不一致'),
+        h('p', {class: 'small', style: {margin: '4px 0 0'}}, `${paramDiffNote}。已建议勾选 --full 全量重编码以对齐最新预设（如保留历史参数可取消勾选）。`)) : null,
       h('label', {class: 'check-line'}, full, h('span', {}, '全量重编码 --full'), h('small', {class: 'muted'}, '跳过历史 MP4 复用（导出参数变化时使用）')),
       command.node, error,
     ],

@@ -221,5 +221,25 @@ class JobManagerTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
 
+    def test_organize_retry_is_rejected_and_unreferenced_plans_are_pruned(self):
+        plans_dir = self.cache / 'plans'
+        plans_dir.mkdir(parents=True)
+        stale_plan = plans_dir / 'orphan_preview.json'
+        stale_plan.write_text('{}', encoding='utf-8')
+        active_plan = plans_dir / 'keep_preview.json'
+        active_plan.write_text('{}', encoding='utf-8')
+        created = self.manager.enqueue([{
+            'kind': 'organize', 'title': '归档 cup', 'tasks': ['cup'],
+            'params': {'preview_id': 'keep_preview'}, 'command': [sys.executable, '-c', 'raise SystemExit(1)'],
+        }])
+        self.start()
+        self.assertEqual(self.wait(created[0]['id'])['status'], 'failed')
+        with self.assertRaisesRegex(ValueError, '归档预览'):
+            self.manager.retry(created[0]['id'])
+        self.manager._prune()
+        self.assertFalse(stale_plan.exists())
+        self.assertTrue(active_plan.exists())
+        self.assertEqual(len(self.manager.pipeline(created[0]['pipeline_id'])), 1)
+
 if __name__ == '__main__':
     unittest.main()

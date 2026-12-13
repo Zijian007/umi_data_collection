@@ -74,7 +74,13 @@ export function primaryAction(task) {
   const step = task.next_step;
   if (step === 'organize') return h('button', {class: 'btn small warn', onclick: () => openOrganize(task.id)}, '归档预览');
   if (step === 'solve') return h('button', {class: 'btn small info', onclick: () => openSolve([task.id])}, '求解');
-  if (step === 'export') return h('button', {class: 'btn small accent', onclick: () => openExport([task.id])}, '导出');
+  if (step === 'export') {
+    const hasDiff = task.dataset?.params_match === false && task.dataset?.param_diffs?.length;
+    return h('button', {class: 'btn small accent', onclick: () => openExport([task.id], {
+      paramDiffNote: hasDiff ? formatParamDiffs(task.dataset.param_diffs) : '',
+      recommendFull: Boolean(hasDiff),
+    })}, '导出');
+  }
   return null;
 }
 
@@ -92,7 +98,7 @@ export function renderTasks(root, params) {
       h('div', {}, h('span', {class: 'eyebrow'}, 'TASKS'), h('h1', {}, '任务总览'),
         h('p', {class: 'sub'}, '目录即真相：raw/ 原片 → tasks/ 批次与轨迹 → datasets/ LeRobot 数据集。')),
       h('div', {class: 'head-actions'},
-        h('button', {class: 'btn ghost', onclick: () => load()}, '刷新'),
+        h('button', {class: 'btn ghost', onclick: () => load({refresh: true})}, '刷新'),
         h('button', {class: 'btn primary', onclick: () => openOrganize('')}, '归档原片…'))),
     kpis,
     h('div', {class: 'toolbar'}, search, filters, bulk),
@@ -111,7 +117,7 @@ export function renderTasks(root, params) {
     for (const task of data.tasks) {
       counts[task.next_step] = (counts[task.next_step] || 0) + 1;
       if (FILTER_MATCH.all(task)) counts.all += 1;
-      if (task.takes.attention > 0) counts.attention += 1;
+      if (FILTER_MATCH.attention(task)) counts.attention += 1;
       if (FILTER_MATCH.other(task)) counts.other += 1;
     }
     fill(kpis,
@@ -139,7 +145,15 @@ export function renderTasks(root, params) {
     fill(bulk, selected.length ? h('span', {class: 'muted'}, `已选 ${selected.length} 个任务`,
       skipped ? `（${skipped} 个没有归档批次，将跳过）` : '') : null,
     h('button', {class: 'btn small', disabled: !runnable.length, onclick: () => openSolve(runnable)}, '批量求解'),
-    h('button', {class: 'btn small', disabled: !runnable.length, onclick: () => openExport(runnable)}, '批量导出'));
+    h('button', {class: 'btn small', disabled: !runnable.length, onclick: () => {
+      const diffTasks = runnable
+        .map(id => data.tasks.find(task => task.id === id))
+        .filter(task => task?.dataset?.params_match === false && task?.dataset?.param_diffs?.length);
+      openExport(runnable, {
+        paramDiffNote: diffTasks.length ? diffTasks.map(task => `${task.id}（${formatParamDiffs(task.dataset.param_diffs)}）`).join('；') : '',
+        recommendFull: diffTasks.length > 0,
+      });
+    }}, '批量导出'));
     const allBox = h('input', {type: 'checkbox', checked: rows.length > 0 && rows.every(task => state.selected.has(task.id)),
       onchange: () => { rows.forEach(task => (allBox.checked ? state.selected.add(task.id) : state.selected.delete(task.id))); draw(); }});
     fill(table, h('table', {class: 'grid'},
@@ -158,7 +172,7 @@ export function renderTasks(root, params) {
           }
         }},
         h('td', {class: 'check'}, box),
-        h('td', {}, h('a', {class: 'task-name', href: `#/task/${encodeURIComponent(task.id)}`}, task.id),
+        h('td', {}, h('a', {class: 'task-name', href: `#/task/${encodeURIComponent(task.id)}${state.filter === 'attention' ? '?filter=attention' : ''}`}, task.id),
           task.instruction ? h('div', {class: 'muted clamp'}, task.instruction) : null),
         h('td', {}, task.arm_label),
         h('td', {}, task.raw.exists ? h('span', {}, `${task.raw.files} 段`,
@@ -180,11 +194,11 @@ export function renderTasks(root, params) {
   }
 
   let loading = false;
-  async function load() {
+  async function load({refresh = false} = {}) {
     if (loading) return;  // 上一次扫描还没返回时不重复请求
     loading = true;
     try {
-      state.data = await api('/api/workbench/overview');
+      state.data = await api(refresh ? '/api/workbench/overview?refresh=1' : '/api/workbench/overview');
       draw();
     } catch (error) {
       fill(table, h('div', {class: 'empty error'}, `读取失败：${error.message}`));

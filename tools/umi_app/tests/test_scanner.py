@@ -162,5 +162,19 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(corrupt_task['openpi_snippet'], '')
 
 
+    def test_raw_subdirectory_change_invalidates_cache_and_refresh_bypasses(self):
+        nested = self.data / 'raw' / 'cup' / 'DCIM' / 'Camera01'
+        nested.mkdir(parents=True)
+        (nested / 'VID_001.insv').write_bytes(b'1')
+        first = self.scanner.task('cup', include_takes=False)
+        self.assertEqual(first['raw']['files'], 1)
+        # 在嵌套子目录新增原片（不改动 raw/cup 顶层 mtime），缓存签名应立即感知
+        (nested / 'VID_002.insv').write_bytes(b'2')
+        second = self.scanner.task('cup', include_takes=False)
+        self.assertEqual(second['raw']['files'], 2)
+        refreshed = self.scanner.overview(refresh=True)
+        cup = next(item for item in refreshed['tasks'] if item['id'] == 'cup')
+        self.assertEqual(cup['raw']['files'], 2)
+
 if __name__ == '__main__':
     unittest.main()

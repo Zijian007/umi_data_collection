@@ -68,6 +68,8 @@ h3 { font-size: 13px; color: var(--muted); text-transform: none; margin-bottom: 
 .lane-dot { width: 7px; height: 7px; border-radius: 50%; background: #3b4a4e; flex-shrink: 0 }
 .lane.busy { border-color: rgba(145, 183, 244, .45); color: var(--text) }
 .lane.busy .lane-dot { background: var(--blue); box-shadow: 0 0 0 0 rgba(145, 183, 244, .7); animation: pulse 1.6s infinite }
+.lane.offline { border-color: rgba(236, 143, 128, .55); background: rgba(236, 143, 128, .08); color: var(--coral) }
+.lane.offline .lane-dot { background: var(--coral) }
 .lane-queue { color: var(--amber); font-size: 12px }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(145, 183, 244, .6) } 70% { box-shadow: 0 0 0 7px rgba(145, 183, 244, 0) } 100% { box-shadow: 0 0 0 0 rgba(145, 183, 244, 0) } }
 
@@ -216,7 +218,11 @@ details.batch[open] > summary { border-bottom: 1px solid var(--line) }
 
 /* ---------- 作业 ---------- */
 .jobs-layout { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 16px; align-items: start }
-.job-list { display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 190px); overflow: auto; padding-right: 4px }
+.job-list-col { display: flex; flex-direction: column; gap: 8px }
+.job-list-tools { display: flex; flex-direction: column; gap: 8px }
+.compact-search { width: 100%; padding: 5px 9px; font-size: 12px }
+.compact-chips .chip { padding: 3px 9px; font-size: 12px }
+.job-list { display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 260px); overflow: auto; padding-right: 4px }
 .job-item { display: block; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--text) }
 .job-item:hover { text-decoration: none; border-color: var(--line-2) }
 .job-item.active { border-color: var(--mint); box-shadow: inset 3px 0 0 var(--mint) }
@@ -227,7 +233,10 @@ details.batch[open] > summary { border-bottom: 1px solid var(--line) }
 .job-detail { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; min-height: 420px }
 .job-title-line { display: flex; align-items: center; gap: 10px }
 .job-facts { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); margin: 8px 0 }
-.terminal-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 14px }
+.terminal-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px }
+.terminal-left, .terminal-right { display: flex; align-items: center; gap: 10px }
+.terminal-right .compact-search { width: 220px }
+.terminal-bar .check-line { margin: 0 }
 .terminal {
   margin: 6px 0 0; background: #0a0f10; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
   height: calc(100vh - 470px); min-height: 280px; overflow: auto; font-size: 12px; line-height: 1.55; color: #cfdcda; white-space: pre-wrap; word-break: break-all;
@@ -300,5 +309,7 @@ details.batch-plan table { margin-top: 8px }
   .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)) }
   .cards, .settings { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .jobs-layout { grid-template-columns: 1fr }
-  .lanes { display: none }
+  .topbar { gap: 14px; padding: 0 14px }
+  .lane.idle { display: none }
+  .lane { max-width: 220px; padding: 4px 9px }
 }

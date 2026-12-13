@@ -292,9 +292,9 @@ class PreviewManager:
                     self._bindings[preview_id] = binding
                     state['result'] = {**result, 'preview_id': preview_id}
                     state['status'] = 'done'
-            except (OSError, ValueError, YAMLError) as error:
+            except Exception as error:
                 with self._lock:
-                    state['error'] = str(error)
+                    state['error'] = str(error) or error.__class__.__name__
                     state['status'] = 'failed'
 
         threading.Thread(target=run, name=f'preview-{task_id}', daemon=True).start()

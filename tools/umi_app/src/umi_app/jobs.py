@@ -97,6 +97,8 @@ def proc_identity(pid: int) -> tuple[int, int, int] | None:
 
 def session_members(session: int, started_after: int) -> list[int]:
     """属于当前用户、会话号为 session 且不早于会话首进程启动的进程（排除 PID 复用）。"""
+    if not Path('/proc').is_dir():
+        return []
     members = []
     uid = os.getuid()
     with os.scandir('/proc') as entries:
@@ -194,6 +196,11 @@ class JobManager:
                 os.close(self._lock_fd)
                 self._lock_fd = None
 
+    @property
+    def is_stopping(self) -> bool:
+        with self._lock:
+            return self._stopping or self._closed
+
     def add_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
         """作业结束（含失败/取消）后在工作线程中回调，参数为最终作业记录。"""
         self._listeners.append(callback)
@@ -240,6 +247,23 @@ class JobManager:
         for row in rows:
             Path(row['log_path']).unlink(missing_ok=True)
         self._db.executemany('DELETE FROM jobs WHERE id = ?', [(row['id'],) for row in rows])
+        self._prune_plans()
+
+    def _prune_plans(self) -> None:
+        plans_dir = self.cache_dir / 'plans'
+        if not plans_dir.is_dir():
+            return
+        referenced: set[str] = set()
+        for row in self._db.execute("SELECT params_json FROM jobs WHERE kind = 'organize'").fetchall():
+            try:
+                preview_id = json.loads(row['params_json']).get('preview_id')
+            except (TypeError, ValueError):
+                preview_id = None
+            if isinstance(preview_id, str) and preview_id:
+                referenced.add(f'{preview_id}.json')
+        for plan_file in plans_dir.glob('*.json'):
+            if plan_file.name not in referenced:
+                plan_file.unlink(missing_ok=True)
 
     def start(self) -> None:
         for lane in sorted(set(LANES.values())):
@@ -324,6 +348,8 @@ class JobManager:
             job = self._row(job_id)
             if job['status'] not in ('failed', 'cancelled', 'partial'):
                 raise ValueError(f'作业 #{job_id} 状态为 {job["status"]}，只有失败、部分失败或已取消的作业可以重试')
+            if job['kind'] == 'organize':
+                raise ValueError('归档作业绑定了当时的原片扫描快照，请回到任务的「归档预览」重新扫描后再提交')
             later = self._db.execute(
                 "SELECT * FROM jobs WHERE pipeline_id = ? AND step_index > ? AND status = 'cancelled' "
                 'ORDER BY step_index', (job['pipeline_id'], job['step_index'])).fetchall()
@@ -360,6 +386,13 @@ class JobManager:
             rows = self._db.execute(
                 "SELECT * FROM jobs ORDER BY CASE WHEN status IN ('running','queued') THEN 0 ELSE 1 END, id DESC "
                 'LIMIT ?', (limit,)).fetchall()
+            return [self._public(row) for row in rows]
+
+    def pipeline(self, pipeline_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                'SELECT * FROM jobs WHERE pipeline_id = ? ORDER BY step_index, id', (pipeline_id,)
+            ).fetchall()
             return [self._public(row) for row in rows]
 
     def has_active(self, kind: str) -> bool:

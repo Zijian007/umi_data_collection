@@ -66,6 +66,7 @@ export function openOrganize(initialTask) {
   }
 
   let scanBtn = null;
+  let markPreviewStale = null;
   function renderForm() {
     const d = state.defaults;
     const items = [];
@@ -78,11 +79,12 @@ export function openOrganize(initialTask) {
         h('div', {}, h('span', {class: 'eyebrow'}, '补采 · 自动继承历史批次', d.history.latest_batch ? ` ${d.history.latest_batch}` : ''),
           h('p', {}, h('b', {}, d.history.arm_label || '未知手别'), ' · ', d.history.instruction || '（历史批次未记录指令）'))));
     } else {
+      const onParamEdit = () => markPreviewStale?.();
       armSelect = h('div', {class: 'segmented'}, d.arm_options.map(option => h('label', {title: option.kits.join('、') || '未找到套件'},
-        h('input', {type: 'radio', name: 'arm', value: option.value, checked: d.suggested.arm === option.value}),
+        h('input', {type: 'radio', name: 'arm', value: option.value, checked: d.suggested.arm === option.value, onchange: onParamEdit}),
         h('span', {}, option.label, h('small', {}, ` ${option.kits.length} 套件`)))));
-      instruction = h('textarea', {class: 'input', rows: 2, placeholder: '英文任务指令，例如 Pick up the drink and drop it into the basket.'},
-        d.suggested.instruction || '');
+      instruction = h('textarea', {class: 'input', rows: 2, placeholder: '英文任务指令，例如 Pick up the drink and drop it into the basket.',
+        oninput: onParamEdit}, d.suggested.instruction || '');
       items.push(h('p', {class: 'note'}, '新任务：请确认手别与任务指令（仅本次归档写入该批次的 collection.yaml，不会修改仓库根目录的 organize.yaml）。'),
         h('div', {class: 'field row'}, h('label', {}, '手别'), armSelect),
         h('div', {class: 'field'}, h('label', {}, '任务指令'), instruction));
@@ -171,16 +173,28 @@ export function openOrganize(initialTask) {
           h('span', {class: 'muted'}, fmtNumber(member.duration_s, 1, 's')))))))))));
     const chainSolve = h('input', {type: 'checkbox'});
     const chainExport = h('input', {type: 'checkbox'});
-    chainExport.addEventListener('change', () => { if (chainExport.checked) chainSolve.checked = true; });
-    chainSolve.addEventListener('change', () => { if (!chainSolve.checked) chainExport.checked = false; });
     const scanLine = `发现 ${p.scan.discovered} 段 · 待归档 ${p.scan.indexed} · 已归档跳过 ${p.scan.archived}`
       + (p.scan.duplicates ? ` · 重复副本 ${p.scan.duplicates}` : '');
     const inherited = p.task.inherited_from_batch ? `（继承自 ${p.task.inherited_from_batch}）` : '';
-    const cmdBox = p.can_commit
-      ? commandBox(displayCommand(p.commit.command, ctx.repoRoot),
-        {onCopy: ok => ctx.toast(ok ? '已复制命令' : '复制失败', ok ? 'ok' : 'bad')}).node
+    const cmdControl = p.can_commit
+      ? commandBox(() => {
+        const extra = chainExport.checked ? ['--export'] : (chainSolve.checked ? ['--solve'] : []);
+        return displayCommand([...p.commit.command, ...extra], ctx.repoRoot);
+      }, {onCopy: ok => ctx.toast(ok ? '已复制命令' : '复制失败', ok ? 'ok' : 'bad')})
       : null;
+    chainExport.addEventListener('change', () => {
+      if (chainExport.checked) chainSolve.checked = true;
+      cmdControl?.refresh();
+    });
+    chainSolve.addEventListener('change', () => {
+      if (!chainSolve.checked) chainExport.checked = false;
+      cmdControl?.refresh();
+    });
+    const cmdBox = cmdControl?.node || null;
+    const staleNotice = h('div', {class: 'alert warn', hidden: true},
+      h('b', {}, '手别或任务指令已修改，当前预览已过期，请点击「重新扫描」后再提交。'));
     fill(previewArea,
+      staleNotice,
       h('div', {class: 'preview-summary'},
         h('div', {}, h('span', {class: 'eyebrow'}, '扫描结果'), h('p', {}, scanLine)),
         h('div', {}, h('span', {class: 'eyebrow'}, `手别 · 指令${inherited}`), h('p', {}, h('b', {}, p.task.arm_label || '—'), ' · ', p.task.instruction || '—')),
@@ -212,6 +226,11 @@ export function openOrganize(initialTask) {
         confirm.disabled = stale;
       }
     }}, p.can_commit ? `确认归档 ${totalItems} 项` : '无需提交');
+    markPreviewStale = () => {
+      staleNotice.hidden = false;
+      confirm.disabled = true;
+      if (scanBtn) scanBtn.className = 'btn primary';
+    };
     fill(footer, h('button', {type: 'button', class: 'btn ghost', onclick: () => ctx.closeModal()}, p.can_commit ? '取消' : '关闭'), confirm);
   }
 }
